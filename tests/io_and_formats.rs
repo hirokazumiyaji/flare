@@ -172,7 +172,10 @@ File.read("fixture.txt")
     assert_eq!(second_value, first_value);
     assert_eq!(first_out.as_deref(), Some(b"from-run".as_slice()));
     assert_eq!(second_out, first_out);
-    assert_eq!(first_fixture.as_deref(), Some(b"hello from fixture".as_slice()));
+    assert_eq!(
+        first_fixture.as_deref(),
+        Some(b"hello from fixture".as_slice())
+    );
     assert_eq!(second_fixture, first_fixture);
 }
 
@@ -555,8 +558,8 @@ try {
   "ok"
 } rescue { "rescued" }
 "#;
-    let err =
-        run_script_with_services_and_limits(flush_script, Services::in_memory(), limits).unwrap_err();
+    let err = run_script_with_services_and_limits(flush_script, Services::in_memory(), limits)
+        .unwrap_err();
     assert_uncatchable_file_io_budget(err, "max file io bytes (20)");
 
     // Write-time oversize: exceed the csv writer's 8KiB buffer so the flush
@@ -571,8 +574,9 @@ try {{
 }} rescue {{ "rescued" }}
 "#
     );
-    let err = run_script_with_services_and_limits(&write_script, Services::in_memory(), write_limits)
-        .unwrap_err();
+    let err =
+        run_script_with_services_and_limits(&write_script, Services::in_memory(), write_limits)
+            .unwrap_err();
     assert_uncatchable_file_io_budget(err, "max file io bytes (100)");
 
     // JSON generate exceeding 20 bytes

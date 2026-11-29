@@ -638,9 +638,7 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
             headers: self.request_headers(None),
             body: vec![],
         };
-        Ok(self
-            .send_checked(&request, path, self.max_bytes_size)?
-            .body)
+        Ok(self.send_checked(&request, path, self.max_bytes_size)?.body)
     }
 
     fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
@@ -935,8 +933,7 @@ impl HttpResponseRecv {
             )
         })?;
         let body = &self.raw[head.body_start..];
-        let (materialized, _complete) =
-            materialize_body(body, head.framing, self.max_body_bytes)?;
+        let (materialized, _complete) = materialize_body(body, head.framing, self.max_body_bytes)?;
         let body_bytes_copied = materialized.len();
         Ok((
             StorageResponse {
@@ -1636,7 +1633,10 @@ mod tests {
             r#""size":1,"generation":"1","metageneration":"1","metadata":{"pad":""#
         );
         let mut huge = prefix.as_bytes().to_vec();
-        huge.extend(std::iter::repeat_n(b'a', DEFAULT_MAX_STORAGE_METADATA_BYTES));
+        huge.extend(std::iter::repeat_n(
+            b'a',
+            DEFAULT_MAX_STORAGE_METADATA_BYTES,
+        ));
         huge.extend_from_slice(b"\"}}");
         let transport = FakeTransport::new(vec![StorageResponse::new(200, huge)]);
         let mut emulator = StorageEmulator::with_transport("p", transport)
