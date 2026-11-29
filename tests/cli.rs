@@ -500,7 +500,7 @@ fn fl_default_budgets_stop_infinite_recursion() {
     // blowing the stack (issue #82).
     let started = std::time::Instant::now();
     let out = Command::new(FL_EXE)
-        .args(["-e", "fn f() { f() } f()"])
+        .args(["-e", "fn f() { f() }\nf()"])
         .output()
         .expect("spawn fl");
     assert!(!out.status.success());
@@ -512,7 +512,7 @@ fn fl_default_budgets_stop_infinite_recursion() {
     assert!(stderr.contains("call depth limit exceeded"), "{stderr:?}");
     // The position of the failing call inside f(), and stack trace contains top-level call.
     assert!(stderr.starts_with("error: 1:10: "), "{stderr:?}");
-    assert!(stderr.contains("in f at 1:16"), "{stderr:?}");
+    assert!(stderr.contains("in f at 2:1"), "{stderr:?}");
 }
 
 #[test]
@@ -551,7 +551,7 @@ fn fl_budget_options_override_defaults() {
             "--max-call-depth",
             "64",
             "-e",
-            "fn f(n) { if n <= 0 { 0 } else { f(n - 1) } } f(20)",
+            "fn f(n) { if n <= 0 { 0 } else { f(n - 1) } }\nf(20)",
         ])
         .output()
         .expect("spawn fl");
@@ -571,7 +571,7 @@ fn fl_unlimited_is_an_explicit_opt_in() {
         .args([
             "--unlimited",
             "-e",
-            "fn f(n) { if n <= 0 { 0 } else { f(n - 1) } } f(32)",
+            "fn f(n) { if n <= 0 { 0 } else { f(n - 1) } }\nf(32)",
         ])
         .output()
         .expect("spawn fl");
@@ -588,7 +588,7 @@ fn fl_unlimited_is_an_explicit_opt_in() {
             "--max-call-depth",
             "16",
             "-e",
-            "fn f(n) { if n <= 0 { 0 } else { f(n - 1) } } f(32)",
+            "fn f(n) { if n <= 0 { 0 } else { f(n - 1) } }\nf(32)",
         ])
         .output()
         .expect("spawn fl");
@@ -684,9 +684,7 @@ fn fl_validates_auth_backend_before_reading_stdin() {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!(
-                    "fl hung on stdin instead of reporting missing FIREBASE_AUTH_EMULATOR_HOST"
-                );
+                panic!("fl hung on stdin instead of reporting missing FIREBASE_AUTH_EMULATOR_HOST");
             }
             Err(error) => panic!("wait fl: {error}"),
         }

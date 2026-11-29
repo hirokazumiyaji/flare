@@ -658,10 +658,7 @@ fn emulator_timestamp_equality_keeps_same_second_nanos() {
     names.sort();
     assert_eq!(
         names,
-        vec![
-            format!("{collection}/mid"),
-            format!("{collection}/start"),
-        ]
+        vec![format!("{collection}/mid"), format!("{collection}/start"),]
     );
     assert_eq!(rows[1], Value::Int(3)); // start, mid, next
     assert_eq!(rows[2], Value::Int(1)); // next only

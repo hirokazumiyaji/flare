@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::{prepare_query_filters, validate_write_op, Firestore, WriteOp};
@@ -35,7 +36,7 @@ impl RequestTime<'_> {
 }
 
 type DocMap = BTreeMap<String, Value>;
-type DocStore = HashMap<String, Arc<DocMap>>;
+type DocStore = HashMap<String, Rc<DocMap>>;
 
 pub struct InMemoryFirestore {
     docs: DocStore,
@@ -89,7 +90,7 @@ impl Firestore for InMemoryFirestore {
             clock: &self.request_clock,
             value: None,
         };
-        // Clone the map (paths + Arc pointers). Unrelated payloads stay shared
+        // Clone the map (paths + Rc pointers). Unrelated payloads stay shared
         // until a write `make_mut`s that entry. A failed batch drops `next`.
         let mut next = self.docs.clone();
         for op in writes {
@@ -259,11 +260,11 @@ fn apply_write_to_docs(
             merge,
         } => {
             if merge {
-                let current = Arc::make_mut(docs.entry(path).or_default());
+                let current = Rc::make_mut(docs.entry(path).or_default());
                 apply_update_map(current, &mut data, request_time)?;
             } else {
                 resolve_sentinel_map(&mut data, None, request_time)?;
-                docs.insert(path, Arc::new(data));
+                docs.insert(path, Rc::new(data));
             }
             Ok(())
         }
@@ -271,7 +272,7 @@ fn apply_write_to_docs(
             let current = docs
                 .get_mut(&path)
                 .ok_or_else(|| format!("document not found: {path}"))?;
-            apply_update_map(Arc::make_mut(current), &mut data, request_time)?;
+            apply_update_map(Rc::make_mut(current), &mut data, request_time)?;
             Ok(())
         }
         WriteOp::Delete { path } => {
@@ -398,10 +399,7 @@ fn resolve_sentinel_map(
 
 /// フィールドパスでネストした値を削除する。パスが存在しなければ何もしない。
 /// 中間が存在して Map でなければエラー(insert と同じ厳しさ)。
-fn remove_at_field_path(
-    map: &mut DocMap,
-    segments: &[&str],
-) -> Result<(), Box<dyn Error>> {
+fn remove_at_field_path(map: &mut DocMap, segments: &[&str]) -> Result<(), Box<dyn Error>> {
     let Some((first, rest)) = segments.split_first() else {
         return Err("empty field path".into());
     };
@@ -599,6 +597,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn failed_batch_apply_leaves_prior_docs_unchanged() {
         let mut fs = InMemoryFirestore::default();
         fs.apply(vec![WriteOp::Set {
@@ -645,20 +644,20 @@ mod tests {
         ])
         .unwrap();
 
-        let untouched = Arc::as_ptr(fs.docs.get("users/a").unwrap());
-        let updated_before = Arc::as_ptr(fs.docs.get("users/b").unwrap());
+        let untouched = Rc::as_ptr(fs.docs.get("users/a").unwrap());
+        let updated_before = Rc::as_ptr(fs.docs.get("users/b").unwrap());
         fs.apply(vec![WriteOp::Update {
             path: "users/b".into(),
             data: BTreeMap::from([("n".into(), Value::Int(1))]),
         }])
         .unwrap();
         assert_eq!(
-            Arc::as_ptr(fs.docs.get("users/a").unwrap()),
+            Rc::as_ptr(fs.docs.get("users/a").unwrap()),
             untouched,
             "untouched document payload must stay shared across apply"
         );
         assert_ne!(
-            Arc::as_ptr(fs.docs.get("users/b").unwrap()),
+            Rc::as_ptr(fs.docs.get("users/b").unwrap()),
             updated_before,
             "updated document must take a private payload"
         );

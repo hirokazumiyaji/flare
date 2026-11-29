@@ -154,7 +154,8 @@ fn repl_stream_diagnoses_incomplete_input_at_eof() {
     let mut output = Vec::new();
     let err = run_stream(&mut rt, &b"1 + 1\nfn unfinished() {\n"[..], &mut output).unwrap_err();
     assert!(
-        err.to_string().contains("incomplete input at end of stream"),
+        err.to_string()
+            .contains("incomplete input at end of stream"),
         "block EOF error was: {err}"
     );
     assert_eq!(String::from_utf8(output).unwrap(), "=> 2\n");
@@ -162,7 +163,8 @@ fn repl_stream_diagnoses_incomplete_input_at_eof() {
     let mut output = Vec::new();
     let err = run_stream(&mut rt, &b"[1, 2,\n"[..], &mut output).unwrap_err();
     assert!(
-        err.to_string().contains("incomplete input at end of stream"),
+        err.to_string()
+            .contains("incomplete input at end of stream"),
         "array EOF error was: {err}"
     );
     assert!(output.is_empty());
@@ -170,7 +172,8 @@ fn repl_stream_diagnoses_incomplete_input_at_eof() {
     let mut output = Vec::new();
     let err = run_stream(&mut rt, &b"\"unterminated\n"[..], &mut output).unwrap_err();
     assert!(
-        err.to_string().contains("incomplete input at end of stream"),
+        err.to_string()
+            .contains("incomplete input at end of stream"),
         "string EOF error was: {err}"
     );
     assert!(output.is_empty());
