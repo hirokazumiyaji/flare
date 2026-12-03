@@ -771,9 +771,9 @@ dependencies = [
 
 [[package]]
 name = "gcloud-sdk"
-version = "0.34.0"
+version = "0.34.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06aad80db2c4c2a5d192f07ac0dca3235afd34fc4fc4babaccf07b50f80a23c6"
+checksum = "33a3b27fa5b90fc911e2601d780372fdd3f7654030330fa1c356467f456bd468"
 dependencies = [
  "async-trait",
  "bytes",
