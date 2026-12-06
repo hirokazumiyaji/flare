@@ -83,7 +83,7 @@ Special values for Firestore operations:
 | ArrayUnion / ArrayRemove | `array_union([..])` / `array_remove([..])` | Array field transform sentinels |
 | DeleteField | `delete_field()` | Field deletion sentinel (`update` and merge `set` only) |
 | Increment | `increment(n)` | Numeric increment sentinel |
-| Opaque | (Cannot be created; emulator reads only) | Display-only value for field types not supported by flare, such as `double` / `geo_point` (`Double(1.5)`, etc.). Cannot be written. |
+| Opaque | (Cannot be created; emulator reads only) | Display-only value for field types not supported by flare, such as `double` / `geo_point` (`Double(1.5)`, etc.). Cannot be written. Data format codecs never produce `Opaque`: non-integer or out-of-range numbers are parse errors (§17.2). |
 | AuthSession | `auth_sign_up(...)` / `auth_sign_in(...)` | Auth session containing a user record and its ID / refresh token. Tokens are redacted by `inspect` (§11). |
 | RedactedToken | (Cannot be created; access `session.id_token`) | Redacted token projection (`<redacted:id_token>`). The raw token is never exposed to scripts (§11). |
 
@@ -660,7 +660,7 @@ The generic synchronous `Firestore` trait cannot forcibly interrupt arbitrary im
 
 The following are explicitly **unsupported**. Do not implement them or imply support in the README.
 
-- Float (numbers are Int only)
+- Float (numbers are Int only). `JSON.parse` / `YAML.parse` reject non-integer number syntax (for example `1.5` or `1e3`) and integer values outside the 64-bit signed range with a positioned parse error instead of producing an `Opaque` value; §17.2 states the codec number rule and YAML's underlying 128-bit parsing limit.
 - Authenticated access to production Firestore
 - Authenticated access to production Cloud Storage (automatic ID token acquisition, OAuth, etc.). The emulator client accepts an explicit bearer token option for testing; without one, requests are unauthenticated and governed by local rules.
 - **Connecting to production Firebase Authentication** (`AuthEmulator` supports only the local emulator)
@@ -749,4 +749,11 @@ Data codecs operate purely in memory and remain available even when `Unavailable
 | `CSV` | `CSV.generate(rows)` | Str | Serializes an Array of Maps (with headers) or Array of Arrays to a CSV string. |
 | `YAML` | `YAML.parse(str)` | Map / Array / Scalar | Parses a YAML string into corresponding flare `Value`s. |
 | `YAML` | `YAML.generate(value)` | Str | Serializes a value to YAML string. |
+
+Numbers follow the Int-only rule (§14). `JSON.parse` and `YAML.parse` return `Value::Int` only for integer values that fit in a 64-bit signed integer, and `-0` parses as `Int(0)`. Errors are positioned at the `JSON.parse` / `YAML.parse` call site:
+
+- Float syntax (a JSON number token containing `.`, `e`, or `E`, or a YAML scalar resolved as a float, such as `1.5` or `1e3`) fails with `JSON.parse error: number 1.5 is not an integer (Float is unsupported)` / `YAML.parse error: ...`. JSON keeps arbitrary-precision integer tokens exactly; exponent spelling may be normalized (`1e3` is reported as `1e+3`).
+- Integers outside the `i64` range fail with `JSON.parse error: number -9223372036854775809 is out of range for Int` / `YAML.parse error: ...`. JSON classifies the number token itself, so every integer token outside `i64` gets this error. YAML uses the same wording for positive `u64` values above `i64::MAX` and for the `u128` / `i128` integer errors raised while deserializing larger integers; integers too large for 128-bit handling are resolved as floats by `serde_yaml` and report the float error instead.
+
+Neither codec returns `Opaque` for a number; `Opaque` is reserved for emulator reads (§3).
 
