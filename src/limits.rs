@@ -77,16 +77,24 @@ pub struct RuntimeLimits {
     pub max_string_bytes: Option<usize>,
     /// Maximum byte size of a single `Value::Bytes`.
     pub max_bytes_size: Option<usize>,
-    /// Per-Firestore-call timeout propagated through
-    /// [`crate::firestore::Firestore::set_timeout`].
+    /// Per-call timeout propagated to Auth, Storage, and (unless overridden by
+    /// [`Self::firestore_timeout`]) Firestore.
     ///
-    /// The generic synchronous `Firestore` trait cannot forcibly interrupt an
-    /// arbitrary user implementation, so its compatibility default is a
-    /// no-op. The built-in emulator honors this value for every RPC; other
+    /// The generic synchronous backends cannot forcibly interrupt an
+    /// arbitrary user implementation, so the trait's compatibility default is
+    /// a no-op. The built-in emulators honor this value for every RPC; other
     /// backends should override the hook and enforce it themselves. Use
     /// [`crate::runtime::Runtime::backend_timeout_supported`] to inspect the
     /// capability when an embedding application supports multiple backends.
     pub backend_timeout: Option<Duration>,
+    /// Firestore-only override for [`Self::backend_timeout`].
+    ///
+    /// [`crate::runtime::Runtime`] applies this value to the Firestore backend
+    /// while Auth and Storage keep using `backend_timeout`. The `fl` CLI uses
+    /// it to propagate the deadline resolved from `--emulator-timeout-ms` /
+    /// `FIRESTORE_EMULATOR_TIMEOUT_MS` without retiming the other services.
+    /// `None` falls back to `backend_timeout`.
+    pub firestore_timeout: Option<Duration>,
     /// Maximum number of bytes allowed for one file read or write.
     pub max_file_io_bytes: Option<usize>,
 }
@@ -108,6 +116,7 @@ impl Default for RuntimeLimits {
             max_string_bytes: Some(DEFAULT_MAX_STRING_BYTES),
             max_bytes_size: Some(DEFAULT_MAX_BYTES_SIZE),
             backend_timeout: Some(Duration::from_millis(DEFAULT_BACKEND_TIMEOUT_MS)),
+            firestore_timeout: None,
             max_file_io_bytes: Some(DEFAULT_MAX_FILE_IO_BYTES),
         }
     }
@@ -134,6 +143,7 @@ impl RuntimeLimits {
             max_string_bytes: None,
             max_bytes_size: None,
             backend_timeout: None,
+            firestore_timeout: None,
             max_file_io_bytes: None,
         }
     }
@@ -216,6 +226,13 @@ impl RuntimeLimits {
 
     pub fn with_backend_timeout(mut self, limit: Duration) -> Self {
         self.backend_timeout = Some(limit);
+        self
+    }
+
+    /// Set the Firestore-only timeout override. Auth and Storage keep using
+    /// [`Self::backend_timeout`].
+    pub fn with_firestore_timeout(mut self, limit: Duration) -> Self {
+        self.firestore_timeout = Some(limit);
         self
     }
 
