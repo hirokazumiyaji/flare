@@ -170,6 +170,24 @@ fn run() -> Result<(), Box<dyn Error>> {
                 limits = RuntimeLimits::unlimited();
                 i += 1;
             }
+            Some("--") => {
+                // End option parsing: every remaining word is a script
+                // operand, so dash-prefixed file names no longer need a
+                // `./` prefix. `-` keeps its stdin meaning even after `--`,
+                // matching the convention that `--` terminates options but
+                // does not reinterpret operands.
+                for arg in &args[i + 1..] {
+                    if arg.to_str() == Some("-") {
+                        if use_stdin {
+                            return Err("stdin script given more than once".into());
+                        }
+                        use_stdin = true;
+                    } else {
+                        paths.push(PathBuf::from(arg));
+                    }
+                }
+                break;
+            }
 
             Some("-e") => {
                 let script = args.get(i + 1).ok_or("-e requires a script argument")?;
@@ -255,20 +273,29 @@ fn run() -> Result<(), Box<dyn Error>> {
     let storage_config = match storage_backend {
         // Auto mode is deliberately best-effort. A stale host variable (or
         // a non-UTF-8 value) must not make Firestore-only scripts fail before
-        // they ever use Storage.
+        // they ever use Storage. It must not be silent either: silently
+        // ignoring a typo would run the script against in-memory Storage while
+        // the developer believes it is using the emulator, so any host that is
+        // set but unusable warns before falling back.
         "auto" => match env::var("FIREBASE_STORAGE_EMULATOR_HOST") {
-            Ok(host) => {
-                if validate_emulator_host(&host).is_ok() {
-                    Some((
-                        host,
-                        project.project_id.clone().unwrap(),
-                        project.storage_bucket.clone(),
-                    ))
-                } else {
+            Ok(host) => match validate_emulator_host(&host) {
+                Ok(()) => Some((
+                    host,
+                    project.project_id.clone().unwrap(),
+                    project.storage_bucket.clone(),
+                )),
+                Err(error) => {
+                    eprintln!(
+                        "warning: storage emulator host is invalid ({error}); using in-memory"
+                    );
                     None
                 }
+            },
+            Err(env::VarError::NotUnicode(_)) => {
+                eprintln!("warning: storage emulator host is invalid (FIREBASE_STORAGE_EMULATOR_HOST is not valid UTF-8); using in-memory");
+                None
             }
-            Err(_) => None,
+            Err(env::VarError::NotPresent) => None,
         },
         "in-memory" => None,
         "emulator" => {
@@ -332,12 +359,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             print_usage();
             std::process::exit(1);
         }
-        Some(read_stdin()?)
+        Some(read_stdin(limits.max_source_bytes)?)
     } else if paths.len() == 1 {
-        Some(fs::read_to_string(&paths[0])?)
+        let file = fs::File::open(&paths[0])?;
+        Some(read_source(file, limits.max_source_bytes)?)
     } else if paths.is_empty() && !std::io::stdin().is_terminal() {
         // 引数なし + パイプ時は stdin から読む。
-        Some(read_stdin()?)
+        Some(read_stdin(limits.max_source_bytes)?)
     } else {
         if paths.is_empty() {
             print_usage();
@@ -389,7 +417,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         } else {
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
-            flare::repl::run_stream(&mut rt, stdin.lock(), stdout.lock())?;
+            let stderr = std::io::stderr();
+            flare::repl::run_stream(&mut rt, stdin.lock(), stdout.lock(), stderr.lock())?;
         }
         return Ok(());
     }
@@ -556,13 +585,16 @@ fn resolve_project_config(
 
 fn print_usage() {
     eprintln!(
-        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [--emulator-timeout-ms <ms>] [budget options] [--repl|-i] [--no-history] [--history-file <path>] [<script-file> | - | -e <script>]"
+        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [--emulator-timeout-ms <ms>] [budget options] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]"
     );
     eprintln!();
     eprintln!("  Script source:");
     eprintln!("    <script-file>  run a script file");
     eprintln!("    -             read a script from stdin");
     eprintln!("    -e <script>   run an inline script (repeatable, joined by newlines)");
+    eprintln!(
+        "    --            end option parsing; remaining script operands (- still reads stdin)"
+    );
     eprintln!("    --repl, -i    start interactive REPL");
     eprintln!("    (no args)     start REPL when interactive (TTY), or read from stdin when piped");
     eprintln!();
@@ -657,10 +689,46 @@ fn print_usage() {
     eprintln!("    FL_NO_HISTORY               set to 1 to disable history persistence");
 }
 
-fn read_stdin() -> Result<String, Box<dyn Error>> {
-    let mut buf = String::new();
-    std::io::stdin().read_to_string(&mut buf)?;
-    Ok(buf)
+/// Read a script source under the same byte budget the lexer enforces.
+///
+/// The reader is capped at `max_source_bytes + 1` bytes: enough to detect an
+/// oversized file or stdin stream without buffering the rest of it.  The byte
+/// count is checked before UTF-8 validation so an endless stream of invalid
+/// bytes is rejected by the size budget rather than a decode error (issue
+/// #324).  `None` keeps the historical unlimited read for `--unlimited`.
+fn read_source(
+    mut reader: impl Read,
+    max_source_bytes: Option<usize>,
+) -> Result<String, Box<dyn Error>> {
+    let mut bytes = Vec::new();
+    match max_source_bytes {
+        Some(max) => {
+            // One byte past the budget distinguishes "exactly at the limit"
+            // from "over it" while keeping allocation bounded.
+            let cap = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+            reader.take(cap).read_to_end(&mut bytes)?;
+            if bytes.len() > max {
+                return Err(flare::lexer::source_size_error(max).into());
+            }
+        }
+        None => {
+            reader.read_to_end(&mut bytes)?;
+        }
+    }
+    // Keep the message `read_to_string` used for invalid UTF-8 within the
+    // budget; only the oversized-input behaviour is meant to change here.
+    String::from_utf8(bytes)
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            )
+        })
+        .map_err(Into::into)
+}
+
+fn read_stdin(max_source_bytes: Option<usize>) -> Result<String, Box<dyn Error>> {
+    read_source(std::io::stdin().lock(), max_source_bytes)
 }
 
 #[cfg(test)]
@@ -702,5 +770,69 @@ mod project_config_tests {
         })
         .unwrap();
         assert_eq!(config.storage_bucket.as_deref(), Some("custom-bucket"));
+    }
+}
+
+#[cfg(test)]
+mod source_read_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_read_accepts_exactly_the_budget() {
+        let source = "a = 1";
+        let out = read_source(Cursor::new(source.as_bytes()), Some(source.len())).unwrap();
+        assert_eq!(out, source);
+    }
+
+    #[test]
+    fn bounded_read_rejects_oversized_invalid_utf8_by_byte_count() {
+        // The invalid tail is past the budget: the byte count must win over
+        // UTF-8 validation, which would otherwise report a decode error.
+        let mut bytes = vec![b' '; 16];
+        bytes.extend_from_slice(&[0xff, 0xfe, 0xfd]);
+        let err = read_source(Cursor::new(bytes), Some(16)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "1:1: source exceeds maximum size of 16 bytes"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_within_the_budget_keeps_the_previous_error() {
+        let err = read_source(Cursor::new(vec![b'a', 0xff]), Some(16)).unwrap_err();
+        assert_eq!(err.to_string(), "stream did not contain valid UTF-8");
+    }
+
+    #[test]
+    fn disabled_budget_reads_the_whole_source() {
+        let source = " ".repeat(64);
+        let out = read_source(Cursor::new(source.as_bytes()), None).unwrap();
+        assert_eq!(out, source);
+    }
+
+    #[test]
+    fn bounded_read_stops_one_byte_past_the_budget() {
+        /// Reader that fails loudly if the bounded read asks for more than the
+        /// budget plus the one lookahead byte.
+        struct Probe {
+            remaining: usize,
+        }
+
+        impl Read for Probe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(self.remaining > 0, "read past the source budget");
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(b' ');
+                self.remaining -= n;
+                Ok(n)
+            }
+        }
+
+        let err = read_source(Probe { remaining: 33 }, Some(32)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "1:1: source exceeds maximum size of 32 bytes"
+        );
     }
 }

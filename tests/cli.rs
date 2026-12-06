@@ -6,6 +6,7 @@ mod common;
 // compiled with the `emulator` feature.
 #[cfg(feature = "emulator")]
 use common::test_collection;
+use flare::limits::DEFAULT_MAX_SOURCE_BYTES;
 use std::process::{Command, Stdio};
 
 const FL_EXE: &str = env!("CARGO_BIN_EXE_fl");
@@ -291,8 +292,214 @@ fn fl_dash_reads_script_from_stdin() {
 }
 
 #[test]
+fn fl_option_terminator_allows_dash_prefixed_script_path() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(dir.path().join("-dash.fl"), "40 + 2").expect("write dash script");
+
+    // Before `--`, a dash-prefixed word is an option and must be rejected ...
+    let out = Command::new(FL_EXE)
+        .arg("-dash.fl")
+        .current_dir(dir.path())
+        .output()
+        .expect("spawn fl");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unknown option: -dash.fl"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // ... while after `--` the same word is a literal path.
+    let out = Command::new(FL_EXE)
+        .args(["--", "-dash.fl"])
+        .current_dir(dir.path())
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 42\n");
+}
+
+#[test]
+fn fl_option_terminator_keeps_stdin_operand() {
+    let out = run_fl_with_piped_stdin(&["--", "-"], "1 + 1");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 2\n");
+}
+
+#[test]
+fn fl_option_terminator_runs_ordinary_script_path() {
+    let path = create_temp_script("terminator", b"7 * 6");
+    let out = Command::new(FL_EXE)
+        .args(["--", path.to_str().expect("utf8 path")])
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 42\n");
+}
+
+#[test]
 fn fl_no_args_with_piped_stdin_reads_stdin() {
     let out = run_fl_with_piped_stdin(&[], "[1, 2].len()");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 2\n");
+}
+
+/// Run `fl` with an oversized piped stdin.  `fl` is expected to stop reading
+/// at the source budget and exit, so the remainder of the payload may
+/// legitimately hit a broken pipe; that is not a test failure.
+fn run_fl_with_oversized_stdin(args: &[&str], stdin_bytes: &[u8]) -> std::process::Output {
+    use std::io::Write;
+
+    let mut child = Command::new(FL_EXE)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fl");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    match stdin.write_all(stdin_bytes) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(error) => panic!("write stdin: {error}"),
+    }
+    drop(stdin);
+    child.wait_with_output().expect("wait fl")
+}
+
+#[test]
+fn fl_rejects_script_file_over_source_budget() {
+    // Two default budgets of valid UTF-8.  The file is rejected promptly
+    // instead of being buffered in full before the lexer sees it.
+    let source = vec![b' '; 2 * DEFAULT_MAX_SOURCE_BYTES];
+    let path = create_temp_script("source-budget", &source);
+    let started = std::time::Instant::now();
+    let out = Command::new(FL_EXE).arg(&path).output().expect("spawn fl");
+    let _ = std::fs::remove_file(&path);
+
+    assert!(!out.status.success());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "oversized script file should be rejected without reading it all"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr,
+        format!("error: 1:1: source exceeds maximum size of {DEFAULT_MAX_SOURCE_BYTES} bytes\n"),
+        "{stderr:?}"
+    );
+}
+
+#[test]
+fn fl_rejects_piped_stdin_over_source_budget() {
+    let payload = vec![b' '; 2 * DEFAULT_MAX_SOURCE_BYTES];
+    let out = run_fl_with_oversized_stdin(&["-"], &payload);
+    assert!(!out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with(&format!(
+            "error: 1:1: source exceeds maximum size of {DEFAULT_MAX_SOURCE_BYTES} bytes"
+        )),
+        "{stderr:?}"
+    );
+
+    // The byte count is checked before UTF-8 validation: an oversized stream
+    // of invalid UTF-8 must report the size budget, not a decode error.
+    let payload = vec![0xff; 2 * DEFAULT_MAX_SOURCE_BYTES];
+    let out = run_fl_with_oversized_stdin(&["-"], &payload);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with(&format!(
+            "error: 1:1: source exceeds maximum size of {DEFAULT_MAX_SOURCE_BYTES} bytes"
+        )),
+        "{stderr:?}"
+    );
+}
+
+#[test]
+fn fl_open_ended_stdin_without_eof_stops_at_the_source_budget() {
+    use std::io::Write;
+
+    let mut child = Command::new(FL_EXE)
+        .args(["-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fl");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+
+    // Feed exactly one byte past the budget and keep the pipe open: no EOF
+    // ever arrives, so only the byte-count budget can end the read.
+    let payload = vec![b' '; DEFAULT_MAX_SOURCE_BYTES + 1];
+    match stdin.write_all(&payload) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(error) => panic!("write stdin: {error}"),
+    }
+
+    let started = std::time::Instant::now();
+    let deadline = std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "fl hung on an open-ended stdin stream instead of applying the source budget"
+                );
+            }
+            Err(error) => panic!("wait fl: {error}"),
+        }
+    }
+    // `stdin` deliberately stays open until the child has exited: dropping it
+    // earlier would deliver EOF and could hide a read-until-EOF regression.
+    drop(stdin);
+    let out = child.wait_with_output().expect("collect fl output");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with(&format!(
+            "error: 1:1: source exceeds maximum size of {DEFAULT_MAX_SOURCE_BYTES} bytes"
+        )),
+        "{stderr:?}"
+    );
+}
+
+#[test]
+fn fl_unlimited_disables_the_source_read_budget() {
+    let mut source = vec![b' '; 2 * DEFAULT_MAX_SOURCE_BYTES];
+    source.extend_from_slice(b"1 + 1");
+    let path = create_temp_script("source-unlimited", &source);
+    let out = Command::new(FL_EXE)
+        .arg("--unlimited")
+        .arg(&path)
+        .output()
+        .expect("spawn fl");
+    let _ = std::fs::remove_file(&path);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -535,6 +742,37 @@ fn fl_default_budgets_stop_infinite_loops() {
 }
 
 #[test]
+fn fl_default_budgets_stop_deep_parser_nesting() {
+    // Issue #316: `if`/`while` conditions and paren-less call arguments used to
+    // bypass the parser-depth guard, so these tiny sources aborted the process
+    // with a stack overflow (exit 134).  The default budget must turn them into
+    // a positioned parse error and exit 1 instead.
+    let sources = [
+        format!("{}true {}", "if ".repeat(350), "{1} ".repeat(350)),
+        format!("{}true {}", "while ".repeat(350), "{1} ".repeat(350)),
+        format!("{}1", "f ".repeat(400)),
+    ];
+    for src in sources {
+        let out = Command::new(FL_EXE)
+            .args(["-e", &src])
+            .output()
+            .expect("spawn fl");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr:?}");
+        assert!(
+            stderr.starts_with("error: 1:"),
+            "expected a positioned parse error, got {stderr:?}"
+        );
+        assert!(
+            stderr.contains("parser nesting limit exceeded (max 128)"),
+            "{stderr:?}"
+        );
+        assert!(!stderr.contains("overflowed its stack"), "{stderr:?}");
+        assert!(!stderr.contains("panicked"), "{stderr:?}");
+    }
+}
+
+#[test]
 fn fl_budget_options_override_defaults() {
     // A tiny budget that the default would never hit.
     let out = Command::new(FL_EXE)
@@ -771,7 +1009,84 @@ fn fl_auto_storage_falls_back_when_emulator_is_unavailable() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 1\n");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("using in-memory"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("warning: storage emulator unavailable ("),
+        "{stderr:?}"
+    );
+    assert!(
+        stderr.trim_end().ends_with("; using in-memory"),
+        "{stderr:?}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+}
+
+#[test]
+fn fl_auto_storage_warns_when_emulator_host_is_invalid() {
+    // A host that is set but invalid must not be silently ignored. Falling
+    // back to in-memory without a warning lets a typo pass unnoticed while
+    // the script keeps running against the wrong Storage backend.
+    for host in ["not a host", "ftp://127.0.0.1:9199"] {
+        let out = Command::new(FL_EXE)
+            .args(["--storage-backend", "auto", "-e", "1"])
+            .env("FIREBASE_STORAGE_EMULATOR_HOST", host)
+            // A stale allow-remote opt-in would turn the validation error
+            // into a DNS lookup failure, so pin validation to its default.
+            .env_remove("FLARE_ALLOW_REMOTE_EMULATOR")
+            .output()
+            .expect("spawn fl");
+        assert!(
+            out.status.success(),
+            "{host}: stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 1\n", "{host}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("warning: storage emulator host is invalid ("),
+            "{host}: {stderr:?}"
+        );
+        assert!(
+            stderr.trim_end().ends_with("; using in-memory"),
+            "{host}: {stderr:?}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{host}: {stderr:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fl_auto_storage_warns_when_emulator_host_is_not_utf8() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    // A set-but-undecodable host is the same silent-ignore class of bug: the
+    // CLI must still run, but it must say that it fell back.
+    let out = Command::new(FL_EXE)
+        .args(["--storage-backend", "auto", "-e", "1"])
+        .env(
+            "FIREBASE_STORAGE_EMULATOR_HOST",
+            OsString::from_vec(vec![0xff]),
+        )
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 1\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("warning: storage emulator host is invalid ("),
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("is not valid UTF-8"), "{stderr:?}");
+    assert!(
+        stderr.trim_end().ends_with("; using in-memory"),
+        "{stderr:?}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
 }
 
 #[test]
@@ -816,6 +1131,38 @@ fn fl_repl_flag_runs_interactive_stream_and_prints_inspect() {
     assert_eq!(
         String::from_utf8_lossy(&out_short.stdout),
         "=> \"hello\"\n=> 5\n"
+    );
+}
+
+#[test]
+fn fl_repl_stream_errors_go_to_stderr() {
+    // Piped stdin uses the stream REPL. Like the interactive REPL, results
+    // stay on stdout and diagnostics go to stderr.
+    let out = run_fl_with_piped_stdin(&["--repl"], "1 + 1\nundefined_x\n2 + 2\n");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 2\n=> 4\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: 1:1: undefined variable: undefined_x\n"
+    );
+}
+
+#[test]
+fn fl_repl_stream_budget_errors_go_to_stderr() {
+    let out = run_fl_with_piped_stdin(&["--repl", "--max-string-bytes", "3"], "\"abcd\"\n1 + 1\n");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 2\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: 1:1: string size limit exceeded (max 3)\n"
     );
 }
 
@@ -874,6 +1221,36 @@ fn fl_max_file_io_bytes_limits_execution() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("max file io bytes (5)"));
     let _ = std::fs::remove_file(temp_file);
+}
+
+#[test]
+fn fl_codec_generate_ignores_file_io_budget() {
+    // Codecs run purely in memory, so --max-file-io-bytes must not limit
+    // JSON.generate (issue #335).
+    let out = Command::new(FL_EXE)
+        .args(["--max-file-io-bytes", "2", "-e", "JSON.generate([1, 2, 3])"])
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> \"[1,2,3]\"\n");
+}
+
+#[test]
+fn fl_max_string_bytes_limits_codec_generate() {
+    let out = Command::new(FL_EXE)
+        .args(["--max-string-bytes", "5", "-e", "JSON.generate([1, 2, 3])"])
+        .output()
+        .expect("spawn fl");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("string size limit exceeded (max 5)"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
