@@ -647,6 +647,137 @@ fn fl_storage_backend_requires_storage_emulator_host() {
     );
 }
 
+/// Run `fl --storage-backend emulator -` with stdin held open and require it to
+/// exit on a configuration error without reading any input.
+///
+/// Keeping the child's stdin pipe open without writing is the point: a
+/// regression where Storage validation happens after the read hangs here and
+/// fails the test instead of passing silently on EOF.
+fn reject_storage_config_before_stdin(
+    env: &[(&str, &str)],
+    expected: &str,
+) -> std::process::Output {
+    let mut command = Command::new(FL_EXE);
+    command.args(["--storage-backend", "emulator", "-"]);
+    // `env_remove` first so an inherited variable cannot decide which
+    // misconfiguration is reported.
+    for key in [
+        "FIREBASE_STORAGE_EMULATOR_HOST",
+        "FIREBASE_STORAGE_BUCKET",
+        "FIREBASE_STORAGE_AUTH_TOKEN",
+        "FIREBASE_PROJECT_ID",
+        "GCLOUD_PROJECT",
+        "FIRESTORE_PROJECT_ID",
+    ] {
+        command.env_remove(key);
+    }
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fl");
+    let _stdin = child.stdin.take().expect("piped stdin");
+    let started = std::time::Instant::now();
+    let deadline = std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("fl hung on stdin instead of reporting {expected:?}");
+            }
+            Err(error) => panic!("wait fl: {error}"),
+        }
+    }
+    let out = child.wait_with_output().expect("collect fl output");
+    assert!(!out.status.success(), "expected a failure: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(expected),
+        "{expected:?} not found in {stderr:?}"
+    );
+    out
+}
+
+#[test]
+fn fl_validates_storage_bucket_before_reading_stdin() {
+    let out = reject_storage_config_before_stdin(
+        &[
+            ("FIREBASE_STORAGE_EMULATOR_HOST", "127.0.0.1:1"),
+            ("FIREBASE_STORAGE_BUCKET", "bad/bucket"),
+        ],
+        "invalid storage bucket: \"bad/bucket\"",
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn fl_validates_storage_auth_token_before_reading_stdin() {
+    reject_storage_config_before_stdin(
+        &[
+            ("FIREBASE_STORAGE_EMULATOR_HOST", "127.0.0.1:1"),
+            ("FIREBASE_STORAGE_AUTH_TOKEN", " token"),
+        ],
+        "storage emulator auth token must be a non-empty header-safe string",
+    );
+}
+
+#[test]
+fn fl_validates_storage_project_id_before_reading_stdin() {
+    reject_storage_config_before_stdin(
+        &[
+            ("FIREBASE_STORAGE_EMULATOR_HOST", "127.0.0.1:1"),
+            ("FIREBASE_PROJECT_ID", "bad/project"),
+        ],
+        "invalid storage project id: \"bad/project\"",
+    );
+}
+
+#[test]
+fn fl_reports_unreachable_storage_emulator_after_reading_stdin() {
+    // A syntactically valid but unreachable emulator passes pre-input
+    // validation and only fails when the connection is probed after the script
+    // has been read. Sleeping before writing proves the process is waiting on
+    // stdin rather than on a connect that precedes the read.
+    let mut child = Command::new(FL_EXE)
+        .args(["--storage-backend", "emulator", "-"])
+        .env("FIREBASE_STORAGE_EMULATOR_HOST", "127.0.0.1:1")
+        .env_remove("FIREBASE_STORAGE_BUCKET")
+        .env_remove("FIREBASE_STORAGE_AUTH_TOKEN")
+        .env_remove("FIREBASE_PROJECT_ID")
+        .env_remove("GCLOUD_PROJECT")
+        .env_remove("FIRESTORE_PROJECT_ID")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fl");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(
+        child.try_wait().expect("wait fl").is_none(),
+        "fl reported the storage connection failure before reading stdin"
+    );
+    use std::io::Write;
+    stdin.write_all(b"1").expect("write script to stdin");
+    drop(stdin);
+    let out = child.wait_with_output().expect("collect fl output");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("storage emulator connection failed for 127.0.0.1:1"),
+        "{stderr:?}"
+    );
+}
+
 #[test]
 fn fl_validates_auth_backend_before_reading_stdin() {
     // Unknown auth backend must fail fast, before stdin is drained.

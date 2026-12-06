@@ -252,18 +252,32 @@ fn run() -> Result<(), Box<dyn Error>> {
     // compatible: when Firebase CLI also starts Storage, its host is picked
     // up; otherwise Storage remains in-memory. An explicit flag makes the
     // choice visible for Storage-only scripts.
-    let storage_config = match storage_backend {
+    //
+    // Only pure validation happens here: constructing the client checks the
+    // host shape, project ID, bucket, and auth token without opening a socket.
+    // The TCP probe is deferred until after the script is read, so a
+    // syntactically valid but unreachable emulator cannot hold stdin open. A
+    // misconfiguration still fails before any input is consumed.
+    let pending_storage = match storage_backend {
         // Auto mode is deliberately best-effort. A stale host variable (or
         // a non-UTF-8 value) must not make Firestore-only scripts fail before
         // they ever use Storage.
         "auto" => match env::var("FIREBASE_STORAGE_EMULATOR_HOST") {
             Ok(host) => {
                 if validate_emulator_host(&host).is_ok() {
-                    Some((
+                    match make_storage_unconnected(
                         host,
                         project.project_id.clone().unwrap(),
                         project.storage_bucket.clone(),
-                    ))
+                    ) {
+                        Ok(storage) => Some(storage),
+                        Err(error) => {
+                            eprintln!(
+                                "warning: storage emulator unavailable ({error}); using in-memory"
+                            );
+                            None
+                        }
+                    }
                 } else {
                     None
                 }
@@ -285,11 +299,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             };
             validate_emulator_host(&host)?;
-            Some((
+            Some(make_storage_unconnected(
                 host,
                 project.project_id.clone().unwrap(),
                 project.storage_bucket.clone(),
-            ))
+            )?)
         }
         other => {
             return Err(format!(
@@ -348,13 +362,23 @@ fn run() -> Result<(), Box<dyn Error>> {
         std::process::exit(1);
     };
 
-    let selected_storage = select_storage(storage_backend, storage_config)?;
-    let storage: Box<dyn Storage> = match selected_storage {
-        SelectedStorage::Memory => Box::new(InMemoryStorage::default()),
-        SelectedStorage::Emulator(mut storage) => {
-            storage.set_max_bytes_size(limits.max_bytes_size);
-            Box::new(storage)
-        }
+    // The script has been read, so the Storage emulator may now be probed.
+    // `auto` keeps its best-effort fallback; an explicit backend reports the
+    // connection failure. The probe is deliberately last: doing it before the
+    // read could block on an unreachable host while stdin waits.
+    let storage: Box<dyn Storage> = match pending_storage {
+        None => Box::new(InMemoryStorage::default()),
+        Some(mut storage) => match storage.probe() {
+            Ok(()) => {
+                storage.set_max_bytes_size(limits.max_bytes_size);
+                Box::new(storage)
+            }
+            Err(error) if storage_backend == "auto" => {
+                eprintln!("warning: storage emulator unavailable ({error}); using in-memory");
+                Box::new(InMemoryStorage::default())
+            }
+            Err(error) => return Err(error.into()),
+        },
     };
     #[cfg(feature = "emulator")]
     let mut firestore: Box<dyn Firestore> = Box::new(InMemoryFirestore::default());
@@ -443,26 +467,22 @@ mod timeout_helper_tests {
     }
 }
 
-enum SelectedStorage {
-    Memory,
-    Emulator(StorageEmulator),
-}
-
-fn select_storage(
-    mode: &str,
-    config: Option<(String, String, Option<String>)>,
-) -> Result<SelectedStorage, Box<dyn Error>> {
-    let Some((host, project_id, bucket)) = config else {
-        return Ok(SelectedStorage::Memory);
-    };
-    match make_storage(host, project_id, bucket) {
-        Ok(storage) => Ok(SelectedStorage::Emulator(storage)),
-        Err(error) if mode == "auto" => {
-            eprintln!("warning: storage emulator unavailable ({error}); using in-memory");
-            Ok(SelectedStorage::Memory)
-        }
-        Err(error) => Err(error),
+/// Validate the Storage emulator settings and build a client without opening
+/// the TCP connection. Callers must call [`StorageEmulator::probe`] once they
+/// are ready to report a missing emulator.
+fn make_storage_unconnected(
+    host: String,
+    project_id: String,
+    bucket: Option<String>,
+) -> Result<StorageEmulator, Box<dyn Error>> {
+    let mut storage = StorageEmulator::new_unconnected(host, project_id)?;
+    if let Some(bucket) = bucket {
+        storage = storage.with_bucket(bucket)?;
     }
+    if let Ok(token) = env::var("FIREBASE_STORAGE_AUTH_TOKEN") {
+        storage = storage.with_auth_token(token)?;
+    }
+    Ok(storage)
 }
 
 /// Resolve `--auth-backend`. Unlike Storage's best-effort `auto` mode there
@@ -505,21 +525,6 @@ fn select_auth(mode: &str, _project_id: &str) -> Result<Box<dyn Auth>, Box<dyn E
         }
         other => Err(format!("unknown auth backend: {other} (use in-memory or emulator)").into()),
     }
-}
-
-fn make_storage(
-    host: String,
-    project_id: String,
-    bucket: Option<String>,
-) -> Result<StorageEmulator, Box<dyn Error>> {
-    let mut storage = StorageEmulator::new(host, project_id)?;
-    if let Some(bucket) = bucket {
-        storage = storage.with_bucket(bucket)?;
-    }
-    if let Ok(token) = env::var("FIREBASE_STORAGE_AUTH_TOKEN") {
-        storage = storage.with_auth_token(token)?;
-    }
-    Ok(storage)
 }
 
 fn resolve_project_config(
