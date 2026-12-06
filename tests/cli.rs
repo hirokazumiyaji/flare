@@ -6,6 +6,7 @@ mod common;
 // compiled with the `emulator` feature.
 #[cfg(feature = "emulator")]
 use common::test_collection;
+use flare::limits::DEFAULT_MAX_SOURCE_BYTES;
 use std::process::{Command, Stdio};
 
 const FL_EXE: &str = env!("CARGO_BIN_EXE_fl");
@@ -293,6 +294,154 @@ fn fl_dash_reads_script_from_stdin() {
 #[test]
 fn fl_no_args_with_piped_stdin_reads_stdin() {
     let out = run_fl_with_piped_stdin(&[], "[1, 2].len()");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 2\n");
+}
+
+/// Run `fl` with an oversized piped stdin.  `fl` is expected to stop reading
+/// at the source budget and exit, so the remainder of the payload may
+/// legitimately hit a broken pipe; that is not a test failure.
+fn run_fl_with_oversized_stdin(args: &[&str], stdin_bytes: &[u8]) -> std::process::Output {
+    use std::io::Write;
+
+    let mut child = Command::new(FL_EXE)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fl");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    match stdin.write_all(stdin_bytes) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(error) => panic!("write stdin: {error}"),
+    }
+    drop(stdin);
+    child.wait_with_output().expect("wait fl")
+}
+
+#[test]
+fn fl_rejects_script_file_over_source_budget() {
+    // Two default budgets of valid UTF-8.  The file is rejected promptly
+    // instead of being buffered in full before the lexer sees it.
+    let source = vec![b' '; 2 * DEFAULT_MAX_SOURCE_BYTES];
+    let path = create_temp_script("source-budget", &source);
+    let started = std::time::Instant::now();
+    let out = Command::new(FL_EXE).arg(&path).output().expect("spawn fl");
+    let _ = std::fs::remove_file(&path);
+
+    assert!(!out.status.success());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "oversized script file should be rejected without reading it all"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr,
+        format!("error: 1:1: source exceeds maximum size of {DEFAULT_MAX_SOURCE_BYTES} bytes\n"),
+        "{stderr:?}"
+    );
+}
+
+#[test]
+fn fl_rejects_piped_stdin_over_source_budget() {
+    let payload = vec![b' '; 2 * DEFAULT_MAX_SOURCE_BYTES];
+    let out = run_fl_with_oversized_stdin(&["-"], &payload);
+    assert!(!out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with(&format!(
+            "error: 1:1: source exceeds maximum size of {DEFAULT_MAX_SOURCE_BYTES} bytes"
+        )),
+        "{stderr:?}"
+    );
+
+    // The byte count is checked before UTF-8 validation: an oversized stream
+    // of invalid UTF-8 must report the size budget, not a decode error.
+    let payload = vec![0xff; 2 * DEFAULT_MAX_SOURCE_BYTES];
+    let out = run_fl_with_oversized_stdin(&["-"], &payload);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with(&format!(
+            "error: 1:1: source exceeds maximum size of {DEFAULT_MAX_SOURCE_BYTES} bytes"
+        )),
+        "{stderr:?}"
+    );
+}
+
+#[test]
+fn fl_open_ended_stdin_without_eof_stops_at_the_source_budget() {
+    use std::io::Write;
+
+    let mut child = Command::new(FL_EXE)
+        .args(["-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fl");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+
+    // Feed exactly one byte past the budget and keep the pipe open: no EOF
+    // ever arrives, so only the byte-count budget can end the read.
+    let payload = vec![b' '; DEFAULT_MAX_SOURCE_BYTES + 1];
+    match stdin.write_all(&payload) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(error) => panic!("write stdin: {error}"),
+    }
+
+    let started = std::time::Instant::now();
+    let deadline = std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "fl hung on an open-ended stdin stream instead of applying the source budget"
+                );
+            }
+            Err(error) => panic!("wait fl: {error}"),
+        }
+    }
+    // `stdin` deliberately stays open until the child has exited: dropping it
+    // earlier would deliver EOF and could hide a read-until-EOF regression.
+    drop(stdin);
+    let out = child.wait_with_output().expect("collect fl output");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with(&format!(
+            "error: 1:1: source exceeds maximum size of {DEFAULT_MAX_SOURCE_BYTES} bytes"
+        )),
+        "{stderr:?}"
+    );
+}
+
+#[test]
+fn fl_unlimited_disables_the_source_read_budget() {
+    let mut source = vec![b' '; 2 * DEFAULT_MAX_SOURCE_BYTES];
+    source.extend_from_slice(b"1 + 1");
+    let path = create_temp_script("source-unlimited", &source);
+    let out = Command::new(FL_EXE)
+        .arg("--unlimited")
+        .arg(&path)
+        .output()
+        .expect("spawn fl");
+    let _ = std::fs::remove_file(&path);
     assert!(
         out.status.success(),
         "stderr: {}",
