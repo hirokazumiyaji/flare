@@ -94,7 +94,7 @@ firebase emulators:exec --config firebase.emulators.json --only storage --projec
   'cargo test --features emulator --test storage_emulator --locked -- --nocapture'
 ```
 
-To use Firestore and Storage together, pass `--only firestore,storage`. `fl --storage-backend emulator` requires `FIREBASE_STORAGE_EMULATOR_HOST`. With the default `auto` setting, `fl` uses the Storage emulator when a host is set and otherwise uses in-memory storage. The CLI resolves one shared project from `FIREBASE_PROJECT_ID`, `GCLOUD_PROJECT`, and `FIRESTORE_PROJECT_ID`; multiple values must match, and the default is `flare-test`. `FIREBASE_STORAGE_BUCKET` overrides the emulator's default bucket. For local rules tests, you may also set `FIREBASE_STORAGE_AUTH_TOKEN` explicitly. Automatic production token acquisition is outside the MVP scope.
+To use Firestore and Storage together, pass `--only firestore,storage`. `fl --storage-backend emulator` requires `FIREBASE_STORAGE_EMULATOR_HOST`. With the default `auto` setting, `fl` uses the Storage emulator when `FIREBASE_STORAGE_EMULATOR_HOST` is set to a valid host and otherwise uses in-memory storage; a host that is set but invalid, or an emulator that cannot be reached, prints a `warning: storage emulator ...; using in-memory` line to stderr before falling back to in-memory. The CLI resolves one shared project from `FIREBASE_PROJECT_ID`, `GCLOUD_PROJECT`, and `FIRESTORE_PROJECT_ID`; multiple values must match, and the default is `flare-test`. `FIREBASE_STORAGE_BUCKET` overrides the emulator's default bucket. For local rules tests, you may also set `FIREBASE_STORAGE_AUTH_TOKEN` explicitly. Automatic production token acquisition is outside the MVP scope.
 
 To connect to the Auth emulator, set `FIREBASE_AUTH_EMULATOR_HOST`:
 

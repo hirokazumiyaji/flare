@@ -255,20 +255,29 @@ fn run() -> Result<(), Box<dyn Error>> {
     let storage_config = match storage_backend {
         // Auto mode is deliberately best-effort. A stale host variable (or
         // a non-UTF-8 value) must not make Firestore-only scripts fail before
-        // they ever use Storage.
+        // they ever use Storage. It must not be silent either: silently
+        // ignoring a typo would run the script against in-memory Storage while
+        // the developer believes it is using the emulator, so any host that is
+        // set but unusable warns before falling back.
         "auto" => match env::var("FIREBASE_STORAGE_EMULATOR_HOST") {
-            Ok(host) => {
-                if validate_emulator_host(&host).is_ok() {
-                    Some((
-                        host,
-                        project.project_id.clone().unwrap(),
-                        project.storage_bucket.clone(),
-                    ))
-                } else {
+            Ok(host) => match validate_emulator_host(&host) {
+                Ok(()) => Some((
+                    host,
+                    project.project_id.clone().unwrap(),
+                    project.storage_bucket.clone(),
+                )),
+                Err(error) => {
+                    eprintln!(
+                        "warning: storage emulator host is invalid ({error}); using in-memory"
+                    );
                     None
                 }
+            },
+            Err(env::VarError::NotUnicode(_)) => {
+                eprintln!("warning: storage emulator host is invalid (FIREBASE_STORAGE_EMULATOR_HOST is not valid UTF-8); using in-memory");
+                None
             }
-            Err(_) => None,
+            Err(env::VarError::NotPresent) => None,
         },
         "in-memory" => None,
         "emulator" => {

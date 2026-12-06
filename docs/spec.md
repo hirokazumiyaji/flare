@@ -482,7 +482,7 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
   `emulator backend requires the \`emulator\` Cargo feature; rebuild with --features emulator`
 - With `--backend emulator` (when the `emulator` feature is enabled):
   - `FIRESTORE_EMULATOR_HOST` is **required**; missing values error immediately.
-- `--storage-backend` selects Storage: `auto` (default), `in-memory`, or `emulator`. `auto` uses the Storage emulator when `FIREBASE_STORAGE_EMULATOR_HOST` is set, otherwise in-memory. Explicit `emulator` requires `FIREBASE_STORAGE_EMULATOR_HOST`.
+- `--storage-backend` selects Storage: `auto` (default), `in-memory`, or `emulator`. `auto` uses the Storage emulator when `FIREBASE_STORAGE_EMULATOR_HOST` is set to a valid host, and otherwise uses in-memory. If the variable is set but the host is invalid, or the emulator cannot be reached, `auto` prints one `warning: storage emulator ...; using in-memory` line to stderr and falls back to in-memory instead of failing. Explicit `emulator` requires a valid `FIREBASE_STORAGE_EMULATOR_HOST` and fails otherwise.
 - With `--auth-backend emulator`:
   - `FIREBASE_AUTH_EMULATOR_HOST` is **required**; missing values error immediately.
 - The CLI resolves `FIREBASE_PROJECT_ID`, `GCLOUD_PROJECT`, and `FIRESTORE_PROJECT_ID` once. Repeated identical values are accepted; conflicting values are a configuration error. If none is set, the project is `flare-test`. This one project is passed to each selected emulator backend. `FIREBASE_STORAGE_BUCKET`, when set, overrides the Storage emulator's default `{project_id}.appspot.com` bucket.

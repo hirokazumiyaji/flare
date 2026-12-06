@@ -771,7 +771,84 @@ fn fl_auto_storage_falls_back_when_emulator_is_unavailable() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 1\n");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("using in-memory"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("warning: storage emulator unavailable ("),
+        "{stderr:?}"
+    );
+    assert!(
+        stderr.trim_end().ends_with("; using in-memory"),
+        "{stderr:?}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+}
+
+#[test]
+fn fl_auto_storage_warns_when_emulator_host_is_invalid() {
+    // A host that is set but invalid must not be silently ignored. Falling
+    // back to in-memory without a warning lets a typo pass unnoticed while
+    // the script keeps running against the wrong Storage backend.
+    for host in ["not a host", "ftp://127.0.0.1:9199"] {
+        let out = Command::new(FL_EXE)
+            .args(["--storage-backend", "auto", "-e", "1"])
+            .env("FIREBASE_STORAGE_EMULATOR_HOST", host)
+            // A stale allow-remote opt-in would turn the validation error
+            // into a DNS lookup failure, so pin validation to its default.
+            .env_remove("FLARE_ALLOW_REMOTE_EMULATOR")
+            .output()
+            .expect("spawn fl");
+        assert!(
+            out.status.success(),
+            "{host}: stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 1\n", "{host}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("warning: storage emulator host is invalid ("),
+            "{host}: {stderr:?}"
+        );
+        assert!(
+            stderr.trim_end().ends_with("; using in-memory"),
+            "{host}: {stderr:?}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{host}: {stderr:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fl_auto_storage_warns_when_emulator_host_is_not_utf8() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    // A set-but-undecodable host is the same silent-ignore class of bug: the
+    // CLI must still run, but it must say that it fell back.
+    let out = Command::new(FL_EXE)
+        .args(["--storage-backend", "auto", "-e", "1"])
+        .env(
+            "FIREBASE_STORAGE_EMULATOR_HOST",
+            OsString::from_vec(vec![0xff]),
+        )
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 1\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("warning: storage emulator host is invalid ("),
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("is not valid UTF-8"), "{stderr:?}");
+    assert!(
+        stderr.trim_end().ends_with("; using in-memory"),
+        "{stderr:?}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
 }
 
 #[test]
