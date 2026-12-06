@@ -270,6 +270,153 @@ fn default_call_depth_is_safe_on_a_small_stack() {
 }
 
 #[test]
+fn expression_nesting_inside_a_call_is_a_controlled_error_on_a_small_stack() {
+    // Issue #317: a call body that nests four array literals used to overflow
+    // the native stack before the call-depth budget fired. On a 2 MiB thread
+    // (std/tokio worker default) the evaluation-nesting budget must stop it
+    // with an ordinary positioned error instead of aborting the process.
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let mut rt = runtime_with(RuntimeLimits::default());
+            let src = "fn f(n) { if n <= 0 { 0 } else { [[[[f(n - 1)]]]] } }\nf(40)";
+            let err = rt.run(src).unwrap_err();
+            (format!("{err}"), rt.usage().max_eval_depth)
+        })
+        .expect("spawn");
+    let (text, max_eval_depth) = handle.join().expect("budget error, not a crash");
+    assert!(
+        text.contains("evaluation nesting limit exceeded"),
+        "{text:?}"
+    );
+    assert!(
+        text.starts_with("1:"),
+        "error must carry a position: {text:?}"
+    );
+    assert_eq!(
+        max_eval_depth,
+        RuntimeLimits::default().max_eval_depth.unwrap(),
+        "the guard should stop exactly at the configured ceiling"
+    );
+}
+
+/// Run `src` on a 2 MiB thread and return the formatted error. Joining the
+/// thread also proves the run did not abort the process.
+fn run_on_two_mib_stack(src: &str) -> String {
+    let src = src.to_string();
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let mut rt = runtime_with(RuntimeLimits::default());
+            match rt.run(&src) {
+                Ok(value) => format!("unexpected success: {value:?}"),
+                Err(error) => format!("{error}"),
+            }
+        })
+        .expect("spawn");
+    handle.join().expect("budget error, not a crash")
+}
+
+#[test]
+fn block_builtin_recursion_hits_the_native_stack_budget_on_a_small_stack() {
+    // Reviewer regression: the flat evaluation-unit budget did not account
+    // for the extra native frames consumed by block-invoking builtins, method
+    // dispatch, and contract validation, so this script aborted at f(8) on a
+    // 2 MiB thread before the unit count could fire. The direct remaining-
+    // stack check must stop it with a positioned budget error.
+    let text = run_on_two_mib_stack(
+        "fn f(n) { if n <= 0 { 0 } else { [1].each { |x| [1].map { |y| [1].map { |z| try { -(-(-f(n - 1))) } rescue { 0 } } } } } }\nf(40)",
+    );
+    assert!(
+        text.starts_with("1:"),
+        "error must carry a position: {text:?}"
+    );
+    if cfg!(debug_assertions) {
+        assert!(text.contains("native stack limit exceeded"), "{text:?}");
+    } else {
+        // Release frames are smaller; the flat budgets stop the script first.
+        assert!(text.contains("limit exceeded"), "{text:?}");
+    }
+}
+
+#[test]
+fn mixed_interpolation_recursion_hits_the_native_stack_budget_on_a_small_stack() {
+    // Reviewer regression: interpolation + try/rescue + nested arrays + a
+    // block map used to abort on a 2 MiB thread in debug builds.
+    let text = run_on_two_mib_stack(
+        "fn f(n) { if n <= 0 { 0 } else { [\"#{try { [1].map { |x| [1].map { |y| [1].map { |z| [f(n - 1)] } } } } rescue { 0 }}\"] } }\nf(40)",
+    );
+    assert!(
+        text.starts_with("1:"),
+        "error must carry a position: {text:?}"
+    );
+    if cfg!(debug_assertions) {
+        assert!(text.contains("native stack limit exceeded"), "{text:?}");
+    } else {
+        assert!(text.contains("limit exceeded"), "{text:?}");
+    }
+}
+
+#[test]
+fn plain_recursion_still_reports_the_call_depth_budget() {
+    // The evaluation budget must not pre-empt the documented call-depth error
+    // for ordinary recursive functions with shallow bodies.
+    let mut rt = runtime_with(RuntimeLimits::default());
+    let err = rt
+        .run("fn f(n) { if n <= 0 { 0 } else { f(n - 1) } }\nf(40)")
+        .unwrap_err();
+    assert_budget_error(err, "call depth limit exceeded (max 32)");
+}
+
+#[test]
+fn deeply_nested_expressions_within_the_parser_budget_still_evaluate() {
+    // An 8 MiB thread matches the documented main-thread size and keeps the
+    // parser's own (issue #318) stack usage out of this evaluation-budget
+    // test. All three programs are non-recursive and inside the default
+    // parser/value budgets.
+    let handle = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let mut rt = runtime_with(RuntimeLimits::default());
+
+            // 128 nested unary operators is the deepest expression the
+            // default parser budget accepts. Its evaluation needs 129
+            // expression frames, inside the default evaluation budget.
+            let out = rt.run(&format!("{}true", "!".repeat(128))).unwrap();
+            assert_eq!(out, Value::Bool(true));
+
+            // Array nesting inside the value-depth budget must still
+            // evaluate; this is the construct used by the issue repro.
+            let out = rt
+                .run(&format!("{}1{}", "[".repeat(60), "]".repeat(60)))
+                .unwrap();
+            let mut expected = Value::Int(1);
+            for _ in 0..60 {
+                expected = Value::Array(vec![expected]);
+            }
+            assert_eq!(out, expected);
+
+            // Nested `if` bodies are the most expensive expression frame
+            // in the evaluator; 100 levels must stay inside the budget.
+            let src = format!("{}1{}", "if true { ".repeat(100), " }".repeat(100));
+            assert_eq!(rt.run(&src).unwrap(), Value::Int(1));
+        })
+        .expect("spawn");
+    handle.join().expect("deep expressions must not crash");
+}
+
+#[test]
+fn evaluation_nesting_budget_is_enforced_and_uncatchable() {
+    // The budget counts expression frames, so a tiny configured limit trips
+    // on a non-recursive expression. `try`/`rescue` must not swallow it: a
+    // budget breach has to end the run.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_eval_depth(3));
+    let err = rt.run("try { !!!!!!1 } rescue { 0 }").unwrap_err();
+    assert_budget_error(err, "evaluation nesting limit exceeded (max 3)");
+    assert_eq!(rt.usage().max_eval_depth, 3);
+}
+
+#[test]
 fn limits_can_be_reconfigured_on_a_live_runtime() {
     let mut rt = runtime_with(RuntimeLimits::default());
     rt.set_limits(RuntimeLimits::default().with_max_call_depth(4));

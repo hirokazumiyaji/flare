@@ -124,6 +124,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 limits.max_call_depth = Some(parse_u64(&args, i, "--max-call-depth")? as usize);
                 i += 2;
             }
+            Some("--max-eval-depth") => {
+                limits.max_eval_depth = Some(parse_u64(&args, i, "--max-eval-depth")? as usize);
+                i += 2;
+            }
             Some("--max-steps") => {
                 limits.max_steps = Some(parse_u64(&args, i, "--max-steps")?);
                 i += 2;
@@ -595,6 +599,10 @@ fn print_usage() {
     eprintln!(
         "    --max-call-depth <n>        nested call depth (default {})",
         flare::DEFAULT_MAX_CALL_DEPTH
+    );
+    eprintln!(
+        "    --max-eval-depth <n>        nested expression evaluation (default {})",
+        flare::DEFAULT_MAX_EVAL_DEPTH
     );
     eprintln!(
         "    --max-steps <n>             evaluated statements (default {})",

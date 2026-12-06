@@ -615,7 +615,9 @@ Budgets reset for each `run` / `eval_program` call (they accumulate during that 
 
 | Budget | Default | Scope / notes |
 |------|--------|-----------|
-| Call depth | 32 | Nested calls (user functions and built-ins); limits recursion depth |
+| Call depth | 32 | Nested calls (user functions and built-ins); limits recursion depth; `call depth limit exceeded` |
+| Evaluation nesting depth | 160 | Active expression-evaluator frames: call arguments, receivers, literals, `if`/`while` bodies, operator chains, and other nested expression evaluation. Protects the native stack from deep expressions inside one call body; `evaluation nesting limit exceeded` |
+| Native stack reserve | 512 KiB | Minimum free native stack before another evaluator frame. Where the OS reports stack bounds (via `stacker`), the runtime checks the actual remaining stack at expression, call, and block entry; `native stack limit exceeded`. On targets where that query is unavailable, the evaluation-nesting budget is the fallback. Disabled by `unlimited` together with both recursion budgets. |
 | Steps | 1,000,000 | Number of evaluated statements; `step limit exceeded` |
 | Loop iterations | 100,000 | Iterations of `while` / `each` / `map`, shared across the run; `loop iteration limit exceeded` |
 | Wall-clock time | 5,000 ms | Time spent lexing, parsing, and evaluating; `wall-clock limit exceeded` |
@@ -632,7 +634,7 @@ Budgets reset for each `run` / `eval_program` call (they accumulate during that 
 
 - All budget errors use `ErrorKind::Runtime` (or `Lex` / `Parse` when caused by lexing or parsing) and point to the start of the failed top-level statement. A wall-clock limit exceeded before evaluation starts points to `1:1`.
 - A budget error aborts `batch` without applying any writes and aborts a `transaction`, preserving the same atomicity as an ordinary runtime error. A budget error after commit is not reported as failure after successful persistent writes.
-- **Call depth protects the native stack.** A user function call uses about 50 KiB of stack in debug builds, including argument and receiver contract validation. On a host with a 2 MiB stack (such as a libtest thread), measurements show stack exhaustion at 40 levels, so the default limit of 32 stops beforehand. Hosts with larger stacks may raise `max_call_depth`; do not disable the budget on stacks smaller than 2 MiB, where deep recursion may cause a process abort from stack overflow.
+- **Three layers protect the native stack.** Call depth bounds plain recursion: a shallow user-function call uses about 24 KiB of stack in a debug build, so the default of 32 uses roughly 0.8 MiB. Evaluation nesting bounds the stack used inside a call body: every active evaluator frame is counted because one call whose body contains deeply nested arrays/maps, `if`/`while` bodies, or operator chains can exhaust the stack long before the call-depth budget fires (issue #317). Finally, on hosts where `stacker` can query the OS stack limit (Linux, macOS, Windows, and other targets), every expression, call dispatch, and block body checks the actual remaining native stack and stops with `native stack limit exceeded` when less than the 512 KiB reserve is left. That direct check catches block-invoking builtins, method dispatch, and contract validation, which add native frames the flat frame count cannot see. On a host with a 2 MiB stack (such as a libtest or Tokio worker thread), measurements with a debug build show the four-array repro stopping at about 1.5 MiB, the block/`each`/`map` and interpolation/`try` regressions stopping with the native-stack error, and ordinary recursion still stopped by call depth. On targets where `remaining_stack()` returns `None`, the evaluation-nesting budget is the fallback. `RuntimeLimits::unlimited()` disables both depth budgets and the native-stack guard together, as documented for trusted scripts. `max_eval_depth` defaults to 160, which is above the parser's 128 nesting depth, so non-recursive expressions the parser accepts can be evaluated; if `max_parser_depth` is raised, raise `max_eval_depth` with it. Hosts with larger stacks may raise `max_call_depth` / `max_eval_depth`; do not disable either budget on stacks smaller than 2 MiB, where deep evaluation may cause a process abort from stack overflow.
 - An AST passed by an embedding application to `eval_program` bypasses the parser, so the same depth budget is checked before entering `eval_block`. The error is `Parse` and points to the start of the program, `1:1`.
 - The query-result limit applies to the **matching candidates scanned**. The backend stops when candidates exceed the budget (without materializing the one candidate that proves the excess), then applies `order_by` / `offset` / `limit` to produce the page for the script. Thus `limit(3)` succeeds with 20 candidates if they are within budget and returns three items.
 - The string-size and bytes-size limits apply to runtime `Value::Str` and `Value::Bytes` instances created via concatenation, string interpolation, `bytes(...)` conversions, or `storage_download()`. If a single string or byte sequence exceeds its budget, evaluation stops immediately with `string size limit exceeded` or `bytes size limit exceeded`.
@@ -642,13 +644,15 @@ Budgets reset for each `run` / `eval_program` call (they accumulate during that 
 Budgets can be configured with `RuntimeLimits`. Finite defaults apply to **both** library embedding and the `fl` CLI.
 
 ```rust
-let limits = RuntimeLimits::default().with_max_call_depth(32);
+let limits = RuntimeLimits::default()
+    .with_max_call_depth(32)
+    .with_max_eval_depth(160);
 let mut rt = Runtime::with_limits(backend, limits);
 let out = rt.run(source)?;
-let usage = rt.usage();   // steps / loop_iterations / max_call_depth / ...
+let usage = rt.usage();   // steps / loop_iterations / max_call_depth / max_eval_depth / ...
 ```
 
-Each budget can be overridden with `RuntimeLimits` builders such as `with_max_steps`, `with_max_loop_iterations`, `with_max_wall_clock`, `with_max_parser_depth`, `with_max_value_depth`, `with_max_string_bytes`, `with_max_bytes_size`, and `with_max_query_results`. `Runtime::set_limits` can change limits on a running runtime.
+Each budget can be overridden with `RuntimeLimits` builders such as `with_max_call_depth`, `with_max_eval_depth`, `with_max_steps`, `with_max_loop_iterations`, `with_max_wall_clock`, `with_max_parser_depth`, `with_max_value_depth`, `with_max_string_bytes`, `with_max_bytes_size`, and `with_max_query_results`. `Runtime::set_limits` can change limits on a running runtime.
 
 ### Disabling Budgets (Trusted Scripts)
 
