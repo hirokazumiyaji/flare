@@ -739,7 +739,7 @@ The hierarchical submodule structure `IO.File` is implemented through runtime mo
 
 ### 17.2 Data Format Codecs
 
-Data codecs operate purely in memory and remain available even when `UnavailableIO` is configured.
+Data codecs operate purely in memory and remain available even when `UnavailableIO` is configured. `JSON.generate`, `YAML.generate`, and `CSV.generate` enforce `RuntimeLimits.max_string_bytes` (CLI `--max-string-bytes`) while writing and report `string size limit exceeded`; `max_file_io_bytes` applies only to file IO, not to codecs.
 
 | Module | Method | Return value | Description |
 |------|--------|--------|------|

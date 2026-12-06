@@ -529,7 +529,7 @@ backup_rows = JSON.parse(backup_content)
     );
 }
 
-fn assert_uncatchable_file_io_budget(err: Box<dyn std::error::Error>, needle: &str) {
+fn assert_uncatchable_budget(err: Box<dyn std::error::Error>, needle: &str) {
     let text = err.to_string();
     assert!(text.contains(needle), "expected {needle:?} in {text:?}");
     assert!(
@@ -540,7 +540,19 @@ fn assert_uncatchable_file_io_budget(err: Box<dyn std::error::Error>, needle: &s
 
 #[test]
 fn data_codecs_respect_resource_limits() {
-    let limits = RuntimeLimits::default().with_max_file_io_bytes(20);
+    let limits = RuntimeLimits::default().with_max_string_bytes(20);
+
+    // Codecs are pure in-memory operations, so the file IO budget must not
+    // constrain their output (issue #335).
+    let io_only = RuntimeLimits::default().with_max_file_io_bytes(5);
+    for script in [
+        "JSON.generate([1, 2, 3])",
+        "YAML.generate([1, 2, 3])",
+        "CSV.generate([[1, 2, 3]])",
+    ] {
+        run_script_with_services_and_limits(script, Services::in_memory(), io_only)
+            .unwrap_or_else(|e| panic!("{script} must ignore max_file_io_bytes: {e}"));
+    }
 
     let ok = run_script_with_services_and_limits(
         r#"CSV.generate([{"a": "1"}])"#,
@@ -560,11 +572,11 @@ try {
 "#;
     let err = run_script_with_services_and_limits(flush_script, Services::in_memory(), limits)
         .unwrap_err();
-    assert_uncatchable_file_io_budget(err, "max file io bytes (20)");
+    assert_uncatchable_budget(err, "string size limit exceeded (max 20)");
 
     // Write-time oversize: exceed the csv writer's 8KiB buffer so the flush
     // happens inside write_record (map_csv_error), not only into_inner.
-    let write_limits = RuntimeLimits::default().with_max_file_io_bytes(100);
+    let write_limits = RuntimeLimits::default().with_max_string_bytes(100);
     let big = "x".repeat(9000);
     let write_script = format!(
         r#"
@@ -577,7 +589,7 @@ try {{
     let err =
         run_script_with_services_and_limits(&write_script, Services::in_memory(), write_limits)
             .unwrap_err();
-    assert_uncatchable_file_io_budget(err, "max file io bytes (100)");
+    assert_uncatchable_budget(err, "string size limit exceeded (max 100)");
 
     // JSON generate exceeding 20 bytes
     let script_json = r#"
@@ -586,7 +598,9 @@ JSON.generate(data)
 "#;
     let err = run_script_with_services_and_limits(script_json, Services::in_memory(), limits)
         .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (20)"));
+    assert!(err
+        .to_string()
+        .contains("string size limit exceeded (max 20)"));
 
     // YAML generate exceeding 20 bytes
     let script_yaml = r#"
@@ -595,7 +609,9 @@ YAML.generate(data)
 "#;
     let err = run_script_with_services_and_limits(script_yaml, Services::in_memory(), limits)
         .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (20)"));
+    assert!(err
+        .to_string()
+        .contains("string size limit exceeded (max 20)"));
 
     // CSV parse exceeding max_value_nodes
     let node_limits = RuntimeLimits::default().with_max_value_nodes(5);

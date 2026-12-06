@@ -51,8 +51,12 @@ pub fn builtin_json_generate(
         false
     };
     let json_val = value_to_json(val)?;
-    let max_bytes = rt.state.limits.max_file_io_bytes;
-    let mut writer = BoundedWriter::new(Vec::new(), max_bytes);
+    let max_bytes = rt.state.limits.max_string_bytes;
+    let mut writer = BoundedWriter::new(
+        Vec::new(),
+        max_bytes,
+        "resource limit exceeded: string size limit exceeded (max {})",
+    );
     if pretty {
         serde_json::to_writer_pretty(&mut writer, &json_val).map_err(|e| -> Box<dyn Error> {
             if e.is_io() {
@@ -199,8 +203,12 @@ pub fn builtin_csv_generate(
     let Value::Array(rows) = val else {
         return Err("CSV.generate expects an array".into());
     };
-    let max_bytes = rt.state.limits.max_file_io_bytes;
-    let mut wtr = csv::Writer::from_writer(BoundedWriter::new(Vec::new(), max_bytes));
+    let max_bytes = rt.state.limits.max_string_bytes;
+    let mut wtr = csv::Writer::from_writer(BoundedWriter::new(
+        Vec::new(),
+        max_bytes,
+        "resource limit exceeded: string size limit exceeded (max {})",
+    ));
 
     if !rows.is_empty() {
         if let Value::Map(_) = &rows[0] {
@@ -291,8 +299,12 @@ pub fn builtin_yaml_generate(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = args.first().ok_or("expected value argument")?;
     let yaml_val = value_to_yaml(val)?;
-    let max_bytes = rt.state.limits.max_file_io_bytes;
-    let mut writer = BoundedWriter::new(Vec::new(), max_bytes);
+    let max_bytes = rt.state.limits.max_string_bytes;
+    let mut writer = BoundedWriter::new(
+        Vec::new(),
+        max_bytes,
+        "resource limit exceeded: string size limit exceeded (max {})",
+    );
     serde_yaml::to_writer(&mut writer, &yaml_val).map_err(|e| -> Box<dyn Error> {
         let msg = e.to_string();
         if msg.contains("resource limit exceeded") {
