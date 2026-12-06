@@ -665,6 +665,206 @@ fn string_size_budget_enforces_limit_on_concat_and_interpolation() {
     assert_budget_error(err, "string size limit exceeded");
 }
 
+/// Build a script that materializes a string of `size` `a` characters using
+/// only concatenation, so the test source stays small and the budget check is
+/// what fails instead of the source or token limits. `size` must be a power of
+/// two.
+fn repeat_a_script(size: usize) -> String {
+    assert!(size.is_power_of_two());
+    let mut lines = vec!["a1 = \"a\"".to_string()];
+    let mut current = 1usize;
+    while current < size {
+        let next = current * 2;
+        lines.push(format!("a{next} = a{current} + a{current}"));
+        current = next;
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn replace_checks_result_size_before_allocating() {
+    // Before the pre-check this script allocated a 256 MiB result
+    // (16,384 * 16,384 bytes) and only then failed the 20 KB budget. It must
+    // now fail before the result is allocated.
+    let src = format!(
+        "{}\nb = a16384.replace(\"a\", \"b\")\na16384.replace(\"a\", b)",
+        repeat_a_script(16_384)
+    );
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(20_000));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 20000)");
+}
+
+#[test]
+fn replace_rejects_terabyte_amplification_before_allocating() {
+    // Two 8 MiB strings make `replace` request 8 MiB * 8 MiB = 64 TiB. Before
+    // the pre-check the result string was allocated first, so this input
+    // aborted the process instead of reporting the budget error.
+    let src = format!(
+        "{}\nb = a8388608.replace(\"a\", \"b\")\na8388608.replace(\"a\", b)",
+        repeat_a_script(8 * 1024 * 1024)
+    );
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(16 * 1024 * 1024));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 16777216)");
+}
+
+#[test]
+fn replace_budget_error_cannot_be_rescued() {
+    let limits = RuntimeLimits::default().with_max_string_bytes(10);
+    let mut rt = runtime_with(limits);
+    // 4 chars with 5 insertions of 2 bytes expand to 14 bytes.
+    let err = rt
+        .run(r#"try { "aaaa".replace("", "bb") } rescue { "caught" }"#)
+        .unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 10)");
+}
+
+#[test]
+fn join_checks_result_size_before_allocating() {
+    let limits = RuntimeLimits::default().with_max_string_bytes(10);
+    let mut rt = runtime_with(limits);
+
+    // 12 bytes of elements plus 2 separator bytes exceed a 10-byte budget.
+    let err = rt
+        .run("[\"aaaa\", \"aaaa\", \"aaaa\"].join(\",\")")
+        .unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 10)");
+
+    // The separator counts toward the result length.
+    let err = rt.run("[\"12345\", \"67890\"].join(\"-\")").unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 10)");
+
+    // Non-string elements are measured by their `to_s` output.
+    let err = rt.run("[1234567890, 1].join(\"\")").unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 10)");
+
+    // The same values without the separator stay within the budget.
+    let out = rt.run("[\"12345\", \"67890\"].join(\"\")").unwrap();
+    assert_eq!(out, Value::Str("1234567890".to_string()));
+
+    // Every element fits the 20 KB budget, but their joined sum does not.
+    let src = format!(
+        "{}\n[a16384, a16384, a16384].join(\"\")",
+        repeat_a_script(16_384)
+    );
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(20_000));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 20000)");
+}
+
+#[test]
+fn split_checks_node_budget_before_allocating() {
+    // `split("")` makes one `Value` per character; before this check the whole
+    // over-budget array was materialized before `check_value` saw it.
+    let limits = RuntimeLimits::default().with_max_value_nodes(10);
+    let mut rt = runtime_with(limits);
+    let err = rt.run("\"abcdefghij\".split(\"\")").unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 10)");
+
+    // A non-empty separator also owns one node per piece plus the array node.
+    let err = rt.run("\"a,a,a,a,a,a,a,a,a,a\".split(\",\")").unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 10)");
+
+    // At exactly the budget the same scripts succeed.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_value_nodes(11));
+    let out = rt.run("\"abcdefghij\".split(\"\")").unwrap();
+    assert_eq!(
+        out,
+        Value::Array(
+            "abcdefghij"
+                .chars()
+                .map(|c| Value::Str(c.to_string()))
+                .collect()
+        )
+    );
+    let out = rt.run("\"a,a,a,a,a,a,a,a,a,a\".split(\",\")").unwrap();
+    assert_eq!(
+        out,
+        Value::Array((0..10).map(|_| Value::Str("a".to_string())).collect())
+    );
+}
+
+#[test]
+fn string_method_edges_close_to_the_string_budget_are_unchanged() {
+    let limits = RuntimeLimits::default().with_max_string_bytes(10);
+    let mut rt = runtime_with(limits);
+
+    // `split` pieces are substrings of the already validated receiver, so a
+    // 10-byte receiver still splits even when the budget equals its length.
+    let out = rt.run("\"abcdefghij\".split(\"\")").unwrap();
+    assert_eq!(
+        out,
+        Value::Array(
+            "abcdefghij"
+                .chars()
+                .map(|c| Value::Str(c.to_string()))
+                .collect()
+        )
+    );
+    // Existing edge cases: no leading/trailing empties for an empty
+    // separator, but they are kept for a non-empty one.
+    assert_eq!(rt.run("\"\".split(\"\")").unwrap(), Value::Array(vec![]));
+    assert_eq!(
+        rt.run("\"\".split(\",\")").unwrap(),
+        Value::Array(vec![Value::Str(String::new())])
+    );
+    assert_eq!(
+        rt.run("\",a,\".split(\",\")").unwrap(),
+        Value::Array(vec![
+            Value::Str(String::new()),
+            Value::Str("a".to_string()),
+            Value::Str(String::new()),
+        ])
+    );
+
+    // `join` edges: omitted and empty separators, an empty array, and a
+    // result exactly at the limit.
+    assert_eq!(
+        rt.run("[\"a\", \"b\"].join()").unwrap(),
+        Value::Str("ab".to_string())
+    );
+    assert_eq!(rt.run("[].join(\",\")").unwrap(), Value::Str(String::new()));
+    assert_eq!(
+        rt.run("[1, 2, 3].join(\"-\")").unwrap(),
+        Value::Str("1-2-3".to_string())
+    );
+    assert_eq!(
+        rt.run("[\"\", \"\"].join(\",\")").unwrap(),
+        Value::Str(",".to_string())
+    );
+
+    // `replace` edges: shorter replacements shrink, an empty pattern inserts
+    // at every char boundary, and a result exactly at the limit is allowed.
+    assert_eq!(
+        rt.run(r#""banana".replace("a", "o")"#).unwrap(),
+        Value::Str("bonono".to_string())
+    );
+    assert_eq!(
+        rt.run(r#""abc".replace("", "-")"#).unwrap(),
+        Value::Str("-a-b-c-".to_string())
+    );
+    assert_eq!(
+        rt.run(r#""aaaaaaaaaa".replace("aa", "")"#).unwrap(),
+        Value::Str(String::new())
+    );
+    assert_eq!(
+        rt.run(r#""aaaaa".replace("a", "aa")"#).unwrap(),
+        Value::Str("a".repeat(10))
+    );
+}
+
+#[test]
+fn replace_result_within_string_budget_is_unchanged() {
+    let src = format!(
+        "{}\nb = a16.replace(\"a\", \"b\")\na16.replace(\"a\", b)",
+        repeat_a_script(16)
+    );
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(256));
+    let out = rt.run(&src).unwrap();
+    assert_eq!(out, Value::Str("b".repeat(256)));
+}
+
 #[test]
 fn bytes_size_budget_enforces_limit_on_bytes_and_storage() {
     let limits = RuntimeLimits::default().with_max_bytes_size(5);
