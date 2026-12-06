@@ -227,23 +227,16 @@ fn flat_chain_depth_errors_point_at_the_offending_expression() {
 
 #[test]
 fn nested_def_depth_errors_point_at_the_offending_statement() {
-    // The statement-level depth check must use the statement's expression
-    // span too, not the parser's EOF position.
+    // Nested brace blocks are charged during parsing (issue #316), so this
+    // input now trips the parse-time guard before the post-parse statement
+    // walk. Either path must report a positioned error, never EOF.
     let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(3));
     let source = "def a() {\ndef b() {\ndef c() { 1 }\n}\n}\n1";
     let err = rt.run(source).unwrap_err();
     let ferr = err.downcast_ref::<FlareError>().expect("typed error");
     assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr}");
-    assert_eq!(
-        ferr.message,
-        "parser nesting limit exceeded (max 3, observed 4)"
-    );
-    assert_ne!(
-        ferr.span,
-        Some(flare::Span::new(6, 2)),
-        "must not point at EOF"
-    );
-    assert_eq!(ferr.span, Some(flare::Span::new(3, 1)), "{ferr}");
+    assert_eq!(ferr.message, "parser nesting limit exceeded (max 3)");
+    assert_eq!(ferr.span, Some(flare::Span::new(2, 7)), "{ferr}");
 }
 
 #[test]
