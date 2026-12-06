@@ -35,6 +35,19 @@ fn assert_budget_error_kind(err: Box<dyn std::error::Error>, kind: ErrorKind, ne
     );
 }
 
+/// Run a regression case on a thread with the 2 MiB stack the default budgets
+/// are sized for (libtest and embedded hosts use small stacks).  A stack
+/// overflow aborts the whole test process, so a guard regression fails the run
+/// loudly instead of being swallowed; assertion panics propagate via `join`.
+fn on_two_mib_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawn 2 MiB thread")
+        .join()
+        .expect("2 MiB thread panicked");
+}
+
 #[test]
 fn infinite_recursion_is_a_controlled_error() {
     let mut rt = runtime_with(RuntimeLimits::default().with_max_call_depth(32));
@@ -188,6 +201,106 @@ fn deep_parser_nesting_is_a_controlled_error() {
 }
 
 #[test]
+fn default_parser_depth_keeps_95_nested_parentheses_safe_on_a_2_mib_stack() {
+    // Regression for #318: with the old default of 128, 95 nested
+    // parentheses (a legal input) exhausted a 2 MiB stack before the parser
+    // could report its limit. Reaching the guard, not success, is the expected
+    // outcome now; either way the process must survive with a positioned
+    // parse error.
+    on_two_mib_stack(|| {
+        let src = format!("{}1{}", "(".repeat(95), ")".repeat(95));
+        let err = flare::run_script(&src).unwrap_err();
+        let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+        assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr:?}");
+        assert!(ferr.span.is_some(), "expected a positioned error: {ferr:?}");
+        assert!(
+            ferr.message.contains("parser nesting limit exceeded"),
+            "{ferr:?}"
+        );
+    });
+}
+
+#[test]
+fn default_parser_depth_boundary_holds_on_a_2_mib_stack() {
+    // Whatever the shipped default is, it must be accepted on a 2 MiB stack
+    // and one level beyond it must be a normal error. This keeps the measured
+    // default and the implementation coherent.
+    on_two_mib_stack(|| {
+        let max = RuntimeLimits::default()
+            .max_parser_depth
+            .expect("the default parser depth is finite");
+        let accepted = format!("{}1{}", "(".repeat(max), ")".repeat(max));
+        assert_eq!(
+            flare::run_script(&accepted).unwrap(),
+            Value::Int(1),
+            "{max} nested parentheses should be accepted"
+        );
+        let rejected = format!("{}1{}", "(".repeat(max + 1), ")".repeat(max + 1));
+        let err = flare::run_script(&rejected).unwrap_err();
+        assert!(
+            format!("{err}").contains("parser nesting limit exceeded"),
+            "{err}"
+        );
+    });
+}
+
+#[test]
+fn rejected_deep_postfix_chain_does_not_abort_on_a_2_mib_stack() {
+    // Regression for #318: the chain used to be parsed into a ~50,000-deep
+    // AST, rejected by the post-parse depth walk, and then dropped
+    // recursively while unwinding, which aborted a 2 MiB stack. The parser
+    // must reject it while parsing, at the offending token rather than EOF.
+    on_two_mib_stack(|| {
+        let src = format!("x = 1\nx{}", ".a".repeat(49_900));
+        let err = flare::run_script(&src).unwrap_err();
+        let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+        assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr:?}");
+        let span = ferr.span.expect("positioned error");
+        assert_eq!(span.line, 2, "error should point at the chain: {ferr:?}");
+        assert!(
+            ferr.message.contains("parser nesting limit exceeded"),
+            "{ferr:?}"
+        );
+    });
+}
+
+#[test]
+fn rejected_deep_binary_chain_does_not_abort_on_a_2_mib_stack() {
+    // The same failure mode exists for every iterative left-associative loop;
+    // cover the binary-operator one as well.
+    on_two_mib_stack(|| {
+        let src = format!("x = 1{}", "+1".repeat(30_000));
+        let err = flare::run_script(&src).unwrap_err();
+        let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+        assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr:?}");
+        assert!(ferr.span.is_some(), "expected a positioned error: {ferr:?}");
+        assert!(
+            ferr.message.contains("parser nesting limit exceeded"),
+            "{ferr:?}"
+        );
+    });
+}
+
+#[test]
+fn chain_nesting_is_released_between_sibling_expressions() {
+    // Each array item holds a 20-operand chain, well under the default of 32.
+    // If a completed chain did not return its nesting charges, the later
+    // siblings would inherit them and be rejected incorrectly.
+    let item = vec!["1"; 20].join(" + ");
+    let src = format!("[{}]", vec![item; 4].join(", "));
+    let value = flare::run_script(&src).unwrap();
+    assert_eq!(
+        value,
+        Value::Array(vec![
+            Value::Int(20),
+            Value::Int(20),
+            Value::Int(20),
+            Value::Int(20),
+        ])
+    );
+}
+
+#[test]
 fn deep_unary_nesting_does_not_overflow_the_stack() {
     let src = format!("{}1", "!".repeat(5_000));
     let err = flare::run_script(&src).unwrap_err();
@@ -197,32 +310,27 @@ fn deep_unary_nesting_does_not_overflow_the_stack() {
 
 #[test]
 fn flat_chain_depth_errors_point_at_the_offending_expression() {
-    // The post-parse depth walk rejects flat binary and postfix chains even
-    // though the parser's own recursion guard never fires for them.  The
-    // reported position must be the start of the offending expression rather
-    // than EOF.
+    // The iterative postfix/binary loops charge the depth budget while
+    // parsing (issue #318), so flat chains are rejected before the post-parse
+    // walk. The reported position must point into the chain, never at EOF.
     let mut rt1 = runtime_with(RuntimeLimits::default().with_max_parser_depth(4));
     let err = rt1.run("1 + 1 + 1 + 1 + 1 + 1").unwrap_err();
     let ferr = err.downcast_ref::<FlareError>().expect("typed error");
     assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr}");
-    assert_eq!(
-        ferr.message,
-        "parser nesting limit exceeded (max 4, observed 5)"
+    assert_eq!(ferr.message, "parser nesting limit exceeded (max 4)");
+    assert_ne!(
+        ferr.span,
+        Some(flare::Span::new(1, 22)),
+        "must not point at EOF"
     );
-    // The node that pushed the walk past the limit is the second operand of
-    // the innermost binary, so the error points there -- not at the source
-    // end (1:22).
-    assert_eq!(ferr.span, Some(flare::Span::new(1, 5)), "{ferr}");
+    assert_eq!(ferr.span, Some(flare::Span::new(1, 19)), "{ferr}");
 
     let mut rt2 = runtime_with(RuntimeLimits::default().with_max_parser_depth(4));
     let err = rt2.run("m.a.a.a.a.a").unwrap_err();
     let ferr = err.downcast_ref::<FlareError>().expect("typed error");
     assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr}");
-    assert_eq!(
-        ferr.message,
-        "parser nesting limit exceeded (max 4, observed 5)"
-    );
-    assert_eq!(ferr.span, Some(flare::Span::new(1, 1)), "{ferr}");
+    assert_eq!(ferr.message, "parser nesting limit exceeded (max 4)");
+    assert_eq!(ferr.span, Some(flare::Span::new(1, 10)), "{ferr}");
 }
 
 #[test]
@@ -457,7 +565,7 @@ fn external_asts_are_depth_checked_before_evaluation() {
 
     // An embedder can hand the public API an AST it built itself, so the
     // parser-depth budget has to hold for ASTs that never went through the
-    // parser. A unary chain far past the default depth of 128 would otherwise
+    // parser. A unary chain far past the default depth of 32 would otherwise
     // recurse through `eval_expr` until the thread stack is gone.
     let mut expr = Expr::new(ExprKind::Int(1), Span::new(1, 1));
     for _ in 0..5_000 {

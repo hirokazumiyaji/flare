@@ -763,10 +763,11 @@ fn fl_default_budgets_stop_deep_parser_nesting() {
             stderr.starts_with("error: 1:"),
             "expected a positioned parse error, got {stderr:?}"
         );
-        assert!(
-            stderr.contains("parser nesting limit exceeded (max 128)"),
-            "{stderr:?}"
+        let expected = format!(
+            "parser nesting limit exceeded (max {})",
+            flare::DEFAULT_MAX_PARSER_DEPTH
         );
+        assert!(stderr.contains(&expected), "{stderr:?}");
         assert!(!stderr.contains("overflowed its stack"), "{stderr:?}");
         assert!(!stderr.contains("panicked"), "{stderr:?}");
     }
