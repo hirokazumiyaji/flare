@@ -46,6 +46,7 @@ serde_yaml = "0.9"
 tokio = { version = "1", features = ["net", "rt", "time"], optional = true }
 
 [dev-dependencies]
+libc = "0.2"
 proptest = "1"
 tempfile = "3"
 

@@ -474,7 +474,7 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
   - Maintains variables, functions, and service sessions (Firestore, Auth, Storage) across statements.
   - Allows top-level variable re-assignment and function re-definition within the interactive session.
   - Line editing and persistent history via `rustyline` with Tab-completion for keywords, modules, builtins, and in-scope variables.
-  - Command history is saved to `~/.fl_history` with `0600` permissions on Unix. The path can be configured with `--history-file <path>` or `FL_HISTORY_FILE`, and disabled with `--no-history` or `FL_NO_HISTORY=1`.
+  - Command history is saved to `~/.fl_history` with `0600` permissions on Unix. Only an existing regular file or a new path is accepted; directories, symbolic links, and other special files are rejected with a `warning:` on stderr and the REPL continues without history. History load/save/permission failures are also reported as warnings instead of being ignored. The path can be configured with `--history-file <path>` or `FL_HISTORY_FILE`, and disabled with `--no-history` or `FL_NO_HISTORY=1`.
   - Sensitive credential-bearing calls (`auth_sign_up`, `auth_sign_in`, `Auth.sign_*`) are automatically excluded from command history to prevent saving passwords in plain text.
   - Safe exit with `exit`, `quit`, or `Ctrl+D`. `Ctrl+C` cancels the current multiline input.
 - Binaries using `--backend emulator` must be built with the `emulator` feature.

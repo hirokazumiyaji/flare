@@ -608,3 +608,183 @@ fn repl_completions_include_all_builtins_and_no_methods() {
         );
     }
 }
+
+/// `rustyline`'s `save_history` briefly lowers the process-wide umask while
+/// another test in this binary may be creating fixtures, so set the intended
+/// mode explicitly after each `mkdir` instead of relying on the inherited
+/// umask.
+#[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+fn create_dir_with_mode(path: &std::path::Path, mode: u32) {
+    std::fs::create_dir(path).unwrap();
+    set_mode(path, mode);
+}
+
+#[cfg(unix)]
+#[test]
+fn history_file_directory_is_rejected_without_chmodding_it() {
+    use flare::repl::{ensure_file_0600, prepare_history_file, ReplOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    set_mode(temp_dir.path(), 0o700);
+    let history_dir = temp_dir.path().join("history-dir");
+    create_dir_with_mode(&history_dir, 0o755);
+    let nested = history_dir.join("sub");
+    create_dir_with_mode(&nested, 0o755);
+    std::fs::write(nested.join("secret.txt"), "secret").unwrap();
+
+    // The low-level helper rejects the directory before chmodding it.
+    let err = ensure_file_0600(&history_dir).unwrap_err();
+    assert!(err.to_string().contains("directory"), "{err}");
+    let mode = std::fs::metadata(&history_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o755, "directory permissions must be untouched");
+    assert_eq!(
+        std::fs::read_to_string(nested.join("secret.txt")).unwrap(),
+        "secret"
+    );
+
+    // The enable/disable decision reports a warning and disables history.
+    let options = ReplOptions {
+        history_file: Some(history_dir.clone()),
+        no_history: false,
+    };
+    let mut warn = Vec::new();
+    assert!(prepare_history_file(&options, &mut warn).is_none());
+    let warning = String::from_utf8(warn).unwrap();
+    assert!(warning.starts_with("warning: "), "warning was: {warning}");
+    assert!(warning.contains("directory"), "warning was: {warning}");
+    assert_eq!(
+        std::fs::metadata(&history_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn history_file_symlink_is_rejected_without_touching_target() {
+    use flare::repl::{ensure_file_0600, prepare_history_file, ReplOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    set_mode(temp_dir.path(), 0o700);
+    let target = temp_dir.path().join("target.txt");
+    std::fs::write(&target, "ORIGINAL FILE CONTENT\n").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let link = temp_dir.path().join("history-link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let err = ensure_file_0600(&link).unwrap_err();
+    assert!(err.to_string().contains("symbolic link"), "{err}");
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "symlink target permissions must be untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "ORIGINAL FILE CONTENT\n",
+        "symlink target contents must be untouched"
+    );
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // The decision path also refuses the symlink and warns.
+    let options = ReplOptions {
+        history_file: Some(link.clone()),
+        no_history: false,
+    };
+    let mut warn = Vec::new();
+    assert!(prepare_history_file(&options, &mut warn).is_none());
+    let warning = String::from_utf8(warn).unwrap();
+    assert!(warning.contains("symbolic link"), "warning was: {warning}");
+
+    // A dangling symlink is rejected too instead of creating its target.
+    let missing_target = temp_dir.path().join("missing-target");
+    let dangling = temp_dir.path().join("dangling-history");
+    std::os::unix::fs::symlink(&missing_target, &dangling).unwrap();
+    assert!(ensure_file_0600(&dangling).is_err());
+    assert!(!missing_target.exists());
+    assert!(std::fs::symlink_metadata(&dangling)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // A regular-file path is still accepted and tightened to 0600.
+    let regular = temp_dir.path().join("regular-history");
+    std::fs::write(&regular, "").unwrap();
+    std::fs::set_permissions(&regular, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let options = ReplOptions {
+        history_file: Some(regular.clone()),
+        no_history: false,
+    };
+    let mut warn = Vec::new();
+    assert_eq!(
+        prepare_history_file(&options, &mut warn),
+        Some(regular.clone())
+    );
+    assert!(
+        warn.is_empty(),
+        "unexpected warnings: {}",
+        String::from_utf8_lossy(&warn)
+    );
+    assert_eq!(
+        std::fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn history_file_special_file_is_rejected() {
+    use flare::repl::ensure_file_0600;
+    use std::os::unix::fs::FileTypeExt;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    set_mode(temp_dir.path(), 0o700);
+    let socket = temp_dir.path().join("history.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+    let err = ensure_file_0600(&socket).unwrap_err();
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+    assert!(std::fs::symlink_metadata(&socket)
+        .unwrap()
+        .file_type()
+        .is_socket());
+}
+
+#[test]
+fn prepare_history_file_respects_disabled_history() {
+    use flare::repl::{prepare_history_file, ReplOptions};
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let path = temp_dir.path().join("history");
+    let options = ReplOptions {
+        history_file: Some(path.clone()),
+        no_history: true,
+    };
+    let mut warn = Vec::new();
+
+    assert!(prepare_history_file(&options, &mut warn).is_none());
+    assert!(
+        warn.is_empty(),
+        "warnings: {}",
+        String::from_utf8_lossy(&warn)
+    );
+    assert!(!path.exists(), "--no-history must not create the file");
+}

@@ -393,78 +393,179 @@ fn contains_ident_word(text: &str, word: &str) -> bool {
     false
 }
 
-#[cfg(unix)]
-pub fn ensure_file_0600(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if !parent.exists() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    std::io::Error::new(
-                        e.kind(),
-                        format!("create_dir_all failed for {}: {e}", parent.display()),
-                    )
-                })?;
+/// Inspect `path` without following symbolic links.
+///
+/// Returns `Ok(Some(metadata))` for an existing regular file and `Ok(None)`
+/// when no entry exists yet. Directories, symbolic links (including dangling
+/// ones), and other special files are rejected with a clear error so callers
+/// never chmod or write through them.
+fn inspect_history_file(path: &std::path::Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            let rejection = if file_type.is_symlink() {
+                Some("is a symbolic link; refusing to follow it")
+            } else if file_type.is_dir() {
+                Some("is a directory; refusing to use it")
+            } else if !file_type.is_file() {
+                Some("is not a regular file; refusing to use it")
+            } else {
+                None
+            };
+            match rejection {
+                Some(reason) => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("history file {} {reason}", path.display()),
+                )),
+                None => Ok(Some(metadata)),
             }
-            if let Ok(meta) = std::fs::metadata(parent) {
-                let mode = meta.permissions().mode();
-                // If directory lacks user execute permission (e.g. created while another
-                // thread temporarily set a restrictive umask), ensure user has 0700.
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(std::io::Error::new(
+            err.kind(),
+            format!("cannot inspect history file {}: {err}", path.display()),
+        )),
+    }
+}
+
+/// Create any missing parent directories for the history file.
+///
+/// On Unix the previous 0700 fix-up is preserved, but only for a real
+/// directory: a symlinked parent (for example `/tmp` on macOS) is followed as
+/// usual and is never chmodded.
+fn create_history_parents(path: &std::path::Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if !parent.exists() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!("create_dir_all failed for {}: {err}", parent.display()),
+            )
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = std::fs::symlink_metadata(parent) {
+            if metadata.file_type().is_dir() {
+                let mode = metadata.permissions().mode();
+                // If the directory lacks user execute permission (e.g. created while
+                // another thread temporarily set a restrictive umask), ensure the
+                // user has 0700.
                 if mode & 0o100 == 0 {
-                    let _ = std::fs::set_permissions(
-                        parent,
-                        std::fs::Permissions::from_mode(mode | 0o700),
-                    );
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode | 0o700))
+                        .map_err(|err| {
+                            std::io::Error::new(
+                                err.kind(),
+                                format!("set_permissions failed for {}: {err}", parent.display()),
+                            )
+                        })?;
                 }
             }
         }
     }
-    if !path.exists() {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| {
+    Ok(())
+}
+
+/// Ensure `path` is a regular file with mode 0600.
+///
+/// An existing regular file is tightened to 0600. A missing path is created
+/// with mode 0600 using `create_new`, which fails instead of following a
+/// symlink that appears concurrently. Directories, symbolic links, and other
+/// special files are rejected and left untouched.
+#[cfg(unix)]
+pub fn ensure_file_0600(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if inspect_history_file(path)?.is_some() {
+        return std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |err| {
                 std::io::Error::new(
-                    e.kind(),
-                    format!("open mode 0600 failed for {}: {e}", path.display()),
+                    err.kind(),
+                    format!("set_permissions failed for {}: {err}", path.display()),
                 )
-            })?;
-    } else {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            },
+        );
+    }
+
+    create_history_parents(path)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|err| {
             std::io::Error::new(
-                e.kind(),
-                format!("set_permissions failed for {}: {e}", path.display()),
+                err.kind(),
+                format!("open mode 0600 failed for {}: {err}", path.display()),
             )
         })?;
-    }
     Ok(())
 }
 
 #[cfg(not(unix))]
-pub fn ensure_file_0600(_path: &std::path::Path) -> std::io::Result<()> {
+pub fn ensure_file_0600(path: &std::path::Path) -> std::io::Result<()> {
+    if inspect_history_file(path)?.is_some() {
+        return Ok(());
+    }
+    create_history_parents(path)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!("open history file {} failed: {err}", path.display()),
+            )
+        })?;
     Ok(())
 }
 
 #[cfg(unix)]
 pub fn set_file_mode_0600(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if path.exists() {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("set_file_mode_0600 failed for {}: {e}", path.display()),
-            )
-        })?;
+    if inspect_history_file(path)?.is_none() {
+        // Preserve the previous behaviour for a path that does not exist.
+        return Ok(());
     }
-    Ok(())
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!("set_file_mode_0600 failed for {}: {err}", path.display()),
+        )
+    })
 }
 
 #[cfg(not(unix))]
 pub fn set_file_mode_0600(_path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Resolve and prepare the persistent history file for the interactive REPL.
+///
+/// Returns `None` when history is disabled, no path is configured, or the
+/// configured path must be rejected. A rejection (directory, symbolic link,
+/// special file, or any creation/chmod failure) writes a `warning:` line to
+/// `warn`; the REPL then continues without history and never loads or saves
+/// through the rejected path.
+pub fn prepare_history_file<W: Write>(options: &ReplOptions, mut warn: W) -> Option<PathBuf> {
+    if options.no_history {
+        return None;
+    }
+    let path = options.history_file.as_deref()?;
+    match ensure_file_0600(path) {
+        Ok(()) => Some(path.to_path_buf()),
+        Err(err) => {
+            let _ = writeln!(warn, "warning: {err}; continuing without command history");
+            None
+        }
+    }
 }
 
 /// Core REPL loop parameterized by input provider, history recorder, and output streams.
@@ -570,6 +671,75 @@ where
     Ok(())
 }
 
+fn warn_history_load<W: Write + ?Sized>(
+    warn: &mut W,
+    path: &std::path::Path,
+    err: &dyn std::fmt::Display,
+) {
+    let _ = writeln!(
+        warn,
+        "warning: cannot load command history from {} ({err}); continuing without command history",
+        path.display()
+    );
+}
+
+fn warn_history_save<W: Write + ?Sized>(
+    warn: &mut W,
+    path: &std::path::Path,
+    err: &dyn std::fmt::Display,
+) {
+    let _ = writeln!(
+        warn,
+        "warning: cannot save command history to {}: {err}",
+        path.display()
+    );
+}
+
+/// Load persistent history, warning instead of discarding the error.
+///
+/// Returns `true` when history stays enabled and `false` when the caller must
+/// continue without it.
+fn load_history_with_warning<I, W>(
+    rl: &mut Editor<FlareHelper, I>,
+    path: &std::path::Path,
+    warn: &mut W,
+) -> bool
+where
+    I: rustyline::history::History,
+    W: Write + ?Sized,
+{
+    match rl.load_history(path) {
+        Ok(()) => true,
+        Err(err) => {
+            warn_history_load(warn, path, &err);
+            false
+        }
+    }
+}
+
+/// Save persistent history, warning instead of discarding the error.
+fn save_history_with_warning<I, W>(
+    rl: &mut Editor<FlareHelper, I>,
+    path: &std::path::Path,
+    warn: &mut W,
+) where
+    I: rustyline::history::History,
+    W: Write + ?Sized,
+{
+    match rl.save_history(path) {
+        Ok(()) => {
+            if let Err(err) = set_file_mode_0600(path) {
+                let _ = writeln!(
+                    warn,
+                    "warning: cannot tighten permissions of command history {}: {err}",
+                    path.display()
+                );
+            }
+        }
+        Err(err) => warn_history_save(warn, path, &err),
+    }
+}
+
 /// Run the interactive REPL using Rustyline for terminal line-editing and history.
 pub fn run_interactive<F: Firestore, S: Storage>(
     rt: &mut Runtime<F, S>,
@@ -589,15 +759,12 @@ pub fn run_interactive_with_options<F: Firestore, S: Storage>(
     let mut rl = Editor::<FlareHelper, FileHistory>::with_config(config)?;
     rl.set_helper(Some(helper));
 
-    let history_file = if options.no_history {
-        None
-    } else {
-        options.history_file
-    };
+    let mut history_file = prepare_history_file(&options, std::io::stderr());
 
     if let Some(ref path) = history_file {
-        let _ = ensure_file_0600(path);
-        let _ = rl.load_history(path);
+        if !load_history_with_warning(&mut rl, path, &mut std::io::stderr()) {
+            history_file = None;
+        }
     }
 
     println!("Flare interactive console (type exit or quit to leave)");
@@ -629,9 +796,18 @@ pub fn run_interactive_with_options<F: Firestore, S: Storage>(
 
     let mut rl = rl.into_inner();
     if let Some(ref path) = history_file {
-        let _ = ensure_file_0600(path);
-        let _ = rl.save_history(path);
-        let _ = set_file_mode_0600(path);
+        // Re-validate right before writing so a directory or symlink swapped in
+        // during the session is never saved through. A setup failure disables
+        // history for the rest of the session, so it is not retried here.
+        match ensure_file_0600(path) {
+            Ok(()) => save_history_with_warning(&mut rl, path, &mut std::io::stderr()),
+            Err(err) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "warning: {err}; command history not saved"
+                );
+            }
+        }
     }
 
     res
@@ -696,4 +872,56 @@ pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustyline::history::FileHistory;
+    use rustyline::Editor;
+
+    #[test]
+    fn history_load_failure_is_reported_as_a_warning() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::<FlareHelper, FileHistory>::new().unwrap();
+        let mut warn = Vec::new();
+
+        // A directory is not a readable history file, so loading must fail
+        // and disable history instead of silently swallowing the error.
+        let keep_history = load_history_with_warning(&mut editor, temp_dir.path(), &mut warn);
+
+        assert!(!keep_history);
+        let warning = String::from_utf8(warn).unwrap();
+        assert!(warning.starts_with("warning: "), "warning was: {warning}");
+        assert!(
+            warning.contains("cannot load command history"),
+            "warning was: {warning}"
+        );
+    }
+
+    #[test]
+    fn history_load_and_save_failures_are_reported_as_warnings() {
+        let path = std::path::Path::new("/tmp/flare-history");
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
+
+        let mut warn = Vec::new();
+        warn_history_load(&mut warn, path, &err);
+        warn_history_save(&mut warn, path, &err);
+        let warnings = String::from_utf8(warn).unwrap();
+        let lines: Vec<&str> = warnings.lines().collect();
+
+        assert_eq!(lines.len(), 2, "warnings were: {warnings}");
+        assert!(lines[0].starts_with("warning: "), "{warnings}");
+        assert!(
+            lines[0].contains("cannot load command history"),
+            "{warnings}"
+        );
+        assert!(lines[1].starts_with("warning: "), "{warnings}");
+        assert!(
+            lines[1].contains("cannot save command history"),
+            "{warnings}"
+        );
+        assert!(warnings.contains(path.to_str().unwrap()), "{warnings}");
+        assert!(warnings.contains("permission denied"), "{warnings}");
+    }
 }
