@@ -25,6 +25,18 @@ pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1_048_576;
 pub const DEFAULT_MAX_TOKENS: usize = 100_000;
 pub const DEFAULT_MAX_INTERPOLATION_DEPTH: usize = 32;
 pub const DEFAULT_MAX_VALUE_NODES: usize = 100_000;
+/// Default aggregate byte ceiling for one runtime `Value` tree.
+///
+/// Unlike [`DEFAULT_MAX_STRING_BYTES`] / [`DEFAULT_MAX_BYTES_SIZE`], this bounds
+/// the whole tree rather than each leaf: the byte lengths of every `Str` and
+/// `Bytes` plus every `Map` key. Container overhead is not counted.
+///
+/// 64 MiB is deliberately larger than the largest single payload
+/// ([`DEFAULT_MAX_BYTES_SIZE`], 50 MiB) so one maximum-size byte sequence still
+/// round-trips, while an amplification such as `array(b, b, ...)` over an
+/// 8 MiB string stops after a small multiple of this ceiling instead of
+/// materializing several GiB.
+pub const DEFAULT_MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_STRING_BYTES: usize = 10 * 1024 * 1024;
 pub const DEFAULT_MAX_BYTES_SIZE: usize = 50 * 1024 * 1024;
 pub const DEFAULT_BACKEND_TIMEOUT_MS: u64 = 5_000;
@@ -73,6 +85,13 @@ pub struct RuntimeLimits {
     pub max_interpolation_depth: Option<usize>,
     /// Maximum number of nodes in a runtime `Value`.
     pub max_value_nodes: Option<usize>,
+    /// Maximum aggregate content bytes of one runtime `Value` tree.
+    ///
+    /// Counts the byte length of every `Str` and `Bytes` value plus every
+    /// `Map` key; container overhead is not counted. See
+    /// [`crate::value::value_bytes`]. Exceeding it is a positioned,
+    /// uncatchable `BudgetError`: `value byte limit exceeded (max N)`.
+    pub max_value_bytes: Option<usize>,
     /// Maximum byte size of a single `Value::Str`.
     pub max_string_bytes: Option<usize>,
     /// Maximum byte size of a single `Value::Bytes`.
@@ -105,6 +124,7 @@ impl Default for RuntimeLimits {
             max_tokens: Some(DEFAULT_MAX_TOKENS),
             max_interpolation_depth: Some(DEFAULT_MAX_INTERPOLATION_DEPTH),
             max_value_nodes: Some(DEFAULT_MAX_VALUE_NODES),
+            max_value_bytes: Some(DEFAULT_MAX_VALUE_BYTES),
             max_string_bytes: Some(DEFAULT_MAX_STRING_BYTES),
             max_bytes_size: Some(DEFAULT_MAX_BYTES_SIZE),
             backend_timeout: Some(Duration::from_millis(DEFAULT_BACKEND_TIMEOUT_MS)),
@@ -131,6 +151,7 @@ impl RuntimeLimits {
             max_tokens: None,
             max_interpolation_depth: None,
             max_value_nodes: None,
+            max_value_bytes: None,
             max_string_bytes: None,
             max_bytes_size: None,
             backend_timeout: None,
@@ -201,6 +222,11 @@ impl RuntimeLimits {
 
     pub fn with_max_value_nodes(mut self, limit: usize) -> Self {
         self.max_value_nodes = Some(limit);
+        self
+    }
+
+    pub fn with_max_value_bytes(mut self, limit: usize) -> Self {
+        self.max_value_bytes = Some(limit);
         self
     }
 

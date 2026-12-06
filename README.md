@@ -134,6 +134,7 @@ The defaults apply both to library embedding and the `fl` CLI.
 | Interpolation depth | 32 | Nested `"#{...}"` expressions |
 | Value nesting depth | 64 | Nesting of runtime `Value`s (root depth is 0; the limit is inclusive) |
 | Value nodes | 100,000 | Total runtime `Value` nodes (the root counts as one node) |
+| Value bytes | 64 MiB | Total `Str` / `Bytes` content and `Map` key bytes in one value tree (`value byte limit exceeded`) |
 | Query results | 10,000 | Matching candidates scanned by one query (`limit` / `offset` apply afterward) |
 | Source length | 1 MiB | Number of UTF-8 bytes |
 | Tokens | 100,000 | Number of tokens, including those inside interpolation |
@@ -168,6 +169,7 @@ The CLI lets you override each budget individually; see `fl --help` for the full
 ```bash
 fl --max-call-depth 32 --max-steps 100000 script.fl
 fl --max-query-results 100 -e 'col("users").get()'
+fl --max-value-bytes 1000000 -e 'array("a", "b")'
 ```
 
 ## Tests
