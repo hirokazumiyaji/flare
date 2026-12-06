@@ -456,10 +456,11 @@ transaction {
 ## 10. CLI (`fl`)
 
 ```
-usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [--emulator-timeout-ms <ms>] [budget options] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]
+usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [budget options] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]
 ```
 
-- Specify a script source: a file path, `-` (stdin), `-e <script>` (inline script; repeated values are joined with newlines), or `--repl` / `-i` (interactive REPL). `--` ends option parsing: every following word is a script operand, so a dash-prefixed file name can be passed as `fl -- -dash.fl`; a lone `-` after `--` still means stdin. When run without arguments, `fl` launches the REPL if connected to an interactive terminal (TTY), or reads from stdin if piped. Combining `--repl` / `-i` with a file, stdin, or `-e` is an error. `--help` / `-h` prints usage. Unknown options and unknown backends for either `--backend` or `--auth-backend` exit with an error.
+- Builds with the `emulator` feature accept `--emulator-timeout-ms <ms>` (alias `--timeout-ms`) after `--auth-backend`, and their usage line shows it. Builds without the feature omit it from the usage line.
+- Specify a script source: a file path, `-` (stdin), `-e <script>` (inline script; repeated values are joined with newlines), or `--repl` / `-i` (interactive REPL). `--` ends option parsing: every following word is a script operand, so a dash-prefixed file name can be passed as `fl -- -dash.fl`; a lone `-` after `--` still means stdin. When run without arguments, `fl` launches the REPL if connected to an interactive terminal (TTY), or reads from stdin if piped. Combining `--repl` / `-i` with a file, stdin, or `-e` is an error. `--help` / `-h` prints usage to stdout and exits 0. Unknown options and unknown backends for either `--backend` or `--auth-backend` exit with an error.
   ```sh
   fl script.fl
   cargo run --features emulator --bin fl -- --backend emulator script.fl

@@ -134,6 +134,8 @@ The defaults apply both to library embedding and the `fl` CLI.
 | Interpolation depth | 32 | Nested `"#{...}"` expressions |
 | Value nesting depth | 64 | Nesting of runtime `Value`s (root depth is 0; the limit is inclusive) |
 | Value nodes | 100,000 | Total runtime `Value` nodes (the root counts as one node) |
+| String size | 10 MiB | Maximum byte size of one `Str` |
+| Bytes size | 50 MiB | Maximum byte size of one `Bytes` value |
 | Query results | 10,000 | Matching candidates scanned by one query (`limit` / `offset` apply afterward) |
 | Source length | 1 MiB | Number of UTF-8 bytes |
 | Tokens | 100,000 | Number of tokens, including those inside interpolation |
@@ -163,11 +165,12 @@ println!("steps={} loops={} max_depth={}", usage.steps, usage.loop_iterations, u
 
 Synchronous custom backends cannot be forcibly interrupted. Firestore and Auth emulator clients enforce operation timeouts; Storage bounds socket I/O but reports full-operation timeout support as false because synchronous DNS lookup is outside its deadline. `Runtime::service_backend_timeout_supported(ServiceId)` reports support for each selected backend. Firestore and Auth clients own a Tokio runtime, so construct and call them outside an active Tokio runtime; async hosts can move that work to a blocking task.
 
-The CLI lets you override each budget individually; see `fl --help` for the full list:
+The CLI lets you override the budgets listed by `fl --help`; emulator builds additionally expose `--emulator-timeout-ms` for backend RPC timeouts:
 
 ```bash
 fl --max-call-depth 32 --max-steps 100000 script.fl
 fl --max-query-results 100 -e 'col("users").get()'
+fl --max-source-bytes 1048576 --max-tokens 100000 script.fl
 ```
 
 ## Tests
