@@ -196,6 +196,57 @@ fn deep_unary_nesting_does_not_overflow_the_stack() {
 }
 
 #[test]
+fn flat_chain_depth_errors_point_at_the_offending_expression() {
+    // The post-parse depth walk rejects flat binary and postfix chains even
+    // though the parser's own recursion guard never fires for them.  The
+    // reported position must be the start of the offending expression rather
+    // than EOF.
+    let mut rt1 = runtime_with(RuntimeLimits::default().with_max_parser_depth(4));
+    let err = rt1.run("1 + 1 + 1 + 1 + 1 + 1").unwrap_err();
+    let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+    assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr}");
+    assert_eq!(
+        ferr.message,
+        "parser nesting limit exceeded (max 4, observed 5)"
+    );
+    // The node that pushed the walk past the limit is the second operand of
+    // the innermost binary, so the error points there -- not at the source
+    // end (1:22).
+    assert_eq!(ferr.span, Some(flare::Span::new(1, 5)), "{ferr}");
+
+    let mut rt2 = runtime_with(RuntimeLimits::default().with_max_parser_depth(4));
+    let err = rt2.run("m.a.a.a.a.a").unwrap_err();
+    let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+    assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr}");
+    assert_eq!(
+        ferr.message,
+        "parser nesting limit exceeded (max 4, observed 5)"
+    );
+    assert_eq!(ferr.span, Some(flare::Span::new(1, 1)), "{ferr}");
+}
+
+#[test]
+fn nested_def_depth_errors_point_at_the_offending_statement() {
+    // The statement-level depth check must use the statement's expression
+    // span too, not the parser's EOF position.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(3));
+    let source = "def a() {\ndef b() {\ndef c() { 1 }\n}\n}\n1";
+    let err = rt.run(source).unwrap_err();
+    let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+    assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr}");
+    assert_eq!(
+        ferr.message,
+        "parser nesting limit exceeded (max 3, observed 4)"
+    );
+    assert_ne!(
+        ferr.span,
+        Some(flare::Span::new(6, 2)),
+        "must not point at EOF"
+    );
+    assert_eq!(ferr.span, Some(flare::Span::new(3, 1)), "{ferr}");
+}
+
+#[test]
 fn deep_else_if_chain_does_not_overflow_the_stack() {
     let mut src = String::from("x = 1\n");
     src.push_str("if x == 0 { 0 } else ");
