@@ -617,7 +617,7 @@ Budgets reset for each `run` / `eval_program` call (they accumulate during that 
 |------|--------|-----------|
 | Call depth | 32 | Nested calls (user functions and built-ins); limits recursion depth |
 | Steps | 1,000,000 | Number of evaluated statements; `step limit exceeded` |
-| Loop iterations | 100,000 | Iterations of `while` / `each` / `map`, shared across the run; `loop iteration limit exceeded` |
+| Loop iterations | 100,000 | Iterations of `while` / `each` / `map`, shared across the run. `sort` / `sort_by` comparisons and key evaluations are **not** loop iterations; they are bounded by the wall clock instead (see below); `loop iteration limit exceeded` |
 | Wall-clock time | 5,000 ms | Time spent lexing, parsing, and evaluating; `wall-clock limit exceeded` |
 | Parser depth | 128 | Nesting of parentheses, Map/Array literals, `else if` chains, and `!` / `-`; `parser nesting limit exceeded` |
 | Interpolation depth | 32 | Nested `"#{...}"` |
@@ -631,6 +631,7 @@ Budgets reset for each `run` / `eval_program` call (they accumulate during that 
 | Backend timeout | 5,000 ms | Per backend operation. Firestore and Auth enforce full operations; Storage applies one deadline across socket I/O but reports support as false because synchronous DNS is not bounded. |
 
 - All budget errors use `ErrorKind::Runtime` (or `Lex` / `Parse` when caused by lexing or parsing) and point to the start of the failed top-level statement. A wall-clock limit exceeded before evaluation starts points to `1:1`.
+- `sort` / `sort_by` are bounded by the wall clock rather than by loop iterations: comparisons (`sort`) and key evaluations (`sort_by`) do not consume the loop-iteration budget, so sorting a shuffled 10,000-element array (the documented query-result ceiling) succeeds under the default budgets regardless of input order. Sorting polls the wall-clock budget every 1024 comparisons/key evaluations, so a pathological comparator still stops with `wall-clock limit exceeded`; step, value-node, and other budgets are unchanged.
 - A budget error aborts `batch` without applying any writes and aborts a `transaction`, preserving the same atomicity as an ordinary runtime error. A budget error after commit is not reported as failure after successful persistent writes.
 - **Call depth protects the native stack.** A user function call uses about 50 KiB of stack in debug builds, including argument and receiver contract validation. On a host with a 2 MiB stack (such as a libtest thread), measurements show stack exhaustion at 40 levels, so the default limit of 32 stops beforehand. Hosts with larger stacks may raise `max_call_depth`; do not disable the budget on stacks smaller than 2 MiB, where deep recursion may cause a process abort from stack overflow.
 - An AST passed by an embedding application to `eval_program` bypasses the parser, so the same depth budget is checked before entering `eval_block`. The error is `Parse` and points to the start of the program, `1:1`.

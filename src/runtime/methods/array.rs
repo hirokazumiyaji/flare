@@ -6,6 +6,21 @@ use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::Value;
 
+/// `sort` / `sort_by` work is CPU-bound but it is not a loop iteration: a
+/// comparison (`sort`) or a key evaluation (`sort_by`) is not a pass through a
+/// `while` / `each` / `map` body, so it must not consume the loop-iteration
+/// budget. The wall clock is the time-based guard instead. Polling it every
+/// 1024 units keeps the check cheap while still stopping a pathological
+/// comparator at the wall-clock limit.
+const SORT_WALL_CLOCK_CHECK_INTERVAL: u64 = 1024;
+
+fn check_sort_wall_clock(rt: &Evaluator<'_>, work: u64) -> Result<(), Box<dyn Error>> {
+    if work.is_multiple_of(SORT_WALL_CLOCK_CHECK_INTERVAL) {
+        rt.check_wall_clock()?;
+    }
+    Ok(())
+}
+
 pub fn array_method_contract(name: &str) -> Option<CallContract> {
     match name {
         "each" | "map" | "filter" | "select" | "reject" | "find" | "each_with_index"
@@ -200,11 +215,13 @@ pub fn eval_array_method(
         "sort" => {
             let mut sorted = items;
             let mut sort_err: Option<Box<dyn Error>> = None;
+            let mut comparisons = 0u64;
             sorted.sort_by(|a, b| {
                 if sort_err.is_some() {
                     return std::cmp::Ordering::Equal;
                 }
-                if let Err(e) = rt.consume_loop_iteration() {
+                comparisons = comparisons.saturating_add(1);
+                if let Err(e) = check_sort_wall_clock(rt, comparisons) {
                     sort_err = Some(e);
                     return std::cmp::Ordering::Equal;
                 }
@@ -221,19 +238,23 @@ pub fn eval_array_method(
             };
             check_block_arity(block, 1)?;
             let mut keyed = Vec::with_capacity(items.len());
+            let mut key_evaluations = 0u64;
             for item in items {
-                rt.consume_loop_iteration()?;
+                key_evaluations = key_evaluations.saturating_add(1);
+                check_sort_wall_clock(rt, key_evaluations)?;
                 match rt.call_block(block, vec![item.clone()])? {
                     ExecFlow::Value(k) => keyed.push((k, item)),
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                 }
             }
             let mut sort_err: Option<Box<dyn Error>> = None;
+            let mut comparisons = 0u64;
             keyed.sort_by(|(k1, _), (k2, _)| {
                 if sort_err.is_some() {
                     return std::cmp::Ordering::Equal;
                 }
-                if let Err(e) = rt.consume_loop_iteration() {
+                comparisons = comparisons.saturating_add(1);
+                if let Err(e) = check_sort_wall_clock(rt, comparisons) {
                     sort_err = Some(e);
                     return std::cmp::Ordering::Equal;
                 }
@@ -335,5 +356,84 @@ pub fn eval_array_method(
             name: name.to_string(),
         }
         .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{Expr, ExprKind, Stmt};
+    use crate::error::Span;
+    use crate::firestore::InMemoryFirestore;
+    use crate::limits::RuntimeLimits;
+    use crate::runtime::Runtime;
+    use std::time::{Duration, Instant};
+
+    fn backdated_runtime() -> Runtime<InMemoryFirestore> {
+        let mut runtime = Runtime::with_limits(
+            InMemoryFirestore::default(),
+            RuntimeLimits::default()
+                .with_max_loop_iterations(0)
+                .with_max_wall_clock(Duration::from_millis(1)),
+        );
+        // Backdate the start so the periodic wall-clock poll inside the sort
+        // fires deterministically instead of depending on timing.
+        runtime.state.started_at = Some(Instant::now() - Duration::from_secs(1));
+        runtime
+    }
+
+    /// Run one sort method under an already-exhausted wall clock and a zero
+    /// loop-iteration budget, returning the error text. The zero loop budget
+    /// proves that sort work is not charged as loop iterations: an accidental
+    /// charge would fail before the periodic wall-clock check.
+    fn sort_work_error(name: &str, items: Vec<Value>, block: Option<&Block>) -> String {
+        let mut runtime = backdated_runtime();
+        let err = {
+            let mut rt = runtime.evaluator();
+            match eval_array_method(&mut rt, items, name, Vec::new(), block) {
+                Ok(_) => panic!("{name} must stop at the wall-clock limit"),
+                Err(err) => err,
+            }
+        };
+        assert_eq!(
+            runtime.usage().loop_iterations,
+            0,
+            "{name} must not consume loop iterations"
+        );
+        format!("{err}")
+    }
+
+    fn assert_wall_clock_error(text: &str) {
+        assert!(
+            text.contains("wall-clock limit exceeded"),
+            "expected a wall-clock budget error, got {text:?}"
+        );
+        assert!(
+            !text.contains("loop iteration"),
+            "sort work must not consume loop iterations: {text:?}"
+        );
+    }
+
+    #[test]
+    fn sort_comparisons_stop_at_the_wall_clock_without_charging_loop_iterations() {
+        let items: Vec<Value> = (0..10_000)
+            .map(|i| Value::Int((i * 7919) % 10_000))
+            .collect();
+        let text = sort_work_error("sort", items, None);
+        assert_wall_clock_error(&text);
+    }
+
+    #[test]
+    fn sort_by_key_evaluations_stop_at_the_wall_clock_without_charging_loop_iterations() {
+        let items: Vec<Value> = (0..10_000).map(Value::Int).collect();
+        let block = Block {
+            params: vec!["x".to_string()],
+            body: vec![Stmt::Expr(Expr::new(
+                ExprKind::Var("x".to_string()),
+                Span::new(1, 1),
+            ))],
+        };
+        let text = sort_work_error("sort_by", items, Some(&block));
+        assert_wall_clock_error(&text);
     }
 }
