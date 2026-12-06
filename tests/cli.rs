@@ -445,10 +445,10 @@ fn fl_timeout_alias_reports_the_alias_and_help_uses_the_default_constant() {
         .output()
         .expect("spawn fl");
     assert!(out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stderr.contains("per-RPC timeout (default: 30000ms)"),
-        "{stderr:?}"
+        stdout.contains("per-RPC timeout (default: 30000ms)"),
+        "{stdout:?}"
     );
 }
 
@@ -753,9 +753,9 @@ fn fl_auth_help_mentions_auth_backend() {
         .arg("--help")
         .output()
         .expect("spawn fl");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--auth-backend"), "{stderr:?}");
-    assert!(stderr.contains("FIREBASE_AUTH_EMULATOR_HOST"), "{stderr:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--auth-backend"), "{stdout:?}");
+    assert!(stdout.contains("FIREBASE_AUTH_EMULATOR_HOST"), "{stdout:?}");
 }
 
 #[test]
@@ -840,8 +840,8 @@ fn fl_help_includes_repl_option() {
         .output()
         .expect("spawn fl");
     assert!(out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--repl, -i"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--repl, -i"), "{stdout}");
 }
 
 #[test]
@@ -851,11 +851,135 @@ fn fl_help_contains_max_file_io_bytes() {
         .output()
         .expect("spawn fl");
     assert!(out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stderr.contains("--max-file-io-bytes"),
+        stdout.contains("--max-file-io-bytes"),
         "expected --help to mention --max-file-io-bytes"
     );
+}
+
+#[test]
+fn fl_help_writes_to_stdout_and_has_one_auth_section() {
+    let out = Command::new(FL_EXE)
+        .arg("--help")
+        .output()
+        .expect("spawn fl");
+    assert!(out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let auth_sections = stdout
+        .lines()
+        .filter(|line| line.trim_start().starts_with("Auth backend"))
+        .count();
+    assert_eq!(auth_sections, 1, "duplicated auth help:\n{stdout}");
+    assert!(stdout.contains("--auth-backend"), "{stdout}");
+}
+
+#[test]
+fn fl_help_usage_gates_emulator_timeout_by_feature() {
+    let out = Command::new(FL_EXE)
+        .arg("--help")
+        .output()
+        .expect("spawn fl");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let usage = stdout
+        .lines()
+        .find(|line| line.starts_with("usage: fl"))
+        .expect("usage line");
+    #[cfg(feature = "emulator")]
+    assert!(
+        usage.contains("--emulator-timeout-ms <ms>"),
+        "emulator build should advertise the timeout flag: {usage}"
+    );
+    #[cfg(not(feature = "emulator"))]
+    assert!(
+        !usage.contains("--emulator-timeout-ms"),
+        "default build must not advertise an unusable flag: {usage}"
+    );
+}
+
+#[test]
+fn fl_help_lists_every_budget_flag() {
+    let out = Command::new(FL_EXE)
+        .arg("--help")
+        .output()
+        .expect("spawn fl");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for flag in [
+        "--max-source-bytes",
+        "--max-tokens",
+        "--max-value-nodes",
+        "--max-interpolation-depth",
+    ] {
+        assert!(stdout.contains(flag), "missing {flag} in:\n{stdout}");
+    }
+}
+
+#[test]
+fn fl_new_budget_flags_enforce_their_limits() {
+    for (flag, value, script, needle) in [
+        (
+            "--max-source-bytes",
+            "2",
+            "1+1",
+            "source exceeds maximum size of 2 bytes",
+        ),
+        ("--max-tokens", "2", "1 + 1", "token limit exceeded (max 2)"),
+        (
+            "--max-value-nodes",
+            "2",
+            "[1, 2, 3]",
+            "value node limit exceeded (max 2)",
+        ),
+        (
+            "--max-interpolation-depth",
+            "1",
+            r##""#{"#{"x"}"}""##,
+            "interpolation nesting limit exceeded (max 1)",
+        ),
+    ] {
+        let out = Command::new(FL_EXE)
+            .args([flag, value, "-e", script])
+            .output()
+            .expect("spawn fl");
+        assert!(!out.status.success(), "{flag} should reject: {script}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(needle),
+            "{flag}: expected {needle:?} in {stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn fl_new_budget_flags_are_accepted() {
+    let out = Command::new(FL_EXE)
+        .args([
+            "--max-source-bytes",
+            "1048576",
+            "--max-tokens",
+            "100000",
+            "--max-value-nodes",
+            "100000",
+            "--max-interpolation-depth",
+            "32",
+            "-e",
+            "1",
+        ])
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 1\n");
 }
 
 #[test]
@@ -904,11 +1028,11 @@ fn fl_help_includes_history_options() {
         .output()
         .expect("spawn fl");
     assert!(out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--no-history"), "{stderr}");
-    assert!(stderr.contains("--history-file"), "{stderr}");
-    assert!(stderr.contains("FL_HISTORY_FILE"), "{stderr}");
-    assert!(stderr.contains("FL_NO_HISTORY"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--no-history"), "{stdout}");
+    assert!(stdout.contains("--history-file"), "{stdout}");
+    assert!(stdout.contains("FL_HISTORY_FILE"), "{stdout}");
+    assert!(stdout.contains("FL_NO_HISTORY"), "{stdout}");
 }
 
 #[test]
