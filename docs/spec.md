@@ -750,3 +750,14 @@ Data codecs operate purely in memory and remain available even when `Unavailable
 | `YAML` | `YAML.parse(str)` | Map / Array / Scalar | Parses a YAML string into corresponding flare `Value`s. |
 | `YAML` | `YAML.generate(value)` | Str | Serializes a value to YAML string. |
 
+Codec conversion errors name the flare type of unsupported values, for example `cannot convert Function to JSON` or `cannot convert Function to YAML`; they do not include Rust `Debug` representations of internal values.
+
+Flare maps are keyed by strings, while YAML mappings accept arbitrary keys. `YAML.parse` converts mapping keys with these rules:
+
+- String keys keep their content.
+- Scalar Boolean, number, and null keys use their YAML spelling: `true`, `false`, the number's text, and `null`.
+- A tagged key is decoded from the tag's value; the tag itself is ignored, matching tagged values elsewhere in the document.
+- Sequence and mapping keys have no string form and produce `YAML.parse error: unsupported mapping key of type Sequence` or `... of type Mapping`.
+
+Keys that collide after conversion, such as the number `1` and the string `"1"`, produce `YAML.parse error: duplicate map key "1"`. Converted scalar keys round-trip as strings: `YAML.generate` quotes any key that would otherwise parse as a non-string scalar.
+

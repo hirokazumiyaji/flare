@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -368,6 +369,103 @@ fn yaml_parse_rejects_stringified_key_collision() {
         msg.contains("duplicate map key") && msg.contains('1'),
         "expected duplicate map key error, got: {msg}"
     );
+}
+
+#[test]
+fn codec_errors_use_type_names_without_debug_output() {
+    let json_err = run_script("JSON.generate(fn(a, b) { a + b })")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        json_err.contains("1:1: cannot convert Function to JSON"),
+        "expected positioned type-name error, got: {json_err}"
+    );
+
+    let yaml_err = run_script("YAML.generate(fn(a) { a })")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        yaml_err.contains("1:1: cannot convert Function to YAML"),
+        "expected positioned type-name error, got: {yaml_err}"
+    );
+
+    for msg in [&json_err, &yaml_err] {
+        for debug_fragment in [
+            "UserFunc",
+            "FuncParam",
+            "Expr {",
+            "Span {",
+            "params:",
+            "body:",
+        ] {
+            assert!(
+                !msg.contains(debug_fragment),
+                "codec error leaked Rust Debug ({debug_fragment}): {msg}"
+            );
+        }
+    }
+
+    let module_err = run_script("JSON.generate(JSON)").unwrap_err().to_string();
+    assert!(
+        module_err.contains("cannot convert Module to JSON"),
+        "expected type-name error, got: {module_err}"
+    );
+    assert!(!module_err.contains("BuiltinModule"));
+}
+
+#[test]
+fn yaml_null_key_is_stringified_without_debug_output() {
+    let res = run_script(r#"YAML.parse("~: 1")"#).unwrap();
+    let Value::Map(map) = &res else {
+        panic!("expected map, got: {}", res.inspect());
+    };
+    assert_eq!(map.get("null"), Some(&Value::Int(1)));
+    assert!(!map.contains_key("Null"));
+}
+
+#[test]
+fn yaml_scalar_keys_round_trip_as_strings() {
+    let script = r#"
+src = "~: one\n? true\n: two\n? 3\n: three\n? !x tagged\n: four\nplain: five\n"
+data = YAML.parse(src)
+again = YAML.parse(YAML.generate(data))
+[data, again]
+"#;
+    let expected = Value::Map(BTreeMap::from([
+        ("null".to_string(), Value::Str("one".into())),
+        ("true".to_string(), Value::Str("two".into())),
+        ("3".to_string(), Value::Str("three".into())),
+        ("tagged".to_string(), Value::Str("four".into())),
+        ("plain".to_string(), Value::Str("five".into())),
+    ]));
+    let res = run_script(script).unwrap();
+    assert_eq!(res, Value::Array(vec![expected.clone(), expected]));
+}
+
+#[test]
+fn yaml_parse_rejects_complex_mapping_keys_without_debug_output() {
+    let cases = [
+        (r#"YAML.parse("? [a, b]\n: 1\n")"#, "Sequence", "Sequence ["),
+        (r#"YAML.parse("? {a: b}\n: 1\n")"#, "Mapping", "Mapping {"),
+        (
+            r#"YAML.parse("? !x [a, b]\n: 1\n")"#,
+            "Sequence",
+            "TaggedValue",
+        ),
+    ];
+    for (script, kind, debug_fragment) in cases {
+        let err = run_script(script).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!(
+                "1:1: YAML.parse error: unsupported mapping key of type {kind}"
+            )),
+            "expected positioned unsupported {kind} key error, got: {err}"
+        );
+        assert!(
+            !err.contains(debug_fragment),
+            "YAML key error leaked Rust Debug ({debug_fragment}): {err}"
+        );
+    }
 }
 
 #[test]
