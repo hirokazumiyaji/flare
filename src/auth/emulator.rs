@@ -119,9 +119,25 @@ impl AuthEmulator {
             .map_err(|error| {
                 AuthError::Configuration(format!("could not create Auth client runtime: {error}"))
             })?;
-        let client = reqwest::Client::builder().build().map_err(|error| {
-            AuthError::Configuration(format!("could not create Auth HTTP client: {error}"))
-        })?;
+        // Pin the transport to the loopback emulator:
+        //
+        // * `no_proxy()` disables reqwest's system proxy detection, so
+        //   `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (and OS-level proxy
+        //   settings) cannot reroute a request, and therefore the email,
+        //   password, and API key it carries, to another host.
+        // * `Policy::none()` returns a redirect response to the caller
+        //   instead of following it, so a hijacked or misconfigured emulator
+        //   cannot forward the JSON request body to a third party.
+        //
+        // TLS certificate verification keeps reqwest's secure default; do not
+        // add `danger_accept_invalid_certs` here.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| {
+                AuthError::Configuration(format!("could not create Auth HTTP client: {error}"))
+            })?;
 
         Ok(Self {
             base_url,
