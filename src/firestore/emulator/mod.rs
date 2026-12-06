@@ -404,6 +404,9 @@ impl Firestore for FirestoreEmulator {
 
     fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
+        // 早期 return(limit 0)や server-safe でない filter でも、field path の
+        // parse と制限は in-memory と同じタイミングで検査する。
+        super::prepare_query_filters(&query.filters)?;
         let server_filters = server_prefilters(&query.filters);
         let (parent, mut sq) = match &query.source {
             QuerySource::Collection(path) => {
@@ -451,6 +454,7 @@ impl Firestore for FirestoreEmulator {
         max_results: usize,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
+        super::prepare_query_filters(&query.filters)?;
         let server_filters = server_prefilters(&query.filters);
         let (parent, sq) = match &query.source {
             QuerySource::Collection(path) => {

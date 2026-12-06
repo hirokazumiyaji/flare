@@ -4,13 +4,21 @@ use flare::{Firestore, InMemoryFirestore};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
+/// Firestore が保存できる Timestamp の秒範囲(0001-01-01〜9999-12-31 UTC)。
+///
+/// write の共有 validator は範囲外の Timestamp を両 backend で拒否するため、
+/// `InMemoryFirestore::apply` に書き込む値の生成器はこの範囲に制限する。
+fn arb_timestamp_seconds() -> impl Strategy<Value = i64> {
+    -62_135_596_800i64..253_402_300_800i64
+}
+
 fn arb_leaf_value() -> impl Strategy<Value = Value> {
     prop_oneof![
         any::<String>().prop_map(Value::Str),
         any::<i64>().prop_map(Value::Int),
         any::<bool>().prop_map(Value::Bool),
         Just(Value::Nil),
-        any::<i64>().prop_map(|s| Value::Timestamp(Timestamp { seconds: s })),
+        arb_timestamp_seconds().prop_map(|s| Value::Timestamp(Timestamp { seconds: s })),
         any::<Vec<u8>>().prop_map(Value::Bytes),
     ]
 }

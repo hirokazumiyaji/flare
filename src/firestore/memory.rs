@@ -262,6 +262,13 @@ fn apply_write_to_docs(
             if merge {
                 let current = Rc::make_mut(docs.entry(path).or_default());
                 apply_update_map(current, &mut data, request_time)?;
+                // merge 後の entity 全体を検査する。payload 単体が小さくても
+                // 既存 document と合わせて 1 MiB を超える write は emulator の
+                // server が拒否するため、in-memory も同じ境界で失敗させる。
+                super::validate_firestore_entity_size(current)?;
+                // payload の検証を迂回した既存 document が混ざっていても、
+                // 確定した document の Map 深さを再検査する (defense in depth)。
+                super::validate_firestore_document_depth(current)?;
             } else {
                 resolve_sentinel_map(&mut data, None, request_time)?;
                 docs.insert(path, Rc::new(data));
@@ -273,6 +280,8 @@ fn apply_write_to_docs(
                 .get_mut(&path)
                 .ok_or_else(|| format!("document not found: {path}"))?;
             apply_update_map(Rc::make_mut(current), &mut data, request_time)?;
+            super::validate_firestore_entity_size(current)?;
+            super::validate_firestore_document_depth(current)?;
             Ok(())
         }
         WriteOp::Delete { path } => {
@@ -696,5 +705,58 @@ mod tests {
             fs.get("users/b").unwrap(),
             Some(Value::Map(BTreeMap::from([("t".into(), expected)])))
         );
+    }
+
+    fn nested_map(levels: usize) -> Value {
+        let mut value = Value::Int(1);
+        for _ in 0..levels {
+            value = Value::Map(BTreeMap::from([("a".to_string(), value)]));
+        }
+        value
+    }
+
+    #[test]
+    fn update_rechecks_the_merged_document_depth() {
+        use crate::firestore::limits::MAX_MAP_NESTING_LEVELS;
+
+        let mut fs = InMemoryFirestore::default();
+        // payload 検証を迂回して store に入った深すぎる document を模す。
+        // (通常の write では payload 検証が先に拒否する。)
+        fs.docs.insert(
+            "users/deep".to_string(),
+            Rc::new(BTreeMap::from([(
+                "p".to_string(),
+                nested_map(MAX_MAP_NESTING_LEVELS + 1),
+            )])),
+        );
+        let err = fs
+            .apply(vec![WriteOp::Update {
+                path: "users/deep".to_string(),
+                data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
+            }])
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Property p contains an invalid nested entity."
+        );
+        // 失敗した write は document を変更しない。
+        let Value::Map(fields) = fs.get("users/deep").unwrap().unwrap() else {
+            panic!("document must be a map");
+        };
+        assert!(!fields.contains_key("x"), "{fields:?}");
+
+        // 上限ちょうどの document は更新できる。
+        fs.docs.insert(
+            "users/ok".to_string(),
+            Rc::new(BTreeMap::from([(
+                "p".to_string(),
+                nested_map(MAX_MAP_NESTING_LEVELS),
+            )])),
+        );
+        fs.apply(vec![WriteOp::Update {
+            path: "users/ok".to_string(),
+            data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
+        }])
+        .unwrap();
     }
 }

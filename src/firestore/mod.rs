@@ -2,6 +2,7 @@
 
 #[cfg(feature = "emulator")]
 mod emulator;
+mod limits;
 mod memory;
 mod unavailable;
 
@@ -19,43 +20,87 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, Value};
+use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, Timestamp, Value};
 
-/// Firestore のフィールド名の上限(UTF-8 バイト数)。
-const MAX_FIELD_NAME_BYTES: usize = 1500;
+use limits::{
+    MAX_DOCUMENT_PATH_ELEMENTS, MAX_ENTITY_BYTES, MAX_FIELD_NAME_BYTES, MAX_FIELD_PATH_BYTES,
+    MAX_MAP_NESTING_LEVELS, MAX_QUERY_STRING_BYTES, MAX_TIMESTAMP_SECONDS, MAX_VALUE_BYTES,
+    MIN_TIMESTAMP_SECONDS,
+};
 
-/// Firestore に書き込む値の共有検証。
-///
 /// Firestore の `ArrayValue` は直接別の `ArrayValue` を含められない。ただし
 /// Array の要素が Map で、その Map の値が Array になる間接的な入れ子は許可
 /// される。Map を跨いだときは「配列の中にいる」状態を解除する。
+///
+/// サイズ・Map ネスト・Timestamp の Firestore 制限も同じ walker で検査する。
+/// 制限値は [`limits`] に集約し、in-memory と emulator が同じ文言を返す。
+/// フィールド名を伴わない単体の `Value` を検証するテスト用の入口。
+#[cfg(test)]
 pub(crate) fn validate_firestore_value(value: &Value) -> Result<(), Box<dyn Error>> {
-    validate_firestore_value_at(value, false)
+    let mut path = String::from("value");
+    validate_firestore_value_at(value, false, 0, "value", &mut path)
 }
 
-/// `value` を Array の要素として見たときの検証。配列の要素を 1 個ずつ
-/// 検証する箇所から直接呼び出すことで、要素が Array であるものを検出できる。
-pub(crate) fn validate_firestore_array_items(items: &[Value]) -> Result<(), Box<dyn Error>> {
+/// `items` を Array の要素として検証する。`inside_array` を常に true に
+/// することで、直接の配列入れ子を検出する。
+fn validate_firestore_array_items_at(
+    items: &[Value],
+    map_depth: usize,
+    root: &str,
+    path: &mut String,
+) -> Result<(), Box<dyn Error>> {
+    let len = path.len();
+    path.push_str("[]");
     for item in items {
-        validate_firestore_value_at(item, true)?;
+        validate_firestore_value_at(item, true, map_depth, root, path)?;
     }
+    path.truncate(len);
     Ok(())
 }
 
-fn validate_firestore_value_at(value: &Value, inside_array: bool) -> Result<(), Box<dyn Error>> {
+/// `map_depth` は配置位置を 0 とした Map のネスト段数、`root` はエラー文言に
+/// 含める document 直下のフィールド名、`path` はサイズ・Timestamp のエラー
+/// 文言に含めるフィールドパス。
+///
+/// `path` は呼び出し元が 1 つ確保して使い回す。フィールドごとの `format!` を
+/// 避けるため、子へ降りるときだけ push / truncate する。
+fn validate_firestore_value_at(
+    value: &Value,
+    inside_array: bool,
+    map_depth: usize,
+    root: &str,
+    path: &mut String,
+) -> Result<(), Box<dyn Error>> {
     match value {
+        Value::Str(s) => validate_value_size(path, s.len()),
+        Value::Bytes(b) => validate_value_size(path, b.len()),
+        Value::Timestamp(ts) => validate_firestore_timestamp(ts, path),
         Value::Array(items) => {
             if inside_array {
                 return Err("Nested arrays are not allowed".into());
             }
-            validate_firestore_array_items(items)
+            validate_firestore_array_items_at(items, map_depth, root, path)
         }
         Value::Map(fields) => {
+            let depth = map_depth + 1;
+            if depth > MAX_MAP_NESTING_LEVELS {
+                // emulator は問題を含む document 直下のフィールド名を報告する
+                // (`Property x contains an invalid nested entity.`)。深い path
+                // 全体を文言にすると server と意味がずれるため、root field を
+                // 使う。
+                return Err(format!("Property {root} contains an invalid nested entity.").into());
+            }
             for (name, value) in fields {
                 validate_firestore_field_name(name)?;
                 // Map は配列と配列の間に入る境界なので、配列内の Map に
                 // 含まれる配列は直接入れ子ではなく許可する。
-                validate_firestore_value_at(value, false)?;
+                let len = path.len();
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(name);
+                validate_firestore_value_at(value, false, depth, root, path)?;
+                path.truncate(len);
             }
             Ok(())
         }
@@ -64,7 +109,132 @@ fn validate_firestore_value_at(value: &Value, inside_array: bool) -> Result<(), 
             if inside_array {
                 return Err("Nested arrays are not allowed".into());
             }
-            validate_firestore_array_items(items)
+            validate_firestore_array_items_at(items, map_depth, root, path)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// キーが field path かどうかに応じて、値の配置位置(`map_depth`)と、エラー
+/// 文言に使う document 直下のフィールド名(`root`)を返す。
+///
+/// `update` / merge `set` の `"p.q"` は document の 2 段目に値を置く。
+/// 値自身の Map はその次段から数えるので、開始 depth はセグメント数 - 1。
+/// これを 0 のままにすると、dotted key 経由で 20 段制限を迂回できる。
+fn field_path_root_and_depth(key: &str, keys_are_paths: bool) -> (&str, usize) {
+    if !keys_are_paths {
+        return (key, 0);
+    }
+    let mut segments = key.split('.');
+    let root = segments.next().unwrap_or(key);
+    let depth = key.split('.').count().saturating_sub(1);
+    (root, depth)
+}
+
+/// 1 値のサイズ上限。Firestore は文字数ではなく UTF-8 バイト数で判定する。
+fn validate_value_size(path: &str, bytes: usize) -> Result<(), Box<dyn Error>> {
+    if bytes > MAX_VALUE_BYTES {
+        return Err(format!(
+            "The value of property {path:?} is longer than {MAX_VALUE_BYTES} bytes."
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Firestore の Timestamp 範囲(0001-01-01〜9999-12-31 UTC)を検証する。
+///
+/// `Timestamp::to_rfc3339` は出力時に同じ範囲を検査するが、write 境界では
+/// それより前に拒否する必要がある。in-memory は秒をそのまま保存できて
+/// しまう一方、emulator は server が `Timestamp seconds exceeds limit for
+/// field.` で拒否するため、両 backend で同じ位置のエラーにする。
+pub(crate) fn validate_firestore_timestamp(
+    timestamp: &Timestamp,
+    field: &str,
+) -> Result<(), Box<dyn Error>> {
+    if !(MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&timestamp.seconds) {
+        return Err(format!("Timestamp seconds exceeds limit for field {field:?}.").into());
+    }
+    Ok(())
+}
+
+/// 1 entity(document)のサイズ上限を検証する。
+///
+/// 数え方はフィールド名の UTF-8 バイト数と、値の再帰的なバイト数の合計:
+/// `Str` / `Bytes` はその長さ、`Int` / `Timestamp` などのスカラーは 8、
+/// `Bool` は 1、`Nil` は 0、`Map` は子の名前と値、`Array` は要素の合計、
+/// `DocRef` は path の長さ。Firestore 内部の encoding そのものではなく、
+/// 「明らかに 1 MiB を超える書き込み」を両 backend で同じ判定にするための
+/// 予算である。
+pub(crate) fn validate_firestore_entity_size(
+    fields: &BTreeMap<String, Value>,
+) -> Result<(), Box<dyn Error>> {
+    if entity_bytes(fields) > MAX_ENTITY_BYTES {
+        return Err(format!("maximum entity size is {MAX_ENTITY_BYTES} bytes").into());
+    }
+    Ok(())
+}
+
+fn entity_bytes(fields: &BTreeMap<String, Value>) -> usize {
+    fields.iter().fold(0usize, |total, (name, value)| {
+        total
+            .saturating_add(name.len())
+            .saturating_add(value_bytes(value))
+    })
+}
+
+fn value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Str(s) => s.len(),
+        Value::Bytes(b) => b.len(),
+        Value::Map(fields) => entity_bytes(fields),
+        Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
+            items.iter().fold(0usize, |total, item| {
+                total.saturating_add(value_bytes(item))
+            })
+        }
+        Value::DocRef(reference) => reference.path.len(),
+        Value::Int(_) | Value::Timestamp(_) | Value::Increment(_) | Value::ServerTimestamp => 8,
+        Value::Bool(_) => 1,
+        Value::Nil | Value::DeleteField => 0,
+        other => other.inspect().len(),
+    }
+}
+
+/// 保存後の document 全体に対して Map のネスト段数を再検査する。
+///
+/// `update` / merge `set` は payload の検証(キーのセグメント数から depth を
+/// 開始する)と、既存 document とマージした後の構造が同じとは限らない。
+/// in-memory は entity サイズと同じく、確定した document に対しても
+/// defense in depth の検査を行う。エラー文言は payload 検証と同一。
+pub(crate) fn validate_firestore_document_depth(
+    fields: &BTreeMap<String, Value>,
+) -> Result<(), Box<dyn Error>> {
+    for (name, value) in fields {
+        validate_map_depth(value, 0, name)?;
+    }
+    Ok(())
+}
+
+/// Map のネスト段数だけを再帰的に検査する。document 直下の field が持つ Map
+/// を 1 段目とし、Array は段数を増やさない。エラーは root field 名を使う。
+fn validate_map_depth(value: &Value, map_depth: usize, root: &str) -> Result<(), Box<dyn Error>> {
+    match value {
+        Value::Map(fields) => {
+            let depth = map_depth + 1;
+            if depth > MAX_MAP_NESTING_LEVELS {
+                return Err(format!("Property {root} contains an invalid nested entity.").into());
+            }
+            for value in fields.values() {
+                validate_map_depth(value, depth, root)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
+            for item in items {
+                validate_map_depth(item, map_depth, root)?;
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -126,6 +296,7 @@ fn validate_firestore_fields_with_keys(
     fields: &BTreeMap<String, Value>,
     keys_are_paths: bool,
 ) -> Result<(), Box<dyn Error>> {
+    let mut path = String::new();
     for (name, value) in fields {
         if keys_are_paths {
             validate_field_path(name)?;
@@ -133,21 +304,45 @@ fn validate_firestore_fields_with_keys(
             validate_firestore_field_name(name)?;
         }
         reject_nested_sentinels(value, false)?;
-        validate_firestore_value(value)?;
+        let (root, map_depth) = field_path_root_and_depth(name, keys_are_paths);
+        path.clear();
+        path.push_str(name);
+        validate_firestore_value_at(value, false, map_depth, root, &mut path)?;
         validate_firestore_writable_value(value)?;
     }
+    validate_firestore_entity_size(fields)?;
     Ok(())
 }
 
 /// 1 つの `WriteOp` に対する検証 dispatch。in-memory と emulator は
 /// 同じ helper を使い、variant を追加したときの検証漏れを防ぐ。
 pub(crate) fn validate_write_op(op: &WriteOp) -> Result<(), Box<dyn Error>> {
+    let path = match op {
+        WriteOp::Set { path, .. } | WriteOp::Update { path, .. } | WriteOp::Delete { path } => path,
+    };
+    // path は collection/document のペアを最大 100 個。runtime の `doc()` 系
+    // 検証と同じ helper を backend 境界でも通し、trait を直接使う呼び出し側にも
+    // 同じ制限を適用する。
+    validate_document_path_elements(path.split('/').count() / 2)?;
     match op {
         WriteOp::Set { data, merge, .. } => {
             validate_firestore_fields_with_keys(data, *merge)?;
         }
         WriteOp::Update { data, .. } => validate_firestore_fields_with_keys(data, true)?,
         WriteOp::Delete { .. } => {}
+    }
+    Ok(())
+}
+
+/// document path の collection/document ペア数上限(100 ペア = 200 セグメント)を
+/// 検証する。runtime の `validate_doc_path` / `validate_collection_path`、
+/// `__name__` フィルタ、backend の write 境界が同じ文言を共有する。
+pub(crate) fn validate_document_path_elements(elements: usize) -> Result<(), Box<dyn Error>> {
+    if elements > MAX_DOCUMENT_PATH_ELEMENTS {
+        return Err(format!(
+            "Key path is too long. Cannot exceed {MAX_DOCUMENT_PATH_ELEMENTS} elements."
+        )
+        .into());
     }
     Ok(())
 }
@@ -226,24 +421,32 @@ pub(crate) fn is_legacy_datastore_numeric_id(id: &str) -> bool {
     !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit())
 }
 
-const MAX_QUERY_STRING_BYTES: usize = 1500;
-
 /// 1 つの `set` / `update` data_map を、staging 前に検証する。
 ///
 /// ここで使うのは `validate_write_op` と同じ共有 validator なので、runtime が
-/// staging を拒否する条件と各 backend が write 境界で拒绝する条件は 1 箇所に
-/// 集約されている。キーをフィールドパスとして扱うかフィールド名として扱うかは
-/// backend に委ねるため、ここでは検証しない。
+/// staging を拒否する条件と各 backend が write 境界で拒否する条件は 1 箇所に
+/// 集約されている。`keys_are_paths` は merge `set` / `update` のキーを field
+/// path として扱うか(replacement `set` はリテラル名)を示し、Map 深さの起点を
+/// `validate_write_op` と同じ規則で決める。キー文法そのものの検証は従来通り
+/// backend に委ねる。
 ///
 /// DocRef は両バックエンドで同じ扱いではないため、ここでは許可する。in-memory は
 /// 参照を直接保持し、emulator の write codec が `unsupported value in emulator
 /// write` で拒否する(§7)。
-pub(crate) fn validate_write_data(data: &BTreeMap<String, Value>) -> Result<(), Box<dyn Error>> {
-    for value in data.values() {
+pub(crate) fn validate_write_data(
+    data: &BTreeMap<String, Value>,
+    keys_are_paths: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mut path = String::new();
+    for (name, value) in data {
         reject_nested_sentinels(value, false)?;
-        validate_firestore_value(value)?;
+        let (root, map_depth) = field_path_root_and_depth(name, keys_are_paths);
+        path.clear();
+        path.push_str(name);
+        validate_firestore_value_at(value, false, map_depth, root, &mut path)?;
         validate_firestore_writable_value(value)?;
     }
+    validate_firestore_entity_size(data)?;
     Ok(())
 }
 
@@ -344,6 +547,14 @@ impl QueryFieldPath {
             .map(|segment| quote_wire_segment(segment))
             .collect::<Vec<_>>()
             .join(".");
+        // Firestore の `FieldReference.field_path` は 1,500 UTF-8 バイトまで。
+        // wire 表現(quoted segment を含む)で判定し、in-memory の lookup と
+        // emulator に送る文字列が同じ制限を共有するようにする。
+        if wire.len() >= MAX_FIELD_PATH_BYTES {
+            return Err(
+                format!("property path is longer than {MAX_FIELD_PATH_BYTES} bytes.").into(),
+            );
+        }
         Ok(Self {
             segments,
             wire,
@@ -543,6 +754,8 @@ fn validate_document_filter_path(field: &str, path: &str) -> Result<(), Box<dyn 
     if segments.is_empty() || !segments.len().is_multiple_of(2) {
         return Err(format!("invalid document path in {field} filter: {path}").into());
     }
+    // document path の長さ制限も `doc()` / write と共有する。
+    validate_document_path_elements(segments.len() / 2)?;
     for segment in &segments {
         validate_firestore_id(segment).map_err(|reason| {
             format!(
@@ -558,6 +771,8 @@ fn validate_document_filter_path(field: &str, path: &str) -> Result<(), Box<dyn 
 /// される。`Str` だけでなく `Bytes` にも同じ上限を課す。Firestore の順序
 /// 比較は比較対象の先頭しか見ないため、上限なしの値を渡すと emulator と
 /// in-memory の結果がずれる(in-memory は全文比較するため)。
+/// Timestamp も write と同じ範囲を共有し、範囲外の filter 値で server だけが
+/// 失敗する状態を避ける。
 fn check_query_value_size(field: &str, value: &Value) -> Result<(), Box<dyn Error>> {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
@@ -568,6 +783,7 @@ fn check_query_value_size(field: &str, value: &Value) -> Result<(), Box<dyn Erro
             Value::Bytes(b) if b.len() >= MAX_QUERY_STRING_BYTES => {
                 return Err(format!("value for {field} is too large to be used in a query").into());
             }
+            Value::Timestamp(timestamp) => validate_firestore_timestamp(timestamp, field)?,
             Value::Array(items) => pending.extend(items.iter()),
             Value::Map(fields) => pending.extend(fields.values()),
             _ => {}
@@ -854,6 +1070,12 @@ pub(crate) fn plan_update_writes(
 /// (`[A-Za-z_][A-Za-z0-9_]*`)に従うこと。バッククォートによるエスケープは
 /// 非対応なので、バッククォートや空セグメントを含むキーはエラーにする。
 pub(crate) fn validate_field_path(key: &str) -> Result<(), Box<dyn Error>> {
+    // Firestore の field path 上限は 1,500 UTF-8 バイト(クエリの field path と
+    // update mask で共通)。セグメント単位の 1,500 バイト制限とは別に、`.`
+    // 区切りのパス全体にも同じ上限を課す。
+    if key.len() >= MAX_FIELD_PATH_BYTES {
+        return Err(format!("property path is longer than {MAX_FIELD_PATH_BYTES} bytes.").into());
+    }
     for segment in key.split('.') {
         if !is_simple_field_name(segment) {
             return Err(format!(
@@ -1478,6 +1700,226 @@ mod tests {
             )]))]),
         )]);
         assert!(validate_firestore_fields(&valid).is_ok());
+    }
+
+    fn nested_map(levels: usize) -> Value {
+        let mut value = Value::Int(1);
+        for _ in 0..levels {
+            value = Value::Map(BTreeMap::from([("a".to_string(), value)]));
+        }
+        value
+    }
+
+    #[test]
+    fn value_size_limit_is_inclusive_and_byte_based() {
+        for value in [
+            Value::Str("x".repeat(MAX_VALUE_BYTES)),
+            Value::Bytes(vec![0; MAX_VALUE_BYTES]),
+        ] {
+            let fields = BTreeMap::from([("payload".to_string(), value)]);
+            assert!(validate_firestore_fields(&fields).is_ok());
+        }
+
+        for value in [
+            Value::Str("x".repeat(MAX_VALUE_BYTES + 1)),
+            Value::Bytes(vec![0; MAX_VALUE_BYTES + 1]),
+            // 文字数ではなく UTF-8 バイト数で判定する。
+            Value::Str("界".repeat(MAX_VALUE_BYTES / 3 + 1)),
+        ] {
+            let fields = BTreeMap::from([("payload".to_string(), value)]);
+            let err = validate_firestore_fields(&fields).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "The value of property \"payload\" is longer than {MAX_VALUE_BYTES} bytes."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn entity_size_limit_is_inclusive() {
+        // 1 + 600,000 + 1 + 448,574 = 1,048,576 (ちょうど上限)。
+        let at_limit = BTreeMap::from([
+            ("a".to_string(), Value::Str("x".repeat(600_000))),
+            (
+                "b".to_string(),
+                Value::Str("y".repeat(MAX_ENTITY_BYTES - 600_000 - 2)),
+            ),
+        ]);
+        assert!(validate_firestore_fields(&at_limit).is_ok());
+
+        let over = BTreeMap::from([
+            ("a".to_string(), Value::Str("x".repeat(600_000))),
+            (
+                "b".to_string(),
+                Value::Str("y".repeat(MAX_ENTITY_BYTES - 600_000 - 1)),
+            ),
+        ]);
+        let err = validate_firestore_fields(&over).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("maximum entity size is {MAX_ENTITY_BYTES} bytes")
+        );
+    }
+
+    #[test]
+    fn map_nesting_limit_is_twenty_levels() {
+        let at_limit = BTreeMap::from([("root".to_string(), nested_map(MAX_MAP_NESTING_LEVELS))]);
+        assert!(validate_firestore_fields(&at_limit).is_ok());
+
+        let over = BTreeMap::from([("root".to_string(), nested_map(MAX_MAP_NESTING_LEVELS + 1))]);
+        let err = validate_firestore_fields(&over).unwrap_err();
+        // emulator と同じく document 直下の field 名を報告する。
+        assert_eq!(
+            err.to_string(),
+            "Property root contains an invalid nested entity."
+        );
+
+        // Array は Map のネスト段数に数えない(Array -> Map 1 段目)。
+        let through_array = Value::Array(vec![nested_map(MAX_MAP_NESTING_LEVELS)]);
+        assert!(validate_firestore_value(&through_array).is_ok());
+    }
+
+    #[test]
+    fn dotted_update_and_merge_keys_account_for_target_depth() {
+        let data = |levels: usize| BTreeMap::from([("p.q".to_string(), nested_map(levels))]);
+
+        // "p.q" の値は document の 2 段目に置かれる。19 段の値なら最深部は
+        // ちょうど 20 段目なので、update / merge set の両方で許可される。
+        let at_limit = MAX_MAP_NESTING_LEVELS - 1;
+        assert!(validate_write_op(&WriteOp::Update {
+            path: "users/u".to_string(),
+            data: data(at_limit),
+        })
+        .is_ok());
+        assert!(validate_write_op(&WriteOp::Set {
+            path: "users/u".to_string(),
+            data: data(at_limit),
+            merge: true,
+        })
+        .is_ok());
+
+        // 20 段の値は 21 段目になるため、dotted key を使っても拒否される。
+        for op in [
+            WriteOp::Update {
+                path: "users/u".to_string(),
+                data: data(MAX_MAP_NESTING_LEVELS),
+            },
+            WriteOp::Set {
+                path: "users/u".to_string(),
+                data: data(MAX_MAP_NESTING_LEVELS),
+                merge: true,
+            },
+        ] {
+            let err = validate_write_op(&op).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Property p contains an invalid nested entity."
+            );
+        }
+
+        // replacement set の "p.q" はリテラルのフィールド名なので、値の Map は
+        // document 直下の 1 段目から数える。20 段でも許可される。
+        assert!(validate_write_op(&WriteOp::Set {
+            path: "users/u".to_string(),
+            data: data(MAX_MAP_NESTING_LEVELS),
+            merge: false,
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn merged_document_depth_is_rechecked() {
+        let at_limit = BTreeMap::from([("p".to_string(), nested_map(MAX_MAP_NESTING_LEVELS))]);
+        assert!(validate_firestore_document_depth(&at_limit).is_ok());
+
+        let over = BTreeMap::from([("p".to_string(), nested_map(MAX_MAP_NESTING_LEVELS + 1))]);
+        let err = validate_firestore_document_depth(&over).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Property p contains an invalid nested entity."
+        );
+    }
+
+    #[test]
+    fn timestamp_write_range_matches_firestore() {
+        for seconds in [MIN_TIMESTAMP_SECONDS, MAX_TIMESTAMP_SECONDS, 0] {
+            let fields =
+                BTreeMap::from([("t".to_string(), Value::Timestamp(Timestamp { seconds }))]);
+            assert!(validate_firestore_fields(&fields).is_ok());
+        }
+
+        for seconds in [
+            MIN_TIMESTAMP_SECONDS - 1,
+            MAX_TIMESTAMP_SECONDS + 1,
+            i64::MAX,
+            i64::MIN,
+        ] {
+            let fields =
+                BTreeMap::from([("t".to_string(), Value::Timestamp(Timestamp { seconds }))]);
+            let err = validate_firestore_fields(&fields).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Timestamp seconds exceeds limit for field \"t\"."
+            );
+        }
+    }
+
+    #[test]
+    fn field_path_limit_matches_the_emulator_boundary() {
+        // emulator は 1,500 バイトの path も拒否し、1,499 バイトまでは受け付ける。
+        assert!(normalize_query_field_path(&"x".repeat(MAX_FIELD_PATH_BYTES - 1)).is_ok());
+        for length in [MAX_FIELD_PATH_BYTES, MAX_FIELD_PATH_BYTES + 1] {
+            let err = normalize_query_field_path(&"x".repeat(length)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("property path is longer than {MAX_FIELD_PATH_BYTES} bytes.")
+            );
+        }
+
+        // update / merge set の field path も同じ上限を共有する。
+        assert!(validate_field_path(&"x".repeat(MAX_FIELD_PATH_BYTES - 1)).is_ok());
+        for length in [MAX_FIELD_PATH_BYTES, MAX_FIELD_PATH_BYTES + 1] {
+            let err = validate_field_path(&"x".repeat(length)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("property path is longer than {MAX_FIELD_PATH_BYTES} bytes.")
+            );
+        }
+    }
+
+    #[test]
+    fn document_path_element_limit_is_100_pairs() {
+        assert!(validate_document_path_elements(MAX_DOCUMENT_PATH_ELEMENTS).is_ok());
+        let err = validate_document_path_elements(MAX_DOCUMENT_PATH_ELEMENTS + 1).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("Key path is too long. Cannot exceed {MAX_DOCUMENT_PATH_ELEMENTS} elements.")
+        );
+    }
+
+    #[test]
+    fn query_filter_timestamps_use_the_write_range() {
+        let filter = QueryFilter {
+            field: "t".to_string(),
+            op: QueryOp::Eq,
+            value: Value::Timestamp(Timestamp { seconds: i64::MAX }),
+        };
+        let err = validate_query_filters(std::slice::from_ref(&filter)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Timestamp seconds exceeds limit for field \"t\"."
+        );
+
+        let filter = QueryFilter {
+            field: "t".to_string(),
+            op: QueryOp::Eq,
+            value: Value::Timestamp(Timestamp {
+                seconds: MAX_TIMESTAMP_SECONDS,
+            }),
+        };
+        assert!(validate_query_filters(std::slice::from_ref(&filter)).is_ok());
     }
 
     fn filter(op: QueryOp, value: Value) -> QueryFilter {
