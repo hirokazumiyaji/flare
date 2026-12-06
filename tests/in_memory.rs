@@ -5390,3 +5390,15 @@ fn runtime_error_diagnostics_precise_span_type_names_and_stack_trace() {
     assert_eq!(ferr.frames[1].name, "a");
     assert_eq!(ferr.frames[1].span, Span::new(7, 1));
 }
+
+#[test]
+fn uniq_handles_forty_thousand_elements_within_budget() {
+    // 40,000 elements are within the default value-node, loop-iteration and
+    // wall-clock budgets. The previous `contains` scan was O(n^2) and made
+    // this hit the wall-clock limit.
+    let out = run_script("range(0, 40000).uniq().len()").unwrap();
+    assert_eq!(out, Value::Int(40000));
+
+    let out = run_script("range(0, 40000).map { |i| i % 7777 }.uniq().len()").unwrap();
+    assert_eq!(out, Value::Int(7777));
+}
