@@ -477,6 +477,7 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
   - Command history is saved to `~/.fl_history` with `0600` permissions on Unix. The path can be configured with `--history-file <path>` or `FL_HISTORY_FILE`, and disabled with `--no-history` or `FL_NO_HISTORY=1`.
   - Sensitive credential-bearing calls (`auth_sign_up`, `auth_sign_in`, `Auth.sign_*`) are automatically excluded from command history to prevent saving passwords in plain text.
   - Safe exit with `exit`, `quit`, or `Ctrl+D`. `Ctrl+C` cancels the current multiline input.
+- Stream REPL (piped stdin): evaluation results print to stdout and errors print to stderr, matching the interactive REPL.
 - Binaries using `--backend emulator` must be built with the `emulator` feature.
   If specified without the feature, the following message is printed and the program exits:
   `emulator backend requires the \`emulator\` Cargo feature; rebuild with --features emulator`
