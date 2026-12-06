@@ -130,7 +130,7 @@ The defaults apply both to library embedding and the `fl` CLI.
 | Steps | 1,000,000 | Number of evaluated statements |
 | Loop iterations | 100,000 | `while`, `each`, and `map` iterations, shared across the whole run |
 | Wall-clock time | 5,000 ms | Time spent lexing, parsing, and evaluating |
-| Parser depth | 128 | Nesting of parentheses, literals, `else if` chains, and similar constructs |
+| Parser depth | 32 | Nesting of parentheses, literals, method/index chains, binary operators, `else if` chains, and similar constructs |
 | Interpolation depth | 32 | Nested `"#{...}"` expressions |
 | Value nesting depth | 64 | Nesting of runtime `Value`s (root depth is 0; the limit is inclusive) |
 | Value nodes | 100,000 | Total runtime `Value` nodes (the root counts as one node) |

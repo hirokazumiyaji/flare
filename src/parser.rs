@@ -264,7 +264,14 @@ impl Parser {
     fn parse_or(&mut self) -> Result<Expr, Box<dyn Error>> {
         let mut left = self.parse_and()?;
         self.skip_newlines_inside_delimiter();
+        // A left-associative chain builds one AST level per iteration, but the
+        // loop itself is iterative. Charge nesting so the limit fires before a
+        // deep chain exists; otherwise the rejected AST would be freed by the
+        // recursive `Box` drop after parsing and could overflow a small stack.
+        let mut chain = 0usize;
         while self.at(&Token::OrOr) {
+            self.enter_nesting()?;
+            chain += 1;
             let span = left.span;
             self.bump();
             let right = self.parse_and()?;
@@ -278,12 +285,16 @@ impl Parser {
             );
             self.skip_newlines_inside_delimiter();
         }
+        self.leave_nesting_chain(chain);
         Ok(left)
     }
     fn parse_and(&mut self) -> Result<Expr, Box<dyn Error>> {
         let mut left = self.parse_comparison()?;
         self.skip_newlines_inside_delimiter();
+        let mut chain = 0usize;
         while self.at(&Token::AndAnd) {
+            self.enter_nesting()?;
+            chain += 1;
             let span = left.span;
             self.bump();
             let right = self.parse_comparison()?;
@@ -297,6 +308,7 @@ impl Parser {
             );
             self.skip_newlines_inside_delimiter();
         }
+        self.leave_nesting_chain(chain);
         Ok(left)
     }
     fn parse_comparison(&mut self) -> Result<Expr, Box<dyn Error>> {
@@ -311,11 +323,15 @@ impl Parser {
             self.parse_unary()?
         };
         self.skip_newlines_inside_delimiter();
+        let mut chain = 0usize;
         while let Some(op) = BINARY_LEVELS[level]
             .iter()
             .find(|(t, _)| self.at(t))
             .map(|(_, op)| *op)
         {
+            // Same reasoning as `parse_or`: each iteration adds an AST level.
+            self.enter_nesting()?;
+            chain += 1;
             let span = left.span;
             self.bump();
             let right = if level + 1 < BINARY_LEVELS.len() {
@@ -333,6 +349,7 @@ impl Parser {
             );
             self.skip_newlines_inside_delimiter();
         }
+        self.leave_nesting_chain(chain);
         Ok(left)
     }
     fn parse_unary(&mut self) -> Result<Expr, Box<dyn Error>> {
@@ -365,9 +382,17 @@ impl Parser {
     }
     fn parse_call(&mut self) -> Result<Expr, Box<dyn Error>> {
         let mut expr = self.parse_primary()?;
+        // Postfix operators (`a.b`, `a.b()`, `a[i]`, `a()`) are parsed in a
+        // loop, but each one wraps `expr` in a new AST level. Charge nesting
+        // per iteration for the same reason as the binary loops: a rejected
+        // `x.a.a...` chain must not be built thousands of levels deep only to
+        // overflow the stack in its recursive `Drop`.
+        let mut chain = 0usize;
         loop {
             self.skip_newlines_inside_delimiter();
             if self.at(&Token::Dot) {
+                self.enter_nesting()?;
+                chain += 1;
                 let span = expr.span;
                 self.bump();
                 self.skip_newlines_inside_delimiter();
@@ -395,15 +420,15 @@ impl Parser {
                     );
                 }
             } else if self.at(&Token::LBracket) {
+                self.enter_nesting()?;
+                chain += 1;
                 let span = expr.span;
                 self.bump();
-                self.enter_nesting()?;
                 self.depth += 1;
                 self.skip_newlines();
                 let index = self.parse_expr();
                 self.skip_newlines();
                 self.depth -= 1;
-                self.leave_nesting();
                 let index = index?;
                 self.expect(Token::RBracket)?;
                 expr = Expr::new(
@@ -414,6 +439,8 @@ impl Parser {
                     span,
                 );
             } else if self.at(&Token::LParen) {
+                self.enter_nesting()?;
+                chain += 1;
                 let span = expr.span;
                 let args = self.parse_args()?;
                 let block = if self.suppress_block_calls == 0 {
@@ -433,6 +460,7 @@ impl Parser {
                 break;
             }
         }
+        self.leave_nesting_chain(chain);
         Ok(expr)
     }
     fn parse_primary(&mut self) -> Result<Expr, Box<dyn Error>> {
@@ -876,6 +904,18 @@ impl Parser {
 
     fn leave_nesting(&mut self) {
         self.nesting = self.nesting.saturating_sub(1);
+    }
+
+    /// Release the nesting charged by one left-associative chain.
+    ///
+    /// The chain parsers (`parse_or`, `parse_and`, `parse_binary_level`,
+    /// `parse_call`) call `enter_nesting` once per loop iteration so a
+    /// too-deep chain is rejected before its AST is built.  Once the chain is
+    /// complete it is a single expression again, so all those charges have to
+    /// be returned in one step; charging them for the rest of the statement
+    /// would reject unrelated sibling expressions.
+    fn leave_nesting_chain(&mut self, levels: usize) {
+        self.nesting = self.nesting.saturating_sub(levels);
     }
 
     fn with_nesting<T>(

@@ -18,7 +18,22 @@ pub const DEFAULT_MAX_CALL_DEPTH: usize = 32;
 pub const DEFAULT_MAX_STEPS: u64 = 1_000_000;
 pub const DEFAULT_MAX_LOOP_ITERATIONS: u64 = 100_000;
 pub const DEFAULT_MAX_WALL_CLOCK_MS: u64 = 5_000;
-pub const DEFAULT_MAX_PARSER_DEPTH: usize = 128;
+/// Default nesting depth for expressions and blocks.
+///
+/// The parser uses several recursive frames per nesting level, so the parser
+/// depth has to be safe on the same 2 MiB stack as the call depth. Measured in
+/// a debug build on a 2 MiB thread (aarch64 macOS, rustc 1.98.1): one level of
+/// nested parentheses costs about 22 KiB of native stack, nested array/Map
+/// literals about 24-25 KiB, and nested `if` blocks (the deepest construct
+/// measured) about 28 KiB. 91 nested parentheses overflow the stack before a
+/// limit of 128 can fire; 32 levels stay below 1 MiB even for the worst
+/// measured construct, leaving more than a MiB of margin. The limit is charged
+/// by the iterative postfix and binary chains as well, so a rejected deep
+/// chain is never built and the recursive AST `Drop` stays shallow. That keeps
+/// the default safe for hosts with a small stack (libtest threads, wasm,
+/// embedded threads). Embedders with a larger stack can raise it via
+/// [`RuntimeLimits::with_max_parser_depth`](crate::RuntimeLimits::with_max_parser_depth).
+pub const DEFAULT_MAX_PARSER_DEPTH: usize = 32;
 pub const DEFAULT_MAX_VALUE_DEPTH: usize = 64;
 pub const DEFAULT_MAX_QUERY_RESULTS: usize = 10_000;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1_048_576;
