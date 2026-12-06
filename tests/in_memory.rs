@@ -2051,6 +2051,73 @@ fn update_field_paths_require_simple_field_grammar() {
 }
 
 #[test]
+fn dotted_update_and_merge_set_accept_twenty_segments() {
+    // Firestore's field-path limit is 20 segments; the boundary itself must
+    // keep working on both backends (#315).
+    let path = vec!["a"; 20].join(".");
+    let access = "[\"a\"]".repeat(20);
+    let script = format!(
+        "set(\"users/fp20a\", {{z: 0}})\nupdate(\"users/fp20a\", {{\"{path}\": 2}})\nset(\"users/fp20b\", {{z: 0}})\nset(\"users/fp20b\", {{\"{path}\": 3}}, merge: true)\n[get(\"users/fp20a\"){access}, get(\"users/fp20b\"){access}]"
+    );
+    let out = run_script(&script).unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(2), Value::Int(3)]));
+}
+
+#[test]
+fn dotted_field_paths_over_twenty_segments_are_positioned_errors() {
+    use flare::{FlareError, Span};
+
+    let path = vec!["a"; 21].join(".");
+    let cases = [
+        format!("set(\"users/fp21a\", {{z: 0}})\nupdate(\"users/fp21a\", {{\"{path}\": 2}})"),
+        format!(
+            "set(\"users/fp21b\", {{z: 0}})\nset(\"users/fp21b\", {{\"{path}\": 2}}, merge: true)"
+        ),
+        format!(
+            "set(\"users/fp21c\", {{z: 0}})\nupdate(\"users/fp21c\", {{\"{path}\": delete_field()}})"
+        ),
+    ];
+    for script in cases {
+        let err = run_script(&script).unwrap_err();
+        let ferr = err
+            .downcast_ref::<FlareError>()
+            .expect("field-path validation should produce a FlareError");
+        assert_eq!(ferr.span, Some(Span::new(2, 1)), "positioned error");
+        assert!(
+            ferr.message.contains("must have at most 20 segments"),
+            "{ferr}"
+        );
+    }
+}
+
+#[test]
+fn twenty_thousand_segment_field_path_is_a_positioned_error_not_a_stack_overflow() {
+    use flare::{FlareError, Span};
+
+    // Before #315 this recursed through `insert_at_field_path` and aborted the
+    // process with `fatal runtime error: stack overflow` instead of returning
+    // an error.
+    let path = vec!["a"; 20_000].join(".");
+    let cases = [
+        format!("set(\"users/fpdeep1\", {{z: 0}})\nupdate(\"users/fpdeep1\", {{\"{path}\": 2}})"),
+        format!(
+            "set(\"users/fpdeep2\", {{z: 0}})\nset(\"users/fpdeep2\", {{\"{path}\": 2}}, merge: true)"
+        ),
+    ];
+    for script in cases {
+        let err = run_script(&script).unwrap_err();
+        let ferr = err
+            .downcast_ref::<FlareError>()
+            .expect("field-path validation should produce a FlareError");
+        assert_eq!(ferr.span, Some(Span::new(2, 1)), "positioned error");
+        assert!(
+            ferr.message.contains("must have at most 20 segments"),
+            "{ferr}"
+        );
+    }
+}
+
+#[test]
 fn replacement_set_resolves_sentinels_against_literal_dotted_keys() {
     // emulator テスト(emulator_replacement_set_non_simple_transform_keys_matches_in_memory)と
     // 同じケース。置換 set ではドット付きキーはリテラルのフィールド名。
