@@ -209,6 +209,37 @@ fn deep_else_if_chain_does_not_overflow_the_stack() {
 }
 
 #[test]
+fn deep_if_chain_does_not_overflow_the_stack() {
+    // Issue #316: a ~1.4 KB `if if if ...` chain overflowed the native stack
+    // because the condition expression did not enter the parser-depth guard.
+    // The budget is tightened here because libtest threads have a smaller
+    // stack than the CLI's main thread; the default-depth path is covered by
+    // `tests/cli.rs`.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(8));
+    let src = format!("{}true {}", "if ".repeat(350), "{1} ".repeat(350));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error_kind(err, ErrorKind::Parse, "parser nesting limit exceeded");
+}
+
+#[test]
+fn deep_while_chain_does_not_overflow_the_stack() {
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(8));
+    let src = format!("{}true {}", "while ".repeat(350), "{1} ".repeat(350));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error_kind(err, ErrorKind::Parse, "parser nesting limit exceeded");
+}
+
+#[test]
+fn deep_bare_call_chain_does_not_overflow_the_stack() {
+    // Issue #316: paren-less arguments (`f f f ... 1`) recursed through
+    // `parse_args` without any depth accounting.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(8));
+    let src = format!("{}1", "f ".repeat(400));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error_kind(err, ErrorKind::Parse, "parser nesting limit exceeded");
+}
+
+#[test]
 fn query_result_materialization_is_bounded() {
     let setup: String = (0..50)
         .map(|i| format!("set(\"users/q{i}\", {{n: {i}}})"))

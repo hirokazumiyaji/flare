@@ -593,6 +593,37 @@ fn fl_default_budgets_stop_infinite_loops() {
 }
 
 #[test]
+fn fl_default_budgets_stop_deep_parser_nesting() {
+    // Issue #316: `if`/`while` conditions and paren-less call arguments used to
+    // bypass the parser-depth guard, so these tiny sources aborted the process
+    // with a stack overflow (exit 134).  The default budget must turn them into
+    // a positioned parse error and exit 1 instead.
+    let sources = [
+        format!("{}true {}", "if ".repeat(350), "{1} ".repeat(350)),
+        format!("{}true {}", "while ".repeat(350), "{1} ".repeat(350)),
+        format!("{}1", "f ".repeat(400)),
+    ];
+    for src in sources {
+        let out = Command::new(FL_EXE)
+            .args(["-e", &src])
+            .output()
+            .expect("spawn fl");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr:?}");
+        assert!(
+            stderr.starts_with("error: 1:"),
+            "expected a positioned parse error, got {stderr:?}"
+        );
+        assert!(
+            stderr.contains("parser nesting limit exceeded (max 128)"),
+            "{stderr:?}"
+        );
+        assert!(!stderr.contains("overflowed its stack"), "{stderr:?}");
+        assert!(!stderr.contains("panicked"), "{stderr:?}");
+    }
+}
+
+#[test]
 fn fl_budget_options_override_defaults() {
     // A tiny budget that the default would never hit.
     let out = Command::new(FL_EXE)
