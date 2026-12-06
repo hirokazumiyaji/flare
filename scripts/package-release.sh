@@ -24,7 +24,7 @@ if [[ ! -f "$binary" ]]; then
   echo "release binary is missing: $binary" >&2
   exit 1
 fi
-for required in README.md LICENSE docs/spec.md docs/firebase-security.md docs/release-checklist.md; do
+for required in README.md LICENSE rust-toolchain.toml docs/spec.md docs/firebase-security.md docs/release-checklist.md; do
   if [[ ! -f "$required" ]]; then
     echo "release package is missing required file: $required" >&2
     exit 1
@@ -52,7 +52,7 @@ mkdir -p "$staging_dir/docs" "$staging_dir/examples/scripts"
 # checkout or an artifact transfer that did not preserve modes.
 install -m 0755 "$binary" "$staging_dir/fl"
 chmod 0755 "$staging_dir/fl"
-install -m 0644 README.md LICENSE "$staging_dir/"
+install -m 0644 README.md LICENSE rust-toolchain.toml "$staging_dir/"
 install -m 0644 docs/spec.md docs/firebase-security.md docs/release-checklist.md \
   "$staging_dir/docs/"
 install -m 0644 "${example_scripts[@]}" "$staging_dir/examples/scripts/"
