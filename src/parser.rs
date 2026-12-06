@@ -189,9 +189,15 @@ impl Parser {
         self.suppress_block_calls -= 1;
         let cond = cond?;
         let then_body = self.parse_brace_block()?;
+        // 仕様 §2: delimiter の内側では `}` と `else` の間の改行も無視する。
+        // `parse_brace_block` は本体を読む間 `depth` を 0 に落としているため、
+        // ブロックを読み終えて depth が復元された後にスキップする。
+        self.skip_newlines_inside_delimiter();
         let mut else_body = vec![];
         if self.at(&Token::Else) {
             self.bump();
+            // デリミタ内では `else` と本体の間の改行も無視する(spec §2)。
+            self.skip_newlines_inside_delimiter();
             // `else if ...` は else の直後が If なら再帰的にパースし、
             // else_body に1文だけ入れる。`elsif` は増やさない。
             if self.at(&Token::If) {
@@ -232,6 +238,8 @@ impl Parser {
     fn parse_try_rescue(&mut self) -> Result<Expr, Box<dyn Error>> {
         let span = self.peek_span().unwrap_or(Span::new(1, 1));
         self.expect(Token::Try)?;
+        // 仕様 §2: delimiter の内側では `try` と本体 `{` の間の改行も無視する。
+        self.skip_newlines_inside_delimiter();
         let try_body = self.parse_brace_block()?;
         self.skip_newlines();
         self.expect(Token::Rescue)?;
@@ -943,9 +951,14 @@ impl Parser {
         let mut stack = vec![(expr, initial_depth)];
         while let Some((expr, depth)) = stack.pop() {
             if depth > max {
-                return Err(self.parse_err(format!(
-                    "parser nesting limit exceeded (max {max}, observed {depth})"
-                )));
+                // Point at the expression that tripped the guard rather than
+                // at the current parser position (usually EOF for the
+                // post-parse walk).
+                return Err(FlareError::parse(
+                    format!("parser nesting limit exceeded (max {max}, observed {depth})"),
+                    Some(expr.span),
+                )
+                .into());
             }
             let child_depth = depth.saturating_add(1);
             match &expr.kind {
@@ -1074,9 +1087,19 @@ impl Parser {
         let mut stack = vec![(stmt, initial_depth)];
         while let Some((stmt, depth)) = stack.pop() {
             if depth > max {
-                return Err(self.parse_err(format!(
-                    "parser nesting limit exceeded (max {max}, observed {depth})"
-                )));
+                // Report the statement's own expression span. `Stmt::Def` and
+                // `Return(None)` carry no span, so they keep no position
+                // instead of pointing at EOF.
+                let span = match stmt {
+                    Stmt::Expr(expr) | Stmt::Return(Some(expr)) => Some(expr.span),
+                    Stmt::Assign { value, .. } => Some(value.span),
+                    Stmt::Def { .. } | Stmt::Return(None) => None,
+                };
+                return Err(FlareError::parse(
+                    format!("parser nesting limit exceeded (max {max}, observed {depth})"),
+                    span,
+                )
+                .into());
             }
             // Expressions ride the statement's depth (`enter_nesting` only
             // advances for constructs). Def params/body step one level deeper,

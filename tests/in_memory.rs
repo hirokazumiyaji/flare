@@ -1515,6 +1515,35 @@ fn duplicate_function_params_are_rejected_at_definition() {
 }
 
 #[test]
+fn newlines_before_else_and_after_try_inside_delimiters_are_ignored() {
+    // Spec §2: newlines inside a delimiter are transparent, including the
+    // ones that sit between an if-expression's then-block and `else`, and
+    // between `try` and its body `{`.
+    let out = run_script("x = [if true { 1 }\nelse { 2 }]\nx").unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(1)]));
+
+    let out = run_script("x = [try\n{ 1 } rescue { 2 }]\nx").unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(1)]));
+
+    // A newline after `else` (and before an `else if` body) is equally
+    // transparent inside delimiters.
+    let out = run_script("x = [if false { 1 } else\n{ 2 }]\nx").unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(2)]));
+    let out = run_script("x = [if false { 1 } else\nif true { 3 }]\nx").unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(3)]));
+
+    // Outside delimiters the same newline is a statement separator, so those
+    // positions must stay errors.
+    let err = run_script("if true { 1 }\nelse { 2 }").unwrap_err();
+    assert!(format!("{err}").contains("unexpected token: Else"), "{err}");
+    let err = run_script("try\n{ 1 } rescue { 2 }").unwrap_err();
+    assert!(
+        format!("{err}").contains("expected LBrace, got Newline"),
+        "{err}"
+    );
+}
+
+#[test]
 fn newlines_before_postfix_outside_delimiters_keep_statement_boundaries() {
     // `a` と配列リテラルは別の文。delimiter 外では `a[1]` に連結しない。
     let out = run_script("a = [10, 20]\na\n[1]").unwrap();
