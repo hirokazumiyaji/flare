@@ -935,6 +935,36 @@ fn fl_max_file_io_bytes_limits_execution() {
 }
 
 #[test]
+fn fl_codec_generate_ignores_file_io_budget() {
+    // Codecs run purely in memory, so --max-file-io-bytes must not limit
+    // JSON.generate (issue #335).
+    let out = Command::new(FL_EXE)
+        .args(["--max-file-io-bytes", "2", "-e", "JSON.generate([1, 2, 3])"])
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> \"[1,2,3]\"\n");
+}
+
+#[test]
+fn fl_max_string_bytes_limits_codec_generate() {
+    let out = Command::new(FL_EXE)
+        .args(["--max-string-bytes", "5", "-e", "JSON.generate([1, 2, 3])"])
+        .output()
+        .expect("spawn fl");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("string size limit exceeded (max 5)"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn fl_json_and_file_io_execution() {
     let temp_file = std::env::temp_dir().join(format!("fl_cli_json_{}.json", std::process::id()));
     let script = format!(
