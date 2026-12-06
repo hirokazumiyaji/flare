@@ -625,6 +625,70 @@ fn runtime_query_result_budget_is_checked_by_the_bounded_backend_path() {
 }
 
 #[test]
+fn limit_zero_is_an_empty_page_and_is_not_a_budget_violation() {
+    // Both backends short-circuit `limit(0)` before scanning, so neither a
+    // zero budget nor a collection bigger than the budget can turn it into an
+    // error (spec §7 / §13). The emulator half of this parity check lives in
+    // tests/firestore_emulator.rs.
+    let script = "set(\"users/zero_a\", {n: 1})\nset(\"users/zero_b\", {n: 2})\n\
+                  col(\"users\").order_by(\"n\", \"desc\").offset(1).limit(0).get()";
+    for max in [0, 1] {
+        let out =
+            run_script_with_limits(script, RuntimeLimits::default().with_max_query_results(max))
+                .unwrap();
+        assert_eq!(out, Value::Array(vec![]), "max_query_results = {max}");
+    }
+
+    // `count()` ignores `limit`, so a zero limit does not exempt the count
+    // from the budget: both backends must still report the usual error.
+    let err = run_script_with_limits(
+        "set(\"users/zero_a\", {n: 1})\nset(\"users/zero_b\", {n: 2})\n\
+         col(\"users\").limit(0).count()",
+        RuntimeLimits::default().with_max_query_results(1),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("query result limit exceeded (max 1)"),
+        "{err}"
+    );
+}
+
+#[test]
+fn count_fallback_with_large_payloads_reports_the_budget_error() {
+    // Same shape as the emulator parity test: two equality filters leave work
+    // for the local matcher, so `count()` walks candidates rather than using
+    // an indexed count. The bounded count must reject the excess without
+    // cloning the payloads; the in-memory backend's early stop is measured
+    // directly in `src/firestore/memory.rs`.
+    let payload = "x".repeat(32 * 1024);
+    let mut setup = String::new();
+    for i in 0..8 {
+        setup.push_str(&format!(
+            "set(\"users/count_budget_{i}\", {{x: 1, y: 2, payload: \"{payload}\"}})\n"
+        ));
+    }
+    let count = "col(\"users\").where(\"x\", \"==\", 1).where(\"y\", \"==\", 2).count()";
+
+    let err = run_script_with_limits(
+        &format!("{setup}{count}"),
+        RuntimeLimits::default().with_max_query_results(2),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("query result limit exceeded (max 2)"),
+        "{err}"
+    );
+
+    // The bound is inclusive: exactly the budget still counts every match.
+    let out = run_script_with_limits(
+        &format!("{setup}{count}"),
+        RuntimeLimits::default().with_max_query_results(8),
+    )
+    .unwrap();
+    assert_eq!(out, Value::Int(8));
+}
+
+#[test]
 fn wall_clock_limit_is_checked_before_parsing_or_evaluation() {
     let limits = RuntimeLimits::default().with_max_wall_clock(Duration::ZERO);
     let err = run_script_with_limits("1 + 1", limits).unwrap_err();
