@@ -416,7 +416,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         } else {
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
-            flare::repl::run_stream(&mut rt, stdin.lock(), stdout.lock())?;
+            let stderr = std::io::stderr();
+            flare::repl::run_stream(&mut rt, stdin.lock(), stdout.lock(), stderr.lock())?;
         }
         return Ok(());
     }

@@ -955,6 +955,38 @@ fn fl_repl_flag_runs_interactive_stream_and_prints_inspect() {
 }
 
 #[test]
+fn fl_repl_stream_errors_go_to_stderr() {
+    // Piped stdin uses the stream REPL. Like the interactive REPL, results
+    // stay on stdout and diagnostics go to stderr.
+    let out = run_fl_with_piped_stdin(&["--repl"], "1 + 1\nundefined_x\n2 + 2\n");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 2\n=> 4\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: 1:1: undefined variable: undefined_x\n"
+    );
+}
+
+#[test]
+fn fl_repl_stream_budget_errors_go_to_stderr() {
+    let out = run_fl_with_piped_stdin(&["--repl", "--max-string-bytes", "3"], "\"abcd\"\n1 + 1\n");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 2\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: 1:1: string size limit exceeded (max 3)\n"
+    );
+}
+
+#[test]
 fn fl_repl_rejects_combined_script_sources() {
     let out = Command::new(FL_EXE)
         .args(["--repl", "-e", "1"])
