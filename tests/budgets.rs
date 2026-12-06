@@ -196,6 +196,50 @@ fn deep_unary_nesting_does_not_overflow_the_stack() {
 }
 
 #[test]
+fn flat_chain_depth_errors_point_at_the_offending_expression() {
+    // The post-parse depth walk rejects flat binary and postfix chains even
+    // though the parser's own recursion guard never fires for them.  The
+    // reported position must be the start of the offending expression rather
+    // than EOF.
+    let mut rt1 = runtime_with(RuntimeLimits::default().with_max_parser_depth(4));
+    let err = rt1.run("1 + 1 + 1 + 1 + 1 + 1").unwrap_err();
+    let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+    assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr}");
+    assert_eq!(
+        ferr.message,
+        "parser nesting limit exceeded (max 4, observed 5)"
+    );
+    // The node that pushed the walk past the limit is the second operand of
+    // the innermost binary, so the error points there -- not at the source
+    // end (1:22).
+    assert_eq!(ferr.span, Some(flare::Span::new(1, 5)), "{ferr}");
+
+    let mut rt2 = runtime_with(RuntimeLimits::default().with_max_parser_depth(4));
+    let err = rt2.run("m.a.a.a.a.a").unwrap_err();
+    let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+    assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr}");
+    assert_eq!(
+        ferr.message,
+        "parser nesting limit exceeded (max 4, observed 5)"
+    );
+    assert_eq!(ferr.span, Some(flare::Span::new(1, 1)), "{ferr}");
+}
+
+#[test]
+fn nested_def_depth_errors_point_at_the_offending_statement() {
+    // Nested brace blocks are charged during parsing (issue #316), so this
+    // input now trips the parse-time guard before the post-parse statement
+    // walk. Either path must report a positioned error, never EOF.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(3));
+    let source = "def a() {\ndef b() {\ndef c() { 1 }\n}\n}\n1";
+    let err = rt.run(source).unwrap_err();
+    let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+    assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr}");
+    assert_eq!(ferr.message, "parser nesting limit exceeded (max 3)");
+    assert_eq!(ferr.span, Some(flare::Span::new(2, 7)), "{ferr}");
+}
+
+#[test]
 fn deep_else_if_chain_does_not_overflow_the_stack() {
     let mut src = String::from("x = 1\n");
     src.push_str("if x == 0 { 0 } else ");
@@ -206,6 +250,37 @@ fn deep_else_if_chain_does_not_overflow_the_stack() {
     let err = flare::run_script(&src).unwrap_err();
     let text = format!("{err}");
     assert!(text.contains("parser nesting limit exceeded"), "{text:?}");
+}
+
+#[test]
+fn deep_if_chain_does_not_overflow_the_stack() {
+    // Issue #316: a ~1.4 KB `if if if ...` chain overflowed the native stack
+    // because the condition expression did not enter the parser-depth guard.
+    // The budget is tightened here because libtest threads have a smaller
+    // stack than the CLI's main thread; the default-depth path is covered by
+    // `tests/cli.rs`.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(8));
+    let src = format!("{}true {}", "if ".repeat(350), "{1} ".repeat(350));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error_kind(err, ErrorKind::Parse, "parser nesting limit exceeded");
+}
+
+#[test]
+fn deep_while_chain_does_not_overflow_the_stack() {
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(8));
+    let src = format!("{}true {}", "while ".repeat(350), "{1} ".repeat(350));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error_kind(err, ErrorKind::Parse, "parser nesting limit exceeded");
+}
+
+#[test]
+fn deep_bare_call_chain_does_not_overflow_the_stack() {
+    // Issue #316: paren-less arguments (`f f f ... 1`) recursed through
+    // `parse_args` without any depth accounting.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(8));
+    let src = format!("{}1", "f ".repeat(400));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error_kind(err, ErrorKind::Parse, "parser nesting limit exceeded");
 }
 
 #[test]
