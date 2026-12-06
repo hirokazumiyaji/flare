@@ -291,6 +291,64 @@ fn fl_dash_reads_script_from_stdin() {
 }
 
 #[test]
+fn fl_option_terminator_allows_dash_prefixed_script_path() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(dir.path().join("-dash.fl"), "40 + 2").expect("write dash script");
+
+    // Before `--`, a dash-prefixed word is an option and must be rejected ...
+    let out = Command::new(FL_EXE)
+        .arg("-dash.fl")
+        .current_dir(dir.path())
+        .output()
+        .expect("spawn fl");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unknown option: -dash.fl"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // ... while after `--` the same word is a literal path.
+    let out = Command::new(FL_EXE)
+        .args(["--", "-dash.fl"])
+        .current_dir(dir.path())
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 42\n");
+}
+
+#[test]
+fn fl_option_terminator_keeps_stdin_operand() {
+    let out = run_fl_with_piped_stdin(&["--", "-"], "1 + 1");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 2\n");
+}
+
+#[test]
+fn fl_option_terminator_runs_ordinary_script_path() {
+    let path = create_temp_script("terminator", b"7 * 6");
+    let out = Command::new(FL_EXE)
+        .args(["--", path.to_str().expect("utf8 path")])
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 42\n");
+}
+
+#[test]
 fn fl_no_args_with_piped_stdin_reads_stdin() {
     let out = run_fl_with_piped_stdin(&[], "[1, 2].len()");
     assert!(

@@ -170,6 +170,24 @@ fn run() -> Result<(), Box<dyn Error>> {
                 limits = RuntimeLimits::unlimited();
                 i += 1;
             }
+            Some("--") => {
+                // End option parsing: every remaining word is a script
+                // operand, so dash-prefixed file names no longer need a
+                // `./` prefix. `-` keeps its stdin meaning even after `--`,
+                // matching the convention that `--` terminates options but
+                // does not reinterpret operands.
+                for arg in &args[i + 1..] {
+                    if arg.to_str() == Some("-") {
+                        if use_stdin {
+                            return Err("stdin script given more than once".into());
+                        }
+                        use_stdin = true;
+                    } else {
+                        paths.push(PathBuf::from(arg));
+                    }
+                }
+                break;
+            }
 
             Some("-e") => {
                 let script = args.get(i + 1).ok_or("-e requires a script argument")?;
@@ -556,13 +574,16 @@ fn resolve_project_config(
 
 fn print_usage() {
     eprintln!(
-        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [--emulator-timeout-ms <ms>] [budget options] [--repl|-i] [--no-history] [--history-file <path>] [<script-file> | - | -e <script>]"
+        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [--emulator-timeout-ms <ms>] [budget options] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]"
     );
     eprintln!();
     eprintln!("  Script source:");
     eprintln!("    <script-file>  run a script file");
     eprintln!("    -             read a script from stdin");
     eprintln!("    -e <script>   run an inline script (repeatable, joined by newlines)");
+    eprintln!(
+        "    --            end option parsing; remaining script operands (- still reads stdin)"
+    );
     eprintln!("    --repl, -i    start interactive REPL");
     eprintln!("    (no args)     start REPL when interactive (TTY), or read from stdin when piped");
     eprintln!();
