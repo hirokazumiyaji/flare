@@ -144,6 +144,23 @@ fn run() -> Result<(), Box<dyn Error>> {
                 limits.max_parser_depth = Some(parse_u64(&args, i, "--max-parser-depth")? as usize);
                 i += 2;
             }
+            Some("--max-source-bytes") => {
+                limits.max_source_bytes = Some(parse_u64(&args, i, "--max-source-bytes")? as usize);
+                i += 2;
+            }
+            Some("--max-tokens") => {
+                limits.max_tokens = Some(parse_u64(&args, i, "--max-tokens")? as usize);
+                i += 2;
+            }
+            Some("--max-value-nodes") => {
+                limits.max_value_nodes = Some(parse_u64(&args, i, "--max-value-nodes")? as usize);
+                i += 2;
+            }
+            Some("--max-interpolation-depth") => {
+                limits.max_interpolation_depth =
+                    Some(parse_u64(&args, i, "--max-interpolation-depth")? as usize);
+                i += 2;
+            }
             Some("--max-value-depth") => {
                 limits.max_value_depth = Some(parse_u64(&args, i, "--max-value-depth")? as usize);
                 i += 2;
@@ -169,6 +186,24 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some("--unlimited") => {
                 limits = RuntimeLimits::unlimited();
                 i += 1;
+            }
+            Some("--") => {
+                // End option parsing: every remaining word is a script
+                // operand, so dash-prefixed file names no longer need a
+                // `./` prefix. `-` keeps its stdin meaning even after `--`,
+                // matching the convention that `--` terminates options but
+                // does not reinterpret operands.
+                for arg in &args[i + 1..] {
+                    if arg.to_str() == Some("-") {
+                        if use_stdin {
+                            return Err("stdin script given more than once".into());
+                        }
+                        use_stdin = true;
+                    } else {
+                        paths.push(PathBuf::from(arg));
+                    }
+                }
+                break;
             }
 
             Some("-e") => {
@@ -261,28 +296,37 @@ fn run() -> Result<(), Box<dyn Error>> {
     let pending_storage = match storage_backend {
         // Auto mode is deliberately best-effort. A stale host variable (or
         // a non-UTF-8 value) must not make Firestore-only scripts fail before
-        // they ever use Storage.
+        // they ever use Storage. It must not be silent either: silently
+        // ignoring a typo would run the script against in-memory Storage while
+        // the developer believes it is using the emulator, so any host that is
+        // set but unusable warns before falling back.
         "auto" => match env::var("FIREBASE_STORAGE_EMULATOR_HOST") {
-            Ok(host) => {
-                if validate_emulator_host(&host).is_ok() {
-                    match make_storage_unconnected(
-                        host,
-                        project.project_id.clone().unwrap(),
-                        project.storage_bucket.clone(),
-                    ) {
-                        Ok(storage) => Some(storage),
-                        Err(error) => {
-                            eprintln!(
-                                "warning: storage emulator unavailable ({error}); using in-memory"
-                            );
-                            None
-                        }
+            Ok(host) => match validate_emulator_host(&host) {
+                Ok(()) => match make_storage_unconnected(
+                    host,
+                    project.project_id.clone().unwrap(),
+                    project.storage_bucket.clone(),
+                ) {
+                    Ok(storage) => Some(storage),
+                    Err(error) => {
+                        eprintln!(
+                            "warning: storage emulator unavailable ({error}); using in-memory"
+                        );
+                        None
                     }
-                } else {
+                },
+                Err(error) => {
+                    eprintln!(
+                        "warning: storage emulator host is invalid ({error}); using in-memory"
+                    );
                     None
                 }
+            },
+            Err(env::VarError::NotUnicode(_)) => {
+                eprintln!("warning: storage emulator host is invalid (FIREBASE_STORAGE_EMULATOR_HOST is not valid UTF-8); using in-memory");
+                None
             }
-            Err(_) => None,
+            Err(env::VarError::NotPresent) => None,
         },
         "in-memory" => None,
         "emulator" => {
@@ -322,7 +366,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let is_repl = if repl {
         if !inline.is_empty() || !paths.is_empty() || use_stdin {
             eprintln!("error: --repl cannot be combined with a script file, stdin, or -e");
-            print_usage();
+            print_usage_to_stderr();
             std::process::exit(1);
         }
         true
@@ -335,7 +379,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     } else if !inline.is_empty() {
         if !paths.is_empty() || use_stdin {
             eprintln!("error: -e cannot be combined with a script file or stdin");
-            print_usage();
+            print_usage_to_stderr();
             std::process::exit(1);
         }
         // 複数の -e は改行で連結する(Ruby 互換)。
@@ -343,21 +387,22 @@ fn run() -> Result<(), Box<dyn Error>> {
     } else if use_stdin {
         if !paths.is_empty() {
             eprintln!("error: cannot read from both a script file and stdin");
-            print_usage();
+            print_usage_to_stderr();
             std::process::exit(1);
         }
-        Some(read_stdin()?)
+        Some(read_stdin(limits.max_source_bytes)?)
     } else if paths.len() == 1 {
-        Some(fs::read_to_string(&paths[0])?)
+        let file = fs::File::open(&paths[0])?;
+        Some(read_source(file, limits.max_source_bytes)?)
     } else if paths.is_empty() && !std::io::stdin().is_terminal() {
         // 引数なし + パイプ時は stdin から読む。
-        Some(read_stdin()?)
+        Some(read_stdin(limits.max_source_bytes)?)
     } else {
         if paths.is_empty() {
-            print_usage();
+            print_usage_to_stderr();
         } else {
             eprintln!("error: expected exactly one script file");
-            print_usage();
+            print_usage_to_stderr();
         }
         std::process::exit(1);
     };
@@ -413,7 +458,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         } else {
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
-            flare::repl::run_stream(&mut rt, stdin.lock(), stdout.lock())?;
+            let stderr = std::io::stderr();
+            flare::repl::run_stream(&mut rt, stdin.lock(), stdout.lock(), stderr.lock())?;
         }
         return Ok(());
     }
@@ -559,113 +605,185 @@ fn resolve_project_config(
     })
 }
 
-fn print_usage() {
-    eprintln!(
-        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [--emulator-timeout-ms <ms>] [budget options] [--repl|-i] [--no-history] [--history-file <path>] [<script-file> | - | -e <script>]"
+/// Usage text shared by `--help` (stdout) and error paths (stderr).
+fn usage_text() -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    macro_rules! line {
+        () => {
+            out.push('\n')
+        };
+        ($($arg:tt)*) => {{
+            let _ = writeln!(out, $($arg)*);
+        }};
+    }
+    #[cfg(feature = "emulator")]
+    let emulator_timeout_usage = " [--emulator-timeout-ms <ms>]";
+    #[cfg(not(feature = "emulator"))]
+    let emulator_timeout_usage = "";
+    line!(
+        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator]{} [budget options] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]",
+        emulator_timeout_usage
     );
-    eprintln!();
-    eprintln!("  Script source:");
-    eprintln!("    <script-file>  run a script file");
-    eprintln!("    -             read a script from stdin");
-    eprintln!("    -e <script>   run an inline script (repeatable, joined by newlines)");
-    eprintln!("    --repl, -i    start interactive REPL");
-    eprintln!("    (no args)     start REPL when interactive (TTY), or read from stdin when piped");
-    eprintln!();
-    eprintln!("  Firestore backend:");
-    eprintln!("    in-memory   (default) use the in-memory Firestore stub");
+    line!();
+    line!("  Script source:");
+    line!("    <script-file>  run a script file");
+    line!("    -             read a script from stdin");
+    line!("    -e <script>   run an inline script (repeatable, joined by newlines)");
+    line!("    --            end option parsing; remaining script operands (- still reads stdin)");
+    line!("    --repl, -i    start interactive REPL");
+    line!("    (no args)     start REPL when interactive (TTY), or read from stdin when piped");
+    line!();
+    line!("  Firestore backend:");
+    line!("    in-memory   (default) use the in-memory Firestore stub");
     // Keep the help honest about this build's own capabilities: a binary
     // compiled with the feature enabled does accept --backend emulator, and
     // telling its users otherwise makes --help contradict the artifact.
     #[cfg(feature = "emulator")]
-    eprintln!("    emulator    use FIRESTORE_EMULATOR_HOST and shared Firebase project settings");
+    line!("    emulator    use FIRESTORE_EMULATOR_HOST and shared Firebase project settings");
     #[cfg(not(feature = "emulator"))]
-    eprintln!(
+    line!(
         "    emulator    ({EMULATOR_FEATURE_ERROR}) use FIRESTORE_EMULATOR_HOST and shared Firebase project settings"
     );
     #[cfg(feature = "emulator")]
-    eprintln!();
+    line!();
     #[cfg(feature = "emulator")]
-    eprintln!("  Emulator timeout:");
+    line!("  Emulator timeout:");
     #[cfg(feature = "emulator")]
-    eprintln!(
+    line!(
         "    --emulator-timeout-ms <ms>  per-RPC timeout (default: {}ms)",
         flare::DEFAULT_OPERATION_TIMEOUT.as_millis()
     );
     #[cfg(feature = "emulator")]
-    eprintln!("    --timeout-ms <ms>          alias for --emulator-timeout-ms");
+    line!("    --timeout-ms <ms>          alias for --emulator-timeout-ms");
     #[cfg(feature = "emulator")]
-    eprintln!("    FIRESTORE_EMULATOR_TIMEOUT_MS  environment override for the default");
-    eprintln!();
-    eprintln!("  Budgets (all optional; finite defaults protect untrusted input):");
-    eprintln!(
+    line!("    FIRESTORE_EMULATOR_TIMEOUT_MS  environment override for the default");
+    line!();
+    line!("  Budgets (all optional; finite defaults protect untrusted input):");
+    line!(
         "    --max-call-depth <n>        nested call depth (default {})",
         flare::DEFAULT_MAX_CALL_DEPTH
     );
-    eprintln!(
+    line!(
         "    --max-steps <n>             evaluated statements (default {})",
         flare::DEFAULT_MAX_STEPS
     );
-    eprintln!(
+    line!(
         "    --max-loop-iterations <n>   while/each/map iterations (default {})",
         flare::DEFAULT_MAX_LOOP_ITERATIONS
     );
-    eprintln!(
+    line!(
         "    --max-wall-clock-ms <n>     wall-clock budget in ms (default {})",
         flare::DEFAULT_MAX_WALL_CLOCK_MS
     );
-    eprintln!(
+    line!(
         "    --max-parser-depth <n>      parser/AST nesting (default {})",
         flare::DEFAULT_MAX_PARSER_DEPTH
     );
-    eprintln!(
+    line!(
+        "    --max-source-bytes <n>      script source size in bytes (default {})",
+        flare::DEFAULT_MAX_SOURCE_BYTES
+    );
+    line!(
+        "    --max-tokens <n>            lexical token count (default {})",
+        flare::DEFAULT_MAX_TOKENS
+    );
+    line!(
+        "    --max-interpolation-depth <n>  nested interpolation (default {})",
+        flare::DEFAULT_MAX_INTERPOLATION_DEPTH
+    );
+    line!(
+        "    --max-value-nodes <n>       total runtime Value nodes (default {})",
+        flare::DEFAULT_MAX_VALUE_NODES
+    );
+    line!(
         "    --max-value-depth <n>       runtime Value nesting (default {})",
         flare::DEFAULT_MAX_VALUE_DEPTH
     );
-    eprintln!(
+    line!(
         "    --max-query-results <n>     query candidates materialized (default {})",
         flare::DEFAULT_MAX_QUERY_RESULTS
     );
-    eprintln!(
+    line!(
         "    --max-string-bytes <n>      maximum string size in bytes (default {})",
         flare::DEFAULT_MAX_STRING_BYTES
     );
-    eprintln!(
+    line!(
         "    --max-bytes-size <n>        maximum bytes size in bytes (default {})",
         flare::DEFAULT_MAX_BYTES_SIZE
     );
-    eprintln!(
+    line!(
         "    --max-file-io-bytes <n>     file read/write size in bytes (default {})",
         flare::DEFAULT_MAX_FILE_IO_BYTES
     );
-    eprintln!("    --unlimited                 disable every budget (trusted scripts only;");
-    eprintln!("                                recursion can then overflow the native stack)");
-    eprintln!();
-    eprintln!("  Storage backends:");
-    eprintln!("    auto       use the Storage emulator when FIREBASE_STORAGE_EMULATOR_HOST is set");
-    eprintln!("    in-memory  (default when auto has no host) use the in-memory Storage stub");
-    eprintln!("    emulator   require FIREBASE_STORAGE_EMULATOR_HOST");
-    eprintln!();
-    eprintln!("  Auth backends:");
-    eprintln!("    in-memory  (default) use the in-memory Auth stub");
-    eprintln!("    emulator   require FIREBASE_AUTH_EMULATOR_HOST");
-    eprintln!();
-    eprintln!("  Auth backend:");
-    eprintln!("    in-memory   (default) use the in-memory Auth stub");
-    eprintln!(
-        "    emulator    use FIREBASE_AUTH_EMULATOR_HOST and shared Firebase project settings"
-    );
-    eprintln!();
-    eprintln!("  REPL options:");
-    eprintln!("    --no-history                disable persistent REPL history");
-    eprintln!("    --history-file <path>       custom path for REPL history file");
-    eprintln!("    FL_HISTORY_FILE             environment override for history file");
-    eprintln!("    FL_NO_HISTORY               set to 1 to disable history persistence");
+    line!("    --unlimited                 disable every budget (trusted scripts only;");
+    line!("                                recursion can then overflow the native stack)");
+    line!();
+    line!("  Storage backends:");
+    line!("    auto       use the Storage emulator when FIREBASE_STORAGE_EMULATOR_HOST is set");
+    line!("    in-memory  (default when auto has no host) use the in-memory Storage stub");
+    line!("    emulator   require FIREBASE_STORAGE_EMULATOR_HOST");
+    line!();
+    line!("  Auth backend:");
+    line!("    in-memory   (default) use the in-memory Auth stub");
+    line!("    emulator    use FIREBASE_AUTH_EMULATOR_HOST and shared Firebase project settings");
+    line!();
+    line!("  REPL options:");
+    line!("    --no-history                disable persistent REPL history");
+    line!("    --history-file <path>       custom path for REPL history file");
+    line!("    FL_HISTORY_FILE             environment override for history file");
+    line!("    FL_NO_HISTORY               set to 1 to disable history persistence");
+    out
 }
 
-fn read_stdin() -> Result<String, Box<dyn Error>> {
-    let mut buf = String::new();
-    std::io::stdin().read_to_string(&mut buf)?;
-    Ok(buf)
+fn print_usage() {
+    print!("{}", usage_text());
+}
+
+fn print_usage_to_stderr() {
+    eprint!("{}", usage_text());
+}
+
+/// Read a script source under the same byte budget the lexer enforces.
+///
+/// The reader is capped at `max_source_bytes + 1` bytes: enough to detect an
+/// oversized file or stdin stream without buffering the rest of it.  The byte
+/// count is checked before UTF-8 validation so an endless stream of invalid
+/// bytes is rejected by the size budget rather than a decode error (issue
+/// #324).  `None` keeps the historical unlimited read for `--unlimited`.
+fn read_source(
+    mut reader: impl Read,
+    max_source_bytes: Option<usize>,
+) -> Result<String, Box<dyn Error>> {
+    let mut bytes = Vec::new();
+    match max_source_bytes {
+        Some(max) => {
+            // One byte past the budget distinguishes "exactly at the limit"
+            // from "over it" while keeping allocation bounded.
+            let cap = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+            reader.take(cap).read_to_end(&mut bytes)?;
+            if bytes.len() > max {
+                return Err(flare::lexer::source_size_error(max).into());
+            }
+        }
+        None => {
+            reader.read_to_end(&mut bytes)?;
+        }
+    }
+    // Keep the message `read_to_string` used for invalid UTF-8 within the
+    // budget; only the oversized-input behaviour is meant to change here.
+    String::from_utf8(bytes)
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            )
+        })
+        .map_err(Into::into)
+}
+
+fn read_stdin(max_source_bytes: Option<usize>) -> Result<String, Box<dyn Error>> {
+    read_source(std::io::stdin().lock(), max_source_bytes)
 }
 
 #[cfg(test)]
@@ -707,5 +825,69 @@ mod project_config_tests {
         })
         .unwrap();
         assert_eq!(config.storage_bucket.as_deref(), Some("custom-bucket"));
+    }
+}
+
+#[cfg(test)]
+mod source_read_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_read_accepts_exactly_the_budget() {
+        let source = "a = 1";
+        let out = read_source(Cursor::new(source.as_bytes()), Some(source.len())).unwrap();
+        assert_eq!(out, source);
+    }
+
+    #[test]
+    fn bounded_read_rejects_oversized_invalid_utf8_by_byte_count() {
+        // The invalid tail is past the budget: the byte count must win over
+        // UTF-8 validation, which would otherwise report a decode error.
+        let mut bytes = vec![b' '; 16];
+        bytes.extend_from_slice(&[0xff, 0xfe, 0xfd]);
+        let err = read_source(Cursor::new(bytes), Some(16)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "1:1: source exceeds maximum size of 16 bytes"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_within_the_budget_keeps_the_previous_error() {
+        let err = read_source(Cursor::new(vec![b'a', 0xff]), Some(16)).unwrap_err();
+        assert_eq!(err.to_string(), "stream did not contain valid UTF-8");
+    }
+
+    #[test]
+    fn disabled_budget_reads_the_whole_source() {
+        let source = " ".repeat(64);
+        let out = read_source(Cursor::new(source.as_bytes()), None).unwrap();
+        assert_eq!(out, source);
+    }
+
+    #[test]
+    fn bounded_read_stops_one_byte_past_the_budget() {
+        /// Reader that fails loudly if the bounded read asks for more than the
+        /// budget plus the one lookahead byte.
+        struct Probe {
+            remaining: usize,
+        }
+
+        impl Read for Probe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(self.remaining > 0, "read past the source budget");
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(b' ');
+                self.remaining -= n;
+                Ok(n)
+            }
+        }
+
+        let err = read_source(Probe { remaining: 33 }, Some(32)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "1:1: source exceeds maximum size of 32 bytes"
+        );
     }
 }

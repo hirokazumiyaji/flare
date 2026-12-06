@@ -12,6 +12,21 @@ use super::{
 const DEFAULT_API_KEY: &str = "fake-api-key";
 pub const DEFAULT_AUTH_OPERATION_TIMEOUT: Duration = Duration::from_millis(5_000);
 
+/// Upper bound for an Auth emulator response body.
+///
+/// The Auth emulator is expected to run on loopback, but a local service (or
+/// a process that occupies the emulator port) can stream an arbitrarily large
+/// body.  The body is therefore read incrementally and the request is aborted
+/// as soon as this many bytes have been received, instead of buffering the
+/// whole body before validating it.
+///
+/// In this crate's dependency graph reqwest is built with its `gzip` feature
+/// (enabled through `gcloud-sdk`), and automatic decompression happens before
+/// the body reaches this reader.  The cap therefore applies to decompressed
+/// bytes as well.  If automatic decompression were disabled, the same cap
+/// would apply to the received bytes.
+const MAX_AUTH_RESPONSE_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthEmulatorOptions {
     pub api_key: String,
@@ -150,9 +165,9 @@ impl AuthEmulator {
             "{}/identitytoolkit.googleapis.com/v1/{operation}?key={}",
             self.base_url, self.api_key
         );
-        let (status, text) = self.runtime.block_on(async {
+        let (status, body) = self.runtime.block_on(async {
             let request = async {
-                let response = self
+                let mut response = self
                     .client
                     .post(url)
                     .header("X-Firebase-Project-ID", &self.project_id)
@@ -162,8 +177,8 @@ impl AuthEmulator {
                     .await
                     .map_err(network_error)?;
                 let status = response.status();
-                let text = response.text().await.map_err(network_error)?;
-                Ok::<_, AuthError>((status, text))
+                let body = read_response_body(&mut response).await?;
+                Ok::<_, AuthError>((status, body))
             };
             match self.operation_timeout {
                 Some(timeout) => tokio::time::timeout(timeout, request)
@@ -173,9 +188,12 @@ impl AuthEmulator {
             }
         })?;
         if !status.is_success() {
-            return Err(map_http_error(status.as_u16(), &text));
+            return Err(map_http_error(
+                status.as_u16(),
+                &String::from_utf8_lossy(&body),
+            ));
         }
-        serde_json::from_str(&text).map_err(|error| {
+        serde_json::from_slice(&body).map_err(|error| {
             AuthError::InvalidResponse(format!("could not decode JSON response: {error}"))
         })
     }
@@ -331,6 +349,42 @@ fn network_error(error: reqwest::Error) -> AuthError {
     }
 }
 
+/// Typed error for a response body that exceeds [`MAX_AUTH_RESPONSE_BYTES`].
+///
+/// The message deliberately names only the limit: the body itself must never
+/// be echoed into an error that scripts (or logs) can observe.
+fn response_body_too_large() -> AuthError {
+    AuthError::InvalidResponse(format!(
+        "Auth emulator response body exceeds the {MAX_AUTH_RESPONSE_BYTES} byte limit"
+    ))
+}
+
+/// Read an Auth emulator response body incrementally, enforcing the cap.
+///
+/// `Response::text()` (or `bytes()`) would buffer the whole body first, which
+/// lets a local endpoint exhaust client memory within the operation timeout.
+/// Reading chunk by chunk bounds the allocation to roughly the cap plus one
+/// transport chunk.  This applies to successful and error responses alike;
+/// callers decide what the bounded body means.
+async fn read_response_body(response: &mut reqwest::Response) -> Result<Vec<u8>, AuthError> {
+    // A declared length over the cap cannot become a valid response, and
+    // rejecting it here avoids reading even one body chunk.
+    if let Some(length) = response.content_length() {
+        if length > MAX_AUTH_RESPONSE_BYTES as u64 {
+            return Err(response_body_too_large());
+        }
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        if body.len().saturating_add(chunk.len()) > MAX_AUTH_RESPONSE_BYTES {
+            return Err(response_body_too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 fn map_http_error(status: u16, body: &str) -> AuthError {
     let parsed = serde_json::from_str::<JsonValue>(body).ok();
     let message = parsed
@@ -456,6 +510,81 @@ fn parse_i64(value: &JsonValue) -> Option<i64> {
 mod tests {
     use super::*;
 
+    /// Bind a loopback listener for a fake Auth emulator.
+    ///
+    /// Returns `None` when the sandbox blocks TCP listeners, matching the
+    /// existing listener tests' skip behavior.
+    fn bind_local_listener() -> Option<std::net::TcpListener> {
+        match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => Some(listener),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("skip: sandbox does not permit local TCP listeners");
+                None
+            }
+            Err(error) => panic!("could not bind local test server: {error}"),
+        }
+    }
+
+    /// Serve a fake Auth response whose JSON body is far larger than the cap,
+    /// then perform a sign-up request and return the typed error and elapsed
+    /// time.
+    ///
+    /// The response deliberately omits `Content-Length` and closes the
+    /// connection to frame the body, so the client cannot trust a declared
+    /// size: it must enforce the cap while streaming.  The server tolerates a
+    /// closed connection because the client is expected to hang up at the cap.
+    fn oversized_response_error(status_line: &str) -> Option<(AuthError, Duration)> {
+        let listener = bind_local_listener()?;
+        let address = listener.local_addr().unwrap();
+        let status_line = status_line.to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let head = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+            );
+            if std::io::Write::write_all(&mut stream, head.as_bytes()).is_err() {
+                return;
+            }
+
+            const BODY_BYTES: usize = 2 * 1024 * 1024;
+            let prefix = b"{\"displayName\":\"";
+            let suffix = b"\"}";
+            let filler = vec![b'A'; 64 * 1024];
+            let mut remaining = BODY_BYTES.saturating_sub(prefix.len() + suffix.len());
+            if std::io::Write::write_all(&mut stream, prefix).is_err() {
+                return;
+            }
+            while remaining > 0 {
+                let len = remaining.min(filler.len());
+                if std::io::Write::write_all(&mut stream, &filler[..len]).is_err() {
+                    // The client stopped reading at the cap; expected.
+                    return;
+                }
+                remaining -= len;
+            }
+            let _ = std::io::Write::write_all(&mut stream, suffix);
+        });
+
+        let auth = AuthEmulator::new_with_options(
+            address.to_string(),
+            "project",
+            AuthEmulatorOptions {
+                operation_timeout: Some(Duration::from_secs(5)),
+                ..AuthEmulatorOptions::default()
+            },
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let error = auth.post("accounts:signUp", json!({})).unwrap_err();
+        let elapsed = started.elapsed();
+        eprintln!("oversized Auth response rejected after {elapsed:?}");
+        // The server returns once the client drops the connection at the cap.
+        server.join().unwrap();
+        Some((error, elapsed))
+    }
+
     #[test]
     fn normalizes_host_and_default_project() {
         let auth = AuthEmulator::new("127.0.0.1:9099", DEFAULT_PROJECT_ID).unwrap();
@@ -574,6 +703,91 @@ mod tests {
         .unwrap();
         let error = auth.post("accounts:signUp", json!({})).unwrap_err();
         assert!(matches!(error, AuthError::Network(ref message) if message.contains("timed out")));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_success_response_body_is_rejected_while_streaming() {
+        let Some((error, elapsed)) = oversized_response_error("HTTP/1.1 200 OK") else {
+            return;
+        };
+        assert!(
+            matches!(error, AuthError::InvalidResponse(ref message) if message.contains("limit")),
+            "expected a typed invalid-response error, got {error:?}"
+        );
+        assert!(
+            !error.to_string().contains("AAAA"),
+            "response body leaked into the error: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "oversized body must fail fast, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_error_response_body_is_rejected_while_streaming() {
+        let Some((error, elapsed)) = oversized_response_error("HTTP/1.1 500 Internal Server Error")
+        else {
+            return;
+        };
+        // An oversized error body must not be buffered either, and it must
+        // surface as a typed invalid-response error rather than a network
+        // failure or a success.
+        assert!(
+            matches!(error, AuthError::InvalidResponse(ref message) if message.contains("limit")),
+            "expected a typed invalid-response error, got {error:?}"
+        );
+        assert!(
+            !error.to_string().contains("AAAA"),
+            "response body leaked into the error: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "oversized body must fail fast, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn declared_oversized_content_length_is_rejected_without_waiting_for_the_body() {
+        let Some(listener) = bind_local_listener() else {
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            // Announce an over-cap body but never send it.  A client that
+            // trusts streaming only would wait for the operation timeout; the
+            // declared length must be rejected immediately.
+            let _ = std::io::Write::write_all(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\nConnection: keep-alive\r\n\r\n",
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        });
+
+        let auth = AuthEmulator::new_with_options(
+            address.to_string(),
+            "project",
+            AuthEmulatorOptions {
+                operation_timeout: Some(Duration::from_secs(5)),
+                ..AuthEmulatorOptions::default()
+            },
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let error = auth.post("accounts:signUp", json!({})).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(error, AuthError::InvalidResponse(ref message) if message.contains("limit")),
+            "expected a typed invalid-response error, got {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "declared oversized body must be rejected immediately, took {elapsed:?}"
+        );
         server.join().unwrap();
     }
 

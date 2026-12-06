@@ -869,6 +869,129 @@ struct ParsedResponseHead {
     framing: BodyFraming,
 }
 
+/// Cursor of [`ChunkedBodyScan`]. Offsets are relative to the response body.
+#[derive(Debug, Clone, Copy)]
+enum ChunkScanState {
+    /// Looking for the CRLF that terminates the next chunk-size line.
+    SizeLine { start: usize, search_from: usize },
+    /// Size line parsed; waiting for `size` data bytes and the CRLF after them.
+    Data { position: usize, size: usize },
+    /// The zero-size terminal chunk was scanned.
+    Complete,
+}
+
+/// Incremental chunked-body scanner. The cursor lives in the receive state so a
+/// read only examines bytes appended since the previous call, which keeps
+/// completeness checks linear in the response size.
+#[derive(Debug)]
+struct ChunkedBodyScan {
+    state: ChunkScanState,
+    /// Decoded bytes from chunks whose terminator has been validated.
+    decoded_len: usize,
+    max_body_bytes: Option<usize>,
+    /// Populated only when the caller also wants the decoded body.
+    output: Option<Vec<u8>>,
+}
+
+impl ChunkedBodyScan {
+    fn new(max_body_bytes: Option<usize>) -> Self {
+        Self {
+            state: ChunkScanState::SizeLine {
+                start: 0,
+                search_from: 0,
+            },
+            decoded_len: 0,
+            max_body_bytes,
+            output: None,
+        }
+    }
+
+    fn decoding(max_body_bytes: Option<usize>) -> Self {
+        Self {
+            output: Some(Vec::new()),
+            ..Self::new(max_body_bytes)
+        }
+    }
+
+    fn into_body(self) -> Vec<u8> {
+        self.output.unwrap_or_default()
+    }
+
+    /// Advance the scan over `body` and report whether the terminal chunk has
+    /// been reached. A read that ends inside framing is not an error: the
+    /// cursor is kept so the next call resumes where this one stopped.
+    fn scan(&mut self, body: &[u8]) -> Result<bool, StorageError> {
+        loop {
+            match self.state {
+                ChunkScanState::Complete => return Ok(true),
+                ChunkScanState::SizeLine { start, search_from } => {
+                    // Re-check a trailing `\r` once the following byte arrives.
+                    let from = search_from.max(start).min(body.len());
+                    let Some(offset) = find_bytes(&body[from..], b"\r\n") else {
+                        self.state = ChunkScanState::SizeLine {
+                            start,
+                            search_from: body.len().saturating_sub(1).max(start),
+                        };
+                        return Ok(false);
+                    };
+                    let line_end = from + offset;
+                    let line = std::str::from_utf8(&body[start..line_end]).map_err(|e| {
+                        StorageError::backend(format!("invalid storage emulator chunk header: {e}"))
+                    })?;
+                    let size_text = line.split(';').next().unwrap_or("").trim();
+                    let size = usize::from_str_radix(size_text, 16).map_err(|e| {
+                        StorageError::backend(format!("invalid storage emulator chunk size: {e}"))
+                    })?;
+                    if let Some(max) = self.max_body_bytes {
+                        if self.decoded_len.saturating_add(size) > max {
+                            return Err(StorageError::backend(format!(
+                                "storage emulator chunked response size exceeds limit (max {max} bytes)"
+                            )));
+                        }
+                    }
+                    if size == 0 {
+                        self.state = ChunkScanState::Complete;
+                        return Ok(true);
+                    }
+                    self.state = ChunkScanState::Data {
+                        position: line_end + 2,
+                        size,
+                    };
+                }
+                ChunkScanState::Data { position, size } => {
+                    if body.len().saturating_sub(position) < size {
+                        return Ok(false);
+                    }
+                    let data_end = position + size;
+                    let terminator = &body[data_end..];
+                    if terminator.len() >= 2 {
+                        if &terminator[..2] != b"\r\n" {
+                            return Err(StorageError::backend(
+                                "invalid storage emulator chunk terminator",
+                            ));
+                        }
+                    } else if terminator.first().is_some_and(|byte| *byte != b'\r') {
+                        return Err(StorageError::backend(
+                            "invalid storage emulator chunk terminator",
+                        ));
+                    } else {
+                        return Ok(false);
+                    }
+                    if let Some(output) = &mut self.output {
+                        output.extend_from_slice(&body[position..data_end]);
+                    }
+                    self.decoded_len = self.decoded_len.saturating_add(size);
+                    let next = data_end + 2;
+                    self.state = ChunkScanState::SizeLine {
+                        start: next,
+                        search_from: next,
+                    };
+                }
+            }
+        }
+    }
+}
+
 /// Incremental HTTP response receiver. Parses headers once and tracks framing
 /// progress so each read does not copy the cumulative body.
 #[derive(Debug)]
@@ -876,6 +999,8 @@ struct HttpResponseRecv {
     raw: Vec<u8>,
     head: Option<ParsedResponseHead>,
     max_body_bytes: Option<usize>,
+    /// Cursor for chunked framing so completeness checks resume, not rescan.
+    chunked: Option<ChunkedBodyScan>,
 }
 
 impl HttpResponseRecv {
@@ -884,6 +1009,7 @@ impl HttpResponseRecv {
             raw: Vec::new(),
             head: None,
             max_body_bytes,
+            chunked: None,
         }
     }
 
@@ -929,15 +1055,25 @@ impl HttpResponseRecv {
         }
     }
 
-    fn body_is_complete(&self) -> Result<bool, StorageError> {
+    fn body_is_complete(&mut self) -> Result<bool, StorageError> {
         let Some(head) = self.head.as_ref() else {
             return Ok(false);
         };
-        let body = &self.raw[head.body_start..];
-        match head.framing {
-            BodyFraming::ContentLength(length) => Ok(body.len() >= length),
-            BodyFraming::Chunked => Ok(chunked_body_is_complete(body, self.max_body_bytes)?),
+        let body_start = head.body_start;
+        let framing = head.framing;
+        match framing {
+            BodyFraming::ContentLength(length) => {
+                Ok(self.raw.len().saturating_sub(body_start) >= length)
+            }
+            BodyFraming::Chunked => {
+                let max_body_bytes = self.max_body_bytes;
+                let scan = self
+                    .chunked
+                    .get_or_insert_with(|| ChunkedBodyScan::new(max_body_bytes));
+                scan.scan(&self.raw[body_start..])
+            }
             BodyFraming::UntilClose => {
+                let body = &self.raw[body_start..];
                 if let Some(max) = self.max_body_bytes {
                     if body.len() > max {
                         return Err(StorageError::backend(format!(
@@ -1090,48 +1226,6 @@ fn materialize_body(
     }
 }
 
-/// Walk chunk framing without allocating the decoded body.
-fn chunked_body_is_complete(
-    mut body: &[u8],
-    max_body_bytes: Option<usize>,
-) -> Result<bool, StorageError> {
-    let mut decoded_len = 0_usize;
-    loop {
-        let Some(line_end) = find_bytes(body, b"\r\n") else {
-            return Ok(false);
-        };
-        let line = std::str::from_utf8(&body[..line_end]).map_err(|e| {
-            StorageError::backend(format!("invalid storage emulator chunk header: {e}"))
-        })?;
-        let size_text = line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_text, 16).map_err(|e| {
-            StorageError::backend(format!("invalid storage emulator chunk size: {e}"))
-        })?;
-        if let Some(max) = max_body_bytes {
-            if decoded_len.saturating_add(size) > max {
-                return Err(StorageError::backend(format!(
-                    "storage emulator chunked response size exceeds limit (max {max} bytes)"
-                )));
-            }
-        }
-        body = &body[line_end + 2..];
-        if size == 0 {
-            return Ok(true);
-        }
-        if body.len() < size {
-            return Ok(false);
-        }
-        decoded_len = decoded_len.saturating_add(size);
-        body = &body[size..];
-        if body.len() < 2 || &body[..2] != b"\r\n" {
-            return Err(StorageError::backend(
-                "invalid storage emulator chunk terminator",
-            ));
-        }
-        body = &body[2..];
-    }
-}
-
 pub fn parse_http_response(raw: &[u8]) -> Result<(StorageResponse, bool), StorageError> {
     parse_http_response_with_limit(raw, Some(DEFAULT_MAX_STORAGE_BODY_BYTES))
 }
@@ -1155,44 +1249,12 @@ pub fn parse_http_response_with_limit(
 }
 
 fn decode_chunked_body(
-    mut body: &[u8],
+    body: &[u8],
     max_body_bytes: Option<usize>,
 ) -> Result<(Vec<u8>, bool), StorageError> {
-    let mut out = Vec::new();
-    loop {
-        let Some(line_end) = find_bytes(body, b"\r\n") else {
-            return Ok((out, false));
-        };
-        let line = std::str::from_utf8(&body[..line_end]).map_err(|e| {
-            StorageError::backend(format!("invalid storage emulator chunk header: {e}"))
-        })?;
-        let size_text = line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_text, 16).map_err(|e| {
-            StorageError::backend(format!("invalid storage emulator chunk size: {e}"))
-        })?;
-        if let Some(max) = max_body_bytes {
-            if out.len().saturating_add(size) > max {
-                return Err(StorageError::backend(format!(
-                    "storage emulator chunked response size exceeds limit (max {max} bytes)"
-                )));
-            }
-        }
-        body = &body[line_end + 2..];
-        if size == 0 {
-            return Ok((out, true));
-        }
-        if body.len() < size {
-            return Ok((out, false));
-        }
-        out.extend_from_slice(&body[..size]);
-        body = &body[size..];
-        if body.len() < 2 || &body[..2] != b"\r\n" {
-            return Err(StorageError::backend(
-                "invalid storage emulator chunk terminator",
-            ));
-        }
-        body = &body[2..];
-    }
+    let mut scan = ChunkedBodyScan::decoding(max_body_bytes);
+    let complete = scan.scan(body)?;
+    Ok((scan.into_body(), complete))
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1422,6 +1484,80 @@ mod tests {
         assert!(err.contains("response body size exceeds limit"), "{err}");
     }
 
+    #[test]
+    fn parse_http_response_treats_chunk_framing_boundaries_as_incomplete() {
+        // A read that ends right after chunk data, before its CRLF, is a valid
+        // partial read rather than a protocol error (issue #322).
+        let partial = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc";
+        let (response, complete) = parse_http_response_with_limit(partial, 1024).unwrap();
+        assert!(!complete);
+        assert_eq!(response.status, 200);
+
+        // Every framing boundary: size line, chunk data, and each CRLF.
+        for tail in [
+            &b"3"[..],
+            &b"3\r"[..],
+            &b"3\r\nab"[..],
+            &b"3\r\nabc"[..],
+            &b"3\r\nabc\r"[..],
+            &b"3\r\nabc\r\n3"[..],
+            &b"3\r\nabc\r\n3\r"[..],
+            &b"3\r\nabc\r\n3\r\nde"[..],
+        ] {
+            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            raw.extend_from_slice(tail);
+            let (_, complete) = parse_http_response_with_limit(&raw, 1024)
+                .unwrap_or_else(|error| panic!("tail {tail:?} must be incomplete: {error}"));
+            assert!(!complete, "tail {tail:?} must be incomplete");
+        }
+    }
+
+    #[test]
+    fn parse_http_response_never_errors_on_chunked_prefixes() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n";
+        let body_start = find_bytes(raw, b"\r\n\r\n").unwrap() + 4;
+        let terminal_end = body_start + b"3\r\nabc\r\n3\r\ndef\r\n0\r\n".len();
+        for end in body_start..=raw.len() {
+            let (_, complete) = parse_http_response_with_limit(&raw[..end], 1024)
+                .unwrap_or_else(|error| panic!("prefix ending at {end} failed: {error}"));
+            assert_eq!(complete, end >= terminal_end, "prefix ending at {end}");
+        }
+        let (response, complete) = parse_http_response_with_limit(raw, 1024).unwrap();
+        assert!(complete);
+        assert_eq!(response.body, b"abcdef");
+    }
+
+    #[test]
+    fn malformed_chunk_framing_still_reports_protocol_errors() {
+        let bad_size = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nnot-hex\r\n";
+        let error = parse_http_response_with_limit(bad_size, 1024)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("invalid storage emulator chunk size"),
+            "{error}"
+        );
+
+        // With both terminator bytes present, a non-CRLF terminator stays a
+        // protocol error instead of being retried forever.
+        let bad_terminator = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX";
+        let error = parse_http_response_with_limit(bad_terminator, 1024)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("invalid storage emulator chunk terminator"),
+            "{error}"
+        );
+
+        // The incremental receive path reports the same error.
+        let mut recv = HttpResponseRecv::new(Some(1024));
+        let error = recv.push(bad_terminator, None).unwrap_err().to_string();
+        assert!(
+            error.contains("invalid storage emulator chunk terminator"),
+            "{error}"
+        );
+    }
+
     fn bind_local_listener() -> Option<std::net::TcpListener> {
         match std::net::TcpListener::bind("127.0.0.1:0") {
             Ok(listener) => Some(listener),
@@ -1549,6 +1685,33 @@ mod tests {
                 .unwrap();
             std::thread::sleep(Duration::from_millis(5));
             stream.write_all(b"3\r\ndef\r\n0\r\n\r\n").unwrap();
+        });
+        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
+        let response = transport
+            .send(&StorageRequest::new("GET", "/object", vec![]))
+            .unwrap();
+        assert_eq!(response.body, b"abcdef");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_transport_accepts_chunk_data_split_before_terminator() {
+        let Some(listener) = bind_local_listener() else {
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            // Stop right after chunk data, before its CRLF terminator.
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc",
+                )
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            stream.write_all(b"\r\n3\r\ndef\r\n0\r\n\r\n").unwrap();
         });
         let transport = HttpStorageTransport::new(address.to_string()).unwrap();
         let response = transport
@@ -1834,5 +1997,55 @@ mod tests {
         let (response, copied) = feed_recv(&chunks, Some(1024), None).unwrap();
         assert_eq!(response.body, b"abcdef");
         assert_eq!(copied, 6);
+    }
+
+    #[test]
+    fn recv_reassembles_chunked_body_split_at_every_byte() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n";
+        let expected = parse_http_response_with_limit(raw, 1024).unwrap().0;
+        // One-byte reads cross the size line, chunk data, and each CRLF,
+        // including the data terminator boundary from issue #322.
+        let chunks: Vec<&[u8]> = raw.chunks(1).collect();
+        let (response, copied) = feed_recv(&chunks, Some(1024), None).unwrap();
+        assert_eq!(response, expected);
+        assert_eq!(copied, 6);
+    }
+
+    #[test]
+    fn recv_processes_two_mib_in_tiny_chunks_in_linear_time() {
+        const BODY_LEN: usize = 2 * 1024 * 1024;
+        const CHUNK_LEN: usize = 11;
+
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let mut expected = Vec::with_capacity(BODY_LEN);
+        let mut offset = 0;
+        while offset < BODY_LEN {
+            let size = (BODY_LEN - offset).min(CHUNK_LEN);
+            raw.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+            for index in offset..offset + size {
+                let byte = (index % 251) as u8;
+                raw.push(byte);
+                expected.push(byte);
+            }
+            raw.extend_from_slice(b"\r\n");
+            offset += size;
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+
+        let chunks: Vec<&[u8]> = raw.chunks(CHUNK_LEN).collect();
+        let started = Instant::now();
+        let (response, copied) = feed_recv(&chunks, Some(BODY_LEN), None).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(response.body.len(), BODY_LEN);
+        assert_eq!(response.body, expected);
+        assert_eq!(copied, BODY_LEN);
+        // The previous implementation rescanned the cumulative buffer on every
+        // read, taking seconds for this input. Linear scanning needs well under
+        // a second; keep a generous bound so slow CI does not flake.
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "{BODY_LEN} bytes in {CHUNK_LEN}-byte reads took {elapsed:?}"
+        );
     }
 }
