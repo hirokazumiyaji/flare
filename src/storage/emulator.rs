@@ -370,10 +370,36 @@ impl StorageEmulator<HttpStorageTransport> {
     /// Build a client for the local Storage emulator. The TCP endpoint is
     /// checked immediately, while the HTTP CRUD request remains lazy.
     pub fn new(host: impl AsRef<str>, project_id: impl Into<String>) -> Result<Self, StorageError> {
-        let transport = HttpStorageTransport::new(host)?;
-        let client = Self::with_transport(project_id, transport)?;
-        client.transport.probe()?;
+        let client = Self::new_unconnected(host, project_id)?;
+        client.probe()?;
         Ok(client)
+    }
+
+    /// Build a client without checking that the emulator accepts TCP
+    /// connections.
+    ///
+    /// Every setting is validated here: the host shape, the project ID, and,
+    /// via [`Self::with_bucket`] / [`Self::with_auth_token`], the bucket and
+    /// auth token. Validation is pure and instant, so a CLI can reject a
+    /// misconfiguration before it blocks on script input. The only step that
+    /// can wait on the network is [`Self::probe`], which is deliberately
+    /// separate so callers can defer it until after reading their input.
+    pub fn new_unconnected(
+        host: impl AsRef<str>,
+        project_id: impl Into<String>,
+    ) -> Result<Self, StorageError> {
+        let transport = HttpStorageTransport::new(host)?;
+        Self::with_transport(project_id, transport)
+    }
+
+    /// Verify that the configured emulator endpoint accepts TCP connections.
+    ///
+    /// [`Self::new`] calls this immediately. [`Self::new_unconnected`] defers
+    /// it, and a caller that defers it should call this before the first
+    /// request so a missing emulator is reported as a connection failure
+    /// rather than a confusing per-request error.
+    pub fn probe(&self) -> Result<(), StorageError> {
+        self.transport.probe()
     }
 
     /// Read `FIREBASE_STORAGE_EMULATOR_HOST` and a project ID. The project
@@ -1276,6 +1302,18 @@ mod tests {
     fn new_fails_fast_without_emulator() {
         let result = StorageEmulator::new("127.0.0.1:9", "p");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn unconnected_construction_validates_without_probing() {
+        // `new_unconnected` is the deferred-probe half of `new`: it must
+        // accept a syntactically valid endpoint even when nothing is
+        // listening, so a CLI can reject configuration errors before it blocks
+        // on input.
+        let storage = StorageEmulator::new_unconnected("127.0.0.1:9", "p").unwrap();
+        assert!(storage.probe().is_err());
+        assert!(StorageEmulator::new_unconnected("127.0.0.1:9", "bad/project").is_err());
+        assert!(storage.with_bucket("bad/bucket").is_err());
     }
 
     #[test]
