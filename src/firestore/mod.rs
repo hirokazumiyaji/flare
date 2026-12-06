@@ -891,6 +891,26 @@ pub(crate) fn insert_at_field_path(
     }
 }
 
+/// フィールドパスでネストした値を削除する。パスが存在しなければ何もしない。
+/// 中間が存在して Map でなければエラー(insert と同じ厳しさ)。
+pub(crate) fn remove_at_field_path(
+    map: &mut BTreeMap<String, Value>,
+    segments: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    let Some((first, rest)) = segments.split_first() else {
+        return Err("empty field path".into());
+    };
+    if rest.is_empty() {
+        map.remove(*first);
+        return Ok(());
+    }
+    match map.get_mut(*first) {
+        None => Ok(()),
+        Some(Value::Map(inner)) => remove_at_field_path(inner, rest),
+        Some(_) => Err(format!("cannot update field path: field {first:?} is not a map").into()),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum WriteOp {
     Set {
