@@ -147,10 +147,18 @@ pub fn eval_array_method(
             };
             check_block_arity(block, 1)?;
             let mut out = vec![];
+            // The result array is a value tree; charge each result as it is
+            // appended so a block that returns an under-budget clone on every
+            // iteration cannot accumulate an unbounded array before the final
+            // validation.
+            let mut bytes = 0usize;
             for item in items {
                 rt.consume_loop_iteration()?;
                 match rt.call_block(block, vec![item])? {
-                    ExecFlow::Value(v) => out.push(v),
+                    ExecFlow::Value(v) => {
+                        rt.charge_value_tree(&mut bytes, &v)?;
+                        out.push(v);
+                    }
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                 }
             }
@@ -214,10 +222,14 @@ pub fn eval_array_method(
             };
             check_block_arity(block, 2)?;
             let mut out = Vec::with_capacity(items.len());
+            let mut bytes = 0usize;
             for (i, item) in items.into_iter().enumerate() {
                 rt.consume_loop_iteration()?;
                 match rt.call_block(block, vec![item, Value::Int(i as i64)])? {
-                    ExecFlow::Value(v) => out.push(v),
+                    ExecFlow::Value(v) => {
+                        rt.charge_value_tree(&mut bytes, &v)?;
+                        out.push(v);
+                    }
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                 }
             }
@@ -338,10 +350,17 @@ pub fn eval_array_method(
             };
             check_block_arity(block, 1)?;
             let mut keyed = Vec::with_capacity(items.len());
+            // The sort keys are temporary values, but every one is a clone the
+            // script can make the block return; charge them against the same
+            // budget so `sort_by { b }` cannot hold one clone per element.
+            let mut key_bytes = 0usize;
             for item in items {
                 rt.consume_loop_iteration()?;
                 match rt.call_block(block, vec![item.clone()])? {
-                    ExecFlow::Value(k) => keyed.push((k, item)),
+                    ExecFlow::Value(k) => {
+                        rt.charge_value_tree(&mut key_bytes, &k)?;
+                        keyed.push((k, item));
+                    }
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                 }
             }

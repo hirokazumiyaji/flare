@@ -5,7 +5,7 @@ use crate::ast::Block;
 use crate::error::BudgetError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::expect_string;
-use crate::value::{validate_value_limits, BuiltinModule, Value};
+use crate::value::{validate_value_limits_with_bytes, BuiltinModule, Value};
 
 pub fn builtin_io_file(
     _rt: &mut Evaluator<'_>,
@@ -34,10 +34,13 @@ pub(super) fn validate_value_budget(
     rt: &Evaluator<'_>,
     value: &Value,
 ) -> Result<(), Box<dyn Error>> {
-    validate_value_limits(
+    validate_value_limits_with_bytes(
         value,
         rt.state.limits.max_value_depth,
         rt.state.limits.max_value_nodes,
+        rt.state.limits.max_string_bytes,
+        rt.state.limits.max_bytes_size,
+        rt.state.limits.max_value_bytes,
     )
     .map_err(|e| BudgetError::new(e.to_string()))?;
     Ok(())

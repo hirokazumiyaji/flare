@@ -1062,3 +1062,161 @@ fn extended_array_methods_charge_loop_iterations() {
     let err = rt.run(&src).unwrap_err();
     assert_budget_error(err, "loop iteration limit exceeded");
 }
+
+#[test]
+fn default_value_byte_budget_is_finite_and_covers_one_max_payload() {
+    let limits = RuntimeLimits::default();
+    assert_eq!(limits.max_value_bytes, Some(flare::DEFAULT_MAX_VALUE_BYTES));
+    // The aggregate ceiling must not make the per-value byte-size budget
+    // unreachable for a single legitimate payload.
+    const {
+        assert!(flare::DEFAULT_MAX_VALUE_BYTES >= flare::DEFAULT_MAX_BYTES_SIZE);
+        assert!(flare::DEFAULT_MAX_VALUE_BYTES > flare::DEFAULT_MAX_STRING_BYTES);
+    }
+    assert!(RuntimeLimits::unlimited().max_value_bytes.is_none());
+}
+
+#[test]
+fn value_bytes_counts_strings_bytes_and_map_keys() {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("key".to_string(), Value::Str("value".to_string()));
+    let value = Value::Array(vec![
+        Value::Str("abc".to_string()),
+        Value::Bytes(vec![0; 4]),
+        Value::Map(map),
+        Value::Int(1),
+        Value::Bool(true),
+    ]);
+    // "abc" (3) + Bytes(4) + map key "key" (3) + map value "value" (5).
+    assert_eq!(flare::value_bytes(&value), 15);
+    assert_eq!(flare::value_bytes(&Value::Int(1)), 0);
+    assert_eq!(
+        flare::value_bytes(&Value::ArrayUnion(vec![Value::Bytes(vec![1, 2])])),
+        2
+    );
+}
+
+#[test]
+fn validate_value_limits_with_bytes_enforces_the_aggregate_budget() {
+    use flare::validate_value_limits_with_bytes;
+
+    let nested = Value::Array(vec![Value::Str("toolarge".to_string())]);
+    assert!(validate_value_limits_with_bytes(&nested, None, None, None, None, Some(8)).is_ok());
+    assert!(validate_value_limits_with_bytes(&nested, None, None, None, None, Some(7)).is_err());
+
+    let map = Value::Map(std::collections::BTreeMap::from([(
+        "key".to_string(),
+        Value::Int(1),
+    )]));
+    assert!(validate_value_limits_with_bytes(&map, None, None, None, None, Some(3)).is_ok());
+    assert!(validate_value_limits_with_bytes(&map, None, None, None, None, Some(2)).is_err());
+}
+
+#[test]
+fn aggregate_byte_budget_stops_array_amplification_before_gigabytes() {
+    // Mirror of issue #319's `array(b, b, ...)` / `[b, b, ...]` reproduction
+    // with small numbers: `b` is 128 KiB (17 doublings), so a 1,000,000 byte
+    // aggregate budget rejects the 500-element amplification after eight
+    // clones instead of materializing the hundreds of MiB the unbudgeted form
+    // would need. The same shape with an 8 MiB string is what allocated 4 GB.
+    let args = vec!["b"; 500].join(",");
+    let preamble = "b = range(1, 18).reduce(\"a\") { |acc, i| acc + acc }";
+    for src in [
+        format!("{preamble}\narray({args})"),
+        format!("{preamble}\n[{args}]"),
+    ] {
+        let limits = RuntimeLimits::default().with_max_value_bytes(1_000_000);
+        let mut rt = runtime_with(limits);
+        let err = rt.run(&src).unwrap_err();
+        assert_budget_error(err, "value byte limit exceeded (max 1000000)");
+    }
+}
+
+#[test]
+fn aggregate_byte_budget_is_charged_incrementally_for_map_literals() {
+    let entries = (0..500)
+        .map(|index| format!("k{index}: b"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let src = format!("b = range(1, 18).reduce(\"a\") {{ |acc, i| acc + acc }}\n{{{entries}}}");
+    let limits = RuntimeLimits::default().with_max_value_bytes(1_000_000);
+    let mut rt = runtime_with(limits);
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error(err, "value byte limit exceeded (max 1000000)");
+}
+
+#[test]
+fn map_keys_count_toward_the_value_byte_budget() {
+    // Two 4-byte keys already exceed a 7-byte aggregate budget even though
+    // both values are Ints and no string size limit is involved.
+    let limits = RuntimeLimits::default().with_max_value_bytes(7);
+    let mut rt = runtime_with(limits);
+    let err = rt.run("{\"abcd\": 1, \"efgh\": 2}").unwrap_err();
+    assert_budget_error(err, "value byte limit exceeded (max 7)");
+
+    // A tree at exactly the budget is valid.
+    let out = rt.run("{\"abcd\": 1}").unwrap();
+    assert_eq!(
+        out,
+        Value::Map(std::collections::BTreeMap::from([(
+            "abcd".to_string(),
+            Value::Int(1)
+        )]))
+    );
+}
+
+#[test]
+fn normal_arrays_and_maps_still_fit_the_value_byte_budget() {
+    let limits = RuntimeLimits::default().with_max_value_bytes(1_000_000);
+    let mut rt = runtime_with(limits);
+    let src = "b = range(1, 8).reduce(\"a\") { |acc, i| acc + acc }\n\
+               [b, b, {name: \"flare\", tags: [\"a\", b]}]";
+    let out = rt.run(src).unwrap();
+    let b = Value::Str("a".repeat(128));
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("name".to_string(), Value::Str("flare".to_string()));
+    map.insert(
+        "tags".to_string(),
+        Value::Array(vec![Value::Str("a".to_string()), b.clone()]),
+    );
+    assert_eq!(out, Value::Array(vec![b.clone(), b, Value::Map(map)]));
+}
+
+#[test]
+fn try_rescue_cannot_catch_the_aggregate_value_byte_budget() {
+    let args = ["b"; 8].join(",");
+    let src = format!(
+        "b = range(1, 18).reduce(\"a\") {{ |acc, i| acc + acc }}\n\
+         try {{ array({args}) }} rescue {{ \"rescued\" }}"
+    );
+    let limits = RuntimeLimits::default().with_max_value_bytes(1_000_000);
+    let mut rt = runtime_with(limits);
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error(err, "value byte limit exceeded (max 1000000)");
+}
+
+#[test]
+fn array_map_cannot_accumulate_past_the_value_byte_budget() {
+    // `range` contributes no string bytes, but every block result is a clone
+    // of `b`. Charging the result array as it is built stops the clone storm
+    // at the budget instead of after the whole array exists.
+    let src =
+        "b = range(1, 18).reduce(\"a\") { |acc, i| acc + acc }\nrange(1, 100).map { |x| b }.len()";
+    let limits = RuntimeLimits::default().with_max_value_bytes(1_000_000);
+    let mut rt = runtime_with(limits);
+    let err = rt.run(src).unwrap_err();
+    assert_budget_error(err, "value byte limit exceeded (max 1000000)");
+}
+
+#[test]
+fn array_sort_by_keys_cannot_accumulate_past_the_value_byte_budget() {
+    // The keys are discarded after sorting, but a block that returns a clone
+    // of `b` makes the runtime hold one clone per element while it builds the
+    // keyed list.
+    let src =
+        "b = range(1, 18).reduce(\"a\") { |acc, i| acc + acc }\nrange(1, 100).sort_by { |x| b }.len()";
+    let limits = RuntimeLimits::default().with_max_value_bytes(1_000_000);
+    let mut rt = runtime_with(limits);
+    let err = rt.run(src).unwrap_err();
+    assert_budget_error(err, "value byte limit exceeded (max 1000000)");
+}

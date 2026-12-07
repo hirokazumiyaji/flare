@@ -1594,3 +1594,52 @@ fn fl_history_file_flag_is_accepted() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("=> 200"));
 }
+
+#[test]
+fn fl_help_contains_max_value_bytes() {
+    let out = Command::new(FL_EXE)
+        .arg("--help")
+        .output()
+        .expect("spawn fl");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("--max-value-bytes"),
+        "expected --help to mention --max-value-bytes"
+    );
+}
+
+#[test]
+fn fl_max_value_bytes_limits_execution() {
+    // A single 6-byte string exceeds the aggregate budget before it can be
+    // returned as the script result.
+    let out = Command::new(FL_EXE)
+        .args(["--max-value-bytes", "5", "-e", "\"abcdef\""])
+        .output()
+        .expect("spawn fl");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("value byte limit exceeded (max 5)"),
+        "{stderr:?}"
+    );
+    // The error is positioned like every other budget error.
+    assert!(stderr.contains("error: 1:1:"), "{stderr:?}");
+
+    // A normal tree well under the limit still runs.
+    let out = Command::new(FL_EXE)
+        .args([
+            "--max-value-bytes",
+            "1000",
+            "-e",
+            "len(array(\"a\", \"b\"))",
+        ])
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 2\n");
+}

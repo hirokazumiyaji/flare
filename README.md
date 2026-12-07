@@ -136,6 +136,7 @@ The defaults apply both to library embedding and the `fl` CLI.
 | Value nodes | 100,000 | Total runtime `Value` nodes (the root counts as one node) |
 | String size | 10 MiB | Maximum byte size of one `Str` |
 | Bytes size | 50 MiB | Maximum byte size of one `Bytes` value |
+| Value bytes | 64 MiB | Total `Str` / `Bytes` content and `Map` key bytes in one value tree (`value byte limit exceeded`) |
 | Query results | 10,000 | Matching candidates scanned by one query (`limit` / `offset` apply afterward) |
 | Source length | 1 MiB | Number of UTF-8 bytes |
 | Tokens | 100,000 | Number of tokens, including those inside interpolation |
@@ -170,6 +171,7 @@ The CLI lets you override the budgets listed by `fl --help`; emulator builds add
 ```bash
 fl --max-call-depth 32 --max-steps 100000 script.fl
 fl --max-query-results 100 -e 'col("users").get()'
+fl --max-value-bytes 1000000 -e 'array("a", "b")'
 fl --max-source-bytes 1048576 --max-tokens 100000 script.fl
 ```
 

@@ -626,6 +626,7 @@ Budgets reset for each `run` / `eval_program` call (they accumulate during that 
 | Interpolation depth | 32 | Nested `"#{...}"` |
 | Value nesting depth | 64 | Nesting of runtime `Value` arrays / maps. The root is depth 0, and the limit **includes that depth** (depth 64 is allowed; a child beyond it exceeds the limit). Childless values do not exceed the limit, so scalars and empty arrays/maps pass with a limit of 0. `value nesting limit exceeded`. The emulator `Value` ⇔ SDK codec uses the same recursion limit so deeply nested stored documents cannot exhaust the stack **before** runtime validation. |
 | Value nodes | 100,000 | Total nodes in runtime `Value`s. The root counts as one, so a limit of 0 rejects even scalar results. Nodes are counted **when children are added**, before a huge backend array is fully placed on the stack. `value node limit exceeded` |
+| Value bytes | 64 MiB | Aggregate `Str` / `Bytes` content plus `Map` key bytes in one runtime `Value` tree. Container overhead is not counted. Charged incrementally as array/map literals and call arguments are constructed, so `array(b, b, ...)` stops at the budget instead of materializing gigabytes. `value byte limit exceeded` |
 | String size | 10 MiB | Maximum byte size of a single `Value::Str`; `string size limit exceeded` |
 | Bytes size | 50 MiB | Maximum byte size of a single `Value::Bytes`; `bytes size limit exceeded` |
 | Query results | 10,000 | Matching candidates scanned by one query; `query result limit exceeded` |
@@ -640,6 +641,7 @@ Budgets reset for each `run` / `eval_program` call (they accumulate during that 
 - An AST passed by an embedding application to `eval_program` bypasses the parser, so the same depth budget is checked before entering `eval_block`. The error is `Parse` and points at the offending expression's span (the start of the program, `1:1`, when the failing statement has no expression span).
 - The query-result limit applies to the **matching candidates scanned**. The backend stops when candidates exceed the budget (without materializing the one candidate that proves the excess), then applies `order_by` / `offset` / `limit` to produce the page for the script. Thus `limit(3)` succeeds with 20 candidates if they are within budget and returns three items.
 - The string-size and bytes-size limits apply to runtime `Value::Str` and `Value::Bytes` instances created via concatenation, string interpolation, `bytes(...)` conversions, or `storage_download()`. If a single string or byte sequence exceeds its budget, evaluation stops immediately with `string size limit exceeded` or `bytes size limit exceeded`.
+- The value-byte budget bounds the **aggregate** payload of one value tree, so many individually valid strings or byte sequences cannot be cloned into one value past the limit. It counts the byte length of every `Str` and `Bytes` at any nesting depth plus every `Map` key; container overhead and scalar values count zero. Array literals, map literals, call arguments, and `array(...)` charge each element as it is appended, and array-returning methods (`map`, `map_with_index`, and the `sort_by` key list) charge the values they accumulate, so an amplification such as `array(b, b, ...)` or `[b, b, ...]` fails with `value byte limit exceeded` on the element that crosses the budget instead of allocating gigabytes first. The budget is inclusive: a value at exactly the limit is accepted.
 
 ### Embedding API
 
@@ -652,7 +654,7 @@ let out = rt.run(source)?;
 let usage = rt.usage();   // steps / loop_iterations / max_call_depth / ...
 ```
 
-Each budget can be overridden with `RuntimeLimits` builders such as `with_max_steps`, `with_max_loop_iterations`, `with_max_wall_clock`, `with_max_parser_depth`, `with_max_value_depth`, `with_max_string_bytes`, `with_max_bytes_size`, and `with_max_query_results`. `Runtime::set_limits` can change limits on a running runtime.
+Each budget can be overridden with `RuntimeLimits` builders such as `with_max_steps`, `with_max_loop_iterations`, `with_max_wall_clock`, `with_max_parser_depth`, `with_max_value_depth`, `with_max_value_bytes`, `with_max_string_bytes`, `with_max_bytes_size`, and `with_max_query_results`. `Runtime::set_limits` can change limits on a running runtime.
 
 ### Disabling Budgets (Trusted Scripts)
 

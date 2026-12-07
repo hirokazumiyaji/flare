@@ -170,6 +170,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                     Some(parse_u64(&args, i, "--max-query-results")? as usize);
                 i += 2;
             }
+            Some("--max-value-bytes") => {
+                limits.max_value_bytes = Some(parse_u64(&args, i, "--max-value-bytes")? as usize);
+                i += 2;
+            }
             Some("--max-string-bytes") => {
                 limits.max_string_bytes = Some(parse_u64(&args, i, "--max-string-bytes")? as usize);
                 i += 2;
@@ -703,6 +707,10 @@ fn usage_text() -> String {
     line!(
         "    --max-query-results <n>     query candidates materialized (default {})",
         flare::DEFAULT_MAX_QUERY_RESULTS
+    );
+    line!(
+        "    --max-value-bytes <n>       total str/bytes/map-key bytes (default {})",
+        flare::DEFAULT_MAX_VALUE_BYTES
     );
     line!(
         "    --max-string-bytes <n>      maximum string size in bytes (default {})",
