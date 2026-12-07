@@ -1,6 +1,6 @@
 use std::ops::{ControlFlow, Deref, DerefMut};
 
-use crate::ast::{CallArg, ExprKind, StrPiece, UnOp};
+use crate::ast::{CallArg, ExprKind, FuncParam, StrPiece, UnOp};
 use crate::error::{
     add_call_frame, BudgetError, CapabilityError, ErrorKind, ServiceId, Span, UserRaisedError,
 };
@@ -235,6 +235,7 @@ impl Evaluator<'_> {
             self.usage.elapsed = started_at.elapsed();
         }
         self.call_depth = 0;
+        self.eval_depth = 0;
         self.current_frame_base = 0;
         self.execution_active = false;
     }
@@ -258,6 +259,7 @@ impl Evaluator<'_> {
         }
         self.usage = RuntimeUsage::default();
         self.call_depth = 0;
+        self.eval_depth = 0;
         self.started_at = Some(Instant::now());
         self.execution_active = true;
         Ok(())
@@ -330,6 +332,7 @@ impl Evaluator<'_> {
     }
 
     pub(super) fn enter_call(&mut self) -> Result<(), Box<dyn Error>> {
+        self.check_native_stack()?;
         if self.call_depth & 127 == 0 {
             self.check_wall_clock()?;
         }
@@ -347,6 +350,69 @@ impl Evaluator<'_> {
 
     pub(super) fn leave_call(&mut self) {
         self.call_depth = self.call_depth.saturating_sub(1);
+    }
+
+    /// Enter one native expression-evaluation frame.
+    ///
+    /// Calls are counted separately by [`Self::enter_call`], but they are not
+    /// the only way to recurse through the evaluator: an array or map literal,
+    /// an `if`/`while` body, an operator chain, and so on each recurse through
+    /// `eval_expr` without a call. On a small-stack host a call body with deep
+    /// expression nesting can exhaust the native stack before the call-depth
+    /// budget fires, so this counter is a portable bound on the whole
+    /// evaluation stack. It doubles as the fallback on targets where
+    /// `stacker::remaining_stack` cannot report a stack limit; see
+    /// [`Self::check_native_stack`] for the direct native-stack guard.
+    pub(super) fn enter_eval(&mut self) -> Result<(), Box<dyn Error>> {
+        self.check_native_stack()?;
+        if let Some(max) = self.limits.max_eval_depth {
+            if self.eval_depth >= max {
+                return Err(BudgetError::new(format!(
+                    "evaluation nesting limit exceeded (max {max})"
+                ))
+                .into());
+            }
+        }
+        self.eval_depth = self.eval_depth.saturating_add(1);
+        self.usage.max_eval_depth = self.usage.max_eval_depth.max(self.eval_depth);
+        Ok(())
+    }
+
+    pub(super) fn leave_eval(&mut self) {
+        self.eval_depth = self.eval_depth.saturating_sub(1);
+    }
+
+    /// Refuse to enter more evaluator frames when the native stack is nearly
+    /// exhausted.
+    ///
+    /// The evaluation-depth counter is a flat count and therefore cannot see
+    /// that a block-invoking builtin, method dispatch, or block setup can add
+    /// much more native stack per counted frame than a simple literal. The
+    /// direct remaining-stack check closes that gap on hosts where `stacker`
+    /// can query the stack limit; on targets where it cannot (`None`) the
+    /// evaluation-depth budget is the fallback.
+    ///
+    /// The check runs from [`Self::enter_eval`], [`Self::enter_call`], and
+    /// [`Self::call_block`], i.e. before each expression, call dispatch, and
+    /// block body. The red zone is larger than the deepest interval between
+    /// two checks, so a budget error is raised before the native stack runs
+    /// out. The error is a [`BudgetError`]: it carries the enclosing
+    /// expression's position and cannot be caught by `try`/`rescue`.
+    ///
+    /// [`crate::RuntimeLimits::unlimited`] disables both recursion budgets,
+    /// which also disables this guard: the trusted-script opt-in keeps its
+    /// documented meaning (a stack overflow is then the caller's risk). Any
+    /// finite call- or evaluation-depth budget keeps the guard active.
+    fn check_native_stack(&self) -> Result<(), Box<dyn Error>> {
+        if self.limits.max_call_depth.is_none() && self.limits.max_eval_depth.is_none() {
+            return Ok(());
+        }
+        if stacker::remaining_stack()
+            .is_some_and(|remaining| remaining < crate::limits::NATIVE_STACK_RED_ZONE_BYTES)
+        {
+            return Err(BudgetError::new("native stack limit exceeded").into());
+        }
+        Ok(())
     }
 
     /// 検証と depth 観測を 1 パスで行う。
@@ -423,52 +489,63 @@ impl Evaluator<'_> {
         self.consume_step()?;
         match stmt {
             Stmt::Expr(e) => self.eval_expr(e),
-            Stmt::Assign { name, value } => {
-                // ビルトイン関数名と同じ名前の変数定義(例: set = 5)は許可する。
-                // 呼び出し時(Expr::Call)はビルトインディスパッチが常に優先され、
-                // 変数参照時(Expr::Var)は変数テーブルから読み出されるため構文上区別できる。
-                // 一方で fn 定義(Stmt::Def)は定義してもビルトインに隠されて呼び出せないため
-                // 禁止している。
-                if self.var_exists(name)
-                    && !(self.repl_mode && self.current_frame_base == 0 && self.scopes.len() == 1)
-                {
-                    return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
-                }
-                let flow = self.eval_expr(value)?;
-                let v = match flow {
-                    ExecFlow::Value(v) => v,
-                    flow @ ExecFlow::Return(_) => return Ok(flow),
-                };
-                self.set_var(name, v.clone())?;
-                Ok(ExecFlow::Value(v))
-            }
-            Stmt::Def { name, params, body } => {
-                validate_func_params(params, "function")?;
-                if is_builtin_name(name) {
-                    return Err(RuntimeError::CannotRedefineBuiltin(name.to_string()).into());
-                }
-                if self.var_exists(name)
-                    && !(self.repl_mode && self.current_frame_base == 0 && self.scopes.len() == 1)
-                {
-                    return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
-                }
-                self.set_var(
-                    name,
-                    Value::Func(UserFunc::new(params.clone(), body.clone())),
-                )?;
-                Ok(ExecFlow::Value(Value::Nil))
-            }
-            Stmt::Return(e) => {
-                let value = match e {
-                    Some(e) => match self.eval_expr(e)? {
-                        ExecFlow::Value(v) => v,
-                        flow @ ExecFlow::Return(_) => return Ok(flow),
-                    },
-                    None => Value::Nil,
-                };
-                Ok(ExecFlow::Return(value))
-            }
+            Stmt::Assign { name, value } => self.eval_assign_stmt(name, value),
+            Stmt::Def { name, params, body } => self.eval_def_stmt(name, params, body),
+            Stmt::Return(e) => self.eval_return_stmt(e.as_ref()),
         }
+    }
+
+    fn eval_assign_stmt(&mut self, name: &str, value: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        // ビルトイン関数名と同じ名前の変数定義(例: set = 5)は許可する。
+        // 呼び出し時(Expr::Call)はビルトインディスパッチが常に優先され、
+        // 変数参照時(Expr::Var)は変数テーブルから読み出されるため構文上区別できる。
+        // 一方で fn 定義(Stmt::Def)は定義してもビルトインに隠されて呼び出せないため
+        // 禁止している。
+        if self.var_exists(name)
+            && !(self.repl_mode && self.current_frame_base == 0 && self.scopes.len() == 1)
+        {
+            return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
+        }
+        let flow = self.eval_expr(value)?;
+        let v = match flow {
+            ExecFlow::Value(v) => v,
+            flow @ ExecFlow::Return(_) => return Ok(flow),
+        };
+        self.set_var(name, v.clone())?;
+        Ok(ExecFlow::Value(v))
+    }
+
+    fn eval_def_stmt(
+        &mut self,
+        name: &str,
+        params: &[FuncParam],
+        body: &[Stmt],
+    ) -> Result<ExecFlow, Box<dyn Error>> {
+        validate_func_params(params, "function")?;
+        if is_builtin_name(name) {
+            return Err(RuntimeError::CannotRedefineBuiltin(name.to_string()).into());
+        }
+        if self.var_exists(name)
+            && !(self.repl_mode && self.current_frame_base == 0 && self.scopes.len() == 1)
+        {
+            return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
+        }
+        self.set_var(
+            name,
+            Value::Func(UserFunc::new(params.to_vec(), body.to_vec())),
+        )?;
+        Ok(ExecFlow::Value(Value::Nil))
+    }
+
+    fn eval_return_stmt(&mut self, expr: Option<&Expr>) -> Result<ExecFlow, Box<dyn Error>> {
+        let value = match expr {
+            Some(e) => match self.eval_expr(e)? {
+                ExecFlow::Value(v) => v,
+                flow @ ExecFlow::Return(_) => return Ok(flow),
+            },
+            None => Value::Nil,
+        };
+        Ok(ExecFlow::Return(value))
     }
 
     pub(super) fn eval_block(&mut self, stmts: &[Stmt]) -> Result<ExecFlow, Box<dyn Error>> {
@@ -586,18 +663,32 @@ impl Evaluator<'_> {
     /// Evaluate one expression and validate the resulting `Value` against the
     /// node/depth budgets.
     ///
-    /// The check runs on the value the script observes, so a deeply nested
-    /// result cannot be materialized and handed to the script before the
-    /// budget rejects it.
+    /// This is the single entry point for expression evaluation, so it also
+    /// accounts for the evaluation-nesting budget. Every active `eval_expr`
+    /// frame on the native stack owns one counter unit, whether it belongs to
+    /// a call argument, an array literal, an `if` body, and so on. Function
+    /// calls additionally consume `max_call_depth` units through
+    /// `enter_call`; the two budgets protect different parts of the stack and
+    /// keep their existing, separate error messages.
+    ///
+    /// The counter is decremented on every non-panicking exit path. A panic
+    /// unwinds through `finish_execution`, which resets the counter.
     pub(super) fn eval_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
-        let flow = self
-            .eval_expr_inner(expr)
-            .map_err(|e| attach_expr_span(e, expr.span))?;
-        if let ExecFlow::Value(value) = &flow {
-            self.check_value(value)
-                .map_err(|e| attach_expr_span(e, expr.span))?;
-        }
-        Ok(flow)
+        self.enter_eval()?;
+        let outcome = match self.eval_expr_inner(expr) {
+            Ok(flow) => {
+                if let ExecFlow::Value(value) = &flow {
+                    self.check_value(value)
+                        .map_err(|e| attach_expr_span(e, expr.span))
+                        .map(|()| flow)
+                } else {
+                    Ok(flow)
+                }
+            }
+            Err(error) => Err(attach_expr_span(error, expr.span)),
+        };
+        self.leave_eval();
+        outcome
     }
 
     pub(super) fn is_budget_error(err: &(dyn Error + 'static)) -> bool {
@@ -605,333 +696,414 @@ impl Evaluator<'_> {
             || err.downcast_ref::<QueryResultLimitExceeded>().is_some()
     }
 
+    /// Dispatch one expression to its evaluator.
+    ///
+    /// The arms deliberately delegate to separate methods. Debug builds
+    /// allocate one stack slot per local in a function without reusing slots
+    /// across disjoint scopes, so keeping every arm inline made this function
+    /// a ~36 KiB native frame. That frame was the root cause of stack
+    /// exhaustion from deeply nested expressions: a few dozen `eval_expr`
+    /// levels could consume a 2 MiB stack even though the call-depth budget
+    /// had not fired. One small frame per arm keeps native usage predictable
+    /// enough for [`crate::limits::DEFAULT_MAX_EVAL_DEPTH`] to be a sound
+    /// budget.
     pub(super) fn eval_expr_inner(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
         match &expr.kind {
             ExprKind::Int(i) => Ok(ExecFlow::Value(Value::Int(*i))),
             ExprKind::Str(s) => Ok(ExecFlow::Value(Value::Str(s.clone()))),
-            ExprKind::StrInterp(pieces) => {
-                let mut out = String::new();
-                for piece in pieces {
-                    match piece {
-                        StrPiece::Lit(s) => {
-                            if let Some(max) = self.limits.max_string_bytes {
-                                if out.len().saturating_add(s.len()) > max {
-                                    return Err(BudgetError::new(format!(
-                                        "string size limit exceeded (max {max})"
-                                    ))
-                                    .into());
-                                }
-                            }
-                            out.push_str(s);
-                        }
-                        StrPiece::Expr(e) => {
-                            let v = match self.eval_expr(e)? {
-                                ExecFlow::Value(v) => v,
-                                flow @ ExecFlow::Return(_) => return Ok(flow),
-                            };
-                            let s = v.to_string();
-                            if let Some(max) = self.limits.max_string_bytes {
-                                if out.len().saturating_add(s.len()) > max {
-                                    return Err(BudgetError::new(format!(
-                                        "string size limit exceeded (max {max})"
-                                    ))
-                                    .into());
-                                }
-                            }
-                            out.push_str(&s);
-                        }
-                    }
-                }
-                Ok(ExecFlow::Value(Value::Str(out)))
-            }
             ExprKind::Bool(b) => Ok(ExecFlow::Value(Value::Bool(*b))),
             ExprKind::Nil => Ok(ExecFlow::Value(Value::Nil)),
-            ExprKind::Var(name) => match self.get_var(name).cloned() {
-                Some(value) => Ok(ExecFlow::Value(value)),
-                None => BuiltinModule::from_name(name)
-                    .map(|module| ExecFlow::Value(Value::Module(module)))
-                    .ok_or_else(|| RuntimeError::UndefinedVariable(name.clone()).into()),
-            },
-            ExprKind::Binary { left, op, right } => {
-                let l = match self.eval_expr(left)? {
+            ExprKind::Var(_) => self.eval_var_expr(expr),
+            ExprKind::StrInterp(_) => self.eval_str_interp(expr),
+            ExprKind::Binary { .. } => self.eval_binary_expr(expr),
+            ExprKind::Unary { .. } => self.eval_unary_expr(expr),
+            ExprKind::Map(_) => self.eval_map_expr(expr),
+            ExprKind::Array(_) => self.eval_array_expr(expr),
+            ExprKind::Index { .. } => self.eval_index_expr(expr),
+            ExprKind::FieldAccess { .. } => self.eval_field_access_expr(expr),
+            ExprKind::Call { .. } => self.eval_call_expr(expr),
+            ExprKind::If { .. } => self.eval_if_expr(expr),
+            ExprKind::While { .. } => self.eval_while_expr(expr),
+            ExprKind::TryRescue { .. } => self.eval_try_rescue_expr(expr),
+            ExprKind::Fn { .. } => self.eval_fn_expr(expr),
+            ExprKind::Invoke { .. } => self.eval_invoke_expr(expr),
+        }
+    }
+
+    fn eval_fn_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::Fn { params, body } = &expr.kind else {
+            unreachable!()
+        };
+        validate_func_params(params, "function")?;
+        Ok(ExecFlow::Value(Value::Func(UserFunc::new(
+            params.clone(),
+            body.clone(),
+        ))))
+    }
+
+    fn eval_var_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::Var(name) = &expr.kind else {
+            unreachable!()
+        };
+        match self.get_var(name).cloned() {
+            Some(value) => Ok(ExecFlow::Value(value)),
+            None => BuiltinModule::from_name(name)
+                .map(|module| ExecFlow::Value(Value::Module(module)))
+                .ok_or_else(|| RuntimeError::UndefinedVariable(name.to_string()).into()),
+        }
+    }
+
+    fn eval_str_interp(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::StrInterp(pieces) = &expr.kind else {
+            unreachable!()
+        };
+        let mut out = String::new();
+        for piece in pieces {
+            match piece {
+                StrPiece::Lit(s) => {
+                    if let Some(max) = self.limits.max_string_bytes {
+                        if out.len().saturating_add(s.len()) > max {
+                            return Err(BudgetError::new(format!(
+                                "string size limit exceeded (max {max})"
+                            ))
+                            .into());
+                        }
+                    }
+                    out.push_str(s);
+                }
+                StrPiece::Expr(e) => {
+                    let v = match self.eval_expr(e)? {
+                        ExecFlow::Value(v) => v,
+                        flow @ ExecFlow::Return(_) => return Ok(flow),
+                    };
+                    let s = v.to_string();
+                    if let Some(max) = self.limits.max_string_bytes {
+                        if out.len().saturating_add(s.len()) > max {
+                            return Err(BudgetError::new(format!(
+                                "string size limit exceeded (max {max})"
+                            ))
+                            .into());
+                        }
+                    }
+                    out.push_str(&s);
+                }
+            }
+        }
+        Ok(ExecFlow::Value(Value::Str(out)))
+    }
+
+    fn eval_binary_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::Binary { left, op, right } = &expr.kind else {
+            unreachable!()
+        };
+        let l = match self.eval_expr(left)? {
+            ExecFlow::Value(v) => v,
+            flow @ ExecFlow::Return(_) => return Ok(flow),
+        };
+        // `&&` / `||` は短絡評価し、Ruby と同じくオペランドそのものを返す。
+        match op {
+            BinOp::And => {
+                if !l.truthy() {
+                    Ok(ExecFlow::Value(l))
+                } else {
+                    self.eval_expr(right)
+                }
+            }
+            BinOp::Or => {
+                if l.truthy() {
+                    Ok(ExecFlow::Value(l))
+                } else {
+                    self.eval_expr(right)
+                }
+            }
+            _ => {
+                let r = match self.eval_expr(right)? {
                     ExecFlow::Value(v) => v,
                     flow @ ExecFlow::Return(_) => return Ok(flow),
                 };
-                // `&&` / `||` は短絡評価し、Ruby と同じくオペランドそのものを返す。
-                match op {
-                    BinOp::And => {
-                        if !l.truthy() {
-                            Ok(ExecFlow::Value(l))
-                        } else {
-                            self.eval_expr(right)
+                if *op == BinOp::Add {
+                    if let (Value::Str(a), Value::Str(b)) = (&l, &r) {
+                        if let Some(max) = self.limits.max_string_bytes {
+                            if a.len().saturating_add(b.len()) > max {
+                                return Err(BudgetError::new(format!(
+                                    "string size limit exceeded (max {max})"
+                                ))
+                                .into());
+                            }
                         }
                     }
-                    BinOp::Or => {
-                        if l.truthy() {
-                            Ok(ExecFlow::Value(l))
-                        } else {
-                            self.eval_expr(right)
-                        }
-                    }
-                    _ => {
-                        let r = match self.eval_expr(right)? {
-                            ExecFlow::Value(v) => v,
-                            flow @ ExecFlow::Return(_) => return Ok(flow),
-                        };
-                        if *op == BinOp::Add {
-                            if let (Value::Str(a), Value::Str(b)) = (&l, &r) {
-                                if let Some(max) = self.limits.max_string_bytes {
-                                    if a.len().saturating_add(b.len()) > max {
+                    if let (Value::Array(a), Value::Array(b)) = (&l, &r) {
+                        if self.limits.max_value_nodes.is_some()
+                            || self.limits.max_value_depth.is_some()
+                        {
+                            let mut count = 1usize;
+                            let mut stack: Vec<(&Value, usize)> =
+                                a.iter().chain(b.iter()).map(|v| (v, 1usize)).collect();
+                            while let Some((val, depth)) = stack.pop() {
+                                if let Some(max) = self.limits.max_value_depth {
+                                    if depth > max {
                                         return Err(BudgetError::new(format!(
-                                            "string size limit exceeded (max {max})"
+                                            "value nesting limit exceeded (max {max})"
                                         ))
                                         .into());
                                     }
                                 }
-                            }
-                            if let (Value::Array(a), Value::Array(b)) = (&l, &r) {
-                                if self.limits.max_value_nodes.is_some()
-                                    || self.limits.max_value_depth.is_some()
-                                {
-                                    let mut count = 1usize;
-                                    let mut stack: Vec<(&Value, usize)> =
-                                        a.iter().chain(b.iter()).map(|v| (v, 1usize)).collect();
-                                    while let Some((val, depth)) = stack.pop() {
-                                        if let Some(max) = self.limits.max_value_depth {
-                                            if depth > max {
-                                                return Err(BudgetError::new(format!(
-                                                    "value nesting limit exceeded (max {max})"
-                                                ))
-                                                .into());
-                                            }
-                                        }
-                                        if let Some(max) = self.limits.max_value_nodes {
-                                            count = count.saturating_add(1);
-                                            if count > max {
-                                                return Err(BudgetError::new(format!(
-                                                    "value node limit exceeded (max {max})"
-                                                ))
-                                                .into());
-                                            }
-                                        }
-                                        let child_depth = depth.saturating_add(1);
-                                        if let Some(children) = val.children() {
-                                            stack.extend(children.map(|v| (v, child_depth)));
-                                        }
+                                if let Some(max) = self.limits.max_value_nodes {
+                                    count = count.saturating_add(1);
+                                    if count > max {
+                                        return Err(BudgetError::new(format!(
+                                            "value node limit exceeded (max {max})"
+                                        ))
+                                        .into());
                                     }
                                 }
-                            }
-                        }
-                        eval_binary(l, *op, r).map(ExecFlow::Value)
-                    }
-                }
-            }
-            ExprKind::Unary { op, expr } => {
-                let v = match self.eval_expr(expr)? {
-                    ExecFlow::Value(v) => v,
-                    flow @ ExecFlow::Return(_) => return Ok(flow),
-                };
-                Ok(ExecFlow::Value(match op {
-                    UnOp::Not => Value::Bool(!v.truthy()),
-                    UnOp::Neg => match v {
-                        Value::Int(i) => Value::Int(i.checked_neg().ok_or("integer overflow")?),
-                        _ => {
-                            return Err(
-                                format!("unsupported unary - operand: {}", v.type_name()).into()
-                            )
-                        }
-                    },
-                }))
-            }
-            ExprKind::Map(entries) => {
-                let mut out = BTreeMap::new();
-                // The aggregate byte budget is charged per entry, key included
-                // (keys are part of the runtime `Value` tree), so a map cannot
-                // be used to clone a large value past the budget.
-                let mut bytes = 0usize;
-                for (index, (k, expr)) in entries.iter().enumerate() {
-                    if index & 1023 == 0 {
-                        self.check_wall_clock()?;
-                    }
-                    self.charge_value_bytes(&mut bytes, k.len())?;
-                    match self.eval_expr(expr)? {
-                        ExecFlow::Value(v) => {
-                            self.charge_value_tree(&mut bytes, &v)?;
-                            out.insert(k.clone(), v);
-                        }
-                        flow @ ExecFlow::Return(_) => return Ok(flow),
-                    }
-                }
-                Ok(ExecFlow::Value(Value::Map(out)))
-            }
-            ExprKind::Array(items) => {
-                let mut out = vec![];
-                // Charge each element as it is appended: `[b, b, ...]` must
-                // fail on the element that crosses the budget, before the rest
-                // of the clones are allocated.
-                let mut bytes = 0usize;
-                for (index, item) in items.iter().enumerate() {
-                    if index & 1023 == 0 {
-                        self.check_wall_clock()?;
-                    }
-                    match self.eval_expr(item)? {
-                        ExecFlow::Value(v) => {
-                            self.charge_value_tree(&mut bytes, &v)?;
-                            out.push(v);
-                        }
-                        flow @ ExecFlow::Return(_) => return Ok(flow),
-                    }
-                }
-                Ok(ExecFlow::Value(Value::Array(out)))
-            }
-            ExprKind::Index { base, index } => {
-                let base = match self.eval_expr(base)? {
-                    ExecFlow::Value(v) => v,
-                    flow @ ExecFlow::Return(_) => return Ok(flow),
-                };
-                let index = match self.eval_expr(index)? {
-                    ExecFlow::Value(v) => v,
-                    flow @ ExecFlow::Return(_) => return Ok(flow),
-                };
-                eval_index(base, index).map(ExecFlow::Value)
-            }
-            ExprKind::FieldAccess { receiver, name } => {
-                let base = match self.eval_expr(receiver)? {
-                    ExecFlow::Value(v) => v,
-                    flow @ ExecFlow::Return(_) => return Ok(flow),
-                };
-                self.eval_field_access(base, name).map(ExecFlow::Value)
-            }
-            ExprKind::Call {
-                receiver,
-                name,
-                args,
-                block,
-            } => {
-                // Count the call before evaluating its arguments. A deeply
-                // nested call expression must consume depth as well, so the
-                // guard is entered before the receiver runs.
-                self.enter_call()?;
-                let outcome =
-                    self.eval_call_body(receiver.as_deref(), name, args, block.as_ref(), expr.span);
-                self.leave_call();
-                outcome
-            }
-            ExprKind::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                let cond = match self.eval_expr(cond)? {
-                    ExecFlow::Value(v) => v,
-                    flow @ ExecFlow::Return(_) => return Ok(flow),
-                };
-                let body = if cond.truthy() { then_body } else { else_body };
-                self.eval_block(body)
-            }
-            ExprKind::While { cond, body } => {
-                let mut last = Value::Nil;
-                loop {
-                    // The condition evaluation itself is a checkpoint: a long
-                    // body must not be able to hide past the wall-clock budget.
-                    self.check_wall_clock()?;
-                    let cond = match self.eval_expr(cond)? {
-                        ExecFlow::Value(v) => v,
-                        flow @ ExecFlow::Return(_) => return Ok(flow),
-                    };
-                    if !cond.truthy() {
-                        break;
-                    }
-                    self.consume_loop_iteration()?;
-                    match self.eval_block(body)? {
-                        ExecFlow::Value(v) => last = v,
-                        flow @ ExecFlow::Return(_) => return Ok(flow),
-                    }
-                }
-                Ok(ExecFlow::Value(last))
-            }
-            ExprKind::TryRescue {
-                try_body,
-                err_param,
-                rescue_body,
-            } => {
-                let prev_writes_len = match &self.exec {
-                    ExecCtx::Batch { writes } | ExecCtx::Transaction { writes } => {
-                        Some(writes.len())
-                    }
-                    ExecCtx::Normal => None,
-                };
-                let scope = ScopeGuard::block(self);
-                let try_result = scope.runtime.eval_block(try_body);
-                drop(scope);
-
-                match try_result {
-                    Ok(flow) => Ok(flow),
-                    Err(err) => {
-                        if Self::is_budget_error(&*err) {
-                            return Err(err);
-                        }
-                        // Discard any staged Firestore writes buffered during the failed try body,
-                        // preserving writes staged before entering try. Unstaged side effects (e.g. File I/O)
-                        // are outside the transaction buffer and cannot be rolled back.
-                        if let Some(prev_len) = prev_writes_len {
-                            match &mut self.exec {
-                                ExecCtx::Batch { writes } | ExecCtx::Transaction { writes } => {
-                                    writes.truncate(prev_len);
+                                let child_depth = depth.saturating_add(1);
+                                if let Some(children) = val.children() {
+                                    stack.extend(children.map(|v| (v, child_depth)));
                                 }
-                                ExecCtx::Normal => {}
                             }
                         }
-
-                        let (kind_str, message_str) =
-                            if let Some(uerr) = err.downcast_ref::<UserRaisedError>() {
-                                ("Runtime", uerr.message.clone())
-                            } else if let Some(ferr) = err.downcast_ref::<FlareError>() {
-                                let k = match ferr.kind {
-                                    ErrorKind::Runtime => "Runtime",
-                                    ErrorKind::Backend => "Backend",
-                                    ErrorKind::Parse => "Parse",
-                                    ErrorKind::Lex => "Lex",
-                                };
-                                (k, ferr.message.clone())
-                            } else if let Some(cap) = err.downcast_ref::<CapabilityError>() {
-                                ("Runtime", cap.to_string())
-                            } else {
-                                ("Runtime", err.to_string())
-                            };
-                        let mut err_map = BTreeMap::new();
-                        err_map.insert("kind".to_string(), Value::Str(kind_str.to_string()));
-                        err_map.insert("message".to_string(), Value::Str(message_str));
-                        let err_val = Value::Map(err_map);
-
-                        let scope = ScopeGuard::block(self);
-                        if let Some(param) = err_param {
-                            scope.runtime.set_var(param, err_val)?;
-                        }
-                        let rescue_flow = scope.runtime.eval_block(rescue_body);
-                        drop(scope);
-                        rescue_flow
                     }
                 }
-            }
-            ExprKind::Fn { params, body } => {
-                validate_func_params(params, "function")?;
-                Ok(ExecFlow::Value(Value::Func(UserFunc::new(
-                    params.clone(),
-                    body.clone(),
-                ))))
-            }
-            ExprKind::Invoke {
-                callee,
-                args,
-                block,
-            } => {
-                self.enter_call()?;
-                let outcome = self.eval_invoke_body(callee, args, block.as_ref(), expr.span);
-                self.leave_call();
-                outcome
+                eval_binary(l, *op, r).map(ExecFlow::Value)
             }
         }
+    }
+
+    fn eval_unary_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::Unary { op, expr: operand } = &expr.kind else {
+            unreachable!()
+        };
+        let v = match self.eval_expr(operand)? {
+            ExecFlow::Value(v) => v,
+            flow @ ExecFlow::Return(_) => return Ok(flow),
+        };
+        Ok(ExecFlow::Value(match op {
+            UnOp::Not => Value::Bool(!v.truthy()),
+            UnOp::Neg => match v {
+                Value::Int(i) => Value::Int(i.checked_neg().ok_or("integer overflow")?),
+                _ => return Err(format!("unsupported unary - operand: {}", v.type_name()).into()),
+            },
+        }))
+    }
+
+    fn eval_map_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::Map(entries) = &expr.kind else {
+            unreachable!()
+        };
+        let mut out = BTreeMap::new();
+        // The aggregate byte budget is charged per entry, key included (keys
+        // are part of the runtime `Value` tree), so a map cannot be used to
+        // clone a large value past the budget.
+        let mut bytes = 0usize;
+        for (index, (k, expr)) in entries.iter().enumerate() {
+            if index & 1023 == 0 {
+                self.check_wall_clock()?;
+            }
+            self.charge_value_bytes(&mut bytes, k.len())?;
+            match self.eval_expr(expr)? {
+                ExecFlow::Value(v) => {
+                    self.charge_value_tree(&mut bytes, &v)?;
+                    out.insert(k.clone(), v);
+                }
+                flow @ ExecFlow::Return(_) => return Ok(flow),
+            }
+        }
+        Ok(ExecFlow::Value(Value::Map(out)))
+    }
+
+    fn eval_array_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::Array(items) = &expr.kind else {
+            unreachable!()
+        };
+        let mut out = vec![];
+        // Charge each element as it is appended: `[b, b, ...]` must fail on
+        // the element that crosses the budget, before the rest of the clones
+        // are allocated.
+        let mut bytes = 0usize;
+        for (index, item) in items.iter().enumerate() {
+            if index & 1023 == 0 {
+                self.check_wall_clock()?;
+            }
+            match self.eval_expr(item)? {
+                ExecFlow::Value(v) => {
+                    self.charge_value_tree(&mut bytes, &v)?;
+                    out.push(v);
+                }
+                flow @ ExecFlow::Return(_) => return Ok(flow),
+            }
+        }
+        Ok(ExecFlow::Value(Value::Array(out)))
+    }
+
+    fn eval_index_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::Index { base, index } = &expr.kind else {
+            unreachable!()
+        };
+        let base = match self.eval_expr(base)? {
+            ExecFlow::Value(v) => v,
+            flow @ ExecFlow::Return(_) => return Ok(flow),
+        };
+        let index = match self.eval_expr(index)? {
+            ExecFlow::Value(v) => v,
+            flow @ ExecFlow::Return(_) => return Ok(flow),
+        };
+        eval_index(base, index).map(ExecFlow::Value)
+    }
+
+    fn eval_field_access_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::FieldAccess { receiver, name } = &expr.kind else {
+            unreachable!()
+        };
+        let base = match self.eval_expr(receiver)? {
+            ExecFlow::Value(v) => v,
+            flow @ ExecFlow::Return(_) => return Ok(flow),
+        };
+        self.eval_field_access(base, name).map(ExecFlow::Value)
+    }
+
+    fn eval_call_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::Call {
+            receiver,
+            name,
+            args,
+            block,
+        } = &expr.kind
+        else {
+            unreachable!()
+        };
+        // Count the call before evaluating its arguments. A deeply nested
+        // call expression must consume depth as well, so the guard is
+        // entered before the receiver runs.
+        self.enter_call()?;
+        let outcome =
+            self.eval_call_body(receiver.as_deref(), name, args, block.as_ref(), expr.span);
+        self.leave_call();
+        outcome
+    }
+
+    fn eval_if_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::If {
+            cond,
+            then_body,
+            else_body,
+        } = &expr.kind
+        else {
+            unreachable!()
+        };
+        let cond = match self.eval_expr(cond)? {
+            ExecFlow::Value(v) => v,
+            flow @ ExecFlow::Return(_) => return Ok(flow),
+        };
+        let body = if cond.truthy() { then_body } else { else_body };
+        self.eval_block(body)
+    }
+
+    fn eval_while_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::While { cond, body } = &expr.kind else {
+            unreachable!()
+        };
+        let mut last = Value::Nil;
+        loop {
+            // The condition evaluation itself is a checkpoint: a long
+            // body must not be able to hide past the wall-clock budget.
+            self.check_wall_clock()?;
+            let cond = match self.eval_expr(cond)? {
+                ExecFlow::Value(v) => v,
+                flow @ ExecFlow::Return(_) => return Ok(flow),
+            };
+            if !cond.truthy() {
+                break;
+            }
+            self.consume_loop_iteration()?;
+            match self.eval_block(body)? {
+                ExecFlow::Value(v) => last = v,
+                flow @ ExecFlow::Return(_) => return Ok(flow),
+            }
+        }
+        Ok(ExecFlow::Value(last))
+    }
+
+    fn eval_try_rescue_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::TryRescue {
+            try_body,
+            err_param,
+            rescue_body,
+        } = &expr.kind
+        else {
+            unreachable!()
+        };
+        let prev_writes_len = match &self.exec {
+            ExecCtx::Batch { writes } | ExecCtx::Transaction { writes } => Some(writes.len()),
+            ExecCtx::Normal => None,
+        };
+        let scope = ScopeGuard::block(self);
+        let try_result = scope.runtime.eval_block(try_body);
+        drop(scope);
+
+        match try_result {
+            Ok(flow) => Ok(flow),
+            Err(err) => {
+                if Self::is_budget_error(&*err) {
+                    return Err(err);
+                }
+                // Discard any staged Firestore writes buffered during the failed try body,
+                // preserving writes staged before entering try. Unstaged side effects (e.g., File I/O)
+                // are outside the transaction buffer and cannot be rolled back.
+                if let Some(prev_len) = prev_writes_len {
+                    match &mut self.exec {
+                        ExecCtx::Batch { writes } | ExecCtx::Transaction { writes } => {
+                            writes.truncate(prev_len);
+                        }
+                        ExecCtx::Normal => {}
+                    }
+                }
+
+                let (kind_str, message_str) =
+                    if let Some(uerr) = err.downcast_ref::<UserRaisedError>() {
+                        ("Runtime", uerr.message.clone())
+                    } else if let Some(ferr) = err.downcast_ref::<FlareError>() {
+                        let k = match ferr.kind {
+                            ErrorKind::Runtime => "Runtime",
+                            ErrorKind::Backend => "Backend",
+                            ErrorKind::Parse => "Parse",
+                            ErrorKind::Lex => "Lex",
+                        };
+                        (k, ferr.message.clone())
+                    } else if let Some(cap) = err.downcast_ref::<CapabilityError>() {
+                        ("Runtime", cap.to_string())
+                    } else {
+                        ("Runtime", err.to_string())
+                    };
+                let mut err_map = BTreeMap::new();
+                err_map.insert("kind".to_string(), Value::Str(kind_str.to_string()));
+                err_map.insert("message".to_string(), Value::Str(message_str));
+                let err_val = Value::Map(err_map);
+
+                let scope = ScopeGuard::block(self);
+                if let Some(param) = err_param {
+                    scope.runtime.set_var(param, err_val)?;
+                }
+                let rescue_flow = scope.runtime.eval_block(rescue_body);
+                drop(scope);
+                rescue_flow
+            }
+        }
+    }
+
+    fn eval_invoke_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let ExprKind::Invoke {
+            callee,
+            args,
+            block,
+        } = &expr.kind
+        else {
+            unreachable!()
+        };
+        self.enter_call()?;
+        let outcome = self.eval_invoke_body(callee, args, block.as_ref(), expr.span);
+        self.leave_call();
+        outcome
     }
 
     fn eval_field_access(&mut self, base: Value, name: &str) -> Result<Value, Box<dyn Error>> {
@@ -1267,6 +1439,7 @@ impl Evaluator<'_> {
         args: Vec<Value>,
     ) -> Result<ExecFlow, Box<dyn Error>> {
         check_block_arity(block, args.len())?;
+        self.check_native_stack()?;
         let scope = ScopeGuard::block(self);
         // `ast::Block` is public with public fields, so a hand-built Block (via
         // the public `eval_program`) can carry duplicate params even though the

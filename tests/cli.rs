@@ -1028,6 +1028,57 @@ fn fl_default_budgets_stop_infinite_recursion() {
 }
 
 #[test]
+fn fl_default_budgets_bound_expression_nesting() {
+    // Issue #317: four nested array literals around a recursive call used to
+    // overflow the native stack on the main thread. `fl` must exit through
+    // its normal positioned-error path, not a signal/abort.
+    let out = Command::new(FL_EXE)
+        .args([
+            "-e",
+            "fn f(n) { if n <= 0 { 0 } else { [[[[f(n - 1)]]]] } }\nf(40)",
+        ])
+        .output()
+        .expect("spawn fl");
+    assert!(!out.status.success());
+    assert!(
+        out.status.code().is_some(),
+        "fl must not terminate from a signal: {out:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("error: 1:"), "{stderr:?}");
+    assert!(
+        stderr.contains("evaluation nesting limit exceeded"),
+        "{stderr:?}"
+    );
+}
+
+#[test]
+fn fl_max_eval_depth_override_is_enforced() {
+    let out = Command::new(FL_EXE)
+        .args(["--max-eval-depth", "3", "-e", "!!!!!1"])
+        .output()
+        .expect("spawn fl");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("evaluation nesting limit exceeded (max 3)"),
+        "{stderr:?}"
+    );
+
+    // Raising the limit above the expression's nesting lets it evaluate.
+    let out = Command::new(FL_EXE)
+        .args(["--max-eval-depth", "32", "-e", "!!!!!1"])
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> false\n");
+}
+
+#[test]
 fn fl_default_budgets_stop_infinite_loops() {
     let started = std::time::Instant::now();
     let out = Command::new(FL_EXE)

@@ -43,6 +43,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json"], opt
 rustyline = { version = "19.0.0", optional = true }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 serde_yaml = "0.9"
+stacker = "0.1.24"
 tokio = { version = "1", features = ["net", "rt", "time"], optional = true }
 
 [dev-dependencies]

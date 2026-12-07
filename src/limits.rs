@@ -7,14 +7,64 @@ use std::time::Duration;
 ///
 /// Default nesting depth for calls.
 ///
-/// The runtime validates a call's contract before evaluating its arguments and
-/// receiver, so one user-function call costs roughly 50 KiB of native stack in
-/// a debug build. Measured on a 2 MiB thread, 40 nested calls overflow before
-/// the budget can fire; 32 stops first with margin to spare. That keeps the
-/// default safe for hosts with a small stack (libtest threads, wasm, embedded
-/// threads). Embedders with a larger stack can raise it via
-/// `RuntimeLimits::with_max_call_depth`.
+/// A shallow user-function call costs roughly 24 KiB of native stack in a
+/// debug build after the evaluator's expression arms were split into small
+/// frames. The default of 32 therefore uses about 0.8 MiB on a 2 MiB thread,
+/// which keeps it safe for hosts with a small stack (libtest threads, wasm,
+/// embedded threads). The stack used *inside* a call body is covered
+/// separately by [`DEFAULT_MAX_EVAL_DEPTH`]. Embedders with a larger stack can
+/// raise this via `RuntimeLimits::with_max_call_depth`; if they raise it much
+/// beyond the default they may also need to raise the evaluation budget.
 pub const DEFAULT_MAX_CALL_DEPTH: usize = 32;
+
+/// Default nesting depth for expression evaluation.
+///
+/// This is a portable bound on the native stack and the fallback where the
+/// direct remaining-stack guard cannot work. The call-depth budget only counts
+/// calls, so a single call body containing a deeply nested expression
+/// (array/map literals, `if`/`while` bodies, binary chains, ...) can consume
+/// the native stack without ever entering another call. Every active
+/// `Evaluator::eval_expr` frame consumes one unit here. On supported targets
+/// [`NATIVE_STACK_RED_ZONE_BYTES`] also checks the actual remaining stack at
+/// every expression, call, and block entry; this counter remains the
+/// deterministic fallback when that query is unavailable (`stacker` returns
+/// `None`).
+///
+/// Measured on a 2 MiB thread with a debug build, the smallest stack the
+/// runtime documents: the issue #317 repro (four nested arrays around every
+/// recursive call) reaches this limit at about 1.5 MiB of native stack, and
+/// the most expensive construct measured (nested `try`/`rescue` inside
+/// recursive calls) at about 1.6 MiB. Both leave headroom before a stack
+/// overflow, which the check interval between expression levels needs. The
+/// limit is also comfortably above the parser's default nesting depth of 128
+/// (the deepest parser-accepted `!` chain evaluates at depth 129), so every
+/// non-recursive expression the parser accepts can still be evaluated.
+/// Release builds use much smaller
+/// frames, so the limit is conservative there. Embedders with a larger stack
+/// may raise it, but a limit that outgrows the native stack turns a budget
+/// error back into a process abort; [`RuntimeLimits::unlimited`] is only for
+/// trusted scripts.
+pub const DEFAULT_MAX_EVAL_DEPTH: usize = 160;
+
+/// Native stack kept in reserve before another evaluator frame may start.
+///
+/// The evaluation-depth budget above is a portable upper bound, but a unit of
+/// that budget is not a fixed number of native bytes: builtin dispatch,
+/// method-contract validation, and block setup add frames between two
+/// `eval_expr` entries (and a block-invoking builtin can recurse through
+/// several such frames). To keep a 2 MiB worker safe even for those paths, the
+/// evaluator also asks [`stacker::remaining_stack`] how much native stack is
+/// actually left and stops when less than this red zone remains. 512 KiB is
+/// deliberately larger than the deepest single check interval measured in a
+/// debug build (tens of KiB), so the budget error is raised before the stack
+/// can be exhausted, while ordinary programs on a 2 MiB thread still fit.
+///
+/// `stacker` cannot determine the stack limit on every target (for example,
+/// targets without pthread support); `remaining_stack` then returns `None` and
+/// [`DEFAULT_MAX_EVAL_DEPTH`] remains the fallback guard. Disabling both
+/// recursion budgets (`RuntimeLimits::unlimited`) also disables this guard,
+/// matching the documented trusted-script opt-in.
+pub const NATIVE_STACK_RED_ZONE_BYTES: usize = 512 * 1024;
 pub const DEFAULT_MAX_STEPS: u64 = 1_000_000;
 pub const DEFAULT_MAX_LOOP_ITERATIONS: u64 = 100_000;
 pub const DEFAULT_MAX_WALL_CLOCK_MS: u64 = 5_000;
@@ -71,7 +121,18 @@ pub const DEFAULT_MAX_FILE_IO_BYTES: usize = 10 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeLimits {
     /// Maximum nested call depth.  Calls include built-ins and user functions.
+    ///
+    /// Call depth bounds plain recursion. It does not bound the native stack
+    /// consumed *inside* one call body; [`Self::max_eval_depth`] covers that.
     pub max_call_depth: Option<usize>,
+    /// Maximum nested expression-evaluation depth.
+    ///
+    /// One unit is consumed for every active expression evaluator frame
+    /// (`eval_expr`), including the frames of a call's arguments, receiver,
+    /// body, and nested literals/control flow. This is a proxy for native
+    /// stack usage; it protects hosts with a small stack even when the script
+    /// stays under `max_call_depth`.
+    pub max_eval_depth: Option<usize>,
     /// Maximum number of evaluated statements.
     pub max_steps: Option<u64>,
     /// Maximum number of loop-body iterations (shared by all loops in a run).
@@ -138,6 +199,7 @@ impl Default for RuntimeLimits {
     fn default() -> Self {
         Self {
             max_call_depth: Some(DEFAULT_MAX_CALL_DEPTH),
+            max_eval_depth: Some(DEFAULT_MAX_EVAL_DEPTH),
             max_steps: Some(DEFAULT_MAX_STEPS),
             max_loop_iterations: Some(DEFAULT_MAX_LOOP_ITERATIONS),
             max_wall_clock: Some(Duration::from_millis(DEFAULT_MAX_WALL_CLOCK_MS)),
@@ -166,6 +228,7 @@ impl RuntimeLimits {
     pub fn unlimited() -> Self {
         Self {
             max_call_depth: None,
+            max_eval_depth: None,
             max_steps: None,
             max_loop_iterations: None,
             max_wall_clock: None,
@@ -193,6 +256,11 @@ impl RuntimeLimits {
 
     pub fn with_max_call_depth(mut self, limit: usize) -> Self {
         self.max_call_depth = Some(limit);
+        self
+    }
+
+    pub fn with_max_eval_depth(mut self, limit: usize) -> Self {
+        self.max_eval_depth = Some(limit);
         self
     }
 
@@ -351,6 +419,7 @@ pub struct RuntimeUsage {
     pub steps: u64,
     pub loop_iterations: u64,
     pub max_call_depth: usize,
+    pub max_eval_depth: usize,
     pub query_results: u64,
     pub max_query_results: usize,
     pub max_value_depth: usize,
