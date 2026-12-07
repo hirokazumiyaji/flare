@@ -1835,6 +1835,59 @@ fn fl_json_and_file_io_execution() {
     let _ = std::fs::remove_file(temp_file);
 }
 
+#[cfg(unix)]
+#[test]
+fn fl_file_write_failure_preserves_existing_file() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let destination = temp_dir.path().join("atomic.txt");
+    std::fs::write(&destination, "OLD CONTENT THAT MUST SURVIVE\n").unwrap();
+    let script = temp_dir.path().join("write.fl");
+    std::fs::write(
+        &script,
+        format!(
+            "puts(\"reached-write\")\nFile.write(\"{}\", \"x\")\nputs(\"after-write\")\n",
+            destination.display()
+        ),
+    )
+    .unwrap();
+
+    // RLIMIT_FSIZE=0 makes the temp-file write fail deterministically. The
+    // destination must keep its previous content and the process must fail.
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            "ulimit -f 0 || exit 99; exec \"$0\" \"$1\"",
+            FL_EXE,
+            script.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn fl under ulimit");
+    assert!(
+        !out.status.success(),
+        "write under RLIMIT_FSIZE=0 must fail: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_ne!(
+        out.status.code(),
+        Some(99),
+        "ulimit could not be applied: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("reached-write"),
+        "script did not reach File.write: {stdout}"
+    );
+    assert!(
+        !stdout.contains("after-write"),
+        "File.write unexpectedly succeeded: {stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "OLD CONTENT THAT MUST SURVIVE\n"
+    );
+}
+
 #[test]
 fn fl_help_includes_history_options() {
     let out = Command::new(FL_EXE)

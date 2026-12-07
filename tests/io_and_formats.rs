@@ -93,6 +93,234 @@ second = File.read("{file}")
 }
 
 #[test]
+fn file_write_is_atomic_and_creates_parent_directories() {
+    let temp = TempDirGuard::new("atomic_write");
+    let file = temp.path_str("nested/a/b/result.txt");
+    let directory = temp.file_path("nested/a/b");
+
+    let script = format!(
+        r#"
+written = File.write("{file}", "atomic content")
+[written, File.read("{file}")]
+"#
+    );
+    let res = run_script(&script).unwrap();
+    assert_eq!(
+        res,
+        Value::Array(vec![
+            Value::Int("atomic content".len() as i64),
+            Value::Str("atomic content".into()),
+        ])
+    );
+
+    // Overwriting goes through rename-over-destination and must not leave a
+    // temporary file behind.
+    run_script(&format!("File.write(\"{file}\", \"replacement\")\n")).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "replacement");
+    let entries: Vec<String> = fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["result.txt".to_string()]);
+}
+
+#[test]
+fn file_read_missing_error_includes_path() {
+    let temp = TempDirGuard::new("missing_read");
+    let missing = temp.path_str("does-not-exist.txt");
+
+    let err = run_script(&format!("File.read(\"{missing}\")")).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains(&format!("{missing}: ")),
+        "read error must name the path: {message}"
+    );
+
+    // The direct trait call keeps the original io::Error kind.
+    use flare::Io;
+    let err = flare::StdIo
+        .read(std::path::Path::new(&missing), None)
+        .unwrap_err();
+    let io_err = err
+        .downcast::<std::io::Error>()
+        .expect("StdIo::read returns std::io::Error");
+    assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+    assert!(
+        io_err.to_string().starts_with(&format!("{missing}: ")),
+        "io error must name the path: {io_err}"
+    );
+}
+
+#[test]
+fn file_write_directory_target_failure_removes_temporary_file() {
+    let temp = TempDirGuard::new("write_directory");
+    let directory = temp.file_path("destination_dir");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("keep.txt"), "keep").unwrap();
+
+    // Replacing a directory with a file fails at the non-truncating access
+    // check (or the rename); no temporary file may be left behind.
+    let err = run_script(&format!(
+        "File.write(\"{}\", \"x\")",
+        directory.to_str().unwrap()
+    ))
+    .unwrap_err();
+    assert!(
+        err.to_string().contains(directory.to_str().unwrap()),
+        "write error must name the path: {err}"
+    );
+
+    let entries: Vec<String> = fs::read_dir(&temp.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["destination_dir".to_string()]);
+    assert_eq!(
+        fs::read_to_string(directory.join("keep.txt")).unwrap(),
+        "keep"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_write_preserves_existing_destination_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDirGuard::new("permissions");
+    let file = temp.file_path("private.txt");
+    fs::write(&file, "old content").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    run_script(&format!(
+        "File.write(\"{}\", \"new content\")",
+        file.display()
+    ))
+    .unwrap();
+
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new content");
+    let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "destination permissions changed to {mode:o}");
+}
+
+#[cfg(unix)]
+#[test]
+fn file_write_rejects_read_only_destination() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDirGuard::new("read_only_destination");
+    let file = temp.file_path("readonly.txt");
+    fs::write(&file, "protected content").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+
+    // Rename only needs directory write permission, so this guards against
+    // replacing a file the process cannot write. Skip when running privileged
+    // enough to write a 0400 file (e.g. root).
+    if std::fs::OpenOptions::new().write(true).open(&file).is_ok() {
+        eprintln!("skip: process can write a 0400 file");
+        return;
+    }
+
+    let err = run_script(&format!(
+        "File.write(\"{}\", \"new content\")",
+        file.display()
+    ))
+    .unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains(&format!("{}: ", file.display())),
+        "write error must name the path: {message}"
+    );
+    assert!(
+        message.contains("Permission denied"),
+        "expected a permission error: {message}"
+    );
+
+    assert_eq!(fs::read_to_string(&file).unwrap(), "protected content");
+    let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o400, "destination mode changed to {mode:o}");
+
+    let mut entries: Vec<String> = fs::read_dir(&temp.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["readonly.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_write_follows_symlink_destination() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let temp = TempDirGuard::new("symlink_write");
+    let target = temp.file_path("target.txt");
+    fs::write(&target, "old content").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = temp.file_path("link.txt");
+    symlink("target.txt", &link).unwrap();
+
+    run_script(&format!(
+        "File.write(\"{}\", \"new content\")",
+        link.display()
+    ))
+    .unwrap();
+
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the destination symlink was replaced by a regular file"
+    );
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        std::path::PathBuf::from("target.txt")
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new content");
+    let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "target permissions changed to {mode:o}");
+
+    let mut entries: Vec<String> = fs::read_dir(&temp.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["link.txt", "target.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_write_through_dangling_symlink_creates_target() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDirGuard::new("dangling_symlink_write");
+    let target = temp.file_path("created.txt");
+    let link = temp.file_path("link.txt");
+    symlink("created.txt", &link).unwrap();
+
+    run_script(&format!(
+        "File.write(\"{}\", \"new content\")",
+        link.display()
+    ))
+    .unwrap();
+
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the dangling symlink was replaced by a regular file"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new content");
+    let mut entries: Vec<String> = fs::read_dir(&temp.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["created.txt", "link.txt"]);
+}
+
+#[test]
 fn file_read_and_write_binary_bytes() {
     let temp = TempDirGuard::new("binary");
     let file = temp.path_str("binary.bin");
@@ -203,6 +431,8 @@ fn max_file_io_bytes_budget_enforced() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("max file io bytes (10)"));
+    // The budget must be enforced before any filesystem mutation.
+    assert_eq!(fs::read_to_string(&file).unwrap(), "123456789012345");
 
     // Direct trait call tests
     let mut std_io = flare::StdIo;
@@ -211,6 +441,7 @@ fn max_file_io_bytes_budget_enforced() {
         .write(std::path::Path::new(&file), b"12345678901", Some(10))
         .unwrap_err();
     assert!(err.to_string().contains("max file io bytes (10)"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "123456789012345");
 }
 
 #[test]
