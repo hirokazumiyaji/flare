@@ -39,7 +39,8 @@ pub struct Parser {
     /// 内側で 1 以上。式中の改行を透過的に無視する。
     depth: usize,
     /// Recursive syntax depth guard.  Unlike `depth`, this also covers
-    /// unary expressions, `else if` chains, and embedded newlines.
+    /// unary expressions, `else if` chains, `if` / `while` condition
+    /// expressions, bare call arguments, and embedded newlines.
     nesting: usize,
     limits: ParserLimits,
 }
@@ -180,13 +181,23 @@ impl Parser {
         let span = self.peek_span().unwrap_or(Span::new(1, 1));
         self.expect(Token::If)?;
         self.suppress_block_calls += 1;
-        let cond = self.parse_expr();
+        // `if if if ...` のように条件式そのものが再帰の入口になる。本体ブロックは
+        // `parse_brace_block_with_params` が数えるので、ここでは条件式だけを 1 段
+        // として数え、if 1 つにつき必ず 1 段になるようにする(`else if` の再帰は
+        // 下の明示的な enter/leave が担当する)。
+        let cond = self.with_nesting(|parser| parser.parse_expr());
         self.suppress_block_calls -= 1;
         let cond = cond?;
         let then_body = self.parse_brace_block()?;
+        // 仕様 §2: delimiter の内側では `}` と `else` の間の改行も無視する。
+        // `parse_brace_block` は本体を読む間 `depth` を 0 に落としているため、
+        // ブロックを読み終えて depth が復元された後にスキップする。
+        self.skip_newlines_inside_delimiter();
         let mut else_body = vec![];
         if self.at(&Token::Else) {
             self.bump();
+            // デリミタ内では `else` と本体の間の改行も無視する(spec §2)。
+            self.skip_newlines_inside_delimiter();
             // `else if ...` は else の直後が If なら再帰的にパースし、
             // else_body に1文だけ入れる。`elsif` は増やさない。
             if self.at(&Token::If) {
@@ -211,7 +222,8 @@ impl Parser {
         let span = self.peek_span().unwrap_or(Span::new(1, 1));
         self.expect(Token::While)?;
         self.suppress_block_calls += 1;
-        let cond = self.parse_expr();
+        // if と同じく、条件式の再帰を本体ブロックとは別に 1 段として数える。
+        let cond = self.with_nesting(|parser| parser.parse_expr());
         self.suppress_block_calls -= 1;
         let cond = cond?;
         let body = self.parse_brace_block()?;
@@ -226,6 +238,8 @@ impl Parser {
     fn parse_try_rescue(&mut self) -> Result<Expr, Box<dyn Error>> {
         let span = self.peek_span().unwrap_or(Span::new(1, 1));
         self.expect(Token::Try)?;
+        // 仕様 §2: delimiter の内側では `try` と本体 `{` の間の改行も無視する。
+        self.skip_newlines_inside_delimiter();
         let try_body = self.parse_brace_block()?;
         self.skip_newlines();
         self.expect(Token::Rescue)?;
@@ -264,7 +278,14 @@ impl Parser {
     fn parse_or(&mut self) -> Result<Expr, Box<dyn Error>> {
         let mut left = self.parse_and()?;
         self.skip_newlines_inside_delimiter();
+        // A left-associative chain builds one AST level per iteration, but the
+        // loop itself is iterative. Charge nesting so the limit fires before a
+        // deep chain exists; otherwise the rejected AST would be freed by the
+        // recursive `Box` drop after parsing and could overflow a small stack.
+        let mut chain = 0usize;
         while self.at(&Token::OrOr) {
+            self.enter_nesting()?;
+            chain += 1;
             let span = left.span;
             self.bump();
             let right = self.parse_and()?;
@@ -278,12 +299,16 @@ impl Parser {
             );
             self.skip_newlines_inside_delimiter();
         }
+        self.leave_nesting_chain(chain);
         Ok(left)
     }
     fn parse_and(&mut self) -> Result<Expr, Box<dyn Error>> {
         let mut left = self.parse_comparison()?;
         self.skip_newlines_inside_delimiter();
+        let mut chain = 0usize;
         while self.at(&Token::AndAnd) {
+            self.enter_nesting()?;
+            chain += 1;
             let span = left.span;
             self.bump();
             let right = self.parse_comparison()?;
@@ -297,6 +322,7 @@ impl Parser {
             );
             self.skip_newlines_inside_delimiter();
         }
+        self.leave_nesting_chain(chain);
         Ok(left)
     }
     fn parse_comparison(&mut self) -> Result<Expr, Box<dyn Error>> {
@@ -311,11 +337,15 @@ impl Parser {
             self.parse_unary()?
         };
         self.skip_newlines_inside_delimiter();
+        let mut chain = 0usize;
         while let Some(op) = BINARY_LEVELS[level]
             .iter()
             .find(|(t, _)| self.at(t))
             .map(|(_, op)| *op)
         {
+            // Same reasoning as `parse_or`: each iteration adds an AST level.
+            self.enter_nesting()?;
+            chain += 1;
             let span = left.span;
             self.bump();
             let right = if level + 1 < BINARY_LEVELS.len() {
@@ -333,6 +363,7 @@ impl Parser {
             );
             self.skip_newlines_inside_delimiter();
         }
+        self.leave_nesting_chain(chain);
         Ok(left)
     }
     fn parse_unary(&mut self) -> Result<Expr, Box<dyn Error>> {
@@ -365,9 +396,17 @@ impl Parser {
     }
     fn parse_call(&mut self) -> Result<Expr, Box<dyn Error>> {
         let mut expr = self.parse_primary()?;
+        // Postfix operators (`a.b`, `a.b()`, `a[i]`, `a()`) are parsed in a
+        // loop, but each one wraps `expr` in a new AST level. Charge nesting
+        // per iteration for the same reason as the binary loops: a rejected
+        // `x.a.a...` chain must not be built thousands of levels deep only to
+        // overflow the stack in its recursive `Drop`.
+        let mut chain = 0usize;
         loop {
             self.skip_newlines_inside_delimiter();
             if self.at(&Token::Dot) {
+                self.enter_nesting()?;
+                chain += 1;
                 let span = expr.span;
                 self.bump();
                 self.skip_newlines_inside_delimiter();
@@ -395,15 +434,15 @@ impl Parser {
                     );
                 }
             } else if self.at(&Token::LBracket) {
+                self.enter_nesting()?;
+                chain += 1;
                 let span = expr.span;
                 self.bump();
-                self.enter_nesting()?;
                 self.depth += 1;
                 self.skip_newlines();
                 let index = self.parse_expr();
                 self.skip_newlines();
                 self.depth -= 1;
-                self.leave_nesting();
                 let index = index?;
                 self.expect(Token::RBracket)?;
                 expr = Expr::new(
@@ -414,6 +453,8 @@ impl Parser {
                     span,
                 );
             } else if self.at(&Token::LParen) {
+                self.enter_nesting()?;
+                chain += 1;
                 let span = expr.span;
                 let args = self.parse_args()?;
                 let block = if self.suppress_block_calls == 0 {
@@ -433,6 +474,7 @@ impl Parser {
                 break;
             }
         }
+        self.leave_nesting_chain(chain);
         Ok(expr)
     }
     fn parse_primary(&mut self) -> Result<Expr, Box<dyn Error>> {
@@ -628,7 +670,10 @@ impl Parser {
         if self.is_arg_start() {
             let mut args = vec![];
             loop {
-                args.push(self.parse_arg()?);
+                // 括弧なし引数は区切りが無いため、`f f f ... 1` の引数式の再帰が
+                // そのまま Rust のスタックになる。括弧ありの引数リストと同じく、
+                // 引数 1 つを 1 段として数える。
+                args.push(self.with_nesting(|parser| parser.parse_arg())?);
                 if self.at(&Token::Comma) {
                     self.bump();
                 } else {
@@ -878,6 +923,18 @@ impl Parser {
         self.nesting = self.nesting.saturating_sub(1);
     }
 
+    /// Release the nesting charged by one left-associative chain.
+    ///
+    /// The chain parsers (`parse_or`, `parse_and`, `parse_binary_level`,
+    /// `parse_call`) call `enter_nesting` once per loop iteration so a
+    /// too-deep chain is rejected before its AST is built.  Once the chain is
+    /// complete it is a single expression again, so all those charges have to
+    /// be returned in one step; charging them for the rest of the statement
+    /// would reject unrelated sibling expressions.
+    fn leave_nesting_chain(&mut self, levels: usize) {
+        self.nesting = self.nesting.saturating_sub(levels);
+    }
+
     fn with_nesting<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, Box<dyn Error>>,
@@ -934,9 +991,14 @@ impl Parser {
         let mut stack = vec![(expr, initial_depth)];
         while let Some((expr, depth)) = stack.pop() {
             if depth > max {
-                return Err(self.parse_err(format!(
-                    "parser nesting limit exceeded (max {max}, observed {depth})"
-                )));
+                // Point at the expression that tripped the guard rather than
+                // at the current parser position (usually EOF for the
+                // post-parse walk).
+                return Err(FlareError::parse(
+                    format!("parser nesting limit exceeded (max {max}, observed {depth})"),
+                    Some(expr.span),
+                )
+                .into());
             }
             let child_depth = depth.saturating_add(1);
             match &expr.kind {
@@ -1065,9 +1127,19 @@ impl Parser {
         let mut stack = vec![(stmt, initial_depth)];
         while let Some((stmt, depth)) = stack.pop() {
             if depth > max {
-                return Err(self.parse_err(format!(
-                    "parser nesting limit exceeded (max {max}, observed {depth})"
-                )));
+                // Report the statement's own expression span. `Stmt::Def` and
+                // `Return(None)` carry no span, so they keep no position
+                // instead of pointing at EOF.
+                let span = match stmt {
+                    Stmt::Expr(expr) | Stmt::Return(Some(expr)) => Some(expr.span),
+                    Stmt::Assign { value, .. } => Some(value.span),
+                    Stmt::Def { .. } | Stmt::Return(None) => None,
+                };
+                return Err(FlareError::parse(
+                    format!("parser nesting limit exceeded (max {max}, observed {depth})"),
+                    span,
+                )
+                .into());
             }
             // Expressions ride the statement's depth (`enter_nesting` only
             // advances for constructs). Def params/body step one level deeper,
@@ -1205,6 +1277,45 @@ mod tests {
         let source = "fn() {\n".repeat(64) + "1\n" + &"}\n".repeat(64);
         let err = parse_with_depth(&source, 8).unwrap_err();
         assert!(format!("{err}").contains("nesting limit exceeded"), "{err}");
+    }
+
+    #[test]
+    fn deeply_nested_if_and_while_conditions_are_rejected_during_parsing() {
+        // The in-parser guard must fire while the condition is still being
+        // parsed.  origin/main parses all 64 levels and only the post-parse AST
+        // walk sees the depth, so the trailing `)` error wins there.  A
+        // trailing token that lexes cleanly keeps the two behaviours
+        // distinguishable without overflowing the test thread.
+        let if_chain = "if ".repeat(64) + "true " + &"{1} ".repeat(64) + ")";
+        let err = parse_with_depth(&if_chain, 8).unwrap_err();
+        assert!(format!("{err}").contains("nesting limit exceeded"), "{err}");
+
+        let while_chain = "while ".repeat(64) + "true " + &"{1} ".repeat(64) + ")";
+        let err = parse_with_depth(&while_chain, 8).unwrap_err();
+        assert!(format!("{err}").contains("nesting limit exceeded"), "{err}");
+    }
+
+    #[test]
+    fn deeply_nested_bare_call_arguments_are_rejected_during_parsing() {
+        // Same shape as above: on origin/main the 64 `f` arguments parse and
+        // the trailing `)` is reported instead of the nesting limit.
+        let source = "f ".repeat(64) + "1)";
+        let err = parse_with_depth(&source, 8).unwrap_err();
+        assert!(format!("{err}").contains("nesting limit exceeded"), "{err}");
+    }
+
+    #[test]
+    fn if_conditions_and_bare_arguments_count_one_level_each() {
+        // Each nested `if`/`while` in a condition, and each paren-less argument,
+        // advances the budget by exactly one level.  The body block of an `if`
+        // counts on its own, so a nested `if` chain in the condition must not be
+        // charged twice for the same construct.
+        assert!(parse_with_depth("if if if 1 {1} {1} {1}", 3).is_ok());
+        assert!(parse_with_depth("if if if 1 {1} {1} {1}", 2).is_err());
+        assert!(parse_with_depth("while while while true {1} {1} {1}", 3).is_ok());
+        assert!(parse_with_depth("while while while true {1} {1} {1}", 2).is_err());
+        assert!(parse_with_depth("f f f 1", 3).is_ok());
+        assert!(parse_with_depth("f f f 1", 2).is_err());
     }
 
     #[test]

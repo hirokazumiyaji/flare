@@ -35,6 +35,19 @@ fn assert_budget_error_kind(err: Box<dyn std::error::Error>, kind: ErrorKind, ne
     );
 }
 
+/// Run a regression case on a thread with the 2 MiB stack the default budgets
+/// are sized for (libtest and embedded hosts use small stacks).  A stack
+/// overflow aborts the whole test process, so a guard regression fails the run
+/// loudly instead of being swallowed; assertion panics propagate via `join`.
+fn on_two_mib_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawn 2 MiB thread")
+        .join()
+        .expect("2 MiB thread panicked");
+}
+
 #[test]
 fn infinite_recursion_is_a_controlled_error() {
     let mut rt = runtime_with(RuntimeLimits::default().with_max_call_depth(32));
@@ -188,11 +201,150 @@ fn deep_parser_nesting_is_a_controlled_error() {
 }
 
 #[test]
+fn default_parser_depth_keeps_95_nested_parentheses_safe_on_a_2_mib_stack() {
+    // Regression for #318: with the old default of 128, 95 nested
+    // parentheses (a legal input) exhausted a 2 MiB stack before the parser
+    // could report its limit. Reaching the guard, not success, is the expected
+    // outcome now; either way the process must survive with a positioned
+    // parse error.
+    on_two_mib_stack(|| {
+        let src = format!("{}1{}", "(".repeat(95), ")".repeat(95));
+        let err = flare::run_script(&src).unwrap_err();
+        let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+        assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr:?}");
+        assert!(ferr.span.is_some(), "expected a positioned error: {ferr:?}");
+        assert!(
+            ferr.message.contains("parser nesting limit exceeded"),
+            "{ferr:?}"
+        );
+    });
+}
+
+#[test]
+fn default_parser_depth_boundary_holds_on_a_2_mib_stack() {
+    // Whatever the shipped default is, it must be accepted on a 2 MiB stack
+    // and one level beyond it must be a normal error. This keeps the measured
+    // default and the implementation coherent.
+    on_two_mib_stack(|| {
+        let max = RuntimeLimits::default()
+            .max_parser_depth
+            .expect("the default parser depth is finite");
+        let accepted = format!("{}1{}", "(".repeat(max), ")".repeat(max));
+        assert_eq!(
+            flare::run_script(&accepted).unwrap(),
+            Value::Int(1),
+            "{max} nested parentheses should be accepted"
+        );
+        let rejected = format!("{}1{}", "(".repeat(max + 1), ")".repeat(max + 1));
+        let err = flare::run_script(&rejected).unwrap_err();
+        assert!(
+            format!("{err}").contains("parser nesting limit exceeded"),
+            "{err}"
+        );
+    });
+}
+
+#[test]
+fn rejected_deep_postfix_chain_does_not_abort_on_a_2_mib_stack() {
+    // Regression for #318: the chain used to be parsed into a ~50,000-deep
+    // AST, rejected by the post-parse depth walk, and then dropped
+    // recursively while unwinding, which aborted a 2 MiB stack. The parser
+    // must reject it while parsing, at the offending token rather than EOF.
+    on_two_mib_stack(|| {
+        let src = format!("x = 1\nx{}", ".a".repeat(49_900));
+        let err = flare::run_script(&src).unwrap_err();
+        let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+        assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr:?}");
+        let span = ferr.span.expect("positioned error");
+        assert_eq!(span.line, 2, "error should point at the chain: {ferr:?}");
+        assert!(
+            ferr.message.contains("parser nesting limit exceeded"),
+            "{ferr:?}"
+        );
+    });
+}
+
+#[test]
+fn rejected_deep_binary_chain_does_not_abort_on_a_2_mib_stack() {
+    // The same failure mode exists for every iterative left-associative loop;
+    // cover the binary-operator one as well.
+    on_two_mib_stack(|| {
+        let src = format!("x = 1{}", "+1".repeat(30_000));
+        let err = flare::run_script(&src).unwrap_err();
+        let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+        assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr:?}");
+        assert!(ferr.span.is_some(), "expected a positioned error: {ferr:?}");
+        assert!(
+            ferr.message.contains("parser nesting limit exceeded"),
+            "{ferr:?}"
+        );
+    });
+}
+
+#[test]
+fn chain_nesting_is_released_between_sibling_expressions() {
+    // Each array item holds a 20-operand chain, well under the default of 32.
+    // If a completed chain did not return its nesting charges, the later
+    // siblings would inherit them and be rejected incorrectly.
+    let item = vec!["1"; 20].join(" + ");
+    let src = format!("[{}]", vec![item; 4].join(", "));
+    let value = flare::run_script(&src).unwrap();
+    assert_eq!(
+        value,
+        Value::Array(vec![
+            Value::Int(20),
+            Value::Int(20),
+            Value::Int(20),
+            Value::Int(20),
+        ])
+    );
+}
+
+#[test]
 fn deep_unary_nesting_does_not_overflow_the_stack() {
     let src = format!("{}1", "!".repeat(5_000));
     let err = flare::run_script(&src).unwrap_err();
     let text = format!("{err}");
     assert!(text.contains("parser nesting limit exceeded"), "{text:?}");
+}
+
+#[test]
+fn flat_chain_depth_errors_point_at_the_offending_expression() {
+    // The iterative postfix/binary loops charge the depth budget while
+    // parsing (issue #318), so flat chains are rejected before the post-parse
+    // walk. The reported position must point into the chain, never at EOF.
+    let mut rt1 = runtime_with(RuntimeLimits::default().with_max_parser_depth(4));
+    let err = rt1.run("1 + 1 + 1 + 1 + 1 + 1").unwrap_err();
+    let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+    assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr}");
+    assert_eq!(ferr.message, "parser nesting limit exceeded (max 4)");
+    assert_ne!(
+        ferr.span,
+        Some(flare::Span::new(1, 22)),
+        "must not point at EOF"
+    );
+    assert_eq!(ferr.span, Some(flare::Span::new(1, 19)), "{ferr}");
+
+    let mut rt2 = runtime_with(RuntimeLimits::default().with_max_parser_depth(4));
+    let err = rt2.run("m.a.a.a.a.a").unwrap_err();
+    let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+    assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr}");
+    assert_eq!(ferr.message, "parser nesting limit exceeded (max 4)");
+    assert_eq!(ferr.span, Some(flare::Span::new(1, 10)), "{ferr}");
+}
+
+#[test]
+fn nested_def_depth_errors_point_at_the_offending_statement() {
+    // Nested brace blocks are charged during parsing (issue #316), so this
+    // input now trips the parse-time guard before the post-parse statement
+    // walk. Either path must report a positioned error, never EOF.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(3));
+    let source = "def a() {\ndef b() {\ndef c() { 1 }\n}\n}\n1";
+    let err = rt.run(source).unwrap_err();
+    let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+    assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr}");
+    assert_eq!(ferr.message, "parser nesting limit exceeded (max 3)");
+    assert_eq!(ferr.span, Some(flare::Span::new(2, 7)), "{ferr}");
 }
 
 #[test]
@@ -206,6 +358,37 @@ fn deep_else_if_chain_does_not_overflow_the_stack() {
     let err = flare::run_script(&src).unwrap_err();
     let text = format!("{err}");
     assert!(text.contains("parser nesting limit exceeded"), "{text:?}");
+}
+
+#[test]
+fn deep_if_chain_does_not_overflow_the_stack() {
+    // Issue #316: a ~1.4 KB `if if if ...` chain overflowed the native stack
+    // because the condition expression did not enter the parser-depth guard.
+    // The budget is tightened here because libtest threads have a smaller
+    // stack than the CLI's main thread; the default-depth path is covered by
+    // `tests/cli.rs`.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(8));
+    let src = format!("{}true {}", "if ".repeat(350), "{1} ".repeat(350));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error_kind(err, ErrorKind::Parse, "parser nesting limit exceeded");
+}
+
+#[test]
+fn deep_while_chain_does_not_overflow_the_stack() {
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(8));
+    let src = format!("{}true {}", "while ".repeat(350), "{1} ".repeat(350));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error_kind(err, ErrorKind::Parse, "parser nesting limit exceeded");
+}
+
+#[test]
+fn deep_bare_call_chain_does_not_overflow_the_stack() {
+    // Issue #316: paren-less arguments (`f f f ... 1`) recursed through
+    // `parse_args` without any depth accounting.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(8));
+    let src = format!("{}1", "f ".repeat(400));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error_kind(err, ErrorKind::Parse, "parser nesting limit exceeded");
 }
 
 #[test]
@@ -382,7 +565,7 @@ fn external_asts_are_depth_checked_before_evaluation() {
 
     // An embedder can hand the public API an AST it built itself, so the
     // parser-depth budget has to hold for ASTs that never went through the
-    // parser. A unary chain far past the default depth of 128 would otherwise
+    // parser. A unary chain far past the default depth of 32 would otherwise
     // recurse through `eval_expr` until the thread stack is gone.
     let mut expr = Expr::new(ExprKind::Int(1), Span::new(1, 1));
     for _ in 0..5_000 {
@@ -590,6 +773,206 @@ fn string_size_budget_enforces_limit_on_concat_and_interpolation() {
     assert_budget_error(err, "string size limit exceeded");
 }
 
+/// Build a script that materializes a string of `size` `a` characters using
+/// only concatenation, so the test source stays small and the budget check is
+/// what fails instead of the source or token limits. `size` must be a power of
+/// two.
+fn repeat_a_script(size: usize) -> String {
+    assert!(size.is_power_of_two());
+    let mut lines = vec!["a1 = \"a\"".to_string()];
+    let mut current = 1usize;
+    while current < size {
+        let next = current * 2;
+        lines.push(format!("a{next} = a{current} + a{current}"));
+        current = next;
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn replace_checks_result_size_before_allocating() {
+    // Before the pre-check this script allocated a 256 MiB result
+    // (16,384 * 16,384 bytes) and only then failed the 20 KB budget. It must
+    // now fail before the result is allocated.
+    let src = format!(
+        "{}\nb = a16384.replace(\"a\", \"b\")\na16384.replace(\"a\", b)",
+        repeat_a_script(16_384)
+    );
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(20_000));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 20000)");
+}
+
+#[test]
+fn replace_rejects_terabyte_amplification_before_allocating() {
+    // Two 8 MiB strings make `replace` request 8 MiB * 8 MiB = 64 TiB. Before
+    // the pre-check the result string was allocated first, so this input
+    // aborted the process instead of reporting the budget error.
+    let src = format!(
+        "{}\nb = a8388608.replace(\"a\", \"b\")\na8388608.replace(\"a\", b)",
+        repeat_a_script(8 * 1024 * 1024)
+    );
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(16 * 1024 * 1024));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 16777216)");
+}
+
+#[test]
+fn replace_budget_error_cannot_be_rescued() {
+    let limits = RuntimeLimits::default().with_max_string_bytes(10);
+    let mut rt = runtime_with(limits);
+    // 4 chars with 5 insertions of 2 bytes expand to 14 bytes.
+    let err = rt
+        .run(r#"try { "aaaa".replace("", "bb") } rescue { "caught" }"#)
+        .unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 10)");
+}
+
+#[test]
+fn join_checks_result_size_before_allocating() {
+    let limits = RuntimeLimits::default().with_max_string_bytes(10);
+    let mut rt = runtime_with(limits);
+
+    // 12 bytes of elements plus 2 separator bytes exceed a 10-byte budget.
+    let err = rt
+        .run("[\"aaaa\", \"aaaa\", \"aaaa\"].join(\",\")")
+        .unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 10)");
+
+    // The separator counts toward the result length.
+    let err = rt.run("[\"12345\", \"67890\"].join(\"-\")").unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 10)");
+
+    // Non-string elements are measured by their `to_s` output.
+    let err = rt.run("[1234567890, 1].join(\"\")").unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 10)");
+
+    // The same values without the separator stay within the budget.
+    let out = rt.run("[\"12345\", \"67890\"].join(\"\")").unwrap();
+    assert_eq!(out, Value::Str("1234567890".to_string()));
+
+    // Every element fits the 20 KB budget, but their joined sum does not.
+    let src = format!(
+        "{}\n[a16384, a16384, a16384].join(\"\")",
+        repeat_a_script(16_384)
+    );
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(20_000));
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 20000)");
+}
+
+#[test]
+fn split_checks_node_budget_before_allocating() {
+    // `split("")` makes one `Value` per character; before this check the whole
+    // over-budget array was materialized before `check_value` saw it.
+    let limits = RuntimeLimits::default().with_max_value_nodes(10);
+    let mut rt = runtime_with(limits);
+    let err = rt.run("\"abcdefghij\".split(\"\")").unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 10)");
+
+    // A non-empty separator also owns one node per piece plus the array node.
+    let err = rt.run("\"a,a,a,a,a,a,a,a,a,a\".split(\",\")").unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 10)");
+
+    // At exactly the budget the same scripts succeed.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_value_nodes(11));
+    let out = rt.run("\"abcdefghij\".split(\"\")").unwrap();
+    assert_eq!(
+        out,
+        Value::Array(
+            "abcdefghij"
+                .chars()
+                .map(|c| Value::Str(c.to_string()))
+                .collect()
+        )
+    );
+    let out = rt.run("\"a,a,a,a,a,a,a,a,a,a\".split(\",\")").unwrap();
+    assert_eq!(
+        out,
+        Value::Array((0..10).map(|_| Value::Str("a".to_string())).collect())
+    );
+}
+
+#[test]
+fn string_method_edges_close_to_the_string_budget_are_unchanged() {
+    let limits = RuntimeLimits::default().with_max_string_bytes(10);
+    let mut rt = runtime_with(limits);
+
+    // `split` pieces are substrings of the already validated receiver, so a
+    // 10-byte receiver still splits even when the budget equals its length.
+    let out = rt.run("\"abcdefghij\".split(\"\")").unwrap();
+    assert_eq!(
+        out,
+        Value::Array(
+            "abcdefghij"
+                .chars()
+                .map(|c| Value::Str(c.to_string()))
+                .collect()
+        )
+    );
+    // Existing edge cases: no leading/trailing empties for an empty
+    // separator, but they are kept for a non-empty one.
+    assert_eq!(rt.run("\"\".split(\"\")").unwrap(), Value::Array(vec![]));
+    assert_eq!(
+        rt.run("\"\".split(\",\")").unwrap(),
+        Value::Array(vec![Value::Str(String::new())])
+    );
+    assert_eq!(
+        rt.run("\",a,\".split(\",\")").unwrap(),
+        Value::Array(vec![
+            Value::Str(String::new()),
+            Value::Str("a".to_string()),
+            Value::Str(String::new()),
+        ])
+    );
+
+    // `join` edges: omitted and empty separators, an empty array, and a
+    // result exactly at the limit.
+    assert_eq!(
+        rt.run("[\"a\", \"b\"].join()").unwrap(),
+        Value::Str("ab".to_string())
+    );
+    assert_eq!(rt.run("[].join(\",\")").unwrap(), Value::Str(String::new()));
+    assert_eq!(
+        rt.run("[1, 2, 3].join(\"-\")").unwrap(),
+        Value::Str("1-2-3".to_string())
+    );
+    assert_eq!(
+        rt.run("[\"\", \"\"].join(\",\")").unwrap(),
+        Value::Str(",".to_string())
+    );
+
+    // `replace` edges: shorter replacements shrink, an empty pattern inserts
+    // at every char boundary, and a result exactly at the limit is allowed.
+    assert_eq!(
+        rt.run(r#""banana".replace("a", "o")"#).unwrap(),
+        Value::Str("bonono".to_string())
+    );
+    assert_eq!(
+        rt.run(r#""abc".replace("", "-")"#).unwrap(),
+        Value::Str("-a-b-c-".to_string())
+    );
+    assert_eq!(
+        rt.run(r#""aaaaaaaaaa".replace("aa", "")"#).unwrap(),
+        Value::Str(String::new())
+    );
+    assert_eq!(
+        rt.run(r#""aaaaa".replace("a", "aa")"#).unwrap(),
+        Value::Str("a".repeat(10))
+    );
+}
+
+#[test]
+fn replace_result_within_string_budget_is_unchanged() {
+    let src = format!(
+        "{}\nb = a16.replace(\"a\", \"b\")\na16.replace(\"a\", b)",
+        repeat_a_script(16)
+    );
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(256));
+    let out = rt.run(&src).unwrap();
+    assert_eq!(out, Value::Str("b".repeat(256)));
+}
+
 #[test]
 fn bytes_size_budget_enforces_limit_on_bytes_and_storage() {
     let limits = RuntimeLimits::default().with_max_bytes_size(5);
@@ -775,4 +1158,161 @@ fn small_sorts_keep_their_ordering() {
             Value::Str("b".to_string()),
         ])
     );
+}
+#[test]
+fn default_value_byte_budget_is_finite_and_covers_one_max_payload() {
+    let limits = RuntimeLimits::default();
+    assert_eq!(limits.max_value_bytes, Some(flare::DEFAULT_MAX_VALUE_BYTES));
+    // The aggregate ceiling must not make the per-value byte-size budget
+    // unreachable for a single legitimate payload.
+    const {
+        assert!(flare::DEFAULT_MAX_VALUE_BYTES >= flare::DEFAULT_MAX_BYTES_SIZE);
+        assert!(flare::DEFAULT_MAX_VALUE_BYTES > flare::DEFAULT_MAX_STRING_BYTES);
+    }
+    assert!(RuntimeLimits::unlimited().max_value_bytes.is_none());
+}
+
+#[test]
+fn value_bytes_counts_strings_bytes_and_map_keys() {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("key".to_string(), Value::Str("value".to_string()));
+    let value = Value::Array(vec![
+        Value::Str("abc".to_string()),
+        Value::Bytes(vec![0; 4]),
+        Value::Map(map),
+        Value::Int(1),
+        Value::Bool(true),
+    ]);
+    // "abc" (3) + Bytes(4) + map key "key" (3) + map value "value" (5).
+    assert_eq!(flare::value_bytes(&value), 15);
+    assert_eq!(flare::value_bytes(&Value::Int(1)), 0);
+    assert_eq!(
+        flare::value_bytes(&Value::ArrayUnion(vec![Value::Bytes(vec![1, 2])])),
+        2
+    );
+}
+
+#[test]
+fn validate_value_limits_with_bytes_enforces_the_aggregate_budget() {
+    use flare::validate_value_limits_with_bytes;
+
+    let nested = Value::Array(vec![Value::Str("toolarge".to_string())]);
+    assert!(validate_value_limits_with_bytes(&nested, None, None, None, None, Some(8)).is_ok());
+    assert!(validate_value_limits_with_bytes(&nested, None, None, None, None, Some(7)).is_err());
+
+    let map = Value::Map(std::collections::BTreeMap::from([(
+        "key".to_string(),
+        Value::Int(1),
+    )]));
+    assert!(validate_value_limits_with_bytes(&map, None, None, None, None, Some(3)).is_ok());
+    assert!(validate_value_limits_with_bytes(&map, None, None, None, None, Some(2)).is_err());
+}
+
+#[test]
+fn aggregate_byte_budget_stops_array_amplification_before_gigabytes() {
+    // Mirror of issue #319's `array(b, b, ...)` / `[b, b, ...]` reproduction
+    // with small numbers: `b` is 128 KiB (17 doublings), so a 1,000,000 byte
+    // aggregate budget rejects the 500-element amplification after eight
+    // clones instead of materializing the hundreds of MiB the unbudgeted form
+    // would need. The same shape with an 8 MiB string is what allocated 4 GB.
+    let args = vec!["b"; 500].join(",");
+    let preamble = "b = range(1, 18).reduce(\"a\") { |acc, i| acc + acc }";
+    for src in [
+        format!("{preamble}\narray({args})"),
+        format!("{preamble}\n[{args}]"),
+    ] {
+        let limits = RuntimeLimits::default().with_max_value_bytes(1_000_000);
+        let mut rt = runtime_with(limits);
+        let err = rt.run(&src).unwrap_err();
+        assert_budget_error(err, "value byte limit exceeded (max 1000000)");
+    }
+}
+
+#[test]
+fn aggregate_byte_budget_is_charged_incrementally_for_map_literals() {
+    let entries = (0..500)
+        .map(|index| format!("k{index}: b"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let src = format!("b = range(1, 18).reduce(\"a\") {{ |acc, i| acc + acc }}\n{{{entries}}}");
+    let limits = RuntimeLimits::default().with_max_value_bytes(1_000_000);
+    let mut rt = runtime_with(limits);
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error(err, "value byte limit exceeded (max 1000000)");
+}
+
+#[test]
+fn map_keys_count_toward_the_value_byte_budget() {
+    // Two 4-byte keys already exceed a 7-byte aggregate budget even though
+    // both values are Ints and no string size limit is involved.
+    let limits = RuntimeLimits::default().with_max_value_bytes(7);
+    let mut rt = runtime_with(limits);
+    let err = rt.run("{\"abcd\": 1, \"efgh\": 2}").unwrap_err();
+    assert_budget_error(err, "value byte limit exceeded (max 7)");
+
+    // A tree at exactly the budget is valid.
+    let out = rt.run("{\"abcd\": 1}").unwrap();
+    assert_eq!(
+        out,
+        Value::Map(std::collections::BTreeMap::from([(
+            "abcd".to_string(),
+            Value::Int(1)
+        )]))
+    );
+}
+
+#[test]
+fn normal_arrays_and_maps_still_fit_the_value_byte_budget() {
+    let limits = RuntimeLimits::default().with_max_value_bytes(1_000_000);
+    let mut rt = runtime_with(limits);
+    let src = "b = range(1, 8).reduce(\"a\") { |acc, i| acc + acc }\n\
+               [b, b, {name: \"flare\", tags: [\"a\", b]}]";
+    let out = rt.run(src).unwrap();
+    let b = Value::Str("a".repeat(128));
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("name".to_string(), Value::Str("flare".to_string()));
+    map.insert(
+        "tags".to_string(),
+        Value::Array(vec![Value::Str("a".to_string()), b.clone()]),
+    );
+    assert_eq!(out, Value::Array(vec![b.clone(), b, Value::Map(map)]));
+}
+
+#[test]
+fn try_rescue_cannot_catch_the_aggregate_value_byte_budget() {
+    let args = ["b"; 8].join(",");
+    let src = format!(
+        "b = range(1, 18).reduce(\"a\") {{ |acc, i| acc + acc }}\n\
+         try {{ array({args}) }} rescue {{ \"rescued\" }}"
+    );
+    let limits = RuntimeLimits::default().with_max_value_bytes(1_000_000);
+    let mut rt = runtime_with(limits);
+    let err = rt.run(&src).unwrap_err();
+    assert_budget_error(err, "value byte limit exceeded (max 1000000)");
+}
+
+#[test]
+fn array_map_cannot_accumulate_past_the_value_byte_budget() {
+    // `range` contributes no string bytes, but every block result is a clone
+    // of `b`. Charging the result array as it is built stops the clone storm
+    // at the budget instead of after the whole array exists.
+    let src =
+        "b = range(1, 18).reduce(\"a\") { |acc, i| acc + acc }\nrange(1, 100).map { |x| b }.len()";
+    let limits = RuntimeLimits::default().with_max_value_bytes(1_000_000);
+    let mut rt = runtime_with(limits);
+    let err = rt.run(src).unwrap_err();
+    assert_budget_error(err, "value byte limit exceeded (max 1000000)");
+}
+
+#[test]
+fn array_sort_by_keys_cannot_accumulate_past_the_value_byte_budget() {
+    // The keys are discarded after sorting, but a block that returns a clone
+    // of `b` makes the runtime hold one clone per element while it builds the
+    // keyed list.
+    let src =
+        "b = range(1, 18).reduce(\"a\") { |acc, i| acc + acc }\nrange(1, 100).sort_by { |x| b }.len()";
+    let limits = RuntimeLimits::default().with_max_value_bytes(1_000_000);
+    let mut rt = runtime_with(limits);
+    let err = rt.run(src).unwrap_err();
+    assert_budget_error(err, "value byte limit exceeded (max 1000000)");
 }
