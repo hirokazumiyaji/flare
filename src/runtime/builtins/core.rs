@@ -94,11 +94,19 @@ pub fn builtin_to_i(
 }
 
 pub fn builtin_array(
-    _rt: &mut Evaluator<'_>,
+    rt: &mut Evaluator<'_>,
     args: Vec<Value>,
     _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
+    // `eval_call_args` already charged every argument incrementally, which is
+    // where the clones that make `array(b, b, ...)` amplify are allocated.
+    // Charge the finished element list as well so this entry point stays safe
+    // on its own (and to keep the check next to the value it produces).
+    let mut bytes = 0usize;
+    for value in &args {
+        rt.charge_value_tree(&mut bytes, value)?;
+    }
     Ok(ExecFlow::Value(Value::Array(args)))
 }
 

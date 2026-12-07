@@ -978,4 +978,17 @@ mod tests {
             "cannot update field path: field \"a\" is not a map"
         );
     }
+
+    #[test]
+    fn nest_field_paths_handles_twenty_thousand_segments_iteratively() {
+        // The shared `validate_field_path` rejects paths over 20 segments
+        // before this helper runs, but the nesting loop itself must not
+        // recurse into a native stack overflow (#315).
+        let key = vec!["a"; 20_000].join(".");
+        let plain = BTreeMap::from([(key, Value::Int(1))]);
+        let nested = nest_field_paths(plain).unwrap();
+        // Leaking the 20,000-deep map keeps a recursive `Drop` out of the
+        // test; the path under test is the insertion loop.
+        std::mem::forget(nested);
+    }
 }

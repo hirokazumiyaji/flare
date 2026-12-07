@@ -5,7 +5,7 @@ use crate::ast::Block;
 use crate::error::BudgetError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::expect_string;
-use crate::value::{validate_value_limits, BuiltinModule, Value};
+use crate::value::{validate_value_limits_with_bytes, BuiltinModule, Value};
 
 pub fn builtin_io_file(
     _rt: &mut Evaluator<'_>,
@@ -34,10 +34,13 @@ pub(super) fn validate_value_budget(
     rt: &Evaluator<'_>,
     value: &Value,
 ) -> Result<(), Box<dyn Error>> {
-    validate_value_limits(
+    validate_value_limits_with_bytes(
         value,
         rt.state.limits.max_value_depth,
         rt.state.limits.max_value_nodes,
+        rt.state.limits.max_string_bytes,
+        rt.state.limits.max_bytes_size,
+        rt.state.limits.max_value_bytes,
     )
     .map_err(|e| BudgetError::new(e.to_string()))?;
     Ok(())
@@ -91,14 +94,16 @@ pub struct BoundedWriter<W> {
     inner: W,
     written: usize,
     max_bytes: Option<usize>,
+    limit_template: &'static str,
 }
 
 impl<W> BoundedWriter<W> {
-    pub fn new(inner: W, max_bytes: Option<usize>) -> Self {
+    pub fn new(inner: W, max_bytes: Option<usize>, limit_template: &'static str) -> Self {
         Self {
             inner,
             written: 0,
             max_bytes,
+            limit_template,
         }
     }
 
@@ -111,9 +116,9 @@ impl<W: std::io::Write> std::io::Write for BoundedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if let Some(limit) = self.max_bytes {
             if self.written.saturating_add(buf.len()) > limit {
-                return Err(std::io::Error::other(format!(
-                    "resource limit exceeded: max file io bytes ({limit})"
-                )));
+                return Err(std::io::Error::other(
+                    self.limit_template.replace("{}", &limit.to_string()),
+                ));
             }
         }
         let n = self.inner.write(buf)?;

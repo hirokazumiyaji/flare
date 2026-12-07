@@ -59,6 +59,102 @@ mod unix {
         }
     }
 
+    /// Extract inline Markdown link targets, ignoring fenced code blocks.
+    fn markdown_link_targets(markdown: &str) -> Vec<String> {
+        let mut targets = Vec::new();
+        let mut in_fence = false;
+        for line in markdown.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            let mut rest = line;
+            while let Some(start) = rest.find("](") {
+                let after = &rest[start + 2..];
+                let mut depth = 0usize;
+                let mut end = None;
+                for (index, character) in after.char_indices() {
+                    match character {
+                        '(' => depth += 1,
+                        ')' if depth == 0 => {
+                            end = Some(index);
+                            break;
+                        }
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                let Some(end) = end else { break };
+                targets.push(after[..end].trim().to_string());
+                rest = &after[end + 1..];
+            }
+        }
+        targets
+    }
+
+    /// Whether a Markdown target is an absolute URL (`https:`, `mailto:`, ...)
+    /// rather than a path relative to the containing document.
+    fn has_url_scheme(target: &str) -> bool {
+        let Some(colon) = target.find(':') else {
+            return false;
+        };
+        let mut scheme = target[..colon].chars();
+        scheme.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    }
+
+    /// Every relative link in `markdown` must resolve inside the extracted
+    /// release. Anchors and absolute URLs are skipped because they do not name
+    /// an archive member.
+    fn assert_markdown_links_resolve(root: &Path, markdown: &Path) {
+        let content = fs::read_to_string(markdown)
+            .unwrap_or_else(|error| panic!("read {}: {error}", markdown.display()));
+        let relative = markdown.strip_prefix(root).unwrap_or(markdown);
+        for target in markdown_link_targets(&content) {
+            if target.is_empty()
+                || target.starts_with('#')
+                || target.starts_with("//")
+                || has_url_scheme(&target)
+            {
+                continue;
+            }
+            let path = target
+                .split(['#', '?'])
+                .next()
+                .expect("split always yields at least one element");
+            if path.is_empty() {
+                continue;
+            }
+            let resolved = markdown.parent().unwrap_or(root).join(path);
+            assert!(
+                resolved.exists(),
+                "packaged relative link from {} to {target} is missing at {}",
+                relative.display(),
+                resolved.display()
+            );
+        }
+    }
+
+    fn collect_markdown_files(directory: &Path, files: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()))
+        {
+            let path = entry.expect("read directory entry").path();
+            if path.is_dir() {
+                collect_markdown_files(&path, files);
+            } else if matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                Some("md")
+            ) {
+                files.push(path);
+            }
+        }
+    }
+
     #[test]
     fn release_tag_must_match_cargo_metadata() {
         let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
@@ -144,6 +240,7 @@ mod unix {
         for required in [
             "README.md",
             "LICENSE",
+            "rust-toolchain.toml",
             "docs/spec.md",
             "docs/firebase-security.md",
             "docs/release-checklist.md",
@@ -182,6 +279,7 @@ mod unix {
             "fl",
             "README.md",
             "LICENSE",
+            "rust-toolchain.toml",
             "docs/spec.md",
             "docs/firebase-security.md",
             "docs/release-checklist.md",
@@ -209,24 +307,19 @@ mod unix {
                 .expect("checksum path should be UTF-8"),
         ));
 
-        for (from, relative) in [
-            ("README.md", "docs/spec.md"),
-            ("README.md", "docs/firebase-security.md"),
-            ("README.md", "docs/release-checklist.md"),
-            ("README.md", "examples/scripts"),
-            ("docs/spec.md", "firebase-security.md"),
-        ] {
-            let from_path = package_dir.join(from);
-            let target = from_path.parent().expect("doc parent").join(relative);
-            assert!(
-                target.exists(),
-                "packaged relative link from {from} to {relative} is missing at {}",
-                target.display()
-            );
+        let mut markdown_files = Vec::new();
+        collect_markdown_files(&package_dir, &mut markdown_files);
+        assert!(
+            !markdown_files.is_empty(),
+            "extracted release should contain Markdown documentation"
+        );
+        for markdown in &markdown_files {
+            assert_markdown_links_resolve(&package_dir, markdown);
         }
 
         let sums = fs::read_to_string(package_dir.join("SHA256SUMS")).expect("read SHA256SUMS");
         for required in [
+            "rust-toolchain.toml",
             "docs/firebase-security.md",
             "docs/release-checklist.md",
             "examples/scripts/01_basic.fl",
