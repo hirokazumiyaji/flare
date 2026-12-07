@@ -114,6 +114,12 @@ impl Firestore for InMemoryFirestore {
 
     fn run_query_page(&self, query: &QueryRef) -> Result<super::QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
+        // `limit(0)` is an empty page on both backends: it returns before any
+        // candidate is scanned and is therefore exempt from the query-result
+        // budget (spec §7 / §13).
+        if query.limit == Some(0) {
+            return Ok(vec![]);
+        }
         let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
         let order_by = super::parse_order_by(query)?;
         let rows = super::page_borrowed_candidates(
@@ -140,6 +146,24 @@ impl Firestore for InMemoryFirestore {
             .count() as i64)
     }
 
+    /// Count with the query-result budget applied to the scan. The count is
+    /// computed from borrowed candidates, so the first match beyond
+    /// `max_results` is neither cloned nor retained.
+    fn count_query_bounded(
+        &self,
+        query: &QueryRef,
+        max_results: usize,
+    ) -> Result<i64, Box<dyn Error>> {
+        super::validate_query_filters(&query.filters)?;
+        let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
+        count_candidates_bounded(
+            self.candidates(&query.source).filter(|(path, doc)| {
+                super::matches_filters(path, doc, &query.filters, &field_paths, &normalized_values)
+            }),
+            max_results,
+        )
+    }
+
     /// The budget bounds the **matching candidates** the backend walks, not the
     /// page the script receives: `limit` / `offset` shape the page afterwards,
     /// so a `limit(3)` query over 20 matches still succeeds while the scan
@@ -152,6 +176,11 @@ impl Firestore for InMemoryFirestore {
         max_results: usize,
     ) -> Result<super::QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
+        // Same short-circuit as `run_query_page` (and the emulator): a zero
+        // limit is an empty page, not a scan that happens to return nothing.
+        if query.limit == Some(0) {
+            return Ok(vec![]);
+        }
         let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
         let order_by = super::parse_order_by(query)?;
         let mut matched = Vec::new();
@@ -236,6 +265,25 @@ impl InMemoryFirestore {
             })
             .map(|(path, doc)| (path, doc.as_ref()))
     }
+}
+
+/// Count matching candidates while enforcing the query-result budget.
+///
+/// The scan stops at the first candidate beyond `max_results`; candidates are
+/// only borrowed, so a counting query never clones a payload and never walks
+/// the rest of the store after the excess is proven.
+fn count_candidates_bounded<'a>(
+    candidates: impl Iterator<Item = (&'a String, &'a DocMap)>,
+    max_results: usize,
+) -> Result<i64, Box<dyn Error>> {
+    let mut scanned = 0usize;
+    for _ in candidates {
+        scanned += 1;
+        if scanned > max_results {
+            return Err(super::query_result_limit_error(max_results));
+        }
+    }
+    i64::try_from(scanned).map_err(|_| "query count overflow".into())
 }
 
 fn is_direct_child(collection: &str, doc_path: &str) -> bool {
@@ -594,6 +642,50 @@ mod tests {
             err.to_string()
                 .contains("query result limit exceeded (max 2)"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn bounded_count_stops_at_the_first_match_over_budget() {
+        let fs = seed_ordered_users();
+        let query = adult_query();
+
+        // Three documents match `age >= 20`; the budget is inclusive, so the
+        // count itself stays unchanged within budget and fails just above it.
+        assert_eq!(fs.count_query_bounded(&query, 3).unwrap(), 3);
+        let err = fs.count_query_bounded(&query, 2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("query result limit exceeded (max 2)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bounded_count_polls_candidates_only_until_the_budget_is_exceeded() {
+        // The 100 documents prove the scan stops after `max + 1` candidates:
+        // 3 polls, not 100. This is the in-memory half of the count-fallback
+        // parity requirement; the emulator cannot be polled this way from a
+        // unit test, so its integration test checks the same stop through an
+        // undecodable document placed after the first over-budget match.
+        let mut fs = InMemoryFirestore::default();
+        let writes: Vec<_> = (0..100i64)
+            .map(|i| set_doc(&format!("users/{i:03}"), i))
+            .collect();
+        fs.apply(writes).unwrap();
+
+        let mut polls = 0usize;
+        let source = QuerySource::Collection("users".to_string());
+        let candidates = fs.candidates(&source).inspect(|_| polls += 1);
+        let err = count_candidates_bounded(candidates, 2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("query result limit exceeded (max 2)"),
+            "{err}"
+        );
+        assert_eq!(
+            polls, 3,
+            "bounded count must stop after max + 1 candidates, not scan all 100"
         );
     }
 

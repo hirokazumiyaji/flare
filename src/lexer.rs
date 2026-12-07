@@ -72,16 +72,21 @@ struct Lexer<'a> {
     interpolation_depth: usize,
 }
 
+/// The positioned error for a source that exceeds its byte budget.
+///
+/// The lexer reports it when a decoded `&str` is too large.  The CLI's
+/// byte-counting reader reports the same value before UTF-8 validation, so an
+/// oversized file or endless stdin stream fails identically without being
+/// buffered in full (issue #324).
+pub fn source_size_error(max: usize) -> FlareError {
+    FlareError::lex(format!("source exceeds maximum size of {max} bytes"), 1, 1)
+}
+
 impl<'a> Lexer<'a> {
     fn new(input: &'a str, limits: ParserLimits) -> Result<Self, Box<dyn Error>> {
         if let Some(max) = limits.max_source_bytes {
             if input.len() > max {
-                return Err(FlareError::lex(
-                    format!("source exceeds maximum size of {max} bytes"),
-                    1,
-                    1,
-                )
-                .into());
+                return Err(source_size_error(max).into());
             }
         }
         Ok(Self {
