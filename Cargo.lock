@@ -628,6 +628,7 @@ dependencies = [
  "firestore",
  "gcloud-sdk",
  "http",
+ "libc",
  "proptest",
  "prost-types",
  "reqwest",
