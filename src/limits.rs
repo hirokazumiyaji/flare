@@ -90,7 +90,8 @@ pub struct RuntimeLimits {
     pub max_parser_depth: Option<usize>,
     /// Maximum nesting depth of runtime `Value`s (the root is depth zero).
     pub max_value_depth: Option<usize>,
-    /// Maximum number of candidates materialized by one query operation.
+    /// Maximum number of matching candidates scanned by one query or count
+    /// operation.
     pub max_query_results: Option<usize>,
     /// Maximum source size accepted by the lexer, in UTF-8 bytes.
     pub max_source_bytes: Option<usize>,

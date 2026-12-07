@@ -962,6 +962,18 @@ pub(crate) fn query_result_limit_error(max_results: usize) -> Box<dyn Error> {
     Box::new(QueryResultLimitExceeded { max_results })
 }
 
+/// Reject a count that exceeds the query-result budget.
+///
+/// Shared by the trait's compatibility fallback and the built-in backends so
+/// every path reports the same `query result limit exceeded (max N)` error.
+pub(crate) fn bounded_count_result(count: i64, max_results: usize) -> Result<i64, Box<dyn Error>> {
+    let scanned = usize::try_from(count).map_err(|_| "query count overflow")?;
+    if scanned > max_results {
+        return Err(query_result_limit_error(max_results));
+    }
+    Ok(count)
+}
+
 /// クエリの決定的な順序とページングを候補へ適用する。
 /// バックエンドが page 全体を処理できない場合の安全なフォールバックでも使う。
 pub(crate) fn apply_query_shape(
@@ -1095,6 +1107,27 @@ pub trait Firestore {
         Ok(self.run_query(query)?.len() as i64)
     }
 
+    /// Counts matching documents without scanning more than `max_results`
+    /// candidates.
+    ///
+    /// The count itself never reaches the script, so the budget bounds the
+    /// candidates the backend walks, not the returned value. The default is a
+    /// compatibility fallback over [`Firestore::count_query`]: it enforces the
+    /// budget on the returned count but cannot stop the backend's own scan.
+    /// Backends that can bound their scan (the built-in in-memory and emulator
+    /// implementations do) must override this and return the normal
+    /// `query result limit exceeded (max N)` error as soon as `max_results + 1`
+    /// matching candidates are found, so counting cannot materialize the full
+    /// collection.
+    fn count_query_bounded(
+        &self,
+        query: &QueryRef,
+        max_results: usize,
+    ) -> Result<i64, Box<dyn Error>> {
+        let count = self.count_query(query)?;
+        bounded_count_result(count, max_results)
+    }
+
     /// Run a query while refusing to return more than `max_results` matching
     /// candidates.
     ///
@@ -1187,6 +1220,13 @@ impl<T: Firestore + ?Sized> Firestore for Box<T> {
     }
     fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
         (**self).count_query(query)
+    }
+    fn count_query_bounded(
+        &self,
+        query: &QueryRef,
+        max_results: usize,
+    ) -> Result<i64, Box<dyn Error>> {
+        (**self).count_query_bounded(query, max_results)
     }
     fn run_query_bounded(
         &self,
@@ -1593,6 +1633,19 @@ mod tests {
         let firestore = FallbackFirestore;
         let query = shaped_page_query();
         let err = firestore.run_query_bounded(&query, 2).unwrap_err();
+        let limit = err
+            .downcast_ref::<QueryResultLimitExceeded>()
+            .expect("budget marker");
+        assert_eq!(limit.max_results, 2);
+    }
+
+    #[test]
+    fn default_bounded_count_enforces_the_budget_on_the_counted_candidates() {
+        let firestore = FallbackFirestore;
+        let query = shaped_page_query();
+        // `count` ignores the query's own limit, so all three candidates count.
+        assert_eq!(firestore.count_query_bounded(&query, 3).unwrap(), 3);
+        let err = firestore.count_query_bounded(&query, 2).unwrap_err();
         let limit = err
             .downcast_ref::<QueryResultLimitExceeded>()
             .expect("budget marker");
