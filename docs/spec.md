@@ -193,9 +193,29 @@ a = 2   # Error: reassignment is not allowed: a
 ```
 
 - Variables cannot be reassigned. Function names share the same namespace and cannot be redefined.
-- Defining a function with a built-in name (`puts`, `raise`, `get`, `set`, `update`, `delete`, `batch`, `transaction`, `doc`, `col`, `col_group`, `array`, `range`, `len`, `now`, `timestamp`, `bytes`, `server_timestamp`, `array_union`, `array_remove`, `delete_field`, `increment`, `storage_upload`, `storage_download`, `storage_metadata`, `storage_delete`, `auth_sign_up`, `auth_sign_in`, `auth_current_user`, `auth_sign_out`, `to_s`, `inspect`, `type_of`, `to_i`) errors with `cannot redefine builtin: <name>`. Built-in calls always take precedence.
+- Defining a function with a built-in name (`puts`, `raise`, `get`, `set`, `update`, `delete`, `batch`, `transaction`, `doc`, `col`, `col_group`, `array`, `range`, `len`, `now`, `timestamp`, `bytes`, `server_timestamp`, `array_union`, `array_remove`, `delete_field`, `increment`, `storage_upload`, `storage_download`, `storage_metadata`, `storage_delete`, `auth_sign_up`, `auth_sign_in`, `auth_current_user`, `auth_sign_out`, `to_s`, `inspect`, `type_of`, `to_i`, or one of the global aliases in [Global Built-in Aliases](#global-built-in-aliases)) errors with `cannot redefine builtin: <name>`. Built-in calls always take precedence.
 - Assigning to a name visible from an outer scope inside a function errors; shadowing is not allowed. **Function parameters** may have the same names as outer variables.
 - Parameter names cannot repeat within a function or block definition. Duplicate parameters cause a parse or definition error.
+
+### Global Built-in Aliases
+
+The following 11 names are registered as global built-ins. They are reserved names on the same terms as the core built-ins above, so `fn <name>() { ... }` errors with `cannot redefine builtin: <name>`. They are retained for backwards compatibility; each one delegates to the module API described in §17 and accepts the same arguments and keywords as its module-function equivalent.
+
+| Global alias | Arguments | Module-function equivalent |
+|------|------|------|
+| `io_file()` | 0 | `IO.File` (module value; equivalent to evaluating the module path) |
+| `io_read(path)` | 1 | `IO.read(path)` (alias of `IO.File.read`) |
+| `io_write(path, content)` | 2 | `IO.write(path, content)` (alias of `IO.File.write`) |
+| `file_read(path)` | 1 | `File.read(path)` (alias of `IO.File.read`) |
+| `file_write(path, content)` | 2 | `File.write(path, content)` (alias of `IO.File.write`) |
+| `json_parse(str)` | 1 | `JSON.parse(str)` |
+| `json_generate(value, pretty: false)` | 1–2 | `JSON.generate(value, pretty: false)` |
+| `csv_parse(str, headers: false)` | 1–2 | `CSV.parse(str, headers: false)` |
+| `csv_generate(rows)` | 1 | `CSV.generate(rows)` |
+| `yaml_parse(str)` | 1 | `YAML.parse(str)` |
+| `yaml_generate(value)` | 1 | `YAML.generate(value)` |
+
+`json_generate` and `csv_parse` accept their option either positionally or as a keyword, but not both; this is the same contract as the corresponding module method. `io_file()` returns the `File` module value and does not read a file.
 
 ### Scope Rules (Static Scope)
 
@@ -496,7 +516,14 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
 - Firestore and Auth backends can be selected independently. If both use `emulator`, both emulators are connected to.
 - Backend configuration is validated before reading stdin or a file, so an invalid configuration will not leave the CLI waiting for stdin.
 - The result is printed as `=> <inspect representation>`.
-- Errors print `error: <line>:<col>: <message>` to stderr and exit with status 1. Lex / parse errors use the offending token position; runtime / backend errors use the start of the failed top-level statement. Errors without a position (such as violations of the single-expression rule inside interpolation) print `error: <message>`.
+- Errors print `error: <line>:<col>: <message>` to stderr and exit with status 1. Lex / parse errors use the offending token position. Runtime / backend / budget errors are positioned at the failing expression (for a budget limit detected between statements, the nearest enclosing expression; see §13); statement-level errors that are not attached to an expression (such as `cannot redefine builtin` or `reassignment is not allowed`) point at the start of that statement. When an error propagates out of one or more user function calls, each call adds an indented trace line `  in <fn> at <line>:<col>`, innermost first, whose position is the call expression. For example:
+  ```
+  $ fl -e 'fn f() { update("missing/x", {a: 1}) }
+  f()'
+  error: 1:10: document not found: missing/x
+    in f at 2:1
+  ```
+  Errors without a position (such as violations of the single-expression rule inside interpolation) print `error: <message>`.
 
 ## 11. Auth API
 
@@ -582,15 +609,28 @@ Identity Toolkit error codes may include details after a colon (for example, `WE
 
 ## 12. Backends
 
-| Entry point | `in-memory` | `emulator` feature |
-|------------------|-------------|--------------------|
-| `run_script` | Firestore and Storage are always in-memory | × |
-| `run_script_with_firestore` | Selects Firestore; Storage is in-memory | ○ (pass `FirestoreEmulator`; Storage remains in-memory) |
-| `run_script_with_storage` | Firestore is in-memory; selects Storage | Storage can be selected (Firestore remains in-memory) |
-| `run_script_with_backends` | Selects Firestore and Storage separately | Same |
-| `run_script_with_auth` | Selects Auth (Firestore / Storage are in-memory) | ○ (pass `AuthEmulator`) |
-| `run_script_with_all_backends` | Selects all three backends separately | Same |
-| `fl` CLI | ○ (default) | Firestore uses `--backend emulator`, Storage uses `--storage-backend`, Auth uses `--auth-backend emulator` |
+The crate exposes the following `run_script*` entry points. Unless a `RuntimeLimits` argument is supplied, each uses the finite default budgets (§13).
+
+| Entry point | Firestore | Storage | Auth | Budgets |
+|------|------|------|------|------|
+| `run_script(source)` | in-memory | in-memory | in-memory | default |
+| `run_script_with_firestore(source, firestore)` | argument | in-memory | in-memory | default |
+| `run_script_with_storage(source, storage)` | in-memory | argument | in-memory | default |
+| `run_script_with_auth(source, auth)` | in-memory | in-memory | argument | default |
+| `run_script_with_firestore_and_auth(source, firestore, auth)` | argument | in-memory | argument | default |
+| `run_script_with_backends(source, firestore, storage)` | argument | argument | in-memory | default |
+| `run_script_with_firestore_and_storage(source, firestore, storage)` | argument | argument | in-memory | default (compatibility alias for `run_script_with_backends`) |
+| `run_script_with_all_backends(source, firestore, storage, auth)` | argument | argument | argument | default |
+| `run_script_with_limits(source, limits)` | in-memory | in-memory | in-memory | explicit `RuntimeLimits` |
+| `run_script_with_firestore_and_limits(source, firestore, limits)` | argument | in-memory | in-memory | explicit `RuntimeLimits` |
+| `run_script_with_all_backends_and_limits(source, firestore, storage, auth, limits)` | argument | argument | argument | explicit `RuntimeLimits` |
+| `run_script_with_services(source, services)` | `Services` | `Services` | `Services` | default |
+| `run_script_with_services_and_limits(source, services, limits)` | `Services` | `Services` | `Services` | explicit `RuntimeLimits` |
+| `fl` CLI | `--backend` | `--storage-backend` | `--auth-backend` | defaults, `--max-*`, or `--unlimited` |
+
+- "in-memory" means `InMemoryFirestore` / `InMemoryStorage` / `InMemoryAuth`; "argument" means the caller supplies that backend. The fixed-backend entry points (everything except `_with_services*`) use `StdIo` for IO. `run_script_with_services*` take a caller-composed `Services`, which also selects IO (`with_io`; `Services::empty` uses `UnavailableIO`) and the project configuration (`with_project`).
+- `run_script_with_firestore_and_storage` is a **compatibility alias** for `run_script_with_backends`: it calls the same implementation and is retained for backwards compatibility. New code should use `run_script_with_backends`.
+- Every `run_script*` function is available without Cargo features. Passing `FirestoreEmulator` or `AuthEmulator` requires the `emulator` feature; `StorageEmulator` is available without it. The `fl` CLI selects Firestore with `--backend emulator`, Storage with `--storage-backend`, and Auth with `--auth-backend emulator`.
 
 ### Build Features and Public API
 
@@ -636,7 +676,7 @@ Budgets reset for each `run` / `eval_program` call (they accumulate during that 
 | Tokens | 100,000 | Lexical tokens, including interpolation |
 | Backend timeout | 5,000 ms | Per backend operation. Firestore and Auth enforce full operations; Storage applies one deadline across socket I/O but reports support as false because synchronous DNS is not bounded. |
 
-- All budget errors use `ErrorKind::Runtime` (or `Lex` / `Parse` when caused by lexing or parsing) and point to the start of the failed top-level statement. A wall-clock limit exceeded before evaluation starts points to `1:1`.
+- All budget errors use `ErrorKind::Runtime` (or `Lex` / `Parse` when caused by lexing or parsing) and carry a source position. A limit detected while evaluating an expression points at that expression; a limit consumed between statements (such as the step limit) falls back to the nearest enclosing expression, or to the statement start at top level. Errors that exit user function calls carry the same `in <fn> at <line>:<col>` trace lines as other runtime errors (§10). A wall-clock limit exceeded before evaluation starts points to `1:1`.
 - `sort` / `sort_by` are bounded by the wall clock rather than by loop iterations: comparisons (`sort`) and key evaluations (`sort_by`) do not consume the loop-iteration budget, so sorting a shuffled 10,000-element array (the documented query-result ceiling) succeeds under the default budgets regardless of input order. Sorting polls the wall-clock budget every 1024 comparisons/key evaluations, so a pathological comparator still stops with `wall-clock limit exceeded`; step, value-node, and other budgets are unchanged.
 - A budget error aborts `batch` without applying any writes and aborts a `transaction`, preserving the same atomicity as an ordinary runtime error. A budget error after commit is not reported as failure after successful persistent writes.
 - **Call depth protects the native stack.** A user function call uses about 50 KiB of stack in debug builds, including argument and receiver contract validation. On a host with a 2 MiB stack (such as a libtest thread), measurements show stack exhaustion at 40 levels, so the default limit of 32 stops beforehand. Hosts with larger stacks may raise `max_call_depth`; do not disable the budget on stacks smaller than 2 MiB, where deep recursion may cause a process abort from stack overflow.
@@ -663,7 +703,7 @@ Each budget can be overridden with `RuntimeLimits` builders such as `with_max_st
 
 `Runtime::new_unlimited` / `RuntimeLimits::unlimited()` are an **explicit opt-in** that disables all budgets. Use them only with trusted scripts, never with user input, uploaded scripts, or the CLI. `fl --unlimited` is the CLI equivalent.
 
-The generic synchronous `Firestore` trait cannot forcibly interrupt arbitrary implementations, so `backend_timeout` is enforced by the built-in `FirestoreEmulator` (check with `Runtime::backend_timeout_supported()`). Custom backends must implement their own timeout. A Firestore-only deadline can be set with `RuntimeLimits::firestore_timeout` (or `with_firestore_timeout`); Auth and Storage keep using `backend_timeout`. Backend-call timeouts are reported as `ErrorKind::Backend` to preserve the cause and point to the start of the failed statement.
+The generic synchronous `Firestore` trait cannot forcibly interrupt arbitrary implementations, so `backend_timeout` is enforced by the built-in `FirestoreEmulator` (check with `Runtime::backend_timeout_supported()`). Custom backends must implement their own timeout. A Firestore-only deadline can be set with `RuntimeLimits::firestore_timeout` (or `with_firestore_timeout`); Auth and Storage keep using `backend_timeout`. Backend-call timeouts are reported as `ErrorKind::Backend` to preserve the cause and are positioned like other backend errors (§10).
 
 ## 14. Out of Scope (MVP)
 
