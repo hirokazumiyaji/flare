@@ -94,14 +94,16 @@ pub struct BoundedWriter<W> {
     inner: W,
     written: usize,
     max_bytes: Option<usize>,
+    limit_template: &'static str,
 }
 
 impl<W> BoundedWriter<W> {
-    pub fn new(inner: W, max_bytes: Option<usize>) -> Self {
+    pub fn new(inner: W, max_bytes: Option<usize>, limit_template: &'static str) -> Self {
         Self {
             inner,
             written: 0,
             max_bytes,
+            limit_template,
         }
     }
 
@@ -114,9 +116,9 @@ impl<W: std::io::Write> std::io::Write for BoundedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if let Some(limit) = self.max_bytes {
             if self.written.saturating_add(buf.len()) > limit {
-                return Err(std::io::Error::other(format!(
-                    "resource limit exceeded: max file io bytes ({limit})"
-                )));
+                return Err(std::io::Error::other(
+                    self.limit_template.replace("{}", &limit.to_string()),
+                ));
             }
         }
         let n = self.inner.write(buf)?;

@@ -1,10 +1,104 @@
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::error::Error;
+use std::hash::{Hash, Hasher};
 
 use crate::ast::Block;
+use crate::error::BudgetError;
 use crate::runtime::contract::{check_block_arity, CallContract};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::Value;
+
+/// Hash used only to bucket values for `uniq`.
+///
+/// Bucket members are still compared with `PartialEq`, so a hash collision can
+/// make the scan slower but never changes the result. Equal values always hash
+/// equally. Compound variants are walked with an explicit stack so a deeply
+/// nested value cannot overflow the native stack.
+fn value_hash(value: &Value) -> u64 {
+    enum Action<'a> {
+        Value(&'a Value),
+        Bytes(&'a [u8]),
+    }
+
+    let mut hasher = DefaultHasher::new();
+    let mut stack = vec![Action::Value(value)];
+    while let Some(action) = stack.pop() {
+        match action {
+            Action::Bytes(bytes) => bytes.hash(&mut hasher),
+            Action::Value(value) => match value {
+                Value::Int(i) => {
+                    0u8.hash(&mut hasher);
+                    i.hash(&mut hasher);
+                }
+                Value::Str(s) => {
+                    1u8.hash(&mut hasher);
+                    s.hash(&mut hasher);
+                }
+                Value::Bytes(b) => {
+                    2u8.hash(&mut hasher);
+                    b.hash(&mut hasher);
+                }
+                Value::Bool(b) => {
+                    3u8.hash(&mut hasher);
+                    b.hash(&mut hasher);
+                }
+                Value::Nil => 4u8.hash(&mut hasher),
+                Value::Array(items) | Value::ArrayUnion(items) => {
+                    if matches!(value, Value::Array(_)) {
+                        5u8.hash(&mut hasher);
+                    } else {
+                        9u8.hash(&mut hasher);
+                    }
+                    items.len().hash(&mut hasher);
+                    for item in items.iter().rev() {
+                        stack.push(Action::Value(item));
+                    }
+                }
+                Value::ArrayRemove(items) => {
+                    10u8.hash(&mut hasher);
+                    items.len().hash(&mut hasher);
+                    for item in items.iter().rev() {
+                        stack.push(Action::Value(item));
+                    }
+                }
+                Value::Map(map) => {
+                    6u8.hash(&mut hasher);
+                    map.len().hash(&mut hasher);
+                    for (key, value) in map.iter().rev() {
+                        stack.push(Action::Value(value));
+                        stack.push(Action::Bytes(key.as_bytes()));
+                    }
+                }
+                Value::Timestamp(ts) => {
+                    7u8.hash(&mut hasher);
+                    ts.seconds.hash(&mut hasher);
+                }
+                Value::ServerTimestamp => 8u8.hash(&mut hasher),
+                Value::DeleteField => 11u8.hash(&mut hasher),
+                Value::Increment(n) => {
+                    12u8.hash(&mut hasher);
+                    n.hash(&mut hasher);
+                }
+                Value::Opaque(s) => {
+                    13u8.hash(&mut hasher);
+                    s.hash(&mut hasher);
+                }
+                // The remaining variants have no cheap, equality-consistent
+                // structural hash. `inspect` is deterministic and derived from
+                // the same fields `PartialEq` compares, so equal values hash
+                // equally; bucket equality handles any collision.
+                other => {
+                    14u8.hash(&mut hasher);
+                    other.inspect().hash(&mut hasher);
+                }
+            },
+        }
+    }
+    hasher.finish()
+}
 
 pub fn array_method_contract(name: &str) -> Option<CallContract> {
     match name {
@@ -201,11 +295,34 @@ pub fn eval_array_method(
                 Some(_) => return Err("join separator must be a string".into()),
                 None => "",
             };
-            let out = items
-                .iter()
-                .map(|item| item.to_string())
-                .collect::<Vec<_>>()
-                .join(sep);
+            // Check the joined length while collecting the pieces instead of
+            // building the whole `String` first.  String elements are measured
+            // without copying; other values are stringified one at a time and
+            // the running total is checked before the next element, so the
+            // concatenated result is never allocated until it fits the budget.
+            let max = rt.limits.max_string_bytes;
+            let mut pieces: Vec<Cow<'_, str>> = Vec::with_capacity(items.len());
+            let mut total = 0usize;
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    total = total.saturating_add(sep.len());
+                }
+                let piece = match item {
+                    Value::Str(s) => Cow::Borrowed(s.as_str()),
+                    other => Cow::Owned(other.to_string()),
+                };
+                total = total.saturating_add(piece.len());
+                if let Some(limit) = max {
+                    if total > limit {
+                        return Err(BudgetError::new(format!(
+                            "string size limit exceeded (max {limit})"
+                        ))
+                        .into());
+                    }
+                }
+                pieces.push(piece);
+            }
+            let out = pieces.join(sep);
             Ok(ExecFlow::Value(Value::Str(out)))
         }
         "len" => Ok(ExecFlow::Value(Value::Int(items.len() as i64))),
@@ -293,10 +410,17 @@ pub fn eval_array_method(
             Ok(ExecFlow::Value(Value::Array(items[start..end].to_vec())))
         }
         "uniq" => {
-            let mut out = Vec::new();
+            // Bucket by hash and compare only within a bucket. The previous
+            // `out.contains` scan was O(n^2) and hit the wall-clock budget at
+            // 40,000 elements even though every count budget allowed it.
+            let mut out: Vec<Value> = Vec::new();
+            let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
             for item in items {
                 rt.consume_loop_iteration()?;
-                if !out.contains(&item) {
+                let bucket = seen.entry(value_hash(&item)).or_default();
+                let duplicate = bucket.iter().any(|&index| out[index] == item);
+                if !duplicate {
+                    bucket.push(out.len());
                     out.push(item);
                 }
             }
