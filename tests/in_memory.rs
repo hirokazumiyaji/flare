@@ -2095,6 +2095,39 @@ fn dotted_update_fails_when_intermediate_is_not_a_map() {
 }
 
 #[test]
+fn non_map_intermediate_is_rejected_for_update_merge_set_and_delete_field() {
+    // Issue #331 の再現スクリプト。in-memory が参照実装で、emulator も同じ
+    // エラーになることを `emulator_non_map_intermediate_matches_in_memory` が
+    // 両 backend で検証する。仕様 §6 の「中間が Map でなければエラー」。
+    let cases = [
+        "set(\"u/1\", {a: 1})\nupdate(\"u/1\", {\"a.b\": 2})\nget(\"u/1\")",
+        "set(\"u/1\", {a: 1})\nset(\"u/1\", {\"a.b\": 2}, true)\nget(\"u/1\")",
+        "set(\"u/1\", {a: 1})\nupdate(\"u/1\", {\"a.b\": delete_field()})\nget(\"u/1\")",
+        "set(\"u/1\", {a: 1})\nset(\"u/1\", {\"a.b\": delete_field()}, true)\nget(\"u/1\")",
+    ];
+    for script in cases {
+        let err = run_script(script).unwrap_err();
+        assert_eq!(
+            format!("{err}"),
+            "2:1: cannot update field path: field \"a\" is not a map",
+            "{script}: {err}"
+        );
+    }
+
+    // delete_field() は中間が無ければ no-op のまま (過剰な拒否をしない)。
+    let out = run_script(
+        "set(\"u/2\", {a: {b: 1}})\nupdate(\"u/2\", {\"a.b\": delete_field(), \"x.y\": delete_field()})\nget(\"u/2\")",
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        map! {
+            "a" => map! {}
+        }
+    );
+}
+
+#[test]
 fn set_replace_keeps_dotted_keys_literal() {
     let out = run_script("set(\"users/fp4\", {\"a.b\": 1})\nget(\"users/fp4\")[\"a.b\"]").unwrap();
     assert_eq!(out, Value::Int(1));

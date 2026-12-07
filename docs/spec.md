@@ -401,6 +401,8 @@ update("users/1", {"profile.name": "b"})              # Nested update using a do
 
 Keys in `update` and merge `set` are field paths, so `{"profile.name": "b"}` updates `name` inside the `profile` Map; in-memory and emulator behave the same. Each segment must be a simple field path (`[A-Za-z_][A-Za-z0-9_]*`); backtick-escaped `` `a.b` ``, empty segments, and punctuation are errors. A field path may contain at most **20** segments, matching Firestore; 21 or more is a positioned error before either backend nests the path, so even a 20,000-segment path cannot exhaust the native stack. **This validation also applies to keys containing sentinels such as `array_union`.** Duplicate or overlapping paths within deletion/ordinary-value masks are rejected before sending to the backend. Overlap with transforms and ancestor/descendant operation order are allowed as specified. In replacement `set`, keys such as `{"a.b": 1}` are stored literally. A sentinel on a non-simple key also resolves against that literal key; both backends behave the same. The emulator uses Firestore's quoted field-path representation and escapes backslashes and backticks accordingly.
 
+An intermediate field-path segment that exists but is not a Map is an error (`cannot update field path: field "a" is not a map`), never an implicit replacement of the scalar parent with a Map. Firestore itself would replace the parent, so the emulator adapter reads the target document before applying an `update` / merge `set` / `delete_field()` that uses a dotted field path and rejects the write before the commit. That adds at most one read RPC per affected document per ordinary write or batch / transaction commit; inside a `transaction` the read uses the transaction snapshot. If the target document does not exist, `update` errors (`document not found: <path>`) and merge `set` treats it as empty, exactly as in-memory.
+
 ## 7. Queries
 
 ```ruby
@@ -448,6 +450,7 @@ Both forms require a `{ ... }` block and return its final value. The block runs 
 
 - Supports `get` / `set` / `update` / `delete`.
 - `get` may be called any number of times **before the first write is staged**, including repeated reads of one document or reads of multiple documents. Reads use the snapshot from the start of the transaction (the emulator uses reads with a transaction ID).
+- The emulator adapter may perform an additional snapshot read to validate dotted write paths (§6). It is internal to the backend and is not a script-visible `get`, so it does not affect the staged-write rule above.
 - **Calling `get` after the first write errors** (`get is not allowed after the first write in a transaction`).
 - Query execution is not allowed.
 - **Single attempt:** no automatic retries.

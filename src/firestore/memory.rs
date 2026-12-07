@@ -345,7 +345,7 @@ fn apply_update_map(
     // の順序で適用する。
     for k in &deletes {
         let segments: Vec<&str> = k.split('.').collect();
-        remove_at_field_path(current, &segments)?;
+        super::remove_at_field_path(current, &segments)?;
     }
     for (k, v) in plain {
         let segments: Vec<&str> = k.split('.').collect();
@@ -443,23 +443,6 @@ fn resolve_sentinel_map(
         map.insert(k, resolved);
     }
     Ok(())
-}
-
-/// フィールドパスでネストした値を削除する。パスが存在しなければ何もしない。
-/// 中間が存在して Map でなければエラー(insert と同じ厳しさ)。
-fn remove_at_field_path(map: &mut DocMap, segments: &[&str]) -> Result<(), Box<dyn Error>> {
-    let Some((first, rest)) = segments.split_first() else {
-        return Err("empty field path".into());
-    };
-    if rest.is_empty() {
-        map.remove(*first);
-        return Ok(());
-    }
-    match map.get_mut(*first) {
-        None => Ok(()),
-        Some(Value::Map(inner)) => remove_at_field_path(inner, rest),
-        Some(_) => Err(format!("cannot update field path: field {first:?} is not a map").into()),
-    }
 }
 
 /// フィールドパスでネストした値を参照する(中間が Map でなければ見つからない)。

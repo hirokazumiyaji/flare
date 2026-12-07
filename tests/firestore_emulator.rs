@@ -13,7 +13,7 @@ use flare::run_script_with_firestore;
 use flare::run_script_with_firestore_and_limits;
 use flare::runtime::Runtime;
 use flare::value::{QueryFilter, QueryOp, QueryRef, QuerySource};
-use flare::{EmulatorAuth, Firestore, FirestoreEmulator, RuntimeLimits, Value};
+use flare::{EmulatorAuth, Firestore, FirestoreEmulator, InMemoryFirestore, RuntimeLimits, Value};
 use gcloud_sdk::google::firestore::v1::{
     value, write, ArrayValue, CommitRequest, Document, MapValue, Value as SdkValue, Write,
 };
@@ -1080,6 +1080,168 @@ get("{path}")"#
             "n" => Value::Int(5)
         }
     );
+}
+
+#[test]
+fn emulator_non_map_intermediate_matches_in_memory() {
+    // Issue #331: `update` / merge `set` / `delete_field()` の中間フィールドが
+    // Map でない場合、in-memory は `cannot update field path: ...` で拒否する。
+    // emulator も同じ positioned error を返し、スカラーの親を Map で置き換えない
+    // (spec §6)。in-memory と emulator は同じ script を別 runtime で実行し、
+    // エラー文字列と書き込み後の document が一致することを確認する。
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let run = unique("non_map");
+    let mut memory = Runtime::new(InMemoryFirestore::default());
+    let mut emulated = Runtime::new(fs);
+    let cases = [
+        ("update", "update(\"{doc}\", {\"a.b\": 2})"),
+        ("merge_set", "set(\"{doc}\", {\"a.b\": 2}, true)"),
+        (
+            "delete_field_update",
+            "update(\"{doc}\", {\"a.b\": delete_field()})",
+        ),
+        (
+            "delete_field_merge_set",
+            "set(\"{doc}\", {\"a.b\": delete_field()}, true)",
+        ),
+    ];
+    for (name, op) in cases {
+        let path = format!("users/{run}/docs/{name}");
+        let setup = format!("set(\"{path}\", {{a: 1}})");
+        let op = op.replace("{doc}", &path);
+        let get = format!("get(\"{path}\")");
+
+        memory.run(&setup).unwrap();
+        let memory_error = format!("{}", memory.run(&op).unwrap_err());
+        let memory_document = memory.run(&get).unwrap();
+
+        emulated.run(&setup).unwrap();
+        let emulator_error = format!("{}", emulated.run(&op).unwrap_err());
+        let emulator_document = emulated.run(&get).unwrap();
+
+        assert_eq!(
+            emulator_error, memory_error,
+            "{name}: both backends must report the same positioned error"
+        );
+        assert_eq!(
+            emulator_error, "1:1: cannot update field path: field \"a\" is not a map",
+            "{name}"
+        );
+        assert_eq!(
+            emulator_document, memory_document,
+            "{name}: document differ after the rejected write"
+        );
+        assert_eq!(
+            emulator_document,
+            map! {"a" => Value::Int(1)},
+            "{name}: the scalar parent must not be replaced by a Map"
+        );
+    }
+}
+
+#[test]
+fn emulator_non_map_intermediate_batch_and_transaction_match_in_memory() {
+    // 同じ commit 内の先行 write は in-memory と同じ順序で適用される。先行 write
+    // が Map を作れば後続の dotted write は成功し、スカラーを置けば同じエラーに
+    // なる。transaction 内の検証は snapshot read で行う。
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let run = unique("non_map_commit");
+    let mut memory = Runtime::new(InMemoryFirestore::default());
+    let mut emulated = Runtime::new(fs);
+    let cases: [(&str, bool, &str, &str); 5] = [
+        (
+            "batch_scalar",
+            false,
+            "{a: 1}",
+            "batch {\nset(\"{path}\", {a: 1})\nupdate(\"{path}\", {\"a.b\": 2})\n}",
+        ),
+        (
+            "batch_map",
+            true,
+            "",
+            "batch {\nset(\"{path}\", {a: {}})\nupdate(\"{path}\", {\"a.b\": 2})\n}",
+        ),
+        (
+            "transaction_scalar",
+            false,
+            "{a: 1}",
+            "transaction {\nset(\"{path}\", {a: 1})\nupdate(\"{path}\", {\"a.b\": 2})\n}",
+        ),
+        (
+            "transaction_merge_scalar",
+            false,
+            "{a: 1}",
+            "transaction {\nset(\"{path}\", {a: 1}, merge: true)\nupdate(\"{path}\", {\"a.b\": 2})\n}",
+        ),
+        (
+            "transaction_merge_map",
+            true,
+            "{a: 1}",
+            "transaction {\nset(\"{path}\", {a: {}}, merge: true)\nupdate(\"{path}\", {\"a.b\": 2})\n}",
+        ),
+    ];
+    for (name, succeeds, initial, template) in cases {
+        let path = format!("users/{run}/docs/{name}");
+        let script = template.replace("{path}", &path);
+        if !initial.is_empty() {
+            let setup = format!("set(\"{path}\", {initial})");
+            memory.run(&setup).unwrap();
+            emulated.run(&setup).unwrap();
+        }
+
+        let memory_result = memory.run(&script);
+        let emulator_result = emulated.run(&script);
+
+        match (memory_result, emulator_result) {
+            (Err(memory_error), Err(emulator_error)) => {
+                assert!(!succeeds, "{name}: expected success, got {emulator_error}");
+                assert_eq!(
+                    format!("{emulator_error}"),
+                    format!("{memory_error}"),
+                    "{name}: both backends must report the same positioned error"
+                );
+                assert!(
+                    format!("{emulator_error}")
+                        .contains("cannot update field path: field \"a\" is not a map"),
+                    "{name}: {emulator_error}"
+                );
+            }
+            (Ok(memory_value), Ok(emulator_value)) => {
+                assert!(
+                    succeeds,
+                    "{name}: expected a failure, got {emulator_value:?}"
+                );
+                assert_eq!(emulator_value, memory_value, "{name}");
+            }
+            (memory_result, emulator_result) => panic!(
+                "{name}: backend mismatch: in-memory={memory_result:?} emulator={emulator_result:?}"
+            ),
+        }
+
+        let get = format!("get(\"{path}\")");
+        let memory_document = memory.run(&get).unwrap();
+        let emulator_document = emulated.run(&get).unwrap();
+        assert_eq!(emulator_document, memory_document, "{name}");
+        if succeeds {
+            assert_eq!(
+                emulator_document,
+                map! {"a" => map! {"b" => Value::Int(2)}},
+                "{name}"
+            );
+        } else {
+            assert_eq!(
+                emulator_document,
+                map! {"a" => Value::Int(1)},
+                "{name}: rejected commit must not modify the document"
+            );
+        }
+    }
 }
 
 #[test]

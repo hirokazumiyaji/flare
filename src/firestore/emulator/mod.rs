@@ -296,6 +296,32 @@ impl FirestoreEmulator {
     pub fn operation_timeout(&self) -> Option<Duration> {
         self.client.operation_timeout
     }
+
+    /// Validate nested `update` / merge `set` field paths before a write.
+    ///
+    /// The Firestore emulator replaces a non-Map intermediate value with a Map,
+    /// while the in-memory backend rejects it (spec §6). The adapter therefore
+    /// reads each affected document first: an ordinary read outside a
+    /// transaction, and the transaction snapshot inside one. Documents that no
+    /// write needs to inspect are never read.
+    fn validate_write_paths(&self, writes: &[WriteOp]) -> Result<(), Box<dyn Error>> {
+        writes::validate_write_operations(writes, |path| {
+            let document = if self.transaction_id.is_some() {
+                self.transaction_get(path)?
+            } else {
+                self.get(path)?
+            };
+            match document {
+                Some(Value::Map(fields)) => Ok(Some(fields)),
+                Some(other) => Err(format!(
+                    "document {path} decoded to a non-map value: {}",
+                    other.inspect()
+                )
+                .into()),
+                None => Ok(None),
+            }
+        })
+    }
 }
 
 fn operation_timeout_from_env() -> Result<Duration, Box<dyn Error>> {
@@ -365,6 +391,7 @@ impl Firestore for FirestoreEmulator {
             &writes,
             self.max_value_depth,
         )?;
+        self.validate_write_paths(&writes)?;
         writes::commit_writes(
             &self.client.db,
             &self.client.runtime,
@@ -628,6 +655,10 @@ impl Firestore for FirestoreEmulator {
             &writes,
             self.max_value_depth,
         )?;
+        // transaction 内では snapshot read で検証する。commit 前の read は
+        // server transaction の開始時点の状態を返すので、事前の transaction
+        // 外 read のように古い値を見てしまうことはない。
+        self.validate_write_paths(&writes)?;
         let result = writes::commit_writes(
             &self.client.db,
             &self.client.runtime,
