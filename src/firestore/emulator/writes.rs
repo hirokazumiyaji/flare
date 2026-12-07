@@ -16,8 +16,8 @@ use super::client;
 use super::codec::encode_fields_bounded;
 use super::path::document_name;
 use crate::firestore::{
-    insert_at_field_path, plan_update_writes, quote_field_name, split_write_values,
-    validate_write_op, WriteOp,
+    insert_at_field_path, plan_update_writes, quote_field_name, remove_at_field_path,
+    split_write_values, validate_write_op, WriteOp,
 };
 use crate::value::Value;
 
@@ -108,6 +108,119 @@ fn write_target(write: &Write) -> Option<String> {
         write::Operation::Transform(transform) => &transform.document,
     };
     Some(super::path::relative_document_name(name).unwrap_or_else(|_| name.clone()))
+}
+
+/// `update` / merge `set` の dotted field path の中間フィールドが Map でない
+/// 場合、in-memory は `cannot update field path: ...` で拒否する。emulator の
+/// Firestore は代わりにスカラーの親を Map へ置き換えてしまうため、書き込み前に
+/// 対象 document を読んで同じ検証を行う (spec §6)。
+///
+/// `read` は検証に対象 document が必要になったときだけ呼ばれる。同じ
+/// batch / transaction commit 内の write は in-memory と同じ順序で document へ
+/// projection し、後続 write が先行 write の結果に対して検証されるようにする。
+/// これにより「先行 write が Map を作るので後続の dotted write は成功する」
+/// という in-memory の挙動を、server の現在値が古くても再現できる。
+pub(super) fn validate_write_operations<F>(
+    writes: &[WriteOp],
+    mut read: F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnMut(&str) -> Result<Option<BTreeMap<String, Value>>, Box<dyn Error>>,
+{
+    // dotted field path が 1 つもなければ中間 Map の判定は不要なので、
+    // 余計な read RPC を発行しない。
+    if !writes.iter().any(write_uses_field_paths) {
+        return Ok(());
+    }
+
+    // document path → projected state (`None` は存在しない)。
+    let mut projected: BTreeMap<String, Option<BTreeMap<String, Value>>> = BTreeMap::new();
+    for op in writes {
+        match op {
+            // 置換 set は document 全体を置き換える。キーはリテラルの
+            // フィールド名なので、ここで field path をたどる必要はない。
+            WriteOp::Set {
+                path,
+                data,
+                merge: false,
+            } => {
+                projected.insert(path.clone(), Some(data.clone()));
+            }
+            WriteOp::Delete { path } => {
+                projected.insert(path.clone(), None);
+            }
+            WriteOp::Set {
+                path,
+                data,
+                merge: true,
+            } => {
+                // merge set は存在しない document を空の Map として作る。
+                let mut current =
+                    projected_state(&mut projected, path, &mut read)?.unwrap_or_default();
+                project_update_document(&mut current, data)?;
+                projected.insert(path.clone(), Some(current));
+            }
+            WriteOp::Update { path, data } => {
+                let Some(mut current) = projected_state(&mut projected, path, &mut read)? else {
+                    // in-memory の update は document の存在を最初に確認する。
+                    return Err(format!("document not found: {path}").into());
+                };
+                project_update_document(&mut current, data)?;
+                projected.insert(path.clone(), Some(current));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `data` が中間フィールドを持つ (dotted) field path を含むか。
+fn write_uses_field_paths(op: &WriteOp) -> bool {
+    match op {
+        WriteOp::Set {
+            data, merge: true, ..
+        }
+        | WriteOp::Update { data, .. } => data.keys().any(|key| key.contains('.')),
+        _ => false,
+    }
+}
+
+/// 先行 write の projection があればそれを、なければ `read` で現在値を返す。
+fn projected_state<F>(
+    projected: &mut BTreeMap<String, Option<BTreeMap<String, Value>>>,
+    path: &str,
+    read: &mut F,
+) -> Result<Option<BTreeMap<String, Value>>, Box<dyn Error>>
+where
+    F: FnMut(&str) -> Result<Option<BTreeMap<String, Value>>, Box<dyn Error>>,
+{
+    match projected.remove(path) {
+        Some(state) => Ok(state),
+        None => read(path),
+    }
+}
+
+/// in-memory の update / merge 適用順 (delete → plain → transform) で `current`
+/// へ write を projection する。中間が Map でなければ共有 helper が in-memory と
+/// 同じエラーを返す。transform の解決値は必ず Map 以外 (Int / Array /
+/// Timestamp)なので、中間 Map の判定用に `Nil` を置いても結果は変わらない。
+fn project_update_document(
+    current: &mut BTreeMap<String, Value>,
+    data: &BTreeMap<String, Value>,
+) -> Result<(), Box<dyn Error>> {
+    let values = plan_update_writes(data)?;
+    for path in &values.deletes {
+        let segments: Vec<&str> = path.split('.').collect();
+        remove_at_field_path(current, &segments)?;
+    }
+    for (path, value) in &values.plain {
+        let segments: Vec<&str> = path.split('.').collect();
+        insert_at_field_path(current, &segments, value.clone())?;
+    }
+    for (path, _) in &values.transforms {
+        let segments: Vec<&str> = path.split('.').collect();
+        insert_at_field_path(current, &segments, Value::Nil)?;
+    }
+    Ok(())
 }
 
 pub(super) fn write_ops_to_sdk_writes(
@@ -600,5 +713,282 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(write.operation, Some(write::Operation::Delete(_))));
+    }
+
+    fn document(
+        fields: impl IntoIterator<Item = (&'static str, Value)>,
+    ) -> BTreeMap<String, Value> {
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect()
+    }
+
+    /// `validate_write_operations` を固定の document で実行する。返した read
+    /// 回数も検証に使う。
+    fn validate(
+        writes: &[WriteOp],
+        current: Option<BTreeMap<String, Value>>,
+    ) -> (Result<(), Box<dyn Error>>, std::cell::Cell<usize>) {
+        let reads = std::cell::Cell::new(0);
+        let result = validate_write_operations(writes, |_path| {
+            reads.set(reads.get() + 1);
+            Ok(current.clone())
+        });
+        (result, reads)
+    }
+
+    #[test]
+    fn non_map_intermediate_is_rejected_for_update_merge_and_delete_field() {
+        let current = Some(document([("a", Value::Int(1))]));
+        let cases = [
+            WriteOp::Update {
+                path: "users/dot".to_string(),
+                data: BTreeMap::from([("a.b".to_string(), Value::Int(2))]),
+            },
+            WriteOp::Set {
+                path: "users/dot".to_string(),
+                data: BTreeMap::from([("a.b".to_string(), Value::Int(2))]),
+                merge: true,
+            },
+            WriteOp::Update {
+                path: "users/dot".to_string(),
+                data: BTreeMap::from([("a.b".to_string(), Value::DeleteField)]),
+            },
+            WriteOp::Set {
+                path: "users/dot".to_string(),
+                data: BTreeMap::from([("a.b".to_string(), Value::DeleteField)]),
+                merge: true,
+            },
+        ];
+        for op in cases {
+            let (result, reads) = validate(std::slice::from_ref(&op), current.clone());
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "cannot update field path: field \"a\" is not a map",
+                "{op:?}"
+            );
+            assert_eq!(reads.get(), 1, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn missing_intermediates_and_documents_follow_in_memory_semantics() {
+        // 中間が無い update は Map を作る。
+        let (result, reads) = validate(
+            &[WriteOp::Update {
+                path: "users/dot".to_string(),
+                data: BTreeMap::from([("a.b".to_string(), Value::Int(2))]),
+            }],
+            Some(document([("n", Value::Int(1))])),
+        );
+        assert!(result.is_ok());
+        assert_eq!(reads.get(), 1);
+
+        // update は存在しない document をエラーにする (in-memory と同じ文言)。
+        let (result, _) = validate(
+            &[WriteOp::Update {
+                path: "users/missing".to_string(),
+                data: BTreeMap::from([("a.b".to_string(), Value::Int(2))]),
+            }],
+            None,
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "document not found: users/missing"
+        );
+
+        // merge set は存在しない document を空の Map として作る。
+        let (result, reads) = validate(
+            &[WriteOp::Set {
+                path: "users/missing".to_string(),
+                data: BTreeMap::from([("a.b".to_string(), Value::Int(2))]),
+                merge: true,
+            }],
+            None,
+        );
+        assert!(result.is_ok());
+        assert_eq!(reads.get(), 1);
+
+        // 中間が無い delete_field は no-op。
+        let (result, _) = validate(
+            &[WriteOp::Update {
+                path: "users/dot".to_string(),
+                data: BTreeMap::from([("missing.deep".to_string(), Value::DeleteField)]),
+            }],
+            Some(document([("a", Value::Int(1))])),
+        );
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn field_path_free_writes_issue_no_read() {
+        for op in [
+            WriteOp::Update {
+                path: "users/leaf".to_string(),
+                data: BTreeMap::from([("a".to_string(), Value::Int(2))]),
+            },
+            WriteOp::Set {
+                path: "users/leaf".to_string(),
+                data: BTreeMap::from([("a".to_string(), Value::Int(2))]),
+                merge: true,
+            },
+            WriteOp::Set {
+                path: "users/leaf".to_string(),
+                data: BTreeMap::from([("a.b".to_string(), Value::Int(2))]),
+                merge: false,
+            },
+            WriteOp::Delete {
+                path: "users/leaf".to_string(),
+            },
+        ] {
+            let (result, reads) = validate(std::slice::from_ref(&op), None);
+            assert!(result.is_ok(), "{op:?}");
+            assert_eq!(reads.get(), 0, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn commit_projection_matches_in_memory_application_order() {
+        // 先行 write が Map を作るため、後続の dotted update は成功する。
+        let (result, reads) = validate(
+            &[
+                WriteOp::Set {
+                    path: "users/p".to_string(),
+                    data: BTreeMap::from([("a".to_string(), Value::Map(BTreeMap::new()))]),
+                    merge: false,
+                },
+                WriteOp::Update {
+                    path: "users/p".to_string(),
+                    data: BTreeMap::from([("a.b".to_string(), Value::Int(1))]),
+                },
+            ],
+            None,
+        );
+        assert!(result.is_ok());
+        // 置換 set の projection だけで足りるため read は発行されない。
+        assert_eq!(reads.get(), 0);
+
+        // 先行 write がスカラーを置くため、後続の dotted update は in-memory
+        // と同じエラーになる。
+        let (result, reads) = validate(
+            &[
+                WriteOp::Set {
+                    path: "users/p".to_string(),
+                    data: BTreeMap::from([("a".to_string(), Value::Int(1))]),
+                    merge: false,
+                },
+                WriteOp::Update {
+                    path: "users/p".to_string(),
+                    data: BTreeMap::from([("a.b".to_string(), Value::Int(1))]),
+                },
+            ],
+            None,
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "cannot update field path: field \"a\" is not a map"
+        );
+        assert_eq!(reads.get(), 0);
+
+        // merge set が Map を作る場合も後続の dotted update は成功する。
+        let (result, reads) = validate(
+            &[
+                WriteOp::Set {
+                    path: "users/p".to_string(),
+                    data: BTreeMap::from([("a".to_string(), Value::Map(BTreeMap::new()))]),
+                    merge: true,
+                },
+                WriteOp::Update {
+                    path: "users/p".to_string(),
+                    data: BTreeMap::from([("a.b".to_string(), Value::Int(1))]),
+                },
+            ],
+            None,
+        );
+        assert!(result.is_ok());
+        assert_eq!(reads.get(), 1);
+
+        // 先行 delete の後の update は in-memory と同じ document not found。
+        let (result, _) = validate(
+            &[
+                WriteOp::Delete {
+                    path: "users/p".to_string(),
+                },
+                WriteOp::Update {
+                    path: "users/p".to_string(),
+                    data: BTreeMap::from([("a.b".to_string(), Value::Int(1))]),
+                },
+            ],
+            Some(document([("a", Value::Int(1))])),
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "document not found: users/p"
+        );
+
+        // 先行 delete の後の merge set は空の document から作り直せる。
+        let (result, _) = validate(
+            &[
+                WriteOp::Delete {
+                    path: "users/p".to_string(),
+                },
+                WriteOp::Set {
+                    path: "users/p".to_string(),
+                    data: BTreeMap::from([("a.b".to_string(), Value::Int(1))]),
+                    merge: true,
+                },
+            ],
+            Some(document([("a", Value::Int(1))])),
+        );
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn delete_ancestor_then_transform_is_allowed_like_in_memory() {
+        // in-memory の `delete_ancestor_then_increment_on_descendant` と同じ順序。
+        // delete がスカラーの a を取り除いてから transform が Map を作る。
+        let (result, _) = validate(
+            &[WriteOp::Update {
+                path: "users/dot".to_string(),
+                data: BTreeMap::from([
+                    ("a".to_string(), Value::DeleteField),
+                    ("a.b".to_string(), Value::Increment(1)),
+                ]),
+            }],
+            Some(document([("a", Value::Int(1))])),
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn plain_write_then_transform_on_descendant_is_rejected_like_in_memory() {
+        let (result, _) = validate(
+            &[WriteOp::Update {
+                path: "users/dot".to_string(),
+                data: BTreeMap::from([
+                    ("a".to_string(), Value::Int(2)),
+                    ("a.b".to_string(), Value::Increment(1)),
+                ]),
+            }],
+            Some(document([("a", Value::Map(BTreeMap::new()))])),
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "cannot update field path: field \"a\" is not a map"
+        );
+    }
+
+    #[test]
+    fn nest_field_paths_handles_twenty_thousand_segments_iteratively() {
+        // The shared `validate_field_path` rejects paths over 20 segments
+        // before this helper runs, but the nesting loop itself must not
+        // recurse into a native stack overflow (#315).
+        let key = vec!["a"; 20_000].join(".");
+        let plain = BTreeMap::from([(key, Value::Int(1))]);
+        let nested = nest_field_paths(plain).unwrap();
+        // Leaking the 20,000-deep map keeps a recursive `Drop` out of the
+        // test; the path under test is the insertion loop.
+        std::mem::forget(nested);
     }
 }

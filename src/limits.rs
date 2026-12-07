@@ -18,13 +18,40 @@ pub const DEFAULT_MAX_CALL_DEPTH: usize = 32;
 pub const DEFAULT_MAX_STEPS: u64 = 1_000_000;
 pub const DEFAULT_MAX_LOOP_ITERATIONS: u64 = 100_000;
 pub const DEFAULT_MAX_WALL_CLOCK_MS: u64 = 5_000;
-pub const DEFAULT_MAX_PARSER_DEPTH: usize = 128;
+/// Default nesting depth for expressions and blocks.
+///
+/// The parser uses several recursive frames per nesting level, so the parser
+/// depth has to be safe on the same 2 MiB stack as the call depth. Measured in
+/// a debug build on a 2 MiB thread (aarch64 macOS, rustc 1.98.1): one level of
+/// nested parentheses costs about 22 KiB of native stack, nested array/Map
+/// literals about 24-25 KiB, and nested `if` blocks (the deepest construct
+/// measured) about 28 KiB. 91 nested parentheses overflow the stack before a
+/// limit of 128 can fire; 32 levels stay below 1 MiB even for the worst
+/// measured construct, leaving more than a MiB of margin. The limit is charged
+/// by the iterative postfix and binary chains as well, so a rejected deep
+/// chain is never built and the recursive AST `Drop` stays shallow. That keeps
+/// the default safe for hosts with a small stack (libtest threads, wasm,
+/// embedded threads). Embedders with a larger stack can raise it via
+/// [`RuntimeLimits::with_max_parser_depth`](crate::RuntimeLimits::with_max_parser_depth).
+pub const DEFAULT_MAX_PARSER_DEPTH: usize = 32;
 pub const DEFAULT_MAX_VALUE_DEPTH: usize = 64;
 pub const DEFAULT_MAX_QUERY_RESULTS: usize = 10_000;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1_048_576;
 pub const DEFAULT_MAX_TOKENS: usize = 100_000;
 pub const DEFAULT_MAX_INTERPOLATION_DEPTH: usize = 32;
 pub const DEFAULT_MAX_VALUE_NODES: usize = 100_000;
+/// Default aggregate byte ceiling for one runtime `Value` tree.
+///
+/// Unlike [`DEFAULT_MAX_STRING_BYTES`] / [`DEFAULT_MAX_BYTES_SIZE`], this bounds
+/// the whole tree rather than each leaf: the byte lengths of every `Str` and
+/// `Bytes` plus every `Map` key. Container overhead is not counted.
+///
+/// 64 MiB is deliberately larger than the largest single payload
+/// ([`DEFAULT_MAX_BYTES_SIZE`], 50 MiB) so one maximum-size byte sequence still
+/// round-trips, while an amplification such as `array(b, b, ...)` over an
+/// 8 MiB string stops after a small multiple of this ceiling instead of
+/// materializing several GiB.
+pub const DEFAULT_MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_STRING_BYTES: usize = 10 * 1024 * 1024;
 pub const DEFAULT_MAX_BYTES_SIZE: usize = 50 * 1024 * 1024;
 pub const DEFAULT_BACKEND_TIMEOUT_MS: u64 = 5_000;
@@ -63,7 +90,8 @@ pub struct RuntimeLimits {
     pub max_parser_depth: Option<usize>,
     /// Maximum nesting depth of runtime `Value`s (the root is depth zero).
     pub max_value_depth: Option<usize>,
-    /// Maximum number of candidates materialized by one query operation.
+    /// Maximum number of matching candidates scanned by one query or count
+    /// operation.
     pub max_query_results: Option<usize>,
     /// Maximum source size accepted by the lexer, in UTF-8 bytes.
     pub max_source_bytes: Option<usize>,
@@ -73,20 +101,35 @@ pub struct RuntimeLimits {
     pub max_interpolation_depth: Option<usize>,
     /// Maximum number of nodes in a runtime `Value`.
     pub max_value_nodes: Option<usize>,
+    /// Maximum aggregate content bytes of one runtime `Value` tree.
+    ///
+    /// Counts the byte length of every `Str` and `Bytes` value plus every
+    /// `Map` key; container overhead is not counted. See
+    /// [`crate::value::value_bytes`]. Exceeding it is a positioned,
+    /// uncatchable `BudgetError`: `value byte limit exceeded (max N)`.
+    pub max_value_bytes: Option<usize>,
     /// Maximum byte size of a single `Value::Str`.
     pub max_string_bytes: Option<usize>,
     /// Maximum byte size of a single `Value::Bytes`.
     pub max_bytes_size: Option<usize>,
-    /// Per-Firestore-call timeout propagated through
-    /// [`crate::firestore::Firestore::set_timeout`].
+    /// Per-call timeout propagated to Auth, Storage, and (unless overridden by
+    /// [`Self::firestore_timeout`]) Firestore.
     ///
-    /// The generic synchronous `Firestore` trait cannot forcibly interrupt an
-    /// arbitrary user implementation, so its compatibility default is a
-    /// no-op. The built-in emulator honors this value for every RPC; other
+    /// The generic synchronous backends cannot forcibly interrupt an
+    /// arbitrary user implementation, so the trait's compatibility default is
+    /// a no-op. The built-in emulators honor this value for every RPC; other
     /// backends should override the hook and enforce it themselves. Use
     /// [`crate::runtime::Runtime::backend_timeout_supported`] to inspect the
     /// capability when an embedding application supports multiple backends.
     pub backend_timeout: Option<Duration>,
+    /// Firestore-only override for [`Self::backend_timeout`].
+    ///
+    /// [`crate::runtime::Runtime`] applies this value to the Firestore backend
+    /// while Auth and Storage keep using `backend_timeout`. The `fl` CLI uses
+    /// it to propagate the deadline resolved from `--emulator-timeout-ms` /
+    /// `FIRESTORE_EMULATOR_TIMEOUT_MS` without retiming the other services.
+    /// `None` falls back to `backend_timeout`.
+    pub firestore_timeout: Option<Duration>,
     /// Maximum number of bytes allowed for one file read or write.
     pub max_file_io_bytes: Option<usize>,
 }
@@ -105,9 +148,11 @@ impl Default for RuntimeLimits {
             max_tokens: Some(DEFAULT_MAX_TOKENS),
             max_interpolation_depth: Some(DEFAULT_MAX_INTERPOLATION_DEPTH),
             max_value_nodes: Some(DEFAULT_MAX_VALUE_NODES),
+            max_value_bytes: Some(DEFAULT_MAX_VALUE_BYTES),
             max_string_bytes: Some(DEFAULT_MAX_STRING_BYTES),
             max_bytes_size: Some(DEFAULT_MAX_BYTES_SIZE),
             backend_timeout: Some(Duration::from_millis(DEFAULT_BACKEND_TIMEOUT_MS)),
+            firestore_timeout: None,
             max_file_io_bytes: Some(DEFAULT_MAX_FILE_IO_BYTES),
         }
     }
@@ -131,9 +176,11 @@ impl RuntimeLimits {
             max_tokens: None,
             max_interpolation_depth: None,
             max_value_nodes: None,
+            max_value_bytes: None,
             max_string_bytes: None,
             max_bytes_size: None,
             backend_timeout: None,
+            firestore_timeout: None,
             max_file_io_bytes: None,
         }
     }
@@ -204,6 +251,11 @@ impl RuntimeLimits {
         self
     }
 
+    pub fn with_max_value_bytes(mut self, limit: usize) -> Self {
+        self.max_value_bytes = Some(limit);
+        self
+    }
+
     pub fn with_max_string_bytes(mut self, limit: usize) -> Self {
         self.max_string_bytes = Some(limit);
         self
@@ -216,6 +268,13 @@ impl RuntimeLimits {
 
     pub fn with_backend_timeout(mut self, limit: Duration) -> Self {
         self.backend_timeout = Some(limit);
+        self
+    }
+
+    /// Set the Firestore-only timeout override. Auth and Storage keep using
+    /// [`Self::backend_timeout`].
+    pub fn with_firestore_timeout(mut self, limit: Duration) -> Self {
+        self.firestore_timeout = Some(limit);
         self
     }
 

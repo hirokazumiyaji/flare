@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -248,6 +249,49 @@ re_parsed = JSON.parse(generated)
 }
 
 #[test]
+fn json_parse_rejects_float_and_out_of_range_numbers() {
+    let cases = [
+        (
+            r#"JSON.parse("1.5")"#,
+            "JSON.parse error: number 1.5 is not an integer (Float is unsupported)",
+        ),
+        (
+            r#"JSON.parse("1e3")"#,
+            // serde_json normalizes exponent spelling while keeping integer
+            // digits exact.
+            "JSON.parse error: number 1e+3 is not an integer (Float is unsupported)",
+        ),
+        (
+            r#"JSON.parse("9223372036854775808")"#,
+            "JSON.parse error: number 9223372036854775808 is out of range for Int",
+        ),
+        (
+            r#"JSON.parse("-9223372036854775809")"#,
+            "JSON.parse error: number -9223372036854775809 is out of range for Int",
+        ),
+        (
+            r#"JSON.parse("18446744073709551616")"#,
+            "JSON.parse error: number 18446744073709551616 is out of range for Int",
+        ),
+    ];
+    for (script, expected) in cases {
+        let err = run_script(script).unwrap_err().to_string();
+        assert_eq!(err, format!("1:1: {expected}"), "wrong error for {script}");
+    }
+
+    // Numbers nested in collections fail at parse time, so `type_of` can no
+    // longer observe an Opaque value produced by a codec.
+    let err = run_script(r#"JSON.parse("[1.5, 2]")[0].type_of()"#)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("JSON.parse error: number 1.5 is not an integer"),
+        "expected the codec error to win over the method call, got: {err}"
+    );
+    assert!(!err.contains("Opaque"), "codec produced Opaque: {err}");
+}
+
+#[test]
 fn json_generate_pretty_option() {
     let script = r#"
 data = {b: 2, a: 1}
@@ -371,6 +415,103 @@ fn yaml_parse_rejects_stringified_key_collision() {
 }
 
 #[test]
+fn codec_errors_use_type_names_without_debug_output() {
+    let json_err = run_script("JSON.generate(fn(a, b) { a + b })")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        json_err.contains("1:1: cannot convert Function to JSON"),
+        "expected positioned type-name error, got: {json_err}"
+    );
+
+    let yaml_err = run_script("YAML.generate(fn(a) { a })")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        yaml_err.contains("1:1: cannot convert Function to YAML"),
+        "expected positioned type-name error, got: {yaml_err}"
+    );
+
+    for msg in [&json_err, &yaml_err] {
+        for debug_fragment in [
+            "UserFunc",
+            "FuncParam",
+            "Expr {",
+            "Span {",
+            "params:",
+            "body:",
+        ] {
+            assert!(
+                !msg.contains(debug_fragment),
+                "codec error leaked Rust Debug ({debug_fragment}): {msg}"
+            );
+        }
+    }
+
+    let module_err = run_script("JSON.generate(JSON)").unwrap_err().to_string();
+    assert!(
+        module_err.contains("cannot convert Module to JSON"),
+        "expected type-name error, got: {module_err}"
+    );
+    assert!(!module_err.contains("BuiltinModule"));
+}
+
+#[test]
+fn yaml_null_key_is_stringified_without_debug_output() {
+    let res = run_script(r#"YAML.parse("~: 1")"#).unwrap();
+    let Value::Map(map) = &res else {
+        panic!("expected map, got: {}", res.inspect());
+    };
+    assert_eq!(map.get("null"), Some(&Value::Int(1)));
+    assert!(!map.contains_key("Null"));
+}
+
+#[test]
+fn yaml_scalar_keys_round_trip_as_strings() {
+    let script = r#"
+src = "~: one\n? true\n: two\n? 3\n: three\n? !x tagged\n: four\nplain: five\n"
+data = YAML.parse(src)
+again = YAML.parse(YAML.generate(data))
+[data, again]
+"#;
+    let expected = Value::Map(BTreeMap::from([
+        ("null".to_string(), Value::Str("one".into())),
+        ("true".to_string(), Value::Str("two".into())),
+        ("3".to_string(), Value::Str("three".into())),
+        ("tagged".to_string(), Value::Str("four".into())),
+        ("plain".to_string(), Value::Str("five".into())),
+    ]));
+    let res = run_script(script).unwrap();
+    assert_eq!(res, Value::Array(vec![expected.clone(), expected]));
+}
+
+#[test]
+fn yaml_parse_rejects_complex_mapping_keys_without_debug_output() {
+    let cases = [
+        (r#"YAML.parse("? [a, b]\n: 1\n")"#, "Sequence", "Sequence ["),
+        (r#"YAML.parse("? {a: b}\n: 1\n")"#, "Mapping", "Mapping {"),
+        (
+            r#"YAML.parse("? !x [a, b]\n: 1\n")"#,
+            "Sequence",
+            "TaggedValue",
+        ),
+    ];
+    for (script, kind, debug_fragment) in cases {
+        let err = run_script(script).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!(
+                "1:1: YAML.parse error: unsupported mapping key of type {kind}"
+            )),
+            "expected positioned unsupported {kind} key error, got: {err}"
+        );
+        assert!(
+            !err.contains(debug_fragment),
+            "YAML key error leaked Rust Debug ({debug_fragment}): {err}"
+        );
+    }
+}
+
+#[test]
 fn yaml_parse_and_generate() {
     let script = r#"
 yaml_text = "
@@ -404,6 +545,79 @@ re_parsed = YAML.parse(generated)
             Value::Bool(true),
             Value::Str("Alice".into()),
         ])
+    );
+}
+
+#[test]
+fn yaml_parse_rejects_float_and_out_of_range_numbers() {
+    let cases = [
+        (
+            r#"YAML.parse("a: 1.5")"#,
+            "YAML.parse error: number 1.5 is not an integer (Float is unsupported)",
+        ),
+        (
+            r#"YAML.parse("a: 1e3")"#,
+            "YAML.parse error: number 1000.0 is not an integer (Float is unsupported)",
+        ),
+        (
+            r#"YAML.parse("a: 9223372036854775808")"#,
+            "YAML.parse error: number 9223372036854775808 is out of range for Int",
+        ),
+        (
+            r#"YAML.parse("a: -9223372036854775809")"#,
+            "YAML.parse error: number -9223372036854775809 is out of range for Int",
+        ),
+        (
+            r#"YAML.parse("a: 18446744073709551616")"#,
+            "YAML.parse error: number 18446744073709551616 is out of range for Int",
+        ),
+    ];
+    for (script, expected) in cases {
+        let err = run_script(script).unwrap_err().to_string();
+        assert_eq!(err, format!("1:1: {expected}"), "wrong error for {script}");
+    }
+
+    // YAML uses the same rule as JSON, so `type_of` cannot observe an Opaque
+    // value from a parsed float.
+    let err = run_script(r#"YAML.parse("a: 1.5")["a"].type_of()"#)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("YAML.parse error: number 1.5 is not an integer"),
+        "expected the codec error to win over the method call, got: {err}"
+    );
+    assert!(!err.contains("Opaque"), "codec produced Opaque: {err}");
+}
+
+#[test]
+fn codec_parse_keeps_integers_as_int() {
+    let ints = Value::Array(vec![Value::Int(0), Value::Int(-1), Value::Int(i64::MAX)]);
+    assert_eq!(
+        run_script(r#"[JSON.parse("[0, -1, 9223372036854775807]"), YAML.parse("[0, -1, 9223372036854775807]")]"#)
+            .unwrap(),
+        Value::Array(vec![ints.clone(), ints])
+    );
+
+    // `-0` is an integer (not a float), and the i64 boundaries are accepted.
+    assert_eq!(
+        run_script(
+            r#"[JSON.parse("-0"), YAML.parse("-0"), JSON.parse("-9223372036854775808"), YAML.parse("-9223372036854775808")]"#
+        )
+        .unwrap(),
+        Value::Array(vec![
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(i64::MIN),
+            Value::Int(i64::MIN),
+        ])
+    );
+
+    assert_eq!(
+        run_script(
+            r#"[JSON.parse("42").type_of(), JSON.parse("{\"n\": 42}")["n"].type_of(), YAML.parse("42").type_of(), YAML.parse("n: 42\n")["n"].type_of()]"#
+        )
+        .unwrap(),
+        Value::Array(vec![Value::Str("Int".into()); 4])
     );
 }
 
@@ -529,7 +743,7 @@ backup_rows = JSON.parse(backup_content)
     );
 }
 
-fn assert_uncatchable_file_io_budget(err: Box<dyn std::error::Error>, needle: &str) {
+fn assert_uncatchable_budget(err: Box<dyn std::error::Error>, needle: &str) {
     let text = err.to_string();
     assert!(text.contains(needle), "expected {needle:?} in {text:?}");
     assert!(
@@ -540,7 +754,19 @@ fn assert_uncatchable_file_io_budget(err: Box<dyn std::error::Error>, needle: &s
 
 #[test]
 fn data_codecs_respect_resource_limits() {
-    let limits = RuntimeLimits::default().with_max_file_io_bytes(20);
+    let limits = RuntimeLimits::default().with_max_string_bytes(20);
+
+    // Codecs are pure in-memory operations, so the file IO budget must not
+    // constrain their output (issue #335).
+    let io_only = RuntimeLimits::default().with_max_file_io_bytes(5);
+    for script in [
+        "JSON.generate([1, 2, 3])",
+        "YAML.generate([1, 2, 3])",
+        "CSV.generate([[1, 2, 3]])",
+    ] {
+        run_script_with_services_and_limits(script, Services::in_memory(), io_only)
+            .unwrap_or_else(|e| panic!("{script} must ignore max_file_io_bytes: {e}"));
+    }
 
     let ok = run_script_with_services_and_limits(
         r#"CSV.generate([{"a": "1"}])"#,
@@ -560,11 +786,11 @@ try {
 "#;
     let err = run_script_with_services_and_limits(flush_script, Services::in_memory(), limits)
         .unwrap_err();
-    assert_uncatchable_file_io_budget(err, "max file io bytes (20)");
+    assert_uncatchable_budget(err, "string size limit exceeded (max 20)");
 
     // Write-time oversize: exceed the csv writer's 8KiB buffer so the flush
     // happens inside write_record (map_csv_error), not only into_inner.
-    let write_limits = RuntimeLimits::default().with_max_file_io_bytes(100);
+    let write_limits = RuntimeLimits::default().with_max_string_bytes(100);
     let big = "x".repeat(9000);
     let write_script = format!(
         r#"
@@ -577,7 +803,7 @@ try {{
     let err =
         run_script_with_services_and_limits(&write_script, Services::in_memory(), write_limits)
             .unwrap_err();
-    assert_uncatchable_file_io_budget(err, "max file io bytes (100)");
+    assert_uncatchable_budget(err, "string size limit exceeded (max 100)");
 
     // JSON generate exceeding 20 bytes
     let script_json = r#"
@@ -586,7 +812,9 @@ JSON.generate(data)
 "#;
     let err = run_script_with_services_and_limits(script_json, Services::in_memory(), limits)
         .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (20)"));
+    assert!(err
+        .to_string()
+        .contains("string size limit exceeded (max 20)"));
 
     // YAML generate exceeding 20 bytes
     let script_yaml = r#"
@@ -595,7 +823,9 @@ YAML.generate(data)
 "#;
     let err = run_script_with_services_and_limits(script_yaml, Services::in_memory(), limits)
         .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (20)"));
+    assert!(err
+        .to_string()
+        .contains("string size limit exceeded (max 20)"));
 
     // CSV parse exceeding max_value_nodes
     let node_limits = RuntimeLimits::default().with_max_value_nodes(5);

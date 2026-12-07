@@ -49,7 +49,11 @@ pub(crate) enum ExecCtx {
 /// finite number for that recursion guard, so the shipped default is used as
 /// the backstop.
 fn apply_backend_limits<F: Firestore>(fs: &mut F, limits: &RuntimeLimits) {
-    fs.set_timeout(limits.backend_timeout);
+    // Firestore may carry its own deadline (the CLI resolves it from
+    // `--emulator-timeout-ms` / `FIRESTORE_EMULATOR_TIMEOUT_MS`). Auth and
+    // Storage deliberately keep using the shared `backend_timeout`, so a
+    // Firestore-specific timeout must not retime them.
+    fs.set_timeout(limits.firestore_timeout.or(limits.backend_timeout));
     fs.set_max_value_depth(
         limits
             .max_value_depth
