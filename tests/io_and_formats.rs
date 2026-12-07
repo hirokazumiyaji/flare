@@ -249,6 +249,49 @@ re_parsed = JSON.parse(generated)
 }
 
 #[test]
+fn json_parse_rejects_float_and_out_of_range_numbers() {
+    let cases = [
+        (
+            r#"JSON.parse("1.5")"#,
+            "JSON.parse error: number 1.5 is not an integer (Float is unsupported)",
+        ),
+        (
+            r#"JSON.parse("1e3")"#,
+            // serde_json normalizes exponent spelling while keeping integer
+            // digits exact.
+            "JSON.parse error: number 1e+3 is not an integer (Float is unsupported)",
+        ),
+        (
+            r#"JSON.parse("9223372036854775808")"#,
+            "JSON.parse error: number 9223372036854775808 is out of range for Int",
+        ),
+        (
+            r#"JSON.parse("-9223372036854775809")"#,
+            "JSON.parse error: number -9223372036854775809 is out of range for Int",
+        ),
+        (
+            r#"JSON.parse("18446744073709551616")"#,
+            "JSON.parse error: number 18446744073709551616 is out of range for Int",
+        ),
+    ];
+    for (script, expected) in cases {
+        let err = run_script(script).unwrap_err().to_string();
+        assert_eq!(err, format!("1:1: {expected}"), "wrong error for {script}");
+    }
+
+    // Numbers nested in collections fail at parse time, so `type_of` can no
+    // longer observe an Opaque value produced by a codec.
+    let err = run_script(r#"JSON.parse("[1.5, 2]")[0].type_of()"#)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("JSON.parse error: number 1.5 is not an integer"),
+        "expected the codec error to win over the method call, got: {err}"
+    );
+    assert!(!err.contains("Opaque"), "codec produced Opaque: {err}");
+}
+
+#[test]
 fn json_generate_pretty_option() {
     let script = r#"
 data = {b: 2, a: 1}
@@ -502,6 +545,79 @@ re_parsed = YAML.parse(generated)
             Value::Bool(true),
             Value::Str("Alice".into()),
         ])
+    );
+}
+
+#[test]
+fn yaml_parse_rejects_float_and_out_of_range_numbers() {
+    let cases = [
+        (
+            r#"YAML.parse("a: 1.5")"#,
+            "YAML.parse error: number 1.5 is not an integer (Float is unsupported)",
+        ),
+        (
+            r#"YAML.parse("a: 1e3")"#,
+            "YAML.parse error: number 1000.0 is not an integer (Float is unsupported)",
+        ),
+        (
+            r#"YAML.parse("a: 9223372036854775808")"#,
+            "YAML.parse error: number 9223372036854775808 is out of range for Int",
+        ),
+        (
+            r#"YAML.parse("a: -9223372036854775809")"#,
+            "YAML.parse error: number -9223372036854775809 is out of range for Int",
+        ),
+        (
+            r#"YAML.parse("a: 18446744073709551616")"#,
+            "YAML.parse error: number 18446744073709551616 is out of range for Int",
+        ),
+    ];
+    for (script, expected) in cases {
+        let err = run_script(script).unwrap_err().to_string();
+        assert_eq!(err, format!("1:1: {expected}"), "wrong error for {script}");
+    }
+
+    // YAML uses the same rule as JSON, so `type_of` cannot observe an Opaque
+    // value from a parsed float.
+    let err = run_script(r#"YAML.parse("a: 1.5")["a"].type_of()"#)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("YAML.parse error: number 1.5 is not an integer"),
+        "expected the codec error to win over the method call, got: {err}"
+    );
+    assert!(!err.contains("Opaque"), "codec produced Opaque: {err}");
+}
+
+#[test]
+fn codec_parse_keeps_integers_as_int() {
+    let ints = Value::Array(vec![Value::Int(0), Value::Int(-1), Value::Int(i64::MAX)]);
+    assert_eq!(
+        run_script(r#"[JSON.parse("[0, -1, 9223372036854775807]"), YAML.parse("[0, -1, 9223372036854775807]")]"#)
+            .unwrap(),
+        Value::Array(vec![ints.clone(), ints])
+    );
+
+    // `-0` is an integer (not a float), and the i64 boundaries are accepted.
+    assert_eq!(
+        run_script(
+            r#"[JSON.parse("-0"), YAML.parse("-0"), JSON.parse("-9223372036854775808"), YAML.parse("-9223372036854775808")]"#
+        )
+        .unwrap(),
+        Value::Array(vec![
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(i64::MIN),
+            Value::Int(i64::MIN),
+        ])
+    );
+
+    assert_eq!(
+        run_script(
+            r#"[JSON.parse("42").type_of(), JSON.parse("{\"n\": 42}")["n"].type_of(), YAML.parse("42").type_of(), YAML.parse("n: 42\n")["n"].type_of()]"#
+        )
+        .unwrap(),
+        Value::Array(vec![Value::Str("Int".into()); 4])
     );
 }
 
