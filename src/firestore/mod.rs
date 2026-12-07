@@ -24,6 +24,12 @@ use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, Value};
 /// Firestore のフィールド名の上限(UTF-8 バイト数)。
 const MAX_FIELD_NAME_BYTES: usize = 1500;
 
+/// Firestore の 1 フィールドパスの最大セグメント数。`update` / merge `set` の
+/// キー(と、その中の `delete_field` / transform のキー)はこの上限に従う。
+/// 20,000 セグメントのようなパスは、バックエンドがフィールドパスを再帰的に
+/// ネストする前にここで拒否する(#315)。
+const MAX_FIELD_PATH_SEGMENTS: usize = 20;
+
 /// Firestore に書き込む値の共有検証。
 ///
 /// Firestore の `ArrayValue` は直接別の `ArrayValue` を含められない。ただし
@@ -853,8 +859,16 @@ pub(crate) fn plan_update_writes(
 /// 各セグメントは Firestore の単純フィールドパス文法
 /// (`[A-Za-z_][A-Za-z0-9_]*`)に従うこと。バッククォートによるエスケープは
 /// 非対応なので、バッククォートや空セグメントを含むキーはエラーにする。
+/// セグメント数は Firestore と同じく最大 20 で、21 以上は両バックエンド共通の
+/// エラーになる(#315)。
 pub(crate) fn validate_field_path(key: &str) -> Result<(), Box<dyn Error>> {
-    for segment in key.split('.') {
+    for (index, segment) in key.split('.').enumerate() {
+        if index >= MAX_FIELD_PATH_SEGMENTS {
+            return Err(format!(
+                "invalid field path: {key} (field path must have at most {MAX_FIELD_PATH_SEGMENTS} segments)"
+            )
+            .into());
+        }
         if !is_simple_field_name(segment) {
             return Err(format!(
                 "invalid field path: {key} (segment {segment:?} must match [A-Za-z_][A-Za-z0-9_]*)"
@@ -870,25 +884,34 @@ pub(crate) fn validate_field_path(key: &str) -> Result<(), Box<dyn Error>> {
 
 /// フィールドパスに沿って `map` に値を挿入する。中間の Map は必要なら作成し、
 /// 中間が Map でなければエラーにする。
+///
+/// `validate_field_path` が通常は 20 セグメントに制限するが、検証を経ない
+/// 呼び出しでもネイティブスタックを消費しないよう、再帰ではなくループで
+/// たどる(#315)。
 pub(crate) fn insert_at_field_path(
     map: &mut BTreeMap<String, Value>,
     segments: &[&str],
     value: Value,
 ) -> Result<(), Box<dyn Error>> {
-    let Some((first, rest)) = segments.split_first() else {
+    let Some((last, parents)) = segments.split_last() else {
         return Err("empty field path".into());
     };
-    if rest.is_empty() {
-        map.insert(first.to_string(), value);
-        return Ok(());
+    let mut current = map;
+    for segment in parents {
+        if !current.contains_key(*segment) {
+            current.insert((*segment).to_string(), Value::Map(BTreeMap::new()));
+        }
+        current = match current.get_mut(*segment).expect("just inserted or present") {
+            Value::Map(inner) => inner,
+            _ => {
+                return Err(
+                    format!("cannot update field path: field {segment:?} is not a map").into(),
+                )
+            }
+        };
     }
-    if !map.contains_key(*first) {
-        map.insert(first.to_string(), Value::Map(BTreeMap::new()));
-    }
-    match map.get_mut(*first).expect("just inserted") {
-        Value::Map(inner) => insert_at_field_path(inner, rest, value),
-        _ => Err(format!("cannot update field path: field {first:?} is not a map").into()),
-    }
+    current.insert((*last).to_string(), value);
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -1700,5 +1723,31 @@ mod tests {
             vec![("a.b".to_string(), Value::Increment(1))]
         );
         assert!(plan.deletes.is_empty());
+    }
+
+    #[test]
+    fn field_paths_allow_twenty_segments_and_reject_twenty_one() {
+        let twenty = vec!["a"; MAX_FIELD_PATH_SEGMENTS].join(".");
+        validate_field_path(&twenty).unwrap();
+
+        let twenty_one = vec!["a"; MAX_FIELD_PATH_SEGMENTS + 1].join(".");
+        let err = validate_field_path(&twenty_one).unwrap_err();
+        assert!(
+            err.to_string().contains("must have at most 20 segments"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn insert_at_field_path_handles_twenty_thousand_segments_iteratively() {
+        // `validate_field_path` は通常 20 セグメントで拒否する。それでも
+        // 挿入そのものが再帰でスタックを消費しないことを、検証を経ない
+        // 直接呼び出しで確認する(#315)。
+        let segments = vec!["a"; 20_000];
+        let mut map = BTreeMap::new();
+        insert_at_field_path(&mut map, &segments, Value::Int(1)).unwrap();
+        // 20,000 段の Map を再帰的な Drop で解放すると、このテストの対象外の
+        // 理由でスタックを消費するためリークさせる。
+        std::mem::forget(map);
     }
 }

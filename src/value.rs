@@ -232,6 +232,64 @@ fn check_value_node_budget(
     }
 }
 
+/// Content bytes contributed by one node.
+///
+/// A `Map` contributes the lengths of its keys here; its values are counted
+/// when they are visited. Containers contribute no bytes of their own, so
+/// this budget measures attacker-amplifiable payload rather than allocator
+/// bookkeeping. It is separate from [`value_bytes`] so the hot leaf path can
+/// avoid allocating a traversal stack.
+fn value_self_bytes(value: &Value) -> usize {
+    match value {
+        Value::Str(s) => s.len(),
+        Value::Bytes(b) => b.len(),
+        Value::Map(map) => map.keys().map(String::len).sum(),
+        _ => 0,
+    }
+}
+
+/// Total content bytes of a value tree.
+///
+/// Counts the byte length of every `Str` and `Bytes` value plus every `Map`
+/// key, at any nesting level. Container overhead (`Vec` / `BTreeMap`
+/// bookkeeping and enum tags), `Int`s, `Bool`s, timestamps, document
+/// references, and function bodies count zero. The walk is iterative and uses
+/// only a small heap stack, so it is safe for values produced by a backend.
+pub fn value_bytes(value: &Value) -> usize {
+    if !value.is_composite() {
+        return value_self_bytes(value);
+    }
+    let mut total = 0usize;
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        total = total.saturating_add(value_self_bytes(value));
+        // `children` is the single source of truth for the container
+        // variants; `Map` keys were already counted above.
+        if let Some(children) = value.children() {
+            stack.extend(children);
+        }
+    }
+    total
+}
+
+/// Count `added` content bytes against the aggregate value-byte budget.
+///
+/// The budget is inclusive: a value at exactly `max_value_bytes` is valid.
+fn check_value_byte_budget(
+    bytes: &mut usize,
+    added: usize,
+    max_value_bytes: Option<usize>,
+) -> Result<(), Box<dyn Error>> {
+    let Some(max) = max_value_bytes else {
+        return Ok(());
+    };
+    *bytes = bytes.saturating_add(added);
+    if *bytes > max {
+        return Err(format!("value byte limit exceeded (max {max})").into());
+    }
+    Ok(())
+}
+
 /// Validate both nesting and total node count of a runtime value in a single
 /// pass and return the observed maximum depth.
 ///
@@ -271,20 +329,28 @@ fn check_value_size_leaf(
 }
 
 /// Validate a leaf value: it counts as the one root node and may carry a
-/// size-limited `Str`/`Bytes` payload.
+/// size-limited `Str`/`Bytes` payload that must also fit the aggregate
+/// byte budget.
 pub(crate) fn check_leaf_value_limits(
     value: &Value,
     max_nodes: Option<usize>,
     max_string_bytes: Option<usize>,
     max_bytes_size: Option<usize>,
+    max_value_bytes: Option<usize>,
 ) -> Result<(), Box<dyn Error>> {
     let mut nodes = 0usize;
     check_value_node_budget(&mut nodes, max_nodes)?;
-    check_value_size_leaf(value, max_string_bytes, max_bytes_size)
+    check_value_size_leaf(value, max_string_bytes, max_bytes_size)?;
+    let mut bytes = 0usize;
+    check_value_byte_budget(&mut bytes, value_self_bytes(value), max_value_bytes)
 }
 
 /// Validate nesting, total node count, and individual string/bytes sizes of a runtime
 /// value in a single bounded pass.
+///
+/// This is the individual-size validator; use
+/// [`validate_value_limits_with_bytes`] to also enforce the aggregate
+/// value-byte budget.
 pub fn validate_value_limits_with_sizes(
     value: &Value,
     max_depth: Option<usize>,
@@ -292,20 +358,56 @@ pub fn validate_value_limits_with_sizes(
     max_string_bytes: Option<usize>,
     max_bytes_size: Option<usize>,
 ) -> Result<usize, Box<dyn Error>> {
+    validate_value_limits_with_bytes(
+        value,
+        max_depth,
+        max_nodes,
+        max_string_bytes,
+        max_bytes_size,
+        None,
+    )
+}
+
+/// Validate nesting, total node count, individual `Str`/`Bytes` sizes, and the
+/// aggregate content-byte budget of a runtime value in a single bounded pass.
+///
+/// `max_value_bytes` counts the same bytes as [`value_bytes`]: every `Str` and
+/// `Bytes` payload plus every `Map` key. Bytes are accumulated as nodes are
+/// visited, so a value far over the budget is rejected before the walk
+/// completes. The budget is inclusive: exactly `max_value_bytes` is valid.
+pub fn validate_value_limits_with_bytes(
+    value: &Value,
+    max_depth: Option<usize>,
+    max_nodes: Option<usize>,
+    max_string_bytes: Option<usize>,
+    max_bytes_size: Option<usize>,
+    max_value_bytes: Option<usize>,
+) -> Result<usize, Box<dyn Error>> {
     if !value.is_composite() {
-        check_leaf_value_limits(value, max_nodes, max_string_bytes, max_bytes_size)?;
+        check_leaf_value_limits(
+            value,
+            max_nodes,
+            max_string_bytes,
+            max_bytes_size,
+            max_value_bytes,
+        )?;
         return Ok(0);
     }
 
     let mut stack = vec![(value, 0usize)];
     let mut nodes = 0usize;
     let mut observed_depth = 0usize;
+    let mut bytes = 0usize;
     check_value_node_budget(&mut nodes, max_nodes)?;
     check_value_size_leaf(value, max_string_bytes, max_bytes_size)?;
 
     while let Some((value, depth)) = stack.pop() {
         check_value_depth_budget(depth, max_depth)?;
         observed_depth = observed_depth.max(depth);
+        // Charge the node's own payload as it is visited. `Str`/`Bytes` count
+        // their content and a `Map` counts its keys; children (including map
+        // values) are charged when they are popped.
+        check_value_byte_budget(&mut bytes, value_self_bytes(value), max_value_bytes)?;
         // Function bodies are ASTs and are checked by the parser. Other
         // scalar/reference values are leaves from the data-value point of
         // view, so they add no children to walk.

@@ -1253,6 +1253,58 @@ fn emulator_update_field_paths_match_in_memory_validation() {
 }
 
 #[test]
+fn emulator_field_path_depth_matches_in_memory() {
+    // Same contract as in-memory `dotted_update_and_merge_set_accept_twenty_segments`
+    // and `dotted_field_paths_over_twenty_segments_are_positioned_errors`.
+    // Firestore allows at most 20 segments; 21 and 20,000 segments must fail
+    // before the RPC with the same positioned error in both backends (#315).
+    let path = format!("{}/depth", test_collection("field_path_depth"));
+    let twenty = vec!["a"; 20].join(".");
+    let twenty_one = vec!["a"; 21].join(".");
+    let deep = vec!["a"; 20_000].join(".");
+    let access = "[\"a\"]".repeat(20);
+
+    // 20 segments succeed on both backends.
+    let script = format!(
+        "set(\"{path}\", {{z: 0}})\nupdate(\"{path}\", {{\"{twenty}\": 2}})\nset(\"{path}2\", {{z: 0}})\nset(\"{path}2\", {{\"{twenty}\": 3}}, merge: true)\n[get(\"{path}\"){access}, get(\"{path}2\"){access}]"
+    );
+    let mem = flare::run_script(&script).unwrap();
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let out = run_script_with_firestore(&script, fs).unwrap();
+    assert_eq!(out, mem, "20-segment paths must behave the same");
+
+    for script in [
+        format!("set(\"{path}\", {{z: 0}})\nupdate(\"{path}\", {{\"{twenty_one}\": 2}})"),
+        format!("set(\"{path}\", {{z: 0}})\nset(\"{path}\", {{\"{twenty_one}\": 2}}, merge: true)"),
+        format!(
+            "set(\"{path}\", {{z: 0}})\nupdate(\"{path}\", {{\"{twenty_one}\": delete_field()}})"
+        ),
+        format!("set(\"{path}\", {{z: 0}})\nupdate(\"{path}\", {{\"{deep}\": 2}})"),
+        format!("set(\"{path}\", {{z: 0}})\nset(\"{path}\", {{\"{deep}\": 2}}, merge: true)"),
+    ] {
+        let mem = flare::run_script(&script).unwrap_err();
+        let text = format!("{mem}");
+        assert!(
+            text.contains("must have at most 20 segments"),
+            "in-memory: {text}"
+        );
+        assert!(text.starts_with("2:1: "), "in-memory positioned: {text}");
+
+        let Some(fs) = emulator() else {
+            eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+            return;
+        };
+        let err = run_script_with_firestore(&script, fs).unwrap_err();
+        let text = format!("{err}");
+        assert_eq!(text, format!("{mem}"), "backend parity");
+        assert!(text.starts_with("2:1: "), "emulator positioned: {text}");
+    }
+}
+
+#[test]
 fn emulator_delete_field_and_increment_match_in_memory() {
     // Same cases as in-memory `delete_field_removes_fields_via_update_and_merge_set`
     // and `increment_adds_to_numeric_fields`.
