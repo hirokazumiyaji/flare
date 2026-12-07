@@ -11,14 +11,15 @@ use common::{test_collection, test_namespace, unique};
 use firestore::{FirestoreDb, FirestoreDbOptions};
 use flare::run_script_with_firestore;
 use flare::run_script_with_firestore_and_limits;
+use flare::run_script_with_limits;
 use flare::runtime::Runtime;
 use flare::value::{QueryFilter, QueryOp, QueryRef, QuerySource};
-use flare::{EmulatorAuth, Firestore, FirestoreEmulator, RuntimeLimits, Value};
+use flare::{EmulatorAuth, Firestore, FirestoreEmulator, InMemoryFirestore, RuntimeLimits, Value};
 use gcloud_sdk::google::firestore::v1::{
     value, write, ArrayValue, CommitRequest, Document, MapValue, Value as SdkValue, Write,
 };
 use gcloud_sdk::tonic::Request;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn emulator() -> Option<FirestoreEmulator> {
     match FirestoreEmulator::try_from_env() {
@@ -68,6 +69,26 @@ fn array_value(values: impl IntoIterator<Item = SdkValue>) -> SdkValue {
             values: values.into_iter().collect(),
         })),
     }
+}
+
+fn int_value(value: i64) -> SdkValue {
+    SdkValue {
+        value_type: Some(value::ValueType::IntegerValue(value)),
+    }
+}
+
+fn string_value(value: impl Into<String>) -> SdkValue {
+    SdkValue {
+        value_type: Some(value::ValueType::StringValue(value.into())),
+    }
+}
+
+fn matching_row_fields(payload: &str) -> HashMap<String, SdkValue> {
+    HashMap::from([
+        ("x".to_string(), int_value(1)),
+        ("y".to_string(), int_value(2)),
+        ("payload".to_string(), string_value(payload)),
+    ])
 }
 
 fn seed_reference_documents(
@@ -340,6 +361,133 @@ col("users/{run}/rows").where("kind", "==", "match").get()"#
 }
 
 #[test]
+fn emulator_count_fallback_stops_at_the_query_result_budget() {
+    // Two equality filters leave one filter for the local matcher, so
+    // `count()` cannot use the COUNT(*) aggregation and falls back to scanning
+    // candidates. Eight 128 KiB payloads make the unbounded fallback's memory
+    // cost visible (about 1 MiB of payloads versus the three rows the bounded
+    // fallback may touch), and the deeply nested document below proves the
+    // fallback stopped instead of merely failing later.
+    if emulator().is_none() {
+        eprintln!("skip: no emulator");
+        return;
+    }
+    let project = std::env::var("FIRESTORE_PROJECT_ID").unwrap_or_else(|_| "flare-test".into());
+    let collection = test_collection("count_budget");
+    let payload = "x".repeat(128 * 1024);
+    seed_reference_documents(
+        &project,
+        &collection,
+        ["a", "b", "c", "d", "e", "f", "g", "h"].map(|id| (id, matching_row_fields(&payload))),
+    );
+
+    let count_script =
+        format!(r#"col("{collection}").where("x", "==", 1).where("y", "==", 2).count()"#);
+
+    let err = run_script_with_firestore_and_limits(
+        &count_script,
+        emulator().unwrap(),
+        RuntimeLimits::default().with_max_query_results(2),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("query result limit exceeded (max 2)"),
+        "{err}"
+    );
+
+    // The bound is inclusive: exactly the budget still counts every match.
+    let out = run_script_with_firestore_and_limits(
+        &count_script,
+        emulator().unwrap(),
+        RuntimeLimits::default().with_max_query_results(8),
+    )
+    .unwrap();
+    assert_eq!(out, Value::Int(8));
+
+    // `z` sorts after the three normal matches and is undecodable at this
+    // run's deliberately small value-depth budget. An unbounded fallback would
+    // decode it and report the nesting error; the bounded fallback must stop
+    // at the third match and report the normal budget error before `z` is
+    // ever decoded. (The stored value stays within Firestore's own 20-level
+    // nesting limit, so it can be seeded.)
+    let deep_collection = test_collection("count_budget_deep");
+    let mut deep_fields = matching_row_fields("");
+    let mut nested = int_value(0);
+    for _ in 0..3 {
+        nested = map_value([("nested", nested)]);
+    }
+    deep_fields.insert("deep".to_string(), nested);
+    seed_reference_documents(
+        &project,
+        &deep_collection,
+        [
+            ("a", matching_row_fields("")),
+            ("b", matching_row_fields("")),
+            ("c", matching_row_fields("")),
+            ("z", deep_fields),
+        ],
+    );
+    let deep_script =
+        format!(r#"col("{deep_collection}").where("x", "==", 1).where("y", "==", 2).count()"#);
+    let err = run_script_with_firestore_and_limits(
+        &deep_script,
+        emulator().unwrap(),
+        RuntimeLimits::default()
+            .with_max_query_results(2)
+            .with_max_value_depth(2),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("query result limit exceeded (max 2)"),
+        "the bounded fallback must stop before decoding later payloads: {err}"
+    );
+}
+
+#[test]
+fn emulator_limit_zero_matches_in_memory_budget_behavior() {
+    // The in-memory half is
+    // `limit_zero_is_an_empty_page_and_is_not_a_budget_violation`. Both
+    // backends short-circuit `limit(0)` before scanning, so a zero budget
+    // does not reject an empty page (spec §7 / §13).
+    if emulator().is_none() {
+        eprintln!("skip: no emulator");
+        return;
+    }
+    let collection = test_collection("limit_zero");
+    let script = format!(
+        r#"set("{collection}/a", {{n: 1}})
+set("{collection}/b", {{n: 2}})
+col("{collection}").order_by("n", "desc").offset(1).limit(0).get()"#
+    );
+    for max in [0, 1] {
+        let out = run_script_with_firestore_and_limits(
+            &script,
+            emulator().unwrap(),
+            RuntimeLimits::default().with_max_query_results(max),
+        )
+        .unwrap();
+        assert_eq!(out, Value::Array(vec![]), "max_query_results = {max}");
+    }
+
+    // `count()` ignores `limit`, so the budget still applies on both backends.
+    let count_script = format!(
+        r#"set("{collection}/a", {{n: 1}})
+set("{collection}/b", {{n: 2}})
+col("{collection}").limit(0).count()"#
+    );
+    let err = run_script_with_firestore_and_limits(
+        &count_script,
+        emulator().unwrap(),
+        RuntimeLimits::default().with_max_query_results(1),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("query result limit exceeded (max 1)"),
+        "{err}"
+    );
+}
+
+#[test]
 fn emulator_applies_limit_after_local_only_filters() {
     // Non-matching docs sort first (`a`) and in the middle (`m`) under
     // `__name__` order. Local-only `array_contains` must still see `z` when
@@ -480,6 +628,180 @@ get("{path}")"#
     );
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(out, map! {"outer" => map! {"inner" => Value::Int(42)}});
+}
+
+/// Firestore の上限を超える fixture は source の 1 MiB budget に収まらない
+/// ことがあるため、source 長だけ広げる。Firestore の制限自体は
+/// `RuntimeLimits` では無効化されない。
+fn firestore_limit_limits() -> RuntimeLimits {
+    RuntimeLimits::default().with_max_source_bytes(4 * 1024 * 1024)
+}
+
+fn nested_map_source(levels: usize) -> String {
+    let mut literal = "1".to_string();
+    for _ in 0..levels {
+        literal = format!("{{a: {literal}}}");
+    }
+    literal
+}
+
+fn nested_map_value(levels: usize) -> Value {
+    let mut value = Value::Int(1);
+    for _ in 0..levels {
+        value = Value::Map(BTreeMap::from([("a".to_string(), value)]));
+    }
+    value
+}
+
+fn document_path_with_pairs(first_document_id: &str, pairs: usize) -> String {
+    let mut segments = vec!["_flare_tests".to_string(), first_document_id.to_string()];
+    for index in 1..pairs {
+        segments.push(format!("c{index}"));
+        segments.push(format!("d{index}"));
+    }
+    segments.join("/")
+}
+
+/// issue #330 の表の全ケースで、in-memory と emulator が同じ位置の同じ文言を
+/// 返すことを確認する。制限は共有 validator が RPC 前に判定するため、
+/// emulator 側は server に到達しない。
+#[test]
+fn emulator_size_depth_path_and_timestamp_limits_match_in_memory() {
+    if emulator().is_none() {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    }
+    let run = unique("limits");
+    let over_value = "x".repeat(1_048_500);
+    let over_entity_a = "x".repeat(600_000);
+    let over_entity_b = "y".repeat(448_575);
+    let deep = nested_map_source(21);
+    let long_field = "x".repeat(1501);
+
+    let cases = [
+        // 1,048,500 バイトの Str
+        format!(r#"set("users/{run}/value", {{payload: "{over_value}"}})"#),
+        // entity 合計 > 1 MiB
+        format!(r#"set("users/{run}/entity", {{a: "{over_entity_a}", b: "{over_entity_b}"}})"#),
+        // 21 段の Map
+        format!(r#"set("users/{run}/depth", {{v: {deep}}})"#),
+        // dotted update key + 20 段の Map は document の 21 段目になる
+        format!(
+            r#"set("users/{run}/dotted_update", {{}})
+update("users/{run}/dotted_update", {{"p.q": {}}})"#,
+            nested_map_source(20)
+        ),
+        // dotted merge set も同じ
+        format!(
+            r#"set("users/{run}/dotted_merge", {{"p.q": {}}}, merge: true)"#,
+            nested_map_source(20)
+        ),
+        // 102 ペア(204 セグメント)の document path
+        format!(
+            r#"set("{}", {{ok: true}})"#,
+            document_path_with_pairs(&run, 102)
+        ),
+        // 1,500 / 1,501 バイトの where field path(emulator は 1,500 で拒否)
+        format!(r#"col("users").where("{long_field}", "==", 1).get()"#),
+        format!(
+            r#"col("users").where("{}", "==", 1).get()"#,
+            "x".repeat(1500)
+        ),
+        // timestamp(i64::MAX)
+        format!(r#"set("users/{run}/timestamp", {{t: timestamp(9223372036854775807)}})"#),
+    ];
+
+    for source in cases {
+        let Some(fs) = emulator() else {
+            eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+            return;
+        };
+        let limits = firestore_limit_limits();
+        let memory_err = run_script_with_limits(&source, limits).unwrap_err();
+        let emulator_err = run_script_with_firestore_and_limits(&source, fs, limits).unwrap_err();
+        assert_eq!(
+            format!("{memory_err}"),
+            format!("{emulator_err}"),
+            "backends must report the same error for {source}"
+        );
+        use flare::{ErrorKind, FlareError};
+        let ferr = memory_err
+            .downcast_ref::<FlareError>()
+            .expect("limit violations should produce a FlareError");
+        assert_eq!(ferr.kind, ErrorKind::Runtime, "{ferr}");
+        assert!(
+            ferr.span.is_some(),
+            "limit errors must carry a source position: {ferr}"
+        );
+    }
+}
+
+#[test]
+fn emulator_accepts_maps_at_the_twenty_level_boundary() {
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let path = format!("{}/depth20", test_collection("depth_boundary"));
+    let script = format!(
+        r#"set("{path}", {{v: {}}})
+get("{path}")"#,
+        nested_map_source(20)
+    );
+    let out = run_script_with_firestore_and_limits(&script, fs, firestore_limit_limits()).unwrap();
+    assert_eq!(out, map! {"v" => nested_map_value(20)});
+}
+
+#[test]
+fn emulator_accepts_query_field_paths_under_1500_bytes() {
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let collection = test_collection("field_path_limit");
+    let field = "x".repeat(1499);
+    let script = format!(
+        r#"set("{collection}/one", {{ok: true}})
+col("{collection}").where("{field}", "==", 1).get().len()"#
+    );
+    let out = run_script_with_firestore_and_limits(&script, fs, firestore_limit_limits()).unwrap();
+    assert_eq!(out, Value::Int(0));
+}
+
+#[test]
+fn emulator_accepts_dotted_updates_at_the_nineteen_map_boundary() {
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let run = unique("dotted_boundary");
+    let value = nested_map_source(19);
+    let script = format!(
+        r#"set("users/{run}/docs/update", {{}})
+update("users/{run}/docs/update", {{"p.q": {value}}})
+set("users/{run}/docs/merge", {{"p.q": {value}}}, merge: true)
+[get("users/{run}/docs/update")["p"]["q"], get("users/{run}/docs/merge")["p"]["q"]]"#
+    );
+    let out = run_script_with_firestore_and_limits(&script, fs, firestore_limit_limits()).unwrap();
+    assert_eq!(
+        out,
+        Value::Array(vec![nested_map_value(19), nested_map_value(19)])
+    );
+}
+
+#[test]
+fn emulator_accepts_a_document_path_at_the_100_pair_boundary() {
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let path = document_path_with_pairs(&unique("path100"), 100);
+    let script = format!(
+        r#"set("{path}", {{ok: true}})
+get("{path}")"#
+    );
+    let out = run_script_with_firestore_and_limits(&script, fs, firestore_limit_limits()).unwrap();
+    assert_eq!(out, map! {"ok" => Value::Bool(true)});
 }
 
 #[test]
@@ -936,6 +1258,168 @@ get("{path}")"#
 }
 
 #[test]
+fn emulator_non_map_intermediate_matches_in_memory() {
+    // Issue #331: `update` / merge `set` / `delete_field()` の中間フィールドが
+    // Map でない場合、in-memory は `cannot update field path: ...` で拒否する。
+    // emulator も同じ positioned error を返し、スカラーの親を Map で置き換えない
+    // (spec §6)。in-memory と emulator は同じ script を別 runtime で実行し、
+    // エラー文字列と書き込み後の document が一致することを確認する。
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let run = unique("non_map");
+    let mut memory = Runtime::new(InMemoryFirestore::default());
+    let mut emulated = Runtime::new(fs);
+    let cases = [
+        ("update", "update(\"{doc}\", {\"a.b\": 2})"),
+        ("merge_set", "set(\"{doc}\", {\"a.b\": 2}, true)"),
+        (
+            "delete_field_update",
+            "update(\"{doc}\", {\"a.b\": delete_field()})",
+        ),
+        (
+            "delete_field_merge_set",
+            "set(\"{doc}\", {\"a.b\": delete_field()}, true)",
+        ),
+    ];
+    for (name, op) in cases {
+        let path = format!("users/{run}/docs/{name}");
+        let setup = format!("set(\"{path}\", {{a: 1}})");
+        let op = op.replace("{doc}", &path);
+        let get = format!("get(\"{path}\")");
+
+        memory.run(&setup).unwrap();
+        let memory_error = format!("{}", memory.run(&op).unwrap_err());
+        let memory_document = memory.run(&get).unwrap();
+
+        emulated.run(&setup).unwrap();
+        let emulator_error = format!("{}", emulated.run(&op).unwrap_err());
+        let emulator_document = emulated.run(&get).unwrap();
+
+        assert_eq!(
+            emulator_error, memory_error,
+            "{name}: both backends must report the same positioned error"
+        );
+        assert_eq!(
+            emulator_error, "1:1: cannot update field path: field \"a\" is not a map",
+            "{name}"
+        );
+        assert_eq!(
+            emulator_document, memory_document,
+            "{name}: document differ after the rejected write"
+        );
+        assert_eq!(
+            emulator_document,
+            map! {"a" => Value::Int(1)},
+            "{name}: the scalar parent must not be replaced by a Map"
+        );
+    }
+}
+
+#[test]
+fn emulator_non_map_intermediate_batch_and_transaction_match_in_memory() {
+    // 同じ commit 内の先行 write は in-memory と同じ順序で適用される。先行 write
+    // が Map を作れば後続の dotted write は成功し、スカラーを置けば同じエラーに
+    // なる。transaction 内の検証は snapshot read で行う。
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let run = unique("non_map_commit");
+    let mut memory = Runtime::new(InMemoryFirestore::default());
+    let mut emulated = Runtime::new(fs);
+    let cases: [(&str, bool, &str, &str); 5] = [
+        (
+            "batch_scalar",
+            false,
+            "{a: 1}",
+            "batch {\nset(\"{path}\", {a: 1})\nupdate(\"{path}\", {\"a.b\": 2})\n}",
+        ),
+        (
+            "batch_map",
+            true,
+            "",
+            "batch {\nset(\"{path}\", {a: {}})\nupdate(\"{path}\", {\"a.b\": 2})\n}",
+        ),
+        (
+            "transaction_scalar",
+            false,
+            "{a: 1}",
+            "transaction {\nset(\"{path}\", {a: 1})\nupdate(\"{path}\", {\"a.b\": 2})\n}",
+        ),
+        (
+            "transaction_merge_scalar",
+            false,
+            "{a: 1}",
+            "transaction {\nset(\"{path}\", {a: 1}, merge: true)\nupdate(\"{path}\", {\"a.b\": 2})\n}",
+        ),
+        (
+            "transaction_merge_map",
+            true,
+            "{a: 1}",
+            "transaction {\nset(\"{path}\", {a: {}}, merge: true)\nupdate(\"{path}\", {\"a.b\": 2})\n}",
+        ),
+    ];
+    for (name, succeeds, initial, template) in cases {
+        let path = format!("users/{run}/docs/{name}");
+        let script = template.replace("{path}", &path);
+        if !initial.is_empty() {
+            let setup = format!("set(\"{path}\", {initial})");
+            memory.run(&setup).unwrap();
+            emulated.run(&setup).unwrap();
+        }
+
+        let memory_result = memory.run(&script);
+        let emulator_result = emulated.run(&script);
+
+        match (memory_result, emulator_result) {
+            (Err(memory_error), Err(emulator_error)) => {
+                assert!(!succeeds, "{name}: expected success, got {emulator_error}");
+                assert_eq!(
+                    format!("{emulator_error}"),
+                    format!("{memory_error}"),
+                    "{name}: both backends must report the same positioned error"
+                );
+                assert!(
+                    format!("{emulator_error}")
+                        .contains("cannot update field path: field \"a\" is not a map"),
+                    "{name}: {emulator_error}"
+                );
+            }
+            (Ok(memory_value), Ok(emulator_value)) => {
+                assert!(
+                    succeeds,
+                    "{name}: expected a failure, got {emulator_value:?}"
+                );
+                assert_eq!(emulator_value, memory_value, "{name}");
+            }
+            (memory_result, emulator_result) => panic!(
+                "{name}: backend mismatch: in-memory={memory_result:?} emulator={emulator_result:?}"
+            ),
+        }
+
+        let get = format!("get(\"{path}\")");
+        let memory_document = memory.run(&get).unwrap();
+        let emulator_document = emulated.run(&get).unwrap();
+        assert_eq!(emulator_document, memory_document, "{name}");
+        if succeeds {
+            assert_eq!(
+                emulator_document,
+                map! {"a" => map! {"b" => Value::Int(2)}},
+                "{name}"
+            );
+        } else {
+            assert_eq!(
+                emulator_document,
+                map! {"a" => Value::Int(1)},
+                "{name}: rejected commit must not modify the document"
+            );
+        }
+    }
+}
+
+#[test]
 fn emulator_overlapping_update_and_merge_set_paths_match_in_memory() {
     let run = unique("ov");
     for script in [
@@ -1102,6 +1586,58 @@ fn emulator_update_field_paths_match_in_memory_validation() {
             format!("{err}").contains("invalid field path"),
             "{script}: {err}"
         );
+    }
+}
+
+#[test]
+fn emulator_field_path_depth_matches_in_memory() {
+    // Same contract as in-memory `dotted_update_and_merge_set_accept_twenty_segments`
+    // and `dotted_field_paths_over_twenty_segments_are_positioned_errors`.
+    // Firestore allows at most 20 segments; 21 and 20,000 segments must fail
+    // before the RPC with the same positioned error in both backends (#315).
+    let path = format!("{}/depth", test_collection("field_path_depth"));
+    let twenty = vec!["a"; 20].join(".");
+    let twenty_one = vec!["a"; 21].join(".");
+    let deep = vec!["a"; 20_000].join(".");
+    let access = "[\"a\"]".repeat(20);
+
+    // 20 segments succeed on both backends.
+    let script = format!(
+        "set(\"{path}\", {{z: 0}})\nupdate(\"{path}\", {{\"{twenty}\": 2}})\nset(\"{path}2\", {{z: 0}})\nset(\"{path}2\", {{\"{twenty}\": 3}}, merge: true)\n[get(\"{path}\"){access}, get(\"{path}2\"){access}]"
+    );
+    let mem = flare::run_script(&script).unwrap();
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let out = run_script_with_firestore(&script, fs).unwrap();
+    assert_eq!(out, mem, "20-segment paths must behave the same");
+
+    for script in [
+        format!("set(\"{path}\", {{z: 0}})\nupdate(\"{path}\", {{\"{twenty_one}\": 2}})"),
+        format!("set(\"{path}\", {{z: 0}})\nset(\"{path}\", {{\"{twenty_one}\": 2}}, merge: true)"),
+        format!(
+            "set(\"{path}\", {{z: 0}})\nupdate(\"{path}\", {{\"{twenty_one}\": delete_field()}})"
+        ),
+        format!("set(\"{path}\", {{z: 0}})\nupdate(\"{path}\", {{\"{deep}\": 2}})"),
+        format!("set(\"{path}\", {{z: 0}})\nset(\"{path}\", {{\"{deep}\": 2}}, merge: true)"),
+    ] {
+        let mem = flare::run_script(&script).unwrap_err();
+        let text = format!("{mem}");
+        assert!(
+            text.contains("must have at most 20 segments"),
+            "in-memory: {text}"
+        );
+        assert!(text.starts_with("2:1: "), "in-memory positioned: {text}");
+
+        let Some(fs) = emulator() else {
+            eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+            return;
+        };
+        let err = run_script_with_firestore(&script, fs).unwrap_err();
+        let text = format!("{err}");
+        assert_eq!(text, format!("{mem}"), "backend parity");
+        assert!(text.starts_with("2:1: "), "emulator positioned: {text}");
     }
 }
 

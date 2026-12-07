@@ -114,6 +114,12 @@ impl Firestore for InMemoryFirestore {
 
     fn run_query_page(&self, query: &QueryRef) -> Result<super::QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
+        // `limit(0)` is an empty page on both backends: it returns before any
+        // candidate is scanned and is therefore exempt from the query-result
+        // budget (spec §7 / §13).
+        if query.limit == Some(0) {
+            return Ok(vec![]);
+        }
         let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
         let order_by = super::parse_order_by(query)?;
         let rows = super::page_borrowed_candidates(
@@ -140,6 +146,24 @@ impl Firestore for InMemoryFirestore {
             .count() as i64)
     }
 
+    /// Count with the query-result budget applied to the scan. The count is
+    /// computed from borrowed candidates, so the first match beyond
+    /// `max_results` is neither cloned nor retained.
+    fn count_query_bounded(
+        &self,
+        query: &QueryRef,
+        max_results: usize,
+    ) -> Result<i64, Box<dyn Error>> {
+        super::validate_query_filters(&query.filters)?;
+        let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
+        count_candidates_bounded(
+            self.candidates(&query.source).filter(|(path, doc)| {
+                super::matches_filters(path, doc, &query.filters, &field_paths, &normalized_values)
+            }),
+            max_results,
+        )
+    }
+
     /// The budget bounds the **matching candidates** the backend walks, not the
     /// page the script receives: `limit` / `offset` shape the page afterwards,
     /// so a `limit(3)` query over 20 matches still succeeds while the scan
@@ -152,6 +176,11 @@ impl Firestore for InMemoryFirestore {
         max_results: usize,
     ) -> Result<super::QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
+        // Same short-circuit as `run_query_page` (and the emulator): a zero
+        // limit is an empty page, not a scan that happens to return nothing.
+        if query.limit == Some(0) {
+            return Ok(vec![]);
+        }
         let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
         let order_by = super::parse_order_by(query)?;
         let mut matched = Vec::new();
@@ -238,6 +267,25 @@ impl InMemoryFirestore {
     }
 }
 
+/// Count matching candidates while enforcing the query-result budget.
+///
+/// The scan stops at the first candidate beyond `max_results`; candidates are
+/// only borrowed, so a counting query never clones a payload and never walks
+/// the rest of the store after the excess is proven.
+fn count_candidates_bounded<'a>(
+    candidates: impl Iterator<Item = (&'a String, &'a DocMap)>,
+    max_results: usize,
+) -> Result<i64, Box<dyn Error>> {
+    let mut scanned = 0usize;
+    for _ in candidates {
+        scanned += 1;
+        if scanned > max_results {
+            return Err(super::query_result_limit_error(max_results));
+        }
+    }
+    i64::try_from(scanned).map_err(|_| "query count overflow".into())
+}
+
 fn is_direct_child(collection: &str, doc_path: &str) -> bool {
     let prefix = format!("{collection}/");
     doc_path.starts_with(&prefix) && !doc_path[prefix.len()..].contains('/')
@@ -262,6 +310,13 @@ fn apply_write_to_docs(
             if merge {
                 let current = Rc::make_mut(docs.entry(path).or_default());
                 apply_update_map(current, &mut data, request_time)?;
+                // merge 後の entity 全体を検査する。payload 単体が小さくても
+                // 既存 document と合わせて 1 MiB を超える write は emulator の
+                // server が拒否するため、in-memory も同じ境界で失敗させる。
+                super::validate_firestore_entity_size(current)?;
+                // payload の検証を迂回した既存 document が混ざっていても、
+                // 確定した document の Map 深さを再検査する (defense in depth)。
+                super::validate_firestore_document_depth(current)?;
             } else {
                 resolve_sentinel_map(&mut data, None, request_time)?;
                 docs.insert(path, Rc::new(data));
@@ -273,6 +328,8 @@ fn apply_write_to_docs(
                 .get_mut(&path)
                 .ok_or_else(|| format!("document not found: {path}"))?;
             apply_update_map(Rc::make_mut(current), &mut data, request_time)?;
+            super::validate_firestore_entity_size(current)?;
+            super::validate_firestore_document_depth(current)?;
             Ok(())
         }
         WriteOp::Delete { path } => {
@@ -297,7 +354,7 @@ fn apply_update_map(
     // の順序で適用する。
     for k in &deletes {
         let segments: Vec<&str> = k.split('.').collect();
-        remove_at_field_path(current, &segments)?;
+        super::remove_at_field_path(current, &segments)?;
     }
     for (k, v) in plain {
         let segments: Vec<&str> = k.split('.').collect();
@@ -395,23 +452,6 @@ fn resolve_sentinel_map(
         map.insert(k, resolved);
     }
     Ok(())
-}
-
-/// フィールドパスでネストした値を削除する。パスが存在しなければ何もしない。
-/// 中間が存在して Map でなければエラー(insert と同じ厳しさ)。
-fn remove_at_field_path(map: &mut DocMap, segments: &[&str]) -> Result<(), Box<dyn Error>> {
-    let Some((first, rest)) = segments.split_first() else {
-        return Err("empty field path".into());
-    };
-    if rest.is_empty() {
-        map.remove(*first);
-        return Ok(());
-    }
-    match map.get_mut(*first) {
-        None => Ok(()),
-        Some(Value::Map(inner)) => remove_at_field_path(inner, rest),
-        Some(_) => Err(format!("cannot update field path: field {first:?} is not a map").into()),
-    }
 }
 
 /// フィールドパスでネストした値を参照する(中間が Map でなければ見つからない)。
@@ -598,6 +638,50 @@ mod tests {
     }
 
     #[test]
+    fn bounded_count_stops_at_the_first_match_over_budget() {
+        let fs = seed_ordered_users();
+        let query = adult_query();
+
+        // Three documents match `age >= 20`; the budget is inclusive, so the
+        // count itself stays unchanged within budget and fails just above it.
+        assert_eq!(fs.count_query_bounded(&query, 3).unwrap(), 3);
+        let err = fs.count_query_bounded(&query, 2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("query result limit exceeded (max 2)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bounded_count_polls_candidates_only_until_the_budget_is_exceeded() {
+        // The 100 documents prove the scan stops after `max + 1` candidates:
+        // 3 polls, not 100. This is the in-memory half of the count-fallback
+        // parity requirement; the emulator cannot be polled this way from a
+        // unit test, so its integration test checks the same stop through an
+        // undecodable document placed after the first over-budget match.
+        let mut fs = InMemoryFirestore::default();
+        let writes: Vec<_> = (0..100i64)
+            .map(|i| set_doc(&format!("users/{i:03}"), i))
+            .collect();
+        fs.apply(writes).unwrap();
+
+        let mut polls = 0usize;
+        let source = QuerySource::Collection("users".to_string());
+        let candidates = fs.candidates(&source).inspect(|_| polls += 1);
+        let err = count_candidates_bounded(candidates, 2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("query result limit exceeded (max 2)"),
+            "{err}"
+        );
+        assert_eq!(
+            polls, 3,
+            "bounded count must stop after max + 1 candidates, not scan all 100"
+        );
+    }
+
+    #[test]
     fn failed_batch_apply_leaves_prior_docs_unchanged() {
         let mut fs = InMemoryFirestore::default();
         fs.apply(vec![WriteOp::Set {
@@ -696,5 +780,58 @@ mod tests {
             fs.get("users/b").unwrap(),
             Some(Value::Map(BTreeMap::from([("t".into(), expected)])))
         );
+    }
+
+    fn nested_map(levels: usize) -> Value {
+        let mut value = Value::Int(1);
+        for _ in 0..levels {
+            value = Value::Map(BTreeMap::from([("a".to_string(), value)]));
+        }
+        value
+    }
+
+    #[test]
+    fn update_rechecks_the_merged_document_depth() {
+        use crate::firestore::limits::MAX_MAP_NESTING_LEVELS;
+
+        let mut fs = InMemoryFirestore::default();
+        // payload 検証を迂回して store に入った深すぎる document を模す。
+        // (通常の write では payload 検証が先に拒否する。)
+        fs.docs.insert(
+            "users/deep".to_string(),
+            Rc::new(BTreeMap::from([(
+                "p".to_string(),
+                nested_map(MAX_MAP_NESTING_LEVELS + 1),
+            )])),
+        );
+        let err = fs
+            .apply(vec![WriteOp::Update {
+                path: "users/deep".to_string(),
+                data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
+            }])
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Property p contains an invalid nested entity."
+        );
+        // 失敗した write は document を変更しない。
+        let Value::Map(fields) = fs.get("users/deep").unwrap().unwrap() else {
+            panic!("document must be a map");
+        };
+        assert!(!fields.contains_key("x"), "{fields:?}");
+
+        // 上限ちょうどの document は更新できる。
+        fs.docs.insert(
+            "users/ok".to_string(),
+            Rc::new(BTreeMap::from([(
+                "p".to_string(),
+                nested_map(MAX_MAP_NESTING_LEVELS),
+            )])),
+        );
+        fs.apply(vec![WriteOp::Update {
+            path: "users/ok".to_string(),
+            data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
+        }])
+        .unwrap();
     }
 }

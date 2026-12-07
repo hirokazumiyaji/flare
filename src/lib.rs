@@ -40,9 +40,10 @@ pub use io::{InMemoryIo, Io, StdIo, UnavailableIO, UnavailableIo};
 pub use limits::{
     ParserLimits, RuntimeLimits, RuntimeUsage, DEFAULT_BACKEND_TIMEOUT_MS, DEFAULT_MAX_BYTES_SIZE,
     DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_EVAL_DEPTH, DEFAULT_MAX_FILE_IO_BYTES,
-    DEFAULT_MAX_LOOP_ITERATIONS, DEFAULT_MAX_PARSER_DEPTH, DEFAULT_MAX_QUERY_RESULTS,
-    DEFAULT_MAX_STEPS, DEFAULT_MAX_STRING_BYTES, DEFAULT_MAX_VALUE_DEPTH,
-    DEFAULT_MAX_WALL_CLOCK_MS, NATIVE_STACK_RED_ZONE_BYTES,
+    DEFAULT_MAX_INTERPOLATION_DEPTH, DEFAULT_MAX_LOOP_ITERATIONS, DEFAULT_MAX_PARSER_DEPTH,
+    DEFAULT_MAX_QUERY_RESULTS, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_MAX_STEPS,
+    DEFAULT_MAX_STRING_BYTES, DEFAULT_MAX_TOKENS, DEFAULT_MAX_VALUE_BYTES, DEFAULT_MAX_VALUE_DEPTH,
+    DEFAULT_MAX_VALUE_NODES, DEFAULT_MAX_WALL_CLOCK_MS, NATIVE_STACK_RED_ZONE_BYTES,
 };
 #[cfg(feature = "cli")]
 pub use repl::ReplOptions;
@@ -55,7 +56,8 @@ pub use storage::{
 };
 pub use value::{
     drop_value_iteratively, validate_value_depth, validate_value_limits,
-    validate_value_limits_with_sizes, BuiltinModule, Value, DEFAULT_MAX_INSPECT_DEPTH,
+    validate_value_limits_with_bytes, validate_value_limits_with_sizes, value_bytes, BuiltinModule,
+    Value, DEFAULT_MAX_INSPECT_DEPTH,
 };
 
 pub fn run_script(source: &str) -> Result<Value, Box<dyn Error>> {

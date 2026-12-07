@@ -1,5 +1,6 @@
 //! In-memory backend behavior tests (language + Firestore API).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[macro_use]
@@ -622,6 +623,70 @@ fn runtime_query_result_budget_is_checked_by_the_bounded_backend_path() {
         format!("{err}").contains("value node limit exceeded (max 3)"),
         "{err}"
     );
+}
+
+#[test]
+fn limit_zero_is_an_empty_page_and_is_not_a_budget_violation() {
+    // Both backends short-circuit `limit(0)` before scanning, so neither a
+    // zero budget nor a collection bigger than the budget can turn it into an
+    // error (spec §7 / §13). The emulator half of this parity check lives in
+    // tests/firestore_emulator.rs.
+    let script = "set(\"users/zero_a\", {n: 1})\nset(\"users/zero_b\", {n: 2})\n\
+                  col(\"users\").order_by(\"n\", \"desc\").offset(1).limit(0).get()";
+    for max in [0, 1] {
+        let out =
+            run_script_with_limits(script, RuntimeLimits::default().with_max_query_results(max))
+                .unwrap();
+        assert_eq!(out, Value::Array(vec![]), "max_query_results = {max}");
+    }
+
+    // `count()` ignores `limit`, so a zero limit does not exempt the count
+    // from the budget: both backends must still report the usual error.
+    let err = run_script_with_limits(
+        "set(\"users/zero_a\", {n: 1})\nset(\"users/zero_b\", {n: 2})\n\
+         col(\"users\").limit(0).count()",
+        RuntimeLimits::default().with_max_query_results(1),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("query result limit exceeded (max 1)"),
+        "{err}"
+    );
+}
+
+#[test]
+fn count_fallback_with_large_payloads_reports_the_budget_error() {
+    // Same shape as the emulator parity test: two equality filters leave work
+    // for the local matcher, so `count()` walks candidates rather than using
+    // an indexed count. The bounded count must reject the excess without
+    // cloning the payloads; the in-memory backend's early stop is measured
+    // directly in `src/firestore/memory.rs`.
+    let payload = "x".repeat(32 * 1024);
+    let mut setup = String::new();
+    for i in 0..8 {
+        setup.push_str(&format!(
+            "set(\"users/count_budget_{i}\", {{x: 1, y: 2, payload: \"{payload}\"}})\n"
+        ));
+    }
+    let count = "col(\"users\").where(\"x\", \"==\", 1).where(\"y\", \"==\", 2).count()";
+
+    let err = run_script_with_limits(
+        &format!("{setup}{count}"),
+        RuntimeLimits::default().with_max_query_results(2),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("query result limit exceeded (max 2)"),
+        "{err}"
+    );
+
+    // The bound is inclusive: exactly the budget still counts every match.
+    let out = run_script_with_limits(
+        &format!("{setup}{count}"),
+        RuntimeLimits::default().with_max_query_results(8),
+    )
+    .unwrap();
+    assert_eq!(out, Value::Int(8));
 }
 
 #[test]
@@ -1515,6 +1580,35 @@ fn duplicate_function_params_are_rejected_at_definition() {
 }
 
 #[test]
+fn newlines_before_else_and_after_try_inside_delimiters_are_ignored() {
+    // Spec §2: newlines inside a delimiter are transparent, including the
+    // ones that sit between an if-expression's then-block and `else`, and
+    // between `try` and its body `{`.
+    let out = run_script("x = [if true { 1 }\nelse { 2 }]\nx").unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(1)]));
+
+    let out = run_script("x = [try\n{ 1 } rescue { 2 }]\nx").unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(1)]));
+
+    // A newline after `else` (and before an `else if` body) is equally
+    // transparent inside delimiters.
+    let out = run_script("x = [if false { 1 } else\n{ 2 }]\nx").unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(2)]));
+    let out = run_script("x = [if false { 1 } else\nif true { 3 }]\nx").unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(3)]));
+
+    // Outside delimiters the same newline is a statement separator, so those
+    // positions must stay errors.
+    let err = run_script("if true { 1 }\nelse { 2 }").unwrap_err();
+    assert!(format!("{err}").contains("unexpected token: Else"), "{err}");
+    let err = run_script("try\n{ 1 } rescue { 2 }").unwrap_err();
+    assert!(
+        format!("{err}").contains("expected LBrace, got Newline"),
+        "{err}"
+    );
+}
+
+#[test]
 fn newlines_before_postfix_outside_delimiters_keep_statement_boundaries() {
     // `a` と配列リテラルは別の文。delimiter 外では `a[1]` に連結しない。
     let out = run_script("a = [10, 20]\na\n[1]").unwrap();
@@ -2002,6 +2096,39 @@ fn dotted_update_fails_when_intermediate_is_not_a_map() {
 }
 
 #[test]
+fn non_map_intermediate_is_rejected_for_update_merge_set_and_delete_field() {
+    // Issue #331 の再現スクリプト。in-memory が参照実装で、emulator も同じ
+    // エラーになることを `emulator_non_map_intermediate_matches_in_memory` が
+    // 両 backend で検証する。仕様 §6 の「中間が Map でなければエラー」。
+    let cases = [
+        "set(\"u/1\", {a: 1})\nupdate(\"u/1\", {\"a.b\": 2})\nget(\"u/1\")",
+        "set(\"u/1\", {a: 1})\nset(\"u/1\", {\"a.b\": 2}, true)\nget(\"u/1\")",
+        "set(\"u/1\", {a: 1})\nupdate(\"u/1\", {\"a.b\": delete_field()})\nget(\"u/1\")",
+        "set(\"u/1\", {a: 1})\nset(\"u/1\", {\"a.b\": delete_field()}, true)\nget(\"u/1\")",
+    ];
+    for script in cases {
+        let err = run_script(script).unwrap_err();
+        assert_eq!(
+            format!("{err}"),
+            "2:1: cannot update field path: field \"a\" is not a map",
+            "{script}: {err}"
+        );
+    }
+
+    // delete_field() は中間が無ければ no-op のまま (過剰な拒否をしない)。
+    let out = run_script(
+        "set(\"u/2\", {a: {b: 1}})\nupdate(\"u/2\", {\"a.b\": delete_field(), \"x.y\": delete_field()})\nget(\"u/2\")",
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        map! {
+            "a" => map! {}
+        }
+    );
+}
+
+#[test]
 fn set_replace_keeps_dotted_keys_literal() {
     let out = run_script("set(\"users/fp4\", {\"a.b\": 1})\nget(\"users/fp4\")[\"a.b\"]").unwrap();
     assert_eq!(out, Value::Int(1));
@@ -2046,6 +2173,79 @@ fn update_field_paths_require_simple_field_grammar() {
         assert!(
             format!("{err}").contains("invalid field path"),
             "{src}: {err}"
+        );
+    }
+}
+
+#[test]
+fn dotted_update_and_merge_set_accept_twenty_segments() {
+    // Firestore's field-path limit is 20 segments; the boundary itself must
+    // keep working on both backends (#315).
+    let path = vec!["a"; 20].join(".");
+    let access = "[\"a\"]".repeat(20);
+    let script = format!(
+        "set(\"users/fp20a\", {{z: 0}})\nupdate(\"users/fp20a\", {{\"{path}\": 2}})\nset(\"users/fp20b\", {{z: 0}})\nset(\"users/fp20b\", {{\"{path}\": 3}}, merge: true)\n[get(\"users/fp20a\"){access}, get(\"users/fp20b\"){access}]"
+    );
+    let out = run_script(&script).unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(2), Value::Int(3)]));
+}
+
+#[test]
+fn dotted_field_paths_over_twenty_segments_are_positioned_errors() {
+    use flare::{FlareError, Span};
+
+    let path = vec!["a"; 21].join(".");
+    let cases = [
+        format!("set(\"users/fp21a\", {{z: 0}})\nupdate(\"users/fp21a\", {{\"{path}\": 2}})"),
+        format!(
+            "set(\"users/fp21b\", {{z: 0}})\nset(\"users/fp21b\", {{\"{path}\": 2}}, merge: true)"
+        ),
+        format!(
+            "set(\"users/fp21c\", {{z: 0}})\nupdate(\"users/fp21c\", {{\"{path}\": delete_field()}})"
+        ),
+    ];
+    for script in cases {
+        let err = run_script(&script).unwrap_err();
+        let ferr = err
+            .downcast_ref::<FlareError>()
+            .expect("field-path validation should produce a FlareError");
+        assert_eq!(ferr.span, Some(Span::new(2, 1)), "positioned error");
+        assert!(
+            ferr.message.contains("must have at most 20 segments"),
+            "{ferr}"
+        );
+    }
+}
+
+#[test]
+fn twenty_thousand_segment_field_path_is_a_positioned_error_not_a_stack_overflow() {
+    use flare::{FlareError, Span};
+
+    // Before #315 this recursed through `insert_at_field_path` and aborted the
+    // process with `fatal runtime error: stack overflow` instead of returning
+    // an error.
+    let path = vec!["a"; 20_000].join(".");
+    let cases = [
+        format!("set(\"users/fpdeep1\", {{z: 0}})\nupdate(\"users/fpdeep1\", {{\"{path}\": 2}})"),
+        format!(
+            "set(\"users/fpdeep2\", {{z: 0}})\nset(\"users/fpdeep2\", {{\"{path}\": 2}}, merge: true)"
+        ),
+    ];
+    for script in cases {
+        let err = run_script(&script).unwrap_err();
+        let ferr = err
+            .downcast_ref::<FlareError>()
+            .expect("field-path validation should produce a FlareError");
+        assert_eq!(ferr.span, Some(Span::new(2, 1)), "positioned error");
+        // A 40 KB path also exceeds the query/update field-path byte limit
+        // (#330), which is checked before the segment count; both are valid
+        // positioned errors for this input.
+        assert!(
+            ferr.message.contains("must have at most 20 segments")
+                || ferr
+                    .message
+                    .contains("property path is longer than 1500 bytes."),
+            "{ferr}"
         );
     }
 }
@@ -2500,6 +2700,295 @@ fn firestore_value_validation_rejects_invalid_shapes_and_preserves_indirect_arra
         run_script("set(\"users/v6\", {})\nupdate(\"users/v6\", {\"profile.__secret__\": 1})")
             .unwrap_err();
     assert!(format!("{err}").contains("reserved"), "{err}");
+}
+
+/// Firestore の上限を超える値を literal で組み立てるテストは source の
+/// 1 MiB budget に収まらないことがあるため、source 長だけ広げる。
+/// (Firestore の制限そのものは `RuntimeLimits` では無効化されない。)
+fn run_script_with_large_source(source: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    run_script_with_limits(
+        source,
+        RuntimeLimits::default().with_max_source_bytes(4 * 1024 * 1024),
+    )
+}
+
+fn assert_positioned_firestore_error(err: &(dyn std::error::Error + 'static)) {
+    use flare::{ErrorKind, FlareError};
+
+    let ferr = err
+        .downcast_ref::<FlareError>()
+        .expect("Firestore limit violations should produce a FlareError");
+    assert_eq!(ferr.kind, ErrorKind::Runtime, "{ferr}");
+    assert!(
+        ferr.span.is_some(),
+        "Firestore limit errors must carry a source position: {ferr}"
+    );
+}
+
+fn nested_map_literal(levels: usize) -> String {
+    let mut literal = "1".to_string();
+    for _ in 0..levels {
+        literal = format!("{{a: {literal}}}");
+    }
+    literal
+}
+
+fn nested_map_value(levels: usize) -> Value {
+    let mut value = Value::Int(1);
+    for _ in 0..levels {
+        value = Value::Map(BTreeMap::from([("a".to_string(), value)]));
+    }
+    value
+}
+
+fn document_path(pairs: usize) -> String {
+    (0..pairs)
+        .map(|index| format!("c{index}/d{index}"))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[test]
+fn firestore_rejects_string_values_larger_than_1048487_bytes() {
+    // 上限ちょうど(1,048,487 UTF-8 bytes)は保存できる。
+    let at_limit = "x".repeat(1_048_487);
+    let out = run_script_with_large_source(&format!(
+        r#"set("users/value_limit_ok", {{payload: "{at_limit}"}})
+get("users/value_limit_ok")["payload"].len()"#
+    ))
+    .unwrap();
+    assert_eq!(out, Value::Int(1_048_487));
+
+    // issue #330 の再現ケース: 1,048,500 バイトの Str。
+    let over = "x".repeat(1_048_500);
+    let err = run_script_with_large_source(&format!(
+        r#"set("users/value_limit_bad", {{payload: "{over}"}})"#
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{err}")
+            .contains(r#"The value of property "payload" is longer than 1048487 bytes."#),
+        "{err}"
+    );
+    assert_positioned_firestore_error(err.as_ref());
+
+    // 境界: 1,048,488 バイトから失敗する。
+    let boundary = "x".repeat(1_048_488);
+    let err = run_script_with_large_source(&format!(
+        r#"set("users/value_limit_boundary", {{payload: "{boundary}"}})"#
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("longer than 1048487 bytes"),
+        "{err}"
+    );
+}
+
+#[test]
+fn firestore_rejects_entities_larger_than_1048576_bytes() {
+    // フィールド名と値の合計がちょうど 1 MiB: 1 + 600,000 + 1 + 448,574。
+    let at_limit_b = "y".repeat(448_574);
+    let at_limit = format!(
+        r#"set("users/entity_limit_ok", {{a: "{}", b: "{at_limit_b}"}})"#,
+        "x".repeat(600_000)
+    );
+    run_script_with_large_source(&at_limit).unwrap();
+
+    // issue #330 の再現ケース: 2 つの field の合計が 1 MiB を 1 バイト超える。
+    let over_b = "y".repeat(448_575);
+    let over = format!(
+        r#"set("users/entity_limit_bad", {{a: "{}", b: "{over_b}"}})"#,
+        "x".repeat(600_000)
+    );
+    let err = run_script_with_large_source(&over).unwrap_err();
+    assert!(
+        format!("{err}").contains("maximum entity size is 1048576 bytes"),
+        "{err}"
+    );
+    assert_positioned_firestore_error(err.as_ref());
+}
+
+#[test]
+fn firestore_rejects_maps_nested_deeper_than_twenty_levels() {
+    // 20 段は保存・読み出しできる。
+    let at_limit = nested_map_literal(20);
+    let out = run_script(&format!(
+        r#"set("users/depth_ok", {{v: {at_limit}}})
+get("users/depth_ok")"#
+    ))
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::Map(BTreeMap::from([("v".to_string(), nested_map_value(20))]))
+    );
+
+    // issue #330 の再現ケース: 25 段。
+    let over = nested_map_literal(25);
+    let err = run_script(&format!(r#"set("users/depth_bad", {{v: {over}}})"#)).unwrap_err();
+    assert!(
+        format!("{err}").contains("contains an invalid nested entity"),
+        "{err}"
+    );
+    assert_positioned_firestore_error(err.as_ref());
+
+    // 境界: 21 段目で失敗する。
+    let boundary = nested_map_literal(21);
+    let err = run_script(&format!(
+        r#"set("users/depth_boundary", {{v: {boundary}}})"#
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("contains an invalid nested entity"),
+        "{err}"
+    );
+}
+
+#[test]
+fn firestore_dotted_update_keys_cannot_bypass_the_map_depth_limit() {
+    // update / merge set の "p.q" は document の 2 段目に値を置く。19 段の値なら
+    // 最深部はちょうど 20 段目で許可される。
+    let at_limit = nested_map_literal(19);
+    let expected = Value::Map(BTreeMap::from([(
+        "p".to_string(),
+        Value::Map(BTreeMap::from([("q".to_string(), nested_map_value(19))])),
+    )]));
+
+    let out = run_script(&format!(
+        r#"set("users/dotted_update_ok", {{}})
+update("users/dotted_update_ok", {{"p.q": {at_limit}}})
+get("users/dotted_update_ok")"#
+    ))
+    .unwrap();
+    assert_eq!(out, expected);
+
+    let out = run_script(&format!(
+        r#"set("users/dotted_merge_ok", {{"p.q": {at_limit}}}, merge: true)
+get("users/dotted_merge_ok")"#
+    ))
+    .unwrap();
+    assert_eq!(out, expected);
+
+    // 20 段の値は "p.q" の下で 21 段目になる。dotted key で深さを迂回できず、
+    // update / merge set の両方で共有 validator の positioned error になる。
+    let over = nested_map_literal(20);
+    for source in [
+        format!(
+            r#"set("users/dotted_update_bad", {{}})
+update("users/dotted_update_bad", {{"p.q": {over}}})"#
+        ),
+        format!(r#"set("users/dotted_merge_bad", {{"p.q": {over}}}, merge: true)"#),
+    ] {
+        let err = run_script(&source).unwrap_err();
+        assert!(
+            format!("{err}").contains("Property p contains an invalid nested entity."),
+            "{err}"
+        );
+        assert_positioned_firestore_error(err.as_ref());
+    }
+
+    // replacement set の "p.q" はリテラルなフィールド名なので、20 段の値を
+    // そのまま保存できる(深さの起点が異なる)。
+    let out = run_script(&format!(
+        r#"set("users/dotted_literal", {{"p.q": {over}}})
+get("users/dotted_literal")["p.q"]"#
+    ))
+    .unwrap();
+    assert_eq!(out, nested_map_value(20));
+}
+
+#[test]
+fn firestore_rejects_document_paths_longer_than_100_pairs() {
+    // 100 ペア(200 セグメント)は保存・読み出しできる。
+    let at_limit = document_path(100);
+    let out = run_script(&format!(
+        r#"set("{at_limit}", {{ok: true}})
+get("{at_limit}")"#
+    ))
+    .unwrap();
+    assert_eq!(out, map! {"ok" => Value::Bool(true)});
+
+    // issue #330 の再現ケース: 102 ペア(204 セグメント)。
+    let over = document_path(102);
+    let err = run_script(&format!(r#"set("{over}", {{ok: true}})"#)).unwrap_err();
+    assert!(
+        format!("{err}").contains("Key path is too long. Cannot exceed 100 elements."),
+        "{err}"
+    );
+    assert_positioned_firestore_error(err.as_ref());
+
+    // collection path は親 document の 100 ペア + collection ID まで。
+    let collection_at_limit = format!("{}/c100", document_path(100));
+    let out = run_script(&format!(r#"col("{collection_at_limit}").get().len()"#)).unwrap();
+    assert_eq!(out, Value::Int(0));
+
+    let collection_over = format!("{}/c101", document_path(101));
+    let err = run_script(&format!(r#"col("{collection_over}").get().len()"#)).unwrap_err();
+    assert!(format!("{err}").contains("Key path is too long"), "{err}");
+}
+
+#[test]
+fn firestore_rejects_query_field_paths_from_1500_bytes() {
+    // emulator は 1,500 バイトの path も `property path is longer than 1500
+    // bytes.` で拒否する(実際に受け付けるのは 1,499 バイトまで)。
+    let at_limit = "x".repeat(1499);
+    let out = run_script(&format!(
+        r#"col("users").where("{at_limit}", "==", 1).get()"#
+    ))
+    .unwrap();
+    assert_eq!(out, Value::Array(vec![]));
+
+    // issue #330 の再現ケース: 1,501 バイト。1,500 バイトも同じ境界で拒否する。
+    for over in ["x".repeat(1500), "x".repeat(1501)] {
+        let err =
+            run_script(&format!(r#"col("users").where("{over}", "==", 1).get()"#)).unwrap_err();
+        assert!(
+            format!("{err}").contains("property path is longer than 1500 bytes."),
+            "{err}"
+        );
+        assert_positioned_firestore_error(err.as_ref());
+    }
+}
+
+#[test]
+fn firestore_rejects_timestamps_outside_the_firestore_range() {
+    let min = -62_135_596_800i64;
+    let max = 253_402_300_799i64;
+    let out = run_script(&format!(
+        r#"set("users/timestamp_ok", {{min: timestamp({min}), max: timestamp({max})}})
+get("users/timestamp_ok")"#
+    ))
+    .unwrap();
+    assert_eq!(
+        out,
+        map! {
+            "min" => Value::Timestamp(Timestamp { seconds: min }),
+            "max" => Value::Timestamp(Timestamp { seconds: max }),
+        }
+    );
+
+    // issue #330 の再現ケース: timestamp(9223372036854775807)。
+    for seconds in [i64::MAX, min - 1, max + 1] {
+        let err = run_script(&format!(
+            r#"set("users/timestamp_bad", {{t: timestamp({seconds})}})"#
+        ))
+        .unwrap_err();
+        assert!(
+            format!("{err}").contains("Timestamp seconds exceeds limit for field \"t\"."),
+            "{seconds}: {err}"
+        );
+        assert_positioned_firestore_error(err.as_ref());
+    }
+
+    // query filter 値も write と同じ範囲を共有する。
+    let err = run_script(&format!(
+        r#"col("users").where("t", "==", timestamp({max_plus})).get()"#,
+        max_plus = i64::MAX
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("Timestamp seconds exceeds limit"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -5293,4 +5782,16 @@ fn runtime_error_diagnostics_precise_span_type_names_and_stack_trace() {
     assert_eq!(ferr.frames[0].span, Span::new(5, 3));
     assert_eq!(ferr.frames[1].name, "a");
     assert_eq!(ferr.frames[1].span, Span::new(7, 1));
+}
+
+#[test]
+fn uniq_handles_forty_thousand_elements_within_budget() {
+    // 40,000 elements are within the default value-node, loop-iteration and
+    // wall-clock budgets. The previous `contains` scan was O(n^2) and made
+    // this hit the wall-clock limit.
+    let out = run_script("range(0, 40000).uniq().len()").unwrap();
+    assert_eq!(out, Value::Int(40000));
+
+    let out = run_script("range(0, 40000).map { |i| i % 7777 }.uniq().len()").unwrap();
+    assert_eq!(out, Value::Int(7777));
 }

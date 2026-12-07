@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -89,6 +90,234 @@ second = File.read("{file}")
             Value::Str("overwritten content".into()),
         ])
     );
+}
+
+#[test]
+fn file_write_is_atomic_and_creates_parent_directories() {
+    let temp = TempDirGuard::new("atomic_write");
+    let file = temp.path_str("nested/a/b/result.txt");
+    let directory = temp.file_path("nested/a/b");
+
+    let script = format!(
+        r#"
+written = File.write("{file}", "atomic content")
+[written, File.read("{file}")]
+"#
+    );
+    let res = run_script(&script).unwrap();
+    assert_eq!(
+        res,
+        Value::Array(vec![
+            Value::Int("atomic content".len() as i64),
+            Value::Str("atomic content".into()),
+        ])
+    );
+
+    // Overwriting goes through rename-over-destination and must not leave a
+    // temporary file behind.
+    run_script(&format!("File.write(\"{file}\", \"replacement\")\n")).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "replacement");
+    let entries: Vec<String> = fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["result.txt".to_string()]);
+}
+
+#[test]
+fn file_read_missing_error_includes_path() {
+    let temp = TempDirGuard::new("missing_read");
+    let missing = temp.path_str("does-not-exist.txt");
+
+    let err = run_script(&format!("File.read(\"{missing}\")")).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains(&format!("{missing}: ")),
+        "read error must name the path: {message}"
+    );
+
+    // The direct trait call keeps the original io::Error kind.
+    use flare::Io;
+    let err = flare::StdIo
+        .read(std::path::Path::new(&missing), None)
+        .unwrap_err();
+    let io_err = err
+        .downcast::<std::io::Error>()
+        .expect("StdIo::read returns std::io::Error");
+    assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+    assert!(
+        io_err.to_string().starts_with(&format!("{missing}: ")),
+        "io error must name the path: {io_err}"
+    );
+}
+
+#[test]
+fn file_write_directory_target_failure_removes_temporary_file() {
+    let temp = TempDirGuard::new("write_directory");
+    let directory = temp.file_path("destination_dir");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("keep.txt"), "keep").unwrap();
+
+    // Replacing a directory with a file fails at the non-truncating access
+    // check (or the rename); no temporary file may be left behind.
+    let err = run_script(&format!(
+        "File.write(\"{}\", \"x\")",
+        directory.to_str().unwrap()
+    ))
+    .unwrap_err();
+    assert!(
+        err.to_string().contains(directory.to_str().unwrap()),
+        "write error must name the path: {err}"
+    );
+
+    let entries: Vec<String> = fs::read_dir(&temp.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["destination_dir".to_string()]);
+    assert_eq!(
+        fs::read_to_string(directory.join("keep.txt")).unwrap(),
+        "keep"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_write_preserves_existing_destination_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDirGuard::new("permissions");
+    let file = temp.file_path("private.txt");
+    fs::write(&file, "old content").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    run_script(&format!(
+        "File.write(\"{}\", \"new content\")",
+        file.display()
+    ))
+    .unwrap();
+
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new content");
+    let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "destination permissions changed to {mode:o}");
+}
+
+#[cfg(unix)]
+#[test]
+fn file_write_rejects_read_only_destination() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDirGuard::new("read_only_destination");
+    let file = temp.file_path("readonly.txt");
+    fs::write(&file, "protected content").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+
+    // Rename only needs directory write permission, so this guards against
+    // replacing a file the process cannot write. Skip when running privileged
+    // enough to write a 0400 file (e.g. root).
+    if std::fs::OpenOptions::new().write(true).open(&file).is_ok() {
+        eprintln!("skip: process can write a 0400 file");
+        return;
+    }
+
+    let err = run_script(&format!(
+        "File.write(\"{}\", \"new content\")",
+        file.display()
+    ))
+    .unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains(&format!("{}: ", file.display())),
+        "write error must name the path: {message}"
+    );
+    assert!(
+        message.contains("Permission denied"),
+        "expected a permission error: {message}"
+    );
+
+    assert_eq!(fs::read_to_string(&file).unwrap(), "protected content");
+    let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o400, "destination mode changed to {mode:o}");
+
+    let mut entries: Vec<String> = fs::read_dir(&temp.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["readonly.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_write_follows_symlink_destination() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let temp = TempDirGuard::new("symlink_write");
+    let target = temp.file_path("target.txt");
+    fs::write(&target, "old content").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = temp.file_path("link.txt");
+    symlink("target.txt", &link).unwrap();
+
+    run_script(&format!(
+        "File.write(\"{}\", \"new content\")",
+        link.display()
+    ))
+    .unwrap();
+
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the destination symlink was replaced by a regular file"
+    );
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        std::path::PathBuf::from("target.txt")
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new content");
+    let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "target permissions changed to {mode:o}");
+
+    let mut entries: Vec<String> = fs::read_dir(&temp.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["link.txt", "target.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_write_through_dangling_symlink_creates_target() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDirGuard::new("dangling_symlink_write");
+    let target = temp.file_path("created.txt");
+    let link = temp.file_path("link.txt");
+    symlink("created.txt", &link).unwrap();
+
+    run_script(&format!(
+        "File.write(\"{}\", \"new content\")",
+        link.display()
+    ))
+    .unwrap();
+
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the dangling symlink was replaced by a regular file"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new content");
+    let mut entries: Vec<String> = fs::read_dir(&temp.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["created.txt", "link.txt"]);
 }
 
 #[test]
@@ -202,6 +431,8 @@ fn max_file_io_bytes_budget_enforced() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("max file io bytes (10)"));
+    // The budget must be enforced before any filesystem mutation.
+    assert_eq!(fs::read_to_string(&file).unwrap(), "123456789012345");
 
     // Direct trait call tests
     let mut std_io = flare::StdIo;
@@ -210,6 +441,7 @@ fn max_file_io_bytes_budget_enforced() {
         .write(std::path::Path::new(&file), b"12345678901", Some(10))
         .unwrap_err();
     assert!(err.to_string().contains("max file io bytes (10)"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "123456789012345");
 }
 
 #[test]
@@ -245,6 +477,49 @@ re_parsed = JSON.parse(generated)
             Value::Int(30),
         ])
     );
+}
+
+#[test]
+fn json_parse_rejects_float_and_out_of_range_numbers() {
+    let cases = [
+        (
+            r#"JSON.parse("1.5")"#,
+            "JSON.parse error: number 1.5 is not an integer (Float is unsupported)",
+        ),
+        (
+            r#"JSON.parse("1e3")"#,
+            // serde_json normalizes exponent spelling while keeping integer
+            // digits exact.
+            "JSON.parse error: number 1e+3 is not an integer (Float is unsupported)",
+        ),
+        (
+            r#"JSON.parse("9223372036854775808")"#,
+            "JSON.parse error: number 9223372036854775808 is out of range for Int",
+        ),
+        (
+            r#"JSON.parse("-9223372036854775809")"#,
+            "JSON.parse error: number -9223372036854775809 is out of range for Int",
+        ),
+        (
+            r#"JSON.parse("18446744073709551616")"#,
+            "JSON.parse error: number 18446744073709551616 is out of range for Int",
+        ),
+    ];
+    for (script, expected) in cases {
+        let err = run_script(script).unwrap_err().to_string();
+        assert_eq!(err, format!("1:1: {expected}"), "wrong error for {script}");
+    }
+
+    // Numbers nested in collections fail at parse time, so `type_of` can no
+    // longer observe an Opaque value produced by a codec.
+    let err = run_script(r#"JSON.parse("[1.5, 2]")[0].type_of()"#)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("JSON.parse error: number 1.5 is not an integer"),
+        "expected the codec error to win over the method call, got: {err}"
+    );
+    assert!(!err.contains("Opaque"), "codec produced Opaque: {err}");
 }
 
 #[test]
@@ -371,6 +646,103 @@ fn yaml_parse_rejects_stringified_key_collision() {
 }
 
 #[test]
+fn codec_errors_use_type_names_without_debug_output() {
+    let json_err = run_script("JSON.generate(fn(a, b) { a + b })")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        json_err.contains("1:1: cannot convert Function to JSON"),
+        "expected positioned type-name error, got: {json_err}"
+    );
+
+    let yaml_err = run_script("YAML.generate(fn(a) { a })")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        yaml_err.contains("1:1: cannot convert Function to YAML"),
+        "expected positioned type-name error, got: {yaml_err}"
+    );
+
+    for msg in [&json_err, &yaml_err] {
+        for debug_fragment in [
+            "UserFunc",
+            "FuncParam",
+            "Expr {",
+            "Span {",
+            "params:",
+            "body:",
+        ] {
+            assert!(
+                !msg.contains(debug_fragment),
+                "codec error leaked Rust Debug ({debug_fragment}): {msg}"
+            );
+        }
+    }
+
+    let module_err = run_script("JSON.generate(JSON)").unwrap_err().to_string();
+    assert!(
+        module_err.contains("cannot convert Module to JSON"),
+        "expected type-name error, got: {module_err}"
+    );
+    assert!(!module_err.contains("BuiltinModule"));
+}
+
+#[test]
+fn yaml_null_key_is_stringified_without_debug_output() {
+    let res = run_script(r#"YAML.parse("~: 1")"#).unwrap();
+    let Value::Map(map) = &res else {
+        panic!("expected map, got: {}", res.inspect());
+    };
+    assert_eq!(map.get("null"), Some(&Value::Int(1)));
+    assert!(!map.contains_key("Null"));
+}
+
+#[test]
+fn yaml_scalar_keys_round_trip_as_strings() {
+    let script = r#"
+src = "~: one\n? true\n: two\n? 3\n: three\n? !x tagged\n: four\nplain: five\n"
+data = YAML.parse(src)
+again = YAML.parse(YAML.generate(data))
+[data, again]
+"#;
+    let expected = Value::Map(BTreeMap::from([
+        ("null".to_string(), Value::Str("one".into())),
+        ("true".to_string(), Value::Str("two".into())),
+        ("3".to_string(), Value::Str("three".into())),
+        ("tagged".to_string(), Value::Str("four".into())),
+        ("plain".to_string(), Value::Str("five".into())),
+    ]));
+    let res = run_script(script).unwrap();
+    assert_eq!(res, Value::Array(vec![expected.clone(), expected]));
+}
+
+#[test]
+fn yaml_parse_rejects_complex_mapping_keys_without_debug_output() {
+    let cases = [
+        (r#"YAML.parse("? [a, b]\n: 1\n")"#, "Sequence", "Sequence ["),
+        (r#"YAML.parse("? {a: b}\n: 1\n")"#, "Mapping", "Mapping {"),
+        (
+            r#"YAML.parse("? !x [a, b]\n: 1\n")"#,
+            "Sequence",
+            "TaggedValue",
+        ),
+    ];
+    for (script, kind, debug_fragment) in cases {
+        let err = run_script(script).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!(
+                "1:1: YAML.parse error: unsupported mapping key of type {kind}"
+            )),
+            "expected positioned unsupported {kind} key error, got: {err}"
+        );
+        assert!(
+            !err.contains(debug_fragment),
+            "YAML key error leaked Rust Debug ({debug_fragment}): {err}"
+        );
+    }
+}
+
+#[test]
 fn yaml_parse_and_generate() {
     let script = r#"
 yaml_text = "
@@ -404,6 +776,79 @@ re_parsed = YAML.parse(generated)
             Value::Bool(true),
             Value::Str("Alice".into()),
         ])
+    );
+}
+
+#[test]
+fn yaml_parse_rejects_float_and_out_of_range_numbers() {
+    let cases = [
+        (
+            r#"YAML.parse("a: 1.5")"#,
+            "YAML.parse error: number 1.5 is not an integer (Float is unsupported)",
+        ),
+        (
+            r#"YAML.parse("a: 1e3")"#,
+            "YAML.parse error: number 1000.0 is not an integer (Float is unsupported)",
+        ),
+        (
+            r#"YAML.parse("a: 9223372036854775808")"#,
+            "YAML.parse error: number 9223372036854775808 is out of range for Int",
+        ),
+        (
+            r#"YAML.parse("a: -9223372036854775809")"#,
+            "YAML.parse error: number -9223372036854775809 is out of range for Int",
+        ),
+        (
+            r#"YAML.parse("a: 18446744073709551616")"#,
+            "YAML.parse error: number 18446744073709551616 is out of range for Int",
+        ),
+    ];
+    for (script, expected) in cases {
+        let err = run_script(script).unwrap_err().to_string();
+        assert_eq!(err, format!("1:1: {expected}"), "wrong error for {script}");
+    }
+
+    // YAML uses the same rule as JSON, so `type_of` cannot observe an Opaque
+    // value from a parsed float.
+    let err = run_script(r#"YAML.parse("a: 1.5")["a"].type_of()"#)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("YAML.parse error: number 1.5 is not an integer"),
+        "expected the codec error to win over the method call, got: {err}"
+    );
+    assert!(!err.contains("Opaque"), "codec produced Opaque: {err}");
+}
+
+#[test]
+fn codec_parse_keeps_integers_as_int() {
+    let ints = Value::Array(vec![Value::Int(0), Value::Int(-1), Value::Int(i64::MAX)]);
+    assert_eq!(
+        run_script(r#"[JSON.parse("[0, -1, 9223372036854775807]"), YAML.parse("[0, -1, 9223372036854775807]")]"#)
+            .unwrap(),
+        Value::Array(vec![ints.clone(), ints])
+    );
+
+    // `-0` is an integer (not a float), and the i64 boundaries are accepted.
+    assert_eq!(
+        run_script(
+            r#"[JSON.parse("-0"), YAML.parse("-0"), JSON.parse("-9223372036854775808"), YAML.parse("-9223372036854775808")]"#
+        )
+        .unwrap(),
+        Value::Array(vec![
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(i64::MIN),
+            Value::Int(i64::MIN),
+        ])
+    );
+
+    assert_eq!(
+        run_script(
+            r#"[JSON.parse("42").type_of(), JSON.parse("{\"n\": 42}")["n"].type_of(), YAML.parse("42").type_of(), YAML.parse("n: 42\n")["n"].type_of()]"#
+        )
+        .unwrap(),
+        Value::Array(vec![Value::Str("Int".into()); 4])
     );
 }
 
@@ -529,7 +974,7 @@ backup_rows = JSON.parse(backup_content)
     );
 }
 
-fn assert_uncatchable_file_io_budget(err: Box<dyn std::error::Error>, needle: &str) {
+fn assert_uncatchable_budget(err: Box<dyn std::error::Error>, needle: &str) {
     let text = err.to_string();
     assert!(text.contains(needle), "expected {needle:?} in {text:?}");
     assert!(
@@ -540,7 +985,19 @@ fn assert_uncatchable_file_io_budget(err: Box<dyn std::error::Error>, needle: &s
 
 #[test]
 fn data_codecs_respect_resource_limits() {
-    let limits = RuntimeLimits::default().with_max_file_io_bytes(20);
+    let limits = RuntimeLimits::default().with_max_string_bytes(20);
+
+    // Codecs are pure in-memory operations, so the file IO budget must not
+    // constrain their output (issue #335).
+    let io_only = RuntimeLimits::default().with_max_file_io_bytes(5);
+    for script in [
+        "JSON.generate([1, 2, 3])",
+        "YAML.generate([1, 2, 3])",
+        "CSV.generate([[1, 2, 3]])",
+    ] {
+        run_script_with_services_and_limits(script, Services::in_memory(), io_only)
+            .unwrap_or_else(|e| panic!("{script} must ignore max_file_io_bytes: {e}"));
+    }
 
     let ok = run_script_with_services_and_limits(
         r#"CSV.generate([{"a": "1"}])"#,
@@ -560,11 +1017,11 @@ try {
 "#;
     let err = run_script_with_services_and_limits(flush_script, Services::in_memory(), limits)
         .unwrap_err();
-    assert_uncatchable_file_io_budget(err, "max file io bytes (20)");
+    assert_uncatchable_budget(err, "string size limit exceeded (max 20)");
 
     // Write-time oversize: exceed the csv writer's 8KiB buffer so the flush
     // happens inside write_record (map_csv_error), not only into_inner.
-    let write_limits = RuntimeLimits::default().with_max_file_io_bytes(100);
+    let write_limits = RuntimeLimits::default().with_max_string_bytes(100);
     let big = "x".repeat(9000);
     let write_script = format!(
         r#"
@@ -577,7 +1034,7 @@ try {{
     let err =
         run_script_with_services_and_limits(&write_script, Services::in_memory(), write_limits)
             .unwrap_err();
-    assert_uncatchable_file_io_budget(err, "max file io bytes (100)");
+    assert_uncatchable_budget(err, "string size limit exceeded (max 100)");
 
     // JSON generate exceeding 20 bytes
     let script_json = r#"
@@ -586,7 +1043,9 @@ JSON.generate(data)
 "#;
     let err = run_script_with_services_and_limits(script_json, Services::in_memory(), limits)
         .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (20)"));
+    assert!(err
+        .to_string()
+        .contains("string size limit exceeded (max 20)"));
 
     // YAML generate exceeding 20 bytes
     let script_yaml = r#"
@@ -595,7 +1054,9 @@ YAML.generate(data)
 "#;
     let err = run_script_with_services_and_limits(script_yaml, Services::in_memory(), limits)
         .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (20)"));
+    assert!(err
+        .to_string()
+        .contains("string size limit exceeded (max 20)"));
 
     // CSV parse exceeding max_value_nodes
     let node_limits = RuntimeLimits::default().with_max_value_nodes(5);
