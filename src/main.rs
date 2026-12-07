@@ -287,6 +287,25 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     };
 
+    // `Runtime::from_services_with_limits` applies the runtime budgets after
+    // `FirestoreEmulator::new_with_timeout` has already been given a deadline.
+    // Mirror the resolved flag > env > default value into the Firestore-only
+    // timeout so the requested deadline is the one the emulator client
+    // enforces: changing the shared `backend_timeout` here would also retime
+    // the Auth and Storage backends, whose timeouts this flag does not govern.
+    // `--unlimited` leaves the timeout `None`, and must not be turned back
+    // into a finite deadline here.
+    #[cfg(feature = "emulator")]
+    let emulator_operation_timeout = backend_config
+        .as_ref()
+        .map(|config| config.operation_timeout);
+    #[cfg(feature = "emulator")]
+    if let Some(timeout) = emulator_operation_timeout {
+        if limits.backend_timeout.is_some() {
+            limits.firestore_timeout = Some(timeout);
+        }
+    }
+
     // `auto` keeps the existing Firestore-only emulator workflow backward
     // compatible: when Firebase CLI also starts Storage, its host is picked
     // up; otherwise Storage remains in-memory. An explicit flag makes the
@@ -438,7 +457,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         firestore = Box::new(FirestoreEmulator::new_with_timeout(
             config.host,
             config.project_id,
-            Some(emulator_timeout.unwrap_or(config.operation_timeout)),
+            emulator_operation_timeout,
         )?);
     }
     let services = Services::in_memory()

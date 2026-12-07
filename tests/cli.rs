@@ -633,6 +633,311 @@ fn fl_timeout_environment_override_and_cli_precedence_are_observable() {
     );
 }
 
+/// Minimal in-process HTTP/2 + gRPC listener that behaves like a Firestore
+/// emulator for the small surface `fl` needs. The connection probe
+/// (`_flare_connection_probe/probe`) is answered with NOT_FOUND so client
+/// construction succeeds; each later request is answered with NOT_FOUND after
+/// `response_delay`, or left pending forever when the delay is `None`.
+///
+/// This lets the CLI tests observe the per-RPC deadline end to end: a stalled
+/// `get` must be cancelled at the configured timeout, not at the runtime's
+/// default 5,000 ms. A real emulator is not required.
+#[cfg(feature = "emulator")]
+mod fake_emulator {
+    use std::collections::HashMap;
+    use std::io::{self, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Part of the connect probe's `GetDocumentRequest.name`; the request body
+    /// is plain protobuf, so the marker survives without HPACK decoding.
+    const PROBE_MARKER: &[u8] = b"_flare_connection_probe";
+    const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+    pub(crate) struct FakeEmulator {
+        address: String,
+        shutdown: Arc<AtomicBool>,
+        accept: Option<thread::JoinHandle<()>>,
+        cancelled_rpc: Receiver<Duration>,
+    }
+
+    impl FakeEmulator {
+        /// Start the listener. `response_delay == None` leaves the first
+        /// non-probe request pending so only the client's deadline can end it.
+        pub(crate) fn start(response_delay: Option<Duration>) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake emulator");
+            let address = listener
+                .local_addr()
+                .expect("fake emulator address")
+                .to_string();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let accept_shutdown = Arc::clone(&shutdown);
+            let (cancelled_tx, cancelled_rpc) = mpsc::channel();
+            let accept = thread::spawn(move || {
+                for connection in listener.incoming() {
+                    if accept_shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(connection) = connection else { break };
+                    let cancelled = cancelled_tx.clone();
+                    // The CLI can open more than one connection (and a stalled
+                    // RPC must not block the next one), so serve each
+                    // independently.
+                    thread::spawn(move || {
+                        let _ = serve_connection(connection, response_delay, cancelled);
+                    });
+                }
+            });
+            Self {
+                address,
+                shutdown,
+                accept: Some(accept),
+                cancelled_rpc,
+            }
+        }
+
+        pub(crate) fn host(&self) -> &str {
+            &self.address
+        }
+
+        /// Time from the stalled request's END_STREAM to the client closing
+        /// the connection after its deadline fired.
+        pub(crate) fn cancelled_rpc_elapsed(&self) -> Duration {
+            self.cancelled_rpc
+                .recv_timeout(Duration::from_secs(3))
+                .expect("the fake emulator should observe the cancelled RPC")
+        }
+    }
+
+    impl Drop for FakeEmulator {
+        fn drop(&mut self) {
+            // Wake the blocking `accept` so the listener thread can exit. The
+            // wake-up connection is discarded by the shutdown check.
+            self.shutdown.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(&self.address);
+            if let Some(accept) = self.accept.take() {
+                let _ = accept.join();
+            }
+        }
+    }
+
+    fn serve_connection(
+        mut stream: TcpStream,
+        response_delay: Option<Duration>,
+        cancelled: mpsc::Sender<Duration>,
+    ) -> io::Result<()> {
+        let mut preface = [0_u8; 24];
+        stream.read_exact(&mut preface)?;
+        if preface.as_slice() != CLIENT_PREFACE {
+            return Ok(());
+        }
+        // An empty server SETTINGS frame; the trailers-only responses used
+        // here never need a flow-control window.
+        write_frame(&mut stream, 0x4, 0, 0, &[])?;
+
+        let mut bodies: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut stalled_at: Option<Instant> = None;
+        loop {
+            let Ok((length, kind, flags, stream_id)) = read_frame_header(&mut stream) else {
+                // The CLI exited after its deadline fired, closing the socket.
+                if let Some(started) = stalled_at {
+                    let _ = cancelled.send(started.elapsed());
+                }
+                return Ok(());
+            };
+            let mut payload = vec![0_u8; length];
+            stream.read_exact(&mut payload)?;
+            match kind {
+                // SETTINGS: acknowledge the client's settings.
+                0x4 if flags & 0x1 == 0 => write_frame(&mut stream, 0x4, 0x1, 0, &[])?,
+                // PING: echo the opaque payload.
+                0x6 => write_frame(&mut stream, 0x6, 0x1, 0, &payload)?,
+                // DATA: carries the gRPC request message.
+                0x0 => {
+                    let body = bodies.entry(stream_id).or_default();
+                    body.extend_from_slice(&payload);
+                    if flags & 0x1 == 0 {
+                        continue;
+                    }
+                    let body = bodies.remove(&stream_id).unwrap_or_default();
+                    if body
+                        .windows(PROBE_MARKER.len())
+                        .any(|window| window == PROBE_MARKER)
+                    {
+                        send_not_found(&mut stream, stream_id)?;
+                    } else if !body.is_empty() {
+                        match response_delay {
+                            Some(delay) => {
+                                thread::sleep(delay);
+                                send_not_found(&mut stream, stream_id)?;
+                            }
+                            // Leave the RPC pending: the client's own deadline
+                            // decides how long the call waits.
+                            None => stalled_at = Some(Instant::now()),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn read_frame_header(stream: &mut TcpStream) -> io::Result<(usize, u8, u8, u32)> {
+        let mut header = [0_u8; 9];
+        stream.read_exact(&mut header)?;
+        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        let kind = header[3];
+        let flags = header[4];
+        let stream_id =
+            u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+        Ok((length, kind, flags, stream_id))
+    }
+
+    fn write_frame(
+        stream: &mut TcpStream,
+        kind: u8,
+        flags: u8,
+        stream_id: u32,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        let length = (payload.len() as u32).to_be_bytes();
+        let mut header = [0_u8; 9];
+        header[..3].copy_from_slice(&length[1..]);
+        header[3] = kind;
+        header[4] = flags;
+        header[5..].copy_from_slice(&stream_id.to_be_bytes());
+        stream.write_all(&header)?;
+        stream.write_all(payload)
+    }
+
+    /// Trailers-only gRPC response with `grpc-status: 5` (NOT_FOUND).
+    fn send_not_found(stream: &mut TcpStream, stream_id: u32) -> io::Result<()> {
+        // HPACK literals without Huffman coding or dynamic-table state:
+        //   :status: 200                    (static table index 8)
+        //   content-type: application/grpc (literal, static name index 31)
+        //   grpc-status: 5                 (literal, new name)
+        let mut block = vec![0x88];
+        block.extend_from_slice(&[0x0f, 0x10, 0x10]);
+        block.extend_from_slice(b"application/grpc");
+        block.extend_from_slice(&[0x00, 0x0b]);
+        block.extend_from_slice(b"grpc-status");
+        block.extend_from_slice(&[0x01, b'5']);
+        // END_STREAM | END_HEADERS
+        write_frame(stream, 0x1, 0x5, stream_id, &block)
+    }
+}
+
+#[cfg(feature = "emulator")]
+#[test]
+fn fl_emulator_timeout_flag_observably_sets_the_rpc_deadline() {
+    use std::time::Duration;
+
+    let emulator = fake_emulator::FakeEmulator::start(None);
+    let out = Command::new(FL_EXE)
+        .args([
+            "--backend",
+            "emulator",
+            "--emulator-timeout-ms",
+            "750",
+            "-e",
+            "get(\"users/1\")",
+        ])
+        .env("FIRESTORE_EMULATOR_HOST", emulator.host())
+        .env_remove("FIRESTORE_EMULATOR_TIMEOUT_MS")
+        .output()
+        .expect("spawn fl");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "the stalled get should fail; stderr: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("timed out"),
+        "the get should hit a per-RPC timeout: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("timeout 750ms"),
+        "the CLI deadline should reach the RPC instead of the 5s default: {stderr:?}"
+    );
+    let rpc_elapsed = emulator.cancelled_rpc_elapsed();
+    assert!(
+        rpc_elapsed < Duration::from_secs(3),
+        "the stalled RPC should be cancelled at the requested deadline, took {rpc_elapsed:?}"
+    );
+}
+
+#[cfg(feature = "emulator")]
+#[test]
+fn fl_emulator_timeout_environment_observably_sets_the_rpc_deadline() {
+    use std::time::Duration;
+
+    let emulator = fake_emulator::FakeEmulator::start(None);
+    let out = Command::new(FL_EXE)
+        .args(["--backend", "emulator", "-e", "get(\"users/1\")"])
+        .env("FIRESTORE_EMULATOR_HOST", emulator.host())
+        .env("FIRESTORE_EMULATOR_TIMEOUT_MS", "750")
+        .output()
+        .expect("spawn fl");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "the stalled get should fail; stderr: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("timed out"),
+        "the get should hit a per-RPC timeout: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("timeout 750ms"),
+        "the environment deadline should reach the RPC instead of the 5s default: {stderr:?}"
+    );
+    let rpc_elapsed = emulator.cancelled_rpc_elapsed();
+    assert!(
+        rpc_elapsed < Duration::from_secs(3),
+        "the stalled RPC should be cancelled at the requested deadline, took {rpc_elapsed:?}"
+    );
+}
+
+#[cfg(feature = "emulator")]
+#[test]
+fn fl_unlimited_keeps_the_emulator_per_rpc_timeout_disabled() {
+    use std::time::{Duration, Instant};
+
+    // A finite deadline of 750 ms would cancel this request before the fake
+    // emulator answers after 1,500 ms.
+    let emulator = fake_emulator::FakeEmulator::start(Some(Duration::from_millis(1_500)));
+    let started = Instant::now();
+    let out = Command::new(FL_EXE)
+        .args([
+            "--backend",
+            "emulator",
+            "--unlimited",
+            "--emulator-timeout-ms",
+            "750",
+            "-e",
+            "get(\"users/1\")",
+        ])
+        .env("FIRESTORE_EMULATOR_HOST", emulator.host())
+        .env_remove("FIRESTORE_EMULATOR_TIMEOUT_MS")
+        .output()
+        .expect("spawn fl");
+    let elapsed = started.elapsed();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "--unlimited must not apply the finite timeout; stderr: {stderr:?}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> nil\n");
+    assert!(
+        elapsed >= Duration::from_millis(1_500),
+        "the request should have waited for the delayed response, took {elapsed:?}"
+    );
+}
+
 #[cfg(feature = "emulator")]
 #[test]
 fn fl_timeout_alias_reports_the_alias_and_help_uses_the_default_constant() {

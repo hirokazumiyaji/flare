@@ -485,7 +485,9 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
   `emulator backend requires the \`emulator\` Cargo feature; rebuild with --features emulator`
 - With `--backend emulator` (when the `emulator` feature is enabled):
   - `FIRESTORE_EMULATOR_HOST` is **required**; missing values error immediately.
+  - `--emulator-timeout-ms <ms>` (`--timeout-ms` alias) and `FIRESTORE_EMULATOR_TIMEOUT_MS` set the Firestore per-RPC deadline (flag > env > 30,000 ms default). They apply to Firestore only; Auth and Storage keep the shared 5,000 ms backend timeout.
 - `--storage-backend` selects Storage: `auto` (default), `in-memory`, or `emulator`. `auto` uses the Storage emulator when `FIREBASE_STORAGE_EMULATOR_HOST` is set to a valid host, and otherwise uses in-memory. If the variable is set but the host is invalid, or the emulator cannot be reached, `auto` prints one `warning: storage emulator ...; using in-memory` line to stderr and falls back to in-memory instead of failing. Explicit `emulator` requires a valid `FIREBASE_STORAGE_EMULATOR_HOST` and fails otherwise.
+
 - With `--auth-backend emulator`:
   - `FIREBASE_AUTH_EMULATOR_HOST` is **required**; missing values error immediately.
 - The CLI resolves `FIREBASE_PROJECT_ID`, `GCLOUD_PROJECT`, and `FIRESTORE_PROJECT_ID` once. Repeated identical values are accepted; conflicting values are a configuration error. If none is set, the project is `flare-test`. This one project is passed to each selected emulator backend. `FIREBASE_STORAGE_BUCKET`, when set, overrides the Storage emulator's default `{project_id}.appspot.com` bucket.
@@ -655,13 +657,13 @@ let out = rt.run(source)?;
 let usage = rt.usage();   // steps / loop_iterations / max_call_depth / ...
 ```
 
-Each budget can be overridden with `RuntimeLimits` builders such as `with_max_steps`, `with_max_loop_iterations`, `with_max_wall_clock`, `with_max_parser_depth`, `with_max_value_depth`, `with_max_value_bytes`, `with_max_string_bytes`, `with_max_bytes_size`, and `with_max_query_results`. `Runtime::set_limits` can change limits on a running runtime.
+Each budget can be overridden with `RuntimeLimits` builders such as `with_max_steps`, `with_max_loop_iterations`, `with_max_wall_clock`, `with_max_parser_depth`, `with_max_value_depth`, `with_max_value_bytes`, `with_max_string_bytes`, `with_max_bytes_size`, and `with_max_query_results`. `with_backend_timeout` sets the shared backend deadline; `with_firestore_timeout` overrides it for Firestore only. `Runtime::set_limits` can change limits on a running runtime.
 
 ### Disabling Budgets (Trusted Scripts)
 
 `Runtime::new_unlimited` / `RuntimeLimits::unlimited()` are an **explicit opt-in** that disables all budgets. Use them only with trusted scripts, never with user input, uploaded scripts, or the CLI. `fl --unlimited` is the CLI equivalent.
 
-The generic synchronous `Firestore` trait cannot forcibly interrupt arbitrary implementations, so `backend_timeout` is enforced by the built-in `FirestoreEmulator` (check with `Runtime::backend_timeout_supported()`). Custom backends must implement their own timeout. Backend-call timeouts are reported as `ErrorKind::Backend` to preserve the cause and point to the start of the failed statement.
+The generic synchronous `Firestore` trait cannot forcibly interrupt arbitrary implementations, so `backend_timeout` is enforced by the built-in `FirestoreEmulator` (check with `Runtime::backend_timeout_supported()`). Custom backends must implement their own timeout. A Firestore-only deadline can be set with `RuntimeLimits::firestore_timeout` (or `with_firestore_timeout`); Auth and Storage keep using `backend_timeout`. Backend-call timeouts are reported as `ErrorKind::Backend` to preserve the cause and point to the start of the failed statement.
 
 ## 14. Out of Scope (MVP)
 
