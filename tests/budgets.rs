@@ -1042,16 +1042,8 @@ fn array_concatenation_respects_value_depth_budget() {
 #[test]
 fn extended_array_methods_charge_loop_iterations() {
     let items: Vec<String> = (0..50).rev().map(|i| i.to_string()).collect();
-    let src = format!("[{}].sort()", items.join(","));
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(5));
-    let err = rt.run(&src).unwrap_err();
-    assert_budget_error(err, "loop iteration limit exceeded");
-
-    let src = format!("[{}].sort_by {{ |x| x }}", items.join(","));
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(5));
-    let err = rt.run(&src).unwrap_err();
-    assert_budget_error(err, "loop iteration limit exceeded");
-
+    // `sort` / `sort_by` deliberately do not charge loop iterations (see the
+    // sorting tests below); the elementwise array methods still do.
     let src = format!("[{}].uniq()", items.join(","));
     let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(5));
     let err = rt.run(&src).unwrap_err();
@@ -1063,6 +1055,110 @@ fn extended_array_methods_charge_loop_iterations() {
     assert_budget_error(err, "loop iteration limit exceeded");
 }
 
+/// Deterministic permutation of `0..n` used to force the general sort path
+/// instead of the adaptive sort's cheap path for already-ordered input.
+fn shuffled_items(n: i64, step: i64) -> Vec<String> {
+    (0..n).map(|i| ((i * step) % n).to_string()).collect()
+}
+
+fn int_array(range: std::ops::Range<i64>) -> Value {
+    Value::Array(range.map(Value::Int).collect())
+}
+
+#[test]
+fn ten_thousand_element_sort_succeeds_under_default_budgets() {
+    // A shuffled 10,000-element sort needs roughly n log n comparisons. Before
+    // the fix every comparison was charged to the default 100,000
+    // loop-iteration budget, so this failed with "loop iteration limit
+    // exceeded" even though the array itself is within the documented limit.
+    let items = shuffled_items(10_000, 7919);
+    let mut rt = runtime_with(RuntimeLimits::default());
+    let out = rt.run(&format!("[{}].sort()", items.join(","))).unwrap();
+    assert_eq!(out, int_array(0..10_000));
+    // Sorting must not have been charged as loop iterations either.
+    assert_eq!(rt.usage().loop_iterations, 0);
+}
+
+#[test]
+fn ten_thousand_element_sort_by_succeeds_under_default_budgets() {
+    // Exact reproduction from the issue: 10,000 rows from the documented
+    // query-result ceiling, sorted by a key that is a permutation of 0..9999.
+    // `sort_by` used to charge both the key evaluation and every comparison to
+    // the loop-iteration budget, making success depend on the input order.
+    let mut rt = runtime_with(RuntimeLimits::default());
+    let out = rt
+        .run(
+            r#"
+rows = range(0, 10000).map { |i| {id: i} }
+sorted = rows.sort_by { |r| (r.id * 7919) % 10000 }
+sorted.map { |r| (r.id * 7919) % 10000 }
+"#,
+        )
+        .unwrap();
+    assert_eq!(out, int_array(0..10_000));
+    // Only the two `map` calls are loop iterations: the 10,000 `sort_by` key
+    // evaluations and all comparisons must add nothing.
+    assert_eq!(rt.usage().loop_iterations, 20_000);
+}
+
+#[test]
+fn sorting_does_not_consume_loop_iterations() {
+    // No loop-iteration budget at all: comparisons (sort) and key
+    // evaluations (sort_by) must not consume it.
+    let items: Vec<String> = (0..200).map(|i| ((i * 31) % 200).to_string()).collect();
+    let array = format!("[{}]", items.join(","));
+    let expected = int_array(0..200);
+
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(0));
+    assert_eq!(
+        rt.run(&format!("{array}.sort()")).unwrap(),
+        expected.clone()
+    );
+    assert_eq!(rt.usage().loop_iterations, 0);
+
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(0));
+    assert_eq!(
+        rt.run(&format!("{array}.sort_by {{ |x| x }}")).unwrap(),
+        expected
+    );
+    assert_eq!(rt.usage().loop_iterations, 0);
+}
+
+#[test]
+fn small_sorts_keep_their_ordering() {
+    let mut rt = runtime_with(RuntimeLimits::default());
+    let out = rt.run("[3, 1, 2, 1].sort()").unwrap();
+    assert_eq!(
+        out,
+        Value::Array(vec![
+            Value::Int(1),
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(3)
+        ])
+    );
+
+    // `sort_by` keeps the stable order of equal keys.
+    let out = rt
+        .run(
+            r#"
+[
+  {name: "a", rank: 1},
+  {name: "b", rank: 1},
+  {name: "c", rank: 0}
+].sort_by { |row| row.rank }.map { |row| row.name }
+"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        Value::Array(vec![
+            Value::Str("c".to_string()),
+            Value::Str("a".to_string()),
+            Value::Str("b".to_string()),
+        ])
+    );
+}
 #[test]
 fn default_value_byte_budget_is_finite_and_covers_one_max_payload() {
     let limits = RuntimeLimits::default();
