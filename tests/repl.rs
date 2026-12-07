@@ -72,28 +72,89 @@ fn repl_stream_runs_statements_preserves_state_and_handles_errors() {
     let mut rt = Runtime::new(InMemoryFirestore::default());
 
     let input = b"a = 10\nb = a * 2\nb + 5\nundefined_var\nfn mul(x, y) {\n  x * y\n}\nmul(3, 4)\nexit\nignored_after_exit = 99\n";
-    let mut output = Vec::new();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
 
-    run_stream(&mut rt, &input[..], &mut output).unwrap();
+    run_stream(&mut rt, &input[..], &mut stdout, &mut stderr).unwrap();
 
-    let out_str = String::from_utf8(output).unwrap();
+    let out_str = String::from_utf8(stdout).unwrap();
     let lines: Vec<&str> = out_str.lines().collect();
 
     assert_eq!(lines[0], "=> 10");
     assert_eq!(lines[1], "=> 20");
     assert_eq!(lines[2], "=> 25");
+    assert_eq!(lines[3], "=> nil");
+    assert_eq!(lines[4], "=> 12");
+    assert_eq!(lines.len(), 5);
+
+    // Errors go to stderr, not stdout, and keep the positioned `error:` format.
+    // Each completed REPL input is evaluated on its own, so `undefined_var`
+    // reports from column 1 of its own buffer.
+    let err_str = String::from_utf8(stderr).unwrap();
+    let err_lines: Vec<&str> = err_str.lines().collect();
+    assert_eq!(err_lines.len(), 1);
     assert!(
-        lines[3].contains("undefined variable: undefined_var"),
-        "lines[3] was: {}",
-        lines[3]
+        err_lines[0].starts_with("error: 1:1: "),
+        "stderr was: {err_str}"
     );
-    assert_eq!(lines[4], "=> nil");
-    assert_eq!(lines[5], "=> 12");
-    assert_eq!(lines.len(), 6);
+    assert!(
+        err_lines[0].contains("undefined variable: undefined_var"),
+        "stderr was: {err_str}"
+    );
 
     // Verify exit stopped execution before reading later lines
     assert_eq!(rt.run("a").unwrap(), Value::Int(10));
     assert!(rt.run("ignored_after_exit").is_err());
+}
+
+#[test]
+fn repl_stream_and_interactive_agree_on_stdout_stderr_separation() {
+    use flare::repl::run_repl_loop;
+    use rustyline::error::ReadlineError;
+
+    let input = "1 + 1\nundefined_x\n";
+
+    let mut stream_rt = Runtime::new(InMemoryFirestore::default());
+    let mut stream_stdout = Vec::new();
+    let mut stream_stderr = Vec::new();
+    run_stream(
+        &mut stream_rt,
+        input.as_bytes(),
+        &mut stream_stdout,
+        &mut stream_stderr,
+    )
+    .unwrap();
+
+    let mut interactive_rt = Runtime::new(InMemoryFirestore::default());
+    let mut interactive_stdout = Vec::new();
+    let mut interactive_stderr = Vec::new();
+    let mut lines = input
+        .lines()
+        .map(|line| Ok(line.to_string()))
+        .collect::<Vec<Result<String, ReadlineError>>>()
+        .into_iter();
+    run_repl_loop(
+        &mut interactive_rt,
+        |_rt, _prompt| lines.next().unwrap_or(Err(ReadlineError::Eof)),
+        |_entry| {},
+        &mut interactive_stdout,
+        &mut interactive_stderr,
+    )
+    .unwrap();
+
+    // Both modes print results to stdout and the positioned error to stderr.
+    let stream_stdout = String::from_utf8(stream_stdout).unwrap();
+    let interactive_stdout = String::from_utf8(interactive_stdout).unwrap();
+    assert_eq!(stream_stdout, "=> 2\n");
+    assert_eq!(stream_stdout, interactive_stdout);
+
+    let stream_stderr = String::from_utf8(stream_stderr).unwrap();
+    let interactive_stderr = String::from_utf8(interactive_stderr).unwrap();
+    assert_eq!(
+        stream_stderr,
+        "error: 1:1: undefined variable: undefined_x\n"
+    );
+    assert_eq!(stream_stderr, interactive_stderr);
 }
 
 #[test]
@@ -132,15 +193,17 @@ fn repl_stream_enforces_source_size_budget_on_pending_buffer() {
     let mut rt = Runtime::with_limits(InMemoryFirestore::default(), limits);
 
     let input = b"\"very long unterminated string that exceeds twenty bytes\n1 + 1\n";
-    let mut output = Vec::new();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
 
-    run_stream(&mut rt, &input[..], &mut output).unwrap();
+    run_stream(&mut rt, &input[..], &mut stdout, &mut stderr).unwrap();
 
-    let out_str = String::from_utf8(output).unwrap();
-    let lines: Vec<&str> = out_str.lines().collect();
-
-    assert!(lines[0].contains("source size limit exceeded"));
-    assert_eq!(lines[1], "=> 2");
+    assert_eq!(String::from_utf8(stdout).unwrap(), "=> 2\n");
+    let err_str = String::from_utf8(stderr).unwrap();
+    assert!(
+        err_str.contains("error: source size limit exceeded"),
+        "stderr was: {err_str}"
+    );
 }
 
 #[test]
@@ -148,39 +211,61 @@ fn repl_stream_diagnoses_incomplete_input_at_eof() {
     let mut rt = Runtime::new(InMemoryFirestore::default());
 
     let mut output = Vec::new();
-    run_stream(&mut rt, &b"1 + 1\n"[..], &mut output).unwrap();
+    let mut err_output = Vec::new();
+    run_stream(&mut rt, &b"1 + 1\n"[..], &mut output, &mut err_output).unwrap();
     assert_eq!(String::from_utf8(output).unwrap(), "=> 2\n");
+    assert!(err_output.is_empty());
 
     let mut output = Vec::new();
-    let err = run_stream(&mut rt, &b"1 + 1\nfn unfinished() {\n"[..], &mut output).unwrap_err();
+    let mut err_output = Vec::new();
+    let err = run_stream(
+        &mut rt,
+        &b"1 + 1\nfn unfinished() {\n"[..],
+        &mut output,
+        &mut err_output,
+    )
+    .unwrap_err();
     assert!(
         err.to_string()
             .contains("incomplete input at end of stream"),
         "block EOF error was: {err}"
     );
     assert_eq!(String::from_utf8(output).unwrap(), "=> 2\n");
+    assert!(err_output.is_empty());
 
     let mut output = Vec::new();
-    let err = run_stream(&mut rt, &b"[1, 2,\n"[..], &mut output).unwrap_err();
+    let mut err_output = Vec::new();
+    let err = run_stream(&mut rt, &b"[1, 2,\n"[..], &mut output, &mut err_output).unwrap_err();
     assert!(
         err.to_string()
             .contains("incomplete input at end of stream"),
         "array EOF error was: {err}"
     );
     assert!(output.is_empty());
+    assert!(err_output.is_empty());
 
     let mut output = Vec::new();
-    let err = run_stream(&mut rt, &b"\"unterminated\n"[..], &mut output).unwrap_err();
+    let mut err_output = Vec::new();
+    let err = run_stream(
+        &mut rt,
+        &b"\"unterminated\n"[..],
+        &mut output,
+        &mut err_output,
+    )
+    .unwrap_err();
     assert!(
         err.to_string()
             .contains("incomplete input at end of stream"),
         "string EOF error was: {err}"
     );
     assert!(output.is_empty());
+    assert!(err_output.is_empty());
 
     let mut output = Vec::new();
-    run_stream(&mut rt, &b""[..], &mut output).unwrap();
+    let mut err_output = Vec::new();
+    run_stream(&mut rt, &b""[..], &mut output, &mut err_output).unwrap();
     assert!(output.is_empty());
+    assert!(err_output.is_empty());
 }
 
 #[test]

@@ -94,6 +94,8 @@ ignore = [
 allow = [
     "MIT",
     "Apache-2.0",
+    # `psm`'s build helper (pulled in by `stacker`) uses the LLVM exception.
+    "Apache-2.0 WITH LLVM-exception",
     "BSL-1.0",
     "NCSA",
     # Emulator / TLS / IDNA transitive licenses (seen with features = ["emulator"]).

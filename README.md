@@ -35,7 +35,7 @@ npm install --global firebase-tools@15.31.0
 firebase --version  # should print 15.31.0
 ```
 
-GitHub Actions are pinned to full commit SHAs. [Dependabot](.github/dependabot.yml) proposes Rust dependency updates and Action updates in separate pull requests.
+GitHub Actions are pinned to full commit SHAs. [Dependabot](https://github.com/hirokazumiyaji/flare/blob/main/.github/dependabot.yml) proposes Rust dependency updates and Action updates in separate pull requests.
 
 ## Usage
 
@@ -94,7 +94,7 @@ firebase emulators:exec --config firebase.emulators.json --only storage --projec
   'cargo test --features emulator --test storage_emulator --locked -- --nocapture'
 ```
 
-To use Firestore and Storage together, pass `--only firestore,storage`. `fl --storage-backend emulator` requires `FIREBASE_STORAGE_EMULATOR_HOST`. With the default `auto` setting, `fl` uses the Storage emulator when a host is set and otherwise uses in-memory storage. The CLI resolves one shared project from `FIREBASE_PROJECT_ID`, `GCLOUD_PROJECT`, and `FIRESTORE_PROJECT_ID`; multiple values must match, and the default is `flare-test`. `FIREBASE_STORAGE_BUCKET` overrides the emulator's default bucket. For local rules tests, you may also set `FIREBASE_STORAGE_AUTH_TOKEN` explicitly. Automatic production token acquisition is outside the MVP scope.
+To use Firestore and Storage together, pass `--only firestore,storage`. `fl --storage-backend emulator` requires `FIREBASE_STORAGE_EMULATOR_HOST`. With the default `auto` setting, `fl` uses the Storage emulator when `FIREBASE_STORAGE_EMULATOR_HOST` is set to a valid host and otherwise uses in-memory storage; a host that is set but invalid, or an emulator that cannot be reached, prints a `warning: storage emulator ...; using in-memory` line to stderr before falling back to in-memory. The CLI resolves one shared project from `FIREBASE_PROJECT_ID`, `GCLOUD_PROJECT`, and `FIRESTORE_PROJECT_ID`; multiple values must match, and the default is `flare-test`. `FIREBASE_STORAGE_BUCKET` overrides the emulator's default bucket. For local rules tests, you may also set `FIREBASE_STORAGE_AUTH_TOKEN` explicitly. Automatic production token acquisition is outside the MVP scope.
 
 To connect to the Auth emulator, set `FIREBASE_AUTH_EMULATOR_HOST`:
 
@@ -127,13 +127,18 @@ The defaults apply both to library embedding and the `fl` CLI.
 | Budget | Default | Applies to |
 |--------|---------|------------|
 | Call depth | 32 | Nested calls (user functions and built-ins) |
+| Evaluation nesting depth | 160 | Nested expression evaluator frames (call arguments, literals, control-flow bodies, operator chains); protects the native stack inside one call |
+| Native stack reserve | 512 KiB | Minimum free native stack before another evaluator frame; checked directly where the OS reports stack bounds, and the evaluation-nesting budget is the fallback elsewhere |
 | Steps | 1,000,000 | Number of evaluated statements |
 | Loop iterations | 100,000 | `while`, `each`, and `map` iterations, shared across the whole run |
 | Wall-clock time | 5,000 ms | Time spent lexing, parsing, and evaluating |
-| Parser depth | 128 | Nesting of parentheses, literals, `else if` chains, and similar constructs |
+| Parser depth | 32 | Nesting of parentheses, literals, method/index chains, binary operators, `else if` chains, and similar constructs |
 | Interpolation depth | 32 | Nested `"#{...}"` expressions |
 | Value nesting depth | 64 | Nesting of runtime `Value`s (root depth is 0; the limit is inclusive) |
 | Value nodes | 100,000 | Total runtime `Value` nodes (the root counts as one node) |
+| String size | 10 MiB | Maximum byte size of one `Str` |
+| Bytes size | 50 MiB | Maximum byte size of one `Bytes` value |
+| Value bytes | 64 MiB | Total `Str` / `Bytes` content and `Map` key bytes in one value tree (`value byte limit exceeded`) |
 | Query results | 10,000 | Matching candidates scanned by one query (`limit` / `offset` apply afterward) |
 | Source length | 1 MiB | Number of UTF-8 bytes |
 | Tokens | 100,000 | Number of tokens, including those inside interpolation |
@@ -147,6 +152,7 @@ use flare::{InMemoryFirestore, Runtime, RuntimeLimits};
 
 let limits = RuntimeLimits::default()
     .with_max_call_depth(32)
+    .with_max_eval_depth(160)
     .with_max_wall_clock(Duration::from_millis(500));
 
 let mut rt = Runtime::with_limits(InMemoryFirestore::default(), limits);
@@ -154,20 +160,23 @@ let out = rt.run("col(\"users\").limit(10).get()")?;
 
 // Usage metrics can be inspected in tests.
 let usage = rt.usage();
-println!("steps={} loops={} max_depth={}", usage.steps, usage.loop_iterations, usage.max_call_depth);
+println!("steps={} loops={} max_depth={} max_eval_depth={}",
+    usage.steps, usage.loop_iterations, usage.max_call_depth, usage.max_eval_depth);
 ```
 
 `Runtime::new_unlimited` / `RuntimeLimits::unlimited()` are **explicit opt-ins for trusted scripts**. Do not use them for user input, uploaded files, or the CLI; keep the defaults in those cases.
 
-> **Stack safety:** The call-depth budget protects Rust's native stack. A single user-function call uses about 50 KiB of stack in a debug build, so a 2 MiB stack (such as a test thread) is exhausted at around 40 levels. The default of 32 stops before that point, making it safe for hosts with small stacks. To allow deeper recursion, raise the limit with `with_max_call_depth` only on hosts with more than 2 MiB of stack. Disabling the budget can make deep recursion overflow the stack and abort the process.
+> **Stack safety:** Three layers protect Rust's native stack. Call depth bounds plain recursion: a shallow user-function call uses about 24 KiB of stack in a debug build, so 32 nested calls use roughly 0.8 MiB. Expression nesting bounds the stack consumed *inside* one call body. In addition, on hosts where the `stacker` crate can query the OS stack limit, every expression, call, and block entry checks the actual remaining native stack and stops with a positioned `native stack limit exceeded` error when less than 512 KiB is left; this covers block-invoking builtins, method dispatch, and contract validation, which consume native frames that a frame count cannot see. Where `stacker` cannot report the limit, the evaluation-nesting budget is the fallback. On a 2 MiB stack (such as a test or Tokio worker thread), the defaults reject the issue's four-array repro with a normal budget error at about 1.5 MiB and stop the block/`each`/`map` and interpolation/`try` regressions with the native-stack error. Raise `with_max_call_depth` / `with_max_eval_depth` only on hosts with more than 2 MiB of stack, and keep `max_eval_depth` above `max_parser_depth`. `RuntimeLimits::unlimited()` / `fl --unlimited` disable the native-stack guard together with the recursion budgets, as documented for trusted scripts; deep evaluation can then overflow the stack and abort the process.
 
 Synchronous custom backends cannot be forcibly interrupted. Firestore and Auth emulator clients enforce operation timeouts; Storage bounds socket I/O but reports full-operation timeout support as false because synchronous DNS lookup is outside its deadline. `Runtime::service_backend_timeout_supported(ServiceId)` reports support for each selected backend. Firestore and Auth clients own a Tokio runtime, so construct and call them outside an active Tokio runtime; async hosts can move that work to a blocking task.
 
-The CLI lets you override each budget individually; see `fl --help` for the full list:
+The CLI lets you override the budgets listed by `fl --help`; emulator builds additionally expose `--emulator-timeout-ms` for backend RPC timeouts:
 
 ```bash
-fl --max-call-depth 32 --max-steps 100000 script.fl
+fl --max-call-depth 32 --max-eval-depth 160 --max-steps 100000 script.fl
 fl --max-query-results 100 -e 'col("users").get()'
+fl --max-value-bytes 1000000 -e 'array("a", "b")'
+fl --max-source-bytes 1048576 --max-tokens 100000 script.fl
 ```
 
 ## Tests
@@ -209,7 +218,7 @@ When connected to a persistent emulator, rerunning a command or splitting integr
 - **`integration-emulator` job:** starts the Firestore, Storage, and Auth emulators with Firebase CLI 15.31.0, logs tool versions, and runs each integration suite. It runs the Firestore emulator suite twice against the same emulator to detect test interference.
 - CI uses a reusable workflow. CD for a `v*` tag runs the same jobs, including integration tests. The release job depends on this gate and the tag version check, so a tag cannot be published if branch CI was skipped.
 - **CD:** builds and releases the Linux (`linux-x86_64`) and macOS (`aarch64-apple-darwin`) `fl` binaries with `--features emulator` only when the tag without its `v` prefix (for example, `v0.1.0` → `0.1.0`) matches the `flare` package version from `cargo metadata --no-deps`.
-- Release assets are `flare-<version>-linux-x86_64.tar.gz` and `flare-<version>-aarch64-apple-darwin.tar.gz` archives with SHA-256 `.sha256` sidecars, not raw binaries. Each archive contains the executable `fl`, `README.md`, `LICENSE`, `docs/spec.md`, `docs/firebase-security.md`, `docs/release-checklist.md`, `examples/scripts/`, and a per-file `SHA256SUMS` manifest.
+- Release assets are `flare-<version>-linux-x86_64.tar.gz` and `flare-<version>-aarch64-apple-darwin.tar.gz` archives with SHA-256 `.sha256` sidecars, not raw binaries. Each archive contains the executable `fl`, `README.md`, `LICENSE`, `rust-toolchain.toml`, `docs/spec.md`, `docs/firebase-security.md`, `docs/release-checklist.md`, `examples/scripts/`, and a per-file `SHA256SUMS` manifest.
 
 After downloading, place the archive and its sidecar in the same directory and verify them as follows:
 

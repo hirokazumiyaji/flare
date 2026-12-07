@@ -813,11 +813,14 @@ pub fn run_interactive_with_options<F: Firestore, S: Storage>(
     res
 }
 
-/// Run REPL over a plain input reader and output writer (e.g., piped stdin or tests).
-pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write>(
+/// Run REPL over a plain input reader and separate output writers (e.g., piped
+/// stdin or tests). Evaluation results go to `stdout`; errors go to `stderr`,
+/// matching the interactive REPL.
+pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write, E: Write>(
     rt: &mut Runtime<F, S>,
     reader: R,
-    mut writer: W,
+    mut stdout: W,
+    mut stderr: E,
 ) -> Result<(), Box<dyn Error>> {
     rt.set_repl_mode(true);
 
@@ -837,7 +840,7 @@ pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write>(
                 buffer.len() + 1 + line.len()
             };
             if next_len > max {
-                writeln!(writer, "error: source size limit exceeded (max {max})")?;
+                writeln!(stderr, "error: source size limit exceeded (max {max})")?;
                 buffer.clear();
                 continue;
             }
@@ -859,10 +862,10 @@ pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write>(
 
         match rt.run(&input) {
             Ok(val) => {
-                writeln!(writer, "=> {}", val.inspect())?;
+                writeln!(stdout, "=> {}", val.inspect())?;
             }
             Err(err) => {
-                writeln!(writer, "error: {err}")?;
+                writeln!(stderr, "error: {err}")?;
             }
         }
     }

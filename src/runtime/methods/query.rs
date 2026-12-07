@@ -95,15 +95,22 @@ pub fn eval_query_method(
 
 /// Count query matches under the result budget.
 ///
-/// `count_query` returns a number, so nothing is materialized; the budget
-/// still applies because counting walks every match.
+/// The count returns a number, so nothing is materialized for the script, but
+/// counting still walks every match. With a finite budget the backend's
+/// bounded count must stop at `max + 1` candidates and report the budget
+/// marker; the post-check below stays as a defense for backends that only
+/// implement the trait's compatibility fallback.
 pub fn count_query_with_budget(
     rt: &mut Evaluator<'_>,
     query: &QueryRef,
 ) -> Result<i64, Box<dyn Error>> {
     rt.check_wall_clock()?;
     let max_results = rt.limits.max_query_results;
-    let count = match rt.services.firestore.count_query(query) {
+    let result = match max_results {
+        Some(max) => rt.services.firestore.count_query_bounded(query, max),
+        None => rt.services.firestore.count_query(query),
+    };
+    let count = match result {
         Ok(count) => count,
         Err(e) => {
             if let Some(limit) = e.downcast_ref::<QueryResultLimitExceeded>() {

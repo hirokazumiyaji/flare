@@ -92,13 +92,15 @@ pub fn builtin_set(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_doc_path(args.first())?.to_string();
     let data = expect_map(args.get(1))?.clone();
-    validate_write_data(&data)?;
     let merge = match (args.get(2), kwargs.get("merge")) {
         (_, Some(Value::Bool(v))) => *v,
         (Some(Value::Bool(v)), None) => *v,
         (None, None) => false,
         _ => return Err("set merge must be bool".into()),
     };
+    // merge set のキーは update と同じ field path なので、Map 深さの起点を
+    // セグメント数から決める。replacement set はリテラル名として扱う。
+    validate_write_data(&data, merge)?;
     rt.dispatch_write(WriteOp::Set { path, data, merge })?;
     Ok(ExecFlow::Value(Value::Nil))
 }
@@ -111,7 +113,7 @@ pub fn builtin_update(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_doc_path(args.first())?.to_string();
     let data = expect_map(args.get(1))?.clone();
-    validate_write_data(&data)?;
+    validate_write_data(&data, true)?;
     rt.dispatch_write(WriteOp::Update { path, data })?;
     Ok(ExecFlow::Value(Value::Nil))
 }

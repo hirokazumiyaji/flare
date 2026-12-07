@@ -83,7 +83,7 @@ Special values for Firestore operations:
 | ArrayUnion / ArrayRemove | `array_union([..])` / `array_remove([..])` | Array field transform sentinels |
 | DeleteField | `delete_field()` | Field deletion sentinel (`update` and merge `set` only) |
 | Increment | `increment(n)` | Numeric increment sentinel |
-| Opaque | (Cannot be created; emulator reads only) | Display-only value for field types not supported by flare, such as `double` / `geo_point` (`Double(1.5)`, etc.). Cannot be written. |
+| Opaque | (Cannot be created; emulator reads only) | Display-only value for field types not supported by flare, such as `double` / `geo_point` (`Double(1.5)`, etc.). Cannot be written. Data format codecs never produce `Opaque`: non-integer or out-of-range numbers are parse errors (§17.2). |
 | AuthSession | `auth_sign_up(...)` / `auth_sign_in(...)` | Auth session containing a user record and its ID / refresh token. Tokens are redacted by `inspect` (§11). |
 | RedactedToken | (Cannot be created; access `session.id_token`) | Redacted token projection (`<redacted:id_token>`). The raw token is never exposed to scripts (§11). |
 
@@ -193,9 +193,29 @@ a = 2   # Error: reassignment is not allowed: a
 ```
 
 - Variables cannot be reassigned. Function names share the same namespace and cannot be redefined.
-- Defining a function with a built-in name (`puts`, `raise`, `get`, `set`, `update`, `delete`, `batch`, `transaction`, `doc`, `col`, `col_group`, `array`, `range`, `len`, `now`, `timestamp`, `bytes`, `server_timestamp`, `array_union`, `array_remove`, `delete_field`, `increment`, `storage_upload`, `storage_download`, `storage_metadata`, `storage_delete`, `auth_sign_up`, `auth_sign_in`, `auth_current_user`, `auth_sign_out`, `to_s`, `inspect`, `type_of`, `to_i`) errors with `cannot redefine builtin: <name>`. Built-in calls always take precedence.
+- Defining a function with a built-in name (`puts`, `raise`, `get`, `set`, `update`, `delete`, `batch`, `transaction`, `doc`, `col`, `col_group`, `array`, `range`, `len`, `now`, `timestamp`, `bytes`, `server_timestamp`, `array_union`, `array_remove`, `delete_field`, `increment`, `storage_upload`, `storage_download`, `storage_metadata`, `storage_delete`, `auth_sign_up`, `auth_sign_in`, `auth_current_user`, `auth_sign_out`, `to_s`, `inspect`, `type_of`, `to_i`, or one of the global aliases in [Global Built-in Aliases](#global-built-in-aliases)) errors with `cannot redefine builtin: <name>`. Built-in calls always take precedence.
 - Assigning to a name visible from an outer scope inside a function errors; shadowing is not allowed. **Function parameters** may have the same names as outer variables.
 - Parameter names cannot repeat within a function or block definition. Duplicate parameters cause a parse or definition error.
+
+### Global Built-in Aliases
+
+The following 11 names are registered as global built-ins. They are reserved names on the same terms as the core built-ins above, so `fn <name>() { ... }` errors with `cannot redefine builtin: <name>`. They are retained for backwards compatibility; each one delegates to the module API described in §17 and accepts the same arguments and keywords as its module-function equivalent.
+
+| Global alias | Arguments | Module-function equivalent |
+|------|------|------|
+| `io_file()` | 0 | `IO.File` (module value; equivalent to evaluating the module path) |
+| `io_read(path)` | 1 | `IO.read(path)` (alias of `IO.File.read`) |
+| `io_write(path, content)` | 2 | `IO.write(path, content)` (alias of `IO.File.write`) |
+| `file_read(path)` | 1 | `File.read(path)` (alias of `IO.File.read`) |
+| `file_write(path, content)` | 2 | `File.write(path, content)` (alias of `IO.File.write`) |
+| `json_parse(str)` | 1 | `JSON.parse(str)` |
+| `json_generate(value, pretty: false)` | 1–2 | `JSON.generate(value, pretty: false)` |
+| `csv_parse(str, headers: false)` | 1–2 | `CSV.parse(str, headers: false)` |
+| `csv_generate(rows)` | 1 | `CSV.generate(rows)` |
+| `yaml_parse(str)` | 1 | `YAML.parse(str)` |
+| `yaml_generate(value)` | 1 | `YAML.generate(value)` |
+
+`json_generate` and `csv_parse` accept their option either positionally or as a keyword, but not both; this is the same contract as the corresponding module method. `io_file()` returns the `File` module value and does not read a file.
 
 ### Scope Rules (Static Scope)
 
@@ -338,7 +358,7 @@ There is no lowercase `firestore` object instance to instantiate. All operations
 
 Arguments that accept a document path (the `target` argument below) accept either a path string (`"users/1"`) or the result of `doc(...)`.
 
-**Path validation:** Document paths must contain an **even** number of non-empty segments; collection paths must contain an **odd** number (for example, `"users/1"` and `"teams/t1/members"`). Every segment must be a valid Firestore document / collection ID: at most **1,500 UTF-8 bytes**, no `/`, not exactly `.` or `..`, and not matching the reserved `__.*__` pattern. The Datastore numeric-ID form `__id[0-9]+__` is allowed as an existing reference. The `id` in `col_group(id)` and `col(...).doc(id)` has the same constraints. Violations (wrong parity, empty segments, leading/trailing `/`, or invalid IDs) error when `doc()`, `col()`, `col_group()`, `get()`, `set()`, `update()`, or `delete()` is called; in-memory and emulator backends return the same error.
+**Path validation:** Document paths must contain an **even** number of non-empty segments; collection paths must contain an **odd** number (for example, `"users/1"` and `"teams/t1/members"`). A document path may contain at most **100 collection/document pairs** (200 segments); a collection path may add one collection ID below such a parent document (201 segments). Longer paths error with `Key path is too long. Cannot exceed 100 elements.` Every segment must be a valid Firestore document / collection ID: at most **1,500 UTF-8 bytes**, no `/`, not exactly `.` or `..`, and not matching the reserved `__.*__` pattern. The Datastore numeric-ID form `__id[0-9]+__` is allowed as an existing reference. The `id` in `col_group(id)` and `col(...).doc(id)` has the same constraints. Violations (wrong parity, empty segments, leading/trailing `/`, or invalid IDs) error when `doc()`, `col()`, `col_group()`, `get()`, `set()`, `update()`, or `delete()` is called; in-memory and emulator backends return the same error.
 
 | Function | Return value | Description |
 |------|--------|------|
@@ -362,11 +382,16 @@ Arguments that accept a document path (the `target` argument below) accept eithe
 
 Values allowed in `data_map`: Int / Str / Bool / Nil / Array / Map / Timestamp / Bytes, plus the five sentinels as direct field values.
 
-Values written to Firestore are validated both before the runtime stages a write and at the write boundary by a recursive validator shared by the in-memory / emulator backends. If any write in a batch / transaction is rejected during staging, nothing is committed. Validation rejects values Firestore cannot store (`Func`, queries, `Opaque`, and `DocRef` on the emulator). Firestore constraints:
+Values written to Firestore are validated both before the runtime stages a write and at the write boundary by a recursive validator shared by the in-memory / emulator backends. If any write in a batch / transaction is rejected during staging, nothing is committed. Validation rejects values Firestore cannot store (`Func`, queries, `Opaque`, and `DocRef` on the emulator). The shared validator also enforces Firestore's **size, nesting-depth, path-length, and timestamp-range** limits below, so both backends observe the same result and the same message. Firestore constraints:
 
 - An `Array` cannot directly contain another `Array` (`[[1]]` reports `Nested arrays are not allowed`). Indirect nesting through a Map is allowed (`Array -> Map -> Array`), for example `{rows: [{values: [1, 2]}]}.
 - Map / document field names cannot be empty or match Firestore's reserved pattern `__.*__`. Check empty and reserved names at every Map nesting level (errors: `The property.name is the empty string.` / `field name <name> is reserved`). Field names are limited to 1,500 UTF-8 bytes.
-- In field paths for `update` / merge `set`, apply the same name restrictions to each simple field-name segment (`__name__` and other reserved names are disallowed).
+- In field paths for `update` / merge `set`, apply the same name restrictions to each simple field-name segment (`__name__` and other reserved names are disallowed). A field path may contain at most **20** segments (Firestore's limit); 21 or more is rejected with the same positioned error on both backends (`invalid field path: ... (field path must have at most 20 segments)`).
+- **Value size:** a single `Str` / `Bytes` value may be at most **1,048,487 UTF-8 bytes**. Longer values fail before either backend runs: `The value of property "<field path>" is longer than 1048487 bytes.`
+- **Document size:** one entity/document may be at most **1,048,576 bytes** (1 MiB). The validator counts the UTF-8 bytes of field names plus the recursive byte size of values: `Str` / `Bytes` use their length, `Int` / `Timestamp` / `Increment` / `ServerTimestamp` count as 8, `Bool` as 1, `Nil` as 0, `Map` as its children's names and values, `Array` as its elements, and `DocRef` as its path length. Exceeding it fails with `maximum entity size is 1048576 bytes`. Firestore's server-side check additionally counts document-name and encoding overhead, so an input at this documented boundary can still be rejected by the emulator; the shared validator applies the documented name-plus-value budget identically on both backends. The in-memory backend also checks the merged document after `update` / merge `set`, so an update cannot grow a stored document past the limit.
+- **Map nesting:** nested `Map`s may be at most **20 levels** deep. A `Map` directly under a top-level field is level 1 and `Array`s do not add a level; the 21st level fails with `Property <top-level field> contains an invalid nested entity.` Keys of `update` / merge `set` are field paths, so a value at `"p.q"` starts at level 2 (the number of path segments) rather than level 1; a dotted key cannot be used to bypass the limit. In-memory additionally re-checks the whole merged document after `update` / merge `set` as defense in depth. This matches the emulator's `invalid nested entity` boundary: a local emulator probe accepts 20 levels and rejects 21 and 25 with exactly this message.
+- **Timestamp range:** a `Timestamp` must be between `0001-01-01T00:00:00Z` and `9999-12-31T23:59:59Z` (Unix seconds `-62,135,596,800` through `253,402,300,799`). Out-of-range timestamps (`timestamp(9223372036854775807)`, etc.) are rejected by the shared validator on write and in `where` filter values with `Timestamp seconds exceeds limit for field "<field path>".` `timestamp()`, `now()`, and `add_seconds` may still construct any `i64`; the range is enforced at the Firestore boundary.
+- **Query field paths:** a `where` / `order_by` field path must be **under 1,500 UTF-8 bytes** in its canonical wire spelling (including backticks for quoted segments), i.e. at most 1,499 bytes. The emulator rejects exactly 1,500 bytes even though its message says "longer than 1500 bytes"; the shared validator matches that boundary and reports `property path is longer than 1500 bytes.` `update` / merge `set` field paths share the same total-length limit (1,499 bytes maximum).
 
 The five sentinels (ServerTimestamp / ArrayUnion / ArrayRemove / DeleteField / Increment) are valid only as **direct field values** in the `data_map` of `set` / `update`. They are invalid inside nested Maps / Arrays (error: `field transforms cannot be nested`). `delete_field()` is valid only with `update` and merge `set`; replacement `set` reports `delete_field() cannot be used with set() without merge`.
 
@@ -379,7 +404,9 @@ update("users/1", {tags: array_union(["a"])})
 update("users/1", {"profile.name": "b"})              # Nested update using a dot-separated field path
 ```
 
-Keys in `update` and merge `set` are field paths, so `{"profile.name": "b"}` updates `name` inside the `profile` Map; in-memory and emulator behave the same. Each segment must be a simple field path (`[A-Za-z_][A-Za-z0-9_]*`); backtick-escaped `` `a.b` ``, empty segments, and punctuation are errors. **This validation also applies to keys containing sentinels such as `array_union`.** Duplicate or overlapping paths within deletion/ordinary-value masks are rejected before sending to the backend. Overlap with transforms and ancestor/descendant operation order are allowed as specified. In replacement `set`, keys such as `{"a.b": 1}` are stored literally. A sentinel on a non-simple key also resolves against that literal key; both backends behave the same. The emulator uses Firestore's quoted field-path representation and escapes backslashes and backticks accordingly.
+Keys in `update` and merge `set` are field paths, so `{"profile.name": "b"}` updates `name` inside the `profile` Map; in-memory and emulator behave the same. Each segment must be a simple field path (`[A-Za-z_][A-Za-z0-9_]*`); backtick-escaped `` `a.b` ``, empty segments, and punctuation are errors. A field path may contain at most **20** segments, matching Firestore; 21 or more is a positioned error before either backend nests the path, so even a 20,000-segment path cannot exhaust the native stack. **This validation also applies to keys containing sentinels such as `array_union`.** Duplicate or overlapping paths within deletion/ordinary-value masks are rejected before sending to the backend. Overlap with transforms and ancestor/descendant operation order are allowed as specified. In replacement `set`, keys such as `{"a.b": 1}` are stored literally. A sentinel on a non-simple key also resolves against that literal key; both backends behave the same. The emulator uses Firestore's quoted field-path representation and escapes backslashes and backticks accordingly.
+
+An intermediate field-path segment that exists but is not a Map is an error (`cannot update field path: field "a" is not a map`), never an implicit replacement of the scalar parent with a Map. Firestore itself would replace the parent, so the emulator adapter reads the target document before applying an `update` / merge `set` / `delete_field()` that uses a dotted field path and rejects the write before the commit. That adds at most one read RPC per affected document per ordinary write or batch / transaction commit; inside a `transaction` the read uses the transaction snapshot. If the target document does not exist, `update` errors (`document not found: <path>`) and merge `set` treats it as empty, exactly as in-memory.
 
 ## 7. Queries
 
@@ -404,12 +431,12 @@ col("users").doc("1")       # Equivalent to doc("users/1")
   - Documents without the field do not match, including for `!=` / `not-in`.
 - `order_by(field, dir = "asc")` — `dir` is optional and defaults to `"asc"`. When provided, `dir` must be `"asc"` or `"desc"`; other values error when called. Multiple clauses are applied in order. Documents missing the field are excluded (`__name__` exists on every document). Ties are broken by lexicographic order of the flare-relative document path. Values of the same type use the `where` ordering (Int numeric, Str lexicographic, Bool `false < true`, Timestamp by seconds, Bytes by unsigned-byte lexicographic order). Different types sort as Nil < Bool < Int < Timestamp < Str < Bytes < Array < Map < other, identically for both backends. Ordering uses the shared comparator after retrieval, so server composite-index constraints do not apply.
 
-- `limit(n)` — Maximum result count. The last value wins if specified more than once. `n` must be non-negative; a negative value errors (`limit must be >= 0`).
+- `limit(n)` — Maximum result count. The last value wins if specified more than once. `n` must be non-negative; a negative value errors (`limit must be >= 0`). `limit(0)` returns `[]` without scanning candidates on both backends, so a zero limit is always allowed even when `max_query_results` is `0` or the collection is larger than the budget. `count()` is not affected: it ignores the limit and still counts every matching document under the budget.
 - `offset(n)` — Skips the first `n` results; the last value wins if specified more than once. `n` must be non-negative; a negative value errors (`offset must be >= 0`). An offset larger than the result count returns an empty result.
 - `get()` — Executes the query and returns `Array<Map>`. Each Map contains the **relative document path** (for example, `"users/1"`) under the `__name__` key.
-- `count()` — Returns the number of matching documents as Int. Ignores ordering, offset, and limit. In-memory counts references to stored documents directly. The emulator uses a `COUNT(*)` aggregation query only when every `where` filter is server-safe and included in that query; otherwise it counts candidates with the same local matcher as `get()`, including when aggregation RPC is unavailable. Unpaged queries therefore satisfy `get().len() == count()`.
+- `count()` — Returns the number of matching documents as Int. Ignores ordering, offset, and limit. In-memory counts references to stored documents directly. The emulator uses a `COUNT(*)` aggregation query only when every `where` filter is server-safe and included in that query; otherwise it counts candidates with the same local matcher as `get()`, including when aggregation RPC is unavailable. The local fallback is subject to `max_query_results`: it stops as soon as more than the budget's matching candidates have been seen (the emulator drops the query stream and the in-memory backend stops iterating references), so counting cannot fetch every payload of a large collection. Unpaged queries therefore satisfy `get().len() == count()` within budget.
 - **Deterministic order:** Without `order_by`, results are sorted lexicographically by flare-relative document path (`users/a` < `users/b`). With `order_by`, the ordering above applies. Apply `offset` before `limit`.
-- **Query execution path:** In-memory `get()` orders references to candidates, then clones only fields included in the page. The emulator sends `__name__` ordering and page bounds to the server only when there is no `order_by`, no range-comparison filter, and offset/limit fit in protobuf i32. Other `get()` calls, and `count()` on emulators without aggregation RPC support, use a safe fallback that returns all candidates and retrieves document payloads outside the page.
+- **Query execution path:** In-memory `get()` orders references to candidates, then clones only fields included in the page. The emulator sends `__name__` ordering and page bounds to the server only when there is no `order_by`, no range-comparison filter, and offset/limit fit in protobuf i32. Other `get()` calls use a safe fallback that returns candidates and retrieves document payloads outside the page; when a finite query-result budget is configured, both backends use a bounded path that stops at `max + 1` matching candidates instead. `count()` uses the same bound on its local fallback.
 - Queries on `col()` include **direct child documents only**. `col_group(id)` selects documents whose immediate parent collection has the given ID, at any depth. For example, `col_group("items")` selects `teams/a/items/b` and excludes `teams/a/items/b/notes/c`.
 - Query **construction** (`.where()` / `.order_by()` / `.offset()` / `.limit()`) is allowed inside `batch` / `transaction`. Query **execution** (`.get()` / `.count()`) is not.
 - Cursors such as `start_after` are unsupported (§12). Use `order_by` + `offset` + `limit` for pagination.
@@ -428,6 +455,7 @@ Both forms require a `{ ... }` block and return its final value. The block runs 
 
 - Supports `get` / `set` / `update` / `delete`.
 - `get` may be called any number of times **before the first write is staged**, including repeated reads of one document or reads of multiple documents. Reads use the snapshot from the start of the transaction (the emulator uses reads with a transaction ID).
+- The emulator adapter may perform an additional snapshot read to validate dotted write paths (§6). It is internal to the backend and is not a script-visible `get`, so it does not affect the staged-write rule above.
 - **Calling `get` after the first write errors** (`get is not allowed after the first write in a transaction`).
 - Query execution is not allowed.
 - **Single attempt:** no automatic retries.
@@ -456,15 +484,17 @@ transaction {
 ## 10. CLI (`fl`)
 
 ```
-usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [--emulator-timeout-ms <ms>] [budget options] [--repl|-i] [--no-history] [--history-file <path>] [<script-file> | - | -e <script>]
+usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [budget options] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]
 ```
 
-- Specify a script source: a file path, `-` (stdin), `-e <script>` (inline script; repeated values are joined with newlines), or `--repl` / `-i` (interactive REPL). When run without arguments, `fl` launches the REPL if connected to an interactive terminal (TTY), or reads from stdin if piped. Combining `--repl` / `-i` with a file, stdin, or `-e` is an error. `--help` / `-h` prints usage. Unknown options and unknown backends for either `--backend` or `--auth-backend` exit with an error.
+- Builds with the `emulator` feature accept `--emulator-timeout-ms <ms>` (alias `--timeout-ms`) after `--auth-backend`, and their usage line shows it. Builds without the feature omit it from the usage line.
+- Specify a script source: a file path, `-` (stdin), `-e <script>` (inline script; repeated values are joined with newlines), or `--repl` / `-i` (interactive REPL). `--` ends option parsing: every following word is a script operand, so a dash-prefixed file name can be passed as `fl -- -dash.fl`; a lone `-` after `--` still means stdin. When run without arguments, `fl` launches the REPL if connected to an interactive terminal (TTY), or reads from stdin if piped. Combining `--repl` / `-i` with a file, stdin, or `-e` is an error. `--help` / `-h` prints usage to stdout and exits 0. Unknown options and unknown backends for either `--backend` or `--auth-backend` exit with an error.
   ```sh
   fl script.fl
   cargo run --features emulator --bin fl -- --backend emulator script.fl
   echo 'get("users/1")' | cargo run --features emulator --bin fl -- --backend emulator -
   fl -e 'col("users").get().len()'
+  fl -- -dash.fl   # dash-prefixed file name after option termination
   fl            # Starts interactive REPL on a terminal (TTY)
   fl --repl     # Explicitly starts interactive REPL
   ```
@@ -477,12 +507,15 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
   - Command history is saved to `~/.fl_history` with `0600` permissions on Unix. Only an existing regular file or a new path is accepted; directories, symbolic links, and other special files are rejected with a `warning:` on stderr and the REPL continues without history. History load/save/permission failures are also reported as warnings instead of being ignored. The path can be configured with `--history-file <path>` or `FL_HISTORY_FILE`, and disabled with `--no-history` or `FL_NO_HISTORY=1`.
   - Sensitive credential-bearing calls (`auth_sign_up`, `auth_sign_in`, `Auth.sign_*`) are automatically excluded from command history to prevent saving passwords in plain text.
   - Safe exit with `exit`, `quit`, or `Ctrl+D`. `Ctrl+C` cancels the current multiline input.
+- Stream REPL (piped stdin): evaluation results print to stdout and errors print to stderr, matching the interactive REPL.
 - Binaries using `--backend emulator` must be built with the `emulator` feature.
   If specified without the feature, the following message is printed and the program exits:
   `emulator backend requires the \`emulator\` Cargo feature; rebuild with --features emulator`
 - With `--backend emulator` (when the `emulator` feature is enabled):
   - `FIRESTORE_EMULATOR_HOST` is **required**; missing values error immediately.
-- `--storage-backend` selects Storage: `auto` (default), `in-memory`, or `emulator`. `auto` uses the Storage emulator when `FIREBASE_STORAGE_EMULATOR_HOST` is set, otherwise in-memory. Explicit `emulator` requires `FIREBASE_STORAGE_EMULATOR_HOST`.
+  - `--emulator-timeout-ms <ms>` (`--timeout-ms` alias) and `FIRESTORE_EMULATOR_TIMEOUT_MS` set the Firestore per-RPC deadline (flag > env > 30,000 ms default). They apply to Firestore only; Auth and Storage keep the shared 5,000 ms backend timeout.
+- `--storage-backend` selects Storage: `auto` (default), `in-memory`, or `emulator`. `auto` uses the Storage emulator when `FIREBASE_STORAGE_EMULATOR_HOST` is set to a valid host, and otherwise uses in-memory. If the variable is set but the host is invalid, or the emulator cannot be reached, `auto` prints one `warning: storage emulator ...; using in-memory` line to stderr and falls back to in-memory instead of failing. Explicit `emulator` requires a valid `FIREBASE_STORAGE_EMULATOR_HOST` and fails otherwise.
+
 - With `--auth-backend emulator`:
   - `FIREBASE_AUTH_EMULATOR_HOST` is **required**; missing values error immediately.
 - The CLI resolves `FIREBASE_PROJECT_ID`, `GCLOUD_PROJECT`, and `FIRESTORE_PROJECT_ID` once. Repeated identical values are accepted; conflicting values are a configuration error. If none is set, the project is `flare-test`. This one project is passed to each selected emulator backend. `FIREBASE_STORAGE_BUCKET`, when set, overrides the Storage emulator's default `{project_id}.appspot.com` bucket.
@@ -491,7 +524,14 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
 - Firestore and Auth backends can be selected independently. If both use `emulator`, both emulators are connected to.
 - Backend configuration is validated before reading stdin or a file, so an invalid configuration will not leave the CLI waiting for stdin.
 - The result is printed as `=> <inspect representation>`.
-- Errors print `error: <line>:<col>: <message>` to stderr and exit with status 1. Lex / parse errors use the offending token position; runtime / backend errors use the start of the failed top-level statement. Errors without a position (such as violations of the single-expression rule inside interpolation) print `error: <message>`.
+- Errors print `error: <line>:<col>: <message>` to stderr and exit with status 1. Lex / parse errors use the offending token position. Runtime / backend / budget errors are positioned at the failing expression (for a budget limit detected between statements, the nearest enclosing expression; see §13); statement-level errors that are not attached to an expression (such as `cannot redefine builtin` or `reassignment is not allowed`) point at the start of that statement. When an error propagates out of one or more user function calls, each call adds an indented trace line `  in <fn> at <line>:<col>`, innermost first, whose position is the call expression. For example:
+  ```
+  $ fl -e 'fn f() { update("missing/x", {a: 1}) }
+  f()'
+  error: 1:10: document not found: missing/x
+    in f at 2:1
+  ```
+  Errors without a position (such as violations of the single-expression rule inside interpolation) print `error: <message>`.
 
 ## 11. Auth API
 
@@ -577,15 +617,28 @@ Identity Toolkit error codes may include details after a colon (for example, `WE
 
 ## 12. Backends
 
-| Entry point | `in-memory` | `emulator` feature |
-|------------------|-------------|--------------------|
-| `run_script` | Firestore and Storage are always in-memory | × |
-| `run_script_with_firestore` | Selects Firestore; Storage is in-memory | ○ (pass `FirestoreEmulator`; Storage remains in-memory) |
-| `run_script_with_storage` | Firestore is in-memory; selects Storage | Storage can be selected (Firestore remains in-memory) |
-| `run_script_with_backends` | Selects Firestore and Storage separately | Same |
-| `run_script_with_auth` | Selects Auth (Firestore / Storage are in-memory) | ○ (pass `AuthEmulator`) |
-| `run_script_with_all_backends` | Selects all three backends separately | Same |
-| `fl` CLI | ○ (default) | Firestore uses `--backend emulator`, Storage uses `--storage-backend`, Auth uses `--auth-backend emulator` |
+The crate exposes the following `run_script*` entry points. Unless a `RuntimeLimits` argument is supplied, each uses the finite default budgets (§13).
+
+| Entry point | Firestore | Storage | Auth | Budgets |
+|------|------|------|------|------|
+| `run_script(source)` | in-memory | in-memory | in-memory | default |
+| `run_script_with_firestore(source, firestore)` | argument | in-memory | in-memory | default |
+| `run_script_with_storage(source, storage)` | in-memory | argument | in-memory | default |
+| `run_script_with_auth(source, auth)` | in-memory | in-memory | argument | default |
+| `run_script_with_firestore_and_auth(source, firestore, auth)` | argument | in-memory | argument | default |
+| `run_script_with_backends(source, firestore, storage)` | argument | argument | in-memory | default |
+| `run_script_with_firestore_and_storage(source, firestore, storage)` | argument | argument | in-memory | default (compatibility alias for `run_script_with_backends`) |
+| `run_script_with_all_backends(source, firestore, storage, auth)` | argument | argument | argument | default |
+| `run_script_with_limits(source, limits)` | in-memory | in-memory | in-memory | explicit `RuntimeLimits` |
+| `run_script_with_firestore_and_limits(source, firestore, limits)` | argument | in-memory | in-memory | explicit `RuntimeLimits` |
+| `run_script_with_all_backends_and_limits(source, firestore, storage, auth, limits)` | argument | argument | argument | explicit `RuntimeLimits` |
+| `run_script_with_services(source, services)` | `Services` | `Services` | `Services` | default |
+| `run_script_with_services_and_limits(source, services, limits)` | `Services` | `Services` | `Services` | explicit `RuntimeLimits` |
+| `fl` CLI | `--backend` | `--storage-backend` | `--auth-backend` | defaults, `--max-*`, or `--unlimited` |
+
+- "in-memory" means `InMemoryFirestore` / `InMemoryStorage` / `InMemoryAuth`; "argument" means the caller supplies that backend. The fixed-backend entry points (everything except `_with_services*`) use `StdIo` for IO. `run_script_with_services*` take a caller-composed `Services`, which also selects IO (`with_io`; `Services::empty` uses `UnavailableIO`) and the project configuration (`with_project`).
+- `run_script_with_firestore_and_storage` is a **compatibility alias** for `run_script_with_backends`: it calls the same implementation and is retained for backwards compatibility. New code should use `run_script_with_backends`.
+- Every `run_script*` function is available without Cargo features. Passing `FirestoreEmulator` or `AuthEmulator` requires the `emulator` feature; `StorageEmulator` is available without it. The `fl` CLI selects Firestore with `--backend emulator`, Storage with `--storage-backend`, and Auth with `--auth-backend emulator`.
 
 ### Build Features and Public API
 
@@ -602,7 +655,7 @@ Identity Toolkit error codes may include details after a colon (for example, `WE
 - The Auth emulator backend calls the local Identity Toolkit REST API (`accounts:signUp` / `accounts:signInWithPassword`) over HTTP. It does not use the production Firebase SDK and cannot implicitly reach production credentials.
   - Public endpoints authenticate with an API key query (`?key=...`). **Do not send an OAuth2 `Authorization` header**: the emulator treats it as an Admin SDK call and does not issue tokens in sign-up responses.
   - Set `FIREBASE_API_KEY` to override the API key (default: the emulator convention `fake-api-key`).
-- Both Firestore backends must have the same observable behavior (value round-trips, query ordering, and batch/transaction atomicity). Storage backends share path, metadata, content type, size, and not-found contracts. Auth backends share return-value and typed-error contracts.
+- Both Firestore backends must have the same observable behavior (value round-trips, query ordering, and batch/transaction atomicity), including the §7 size / nesting / path / timestamp limits and query-result budget enforcement (`count()` stops at the same candidate count and `limit(0)` short-circuits to an empty page on both; §7, §13). Storage backends share path, metadata, content type, size, and not-found contracts. Auth backends share return-value and typed-error contracts.
 - Storage backends implement the `Storage` trait. The in-memory backend stores `Vec<u8>`; the emulator calls the Firebase Storage REST API (`/v0/b/{bucket}/o`) over synchronous HTTP. The bucket defaults to `{project_id}.appspot.com` and can be overridden with `FIREBASE_STORAGE_BUCKET`. HTTP I/O is isolated in `StorageTransport`, allowing contract tests with a fake transport and no network.
 - When emulator documents contain fields written using types outside flare (`double` / `reference` / `geo_point`), the emulator backend returns them as `Opaque` / `DocRef` (§3). `bytes` round-trip losslessly as `Bytes`. The in-memory backend cannot contain values of types outside flare.
 - Local runs use `firestore.emulator.rules` (allowing reads and writes), referenced by `firebase.emulators.json`. `firestore.rules`, referenced by `firebase.json`, denies reads and writes to guard against accidental deployment to a remote project ([separating Firebase rules and preventing deployment](firebase-security.md)).
@@ -615,52 +668,60 @@ Budgets reset for each `run` / `eval_program` call (they accumulate during that 
 
 | Budget | Default | Scope / notes |
 |------|--------|-----------|
-| Call depth | 32 | Nested calls (user functions and built-ins); limits recursion depth |
+| Call depth | 32 | Nested calls (user functions and built-ins); limits recursion depth; `call depth limit exceeded` |
+| Evaluation nesting depth | 160 | Active expression-evaluator frames: call arguments, receivers, literals, `if`/`while` bodies, operator chains, and other nested expression evaluation. Protects the native stack from deep expressions inside one call body; `evaluation nesting limit exceeded` |
+| Native stack reserve | 512 KiB | Minimum free native stack before another evaluator frame. Where the OS reports stack bounds (via `stacker`), the runtime checks the actual remaining stack at expression, call, and block entry; `native stack limit exceeded`. On targets where that query is unavailable, the evaluation-nesting budget is the fallback. Disabled by `unlimited` together with both recursion budgets. |
 | Steps | 1,000,000 | Number of evaluated statements; `step limit exceeded` |
-| Loop iterations | 100,000 | Iterations of `while` / `each` / `map`, shared across the run; `loop iteration limit exceeded` |
+| Loop iterations | 100,000 | Iterations of `while` / `each` / `map`, shared across the run. `sort` / `sort_by` comparisons and key evaluations are **not** loop iterations; they are bounded by the wall clock instead (see below); `loop iteration limit exceeded` |
 | Wall-clock time | 5,000 ms | Time spent lexing, parsing, and evaluating; `wall-clock limit exceeded` |
-| Parser depth | 128 | Nesting of parentheses, Map/Array literals, `else if` chains, and `!` / `-`; `parser nesting limit exceeded` |
+| Parser depth | 32 | Nesting of parentheses, Map/Array literals, `else if` chains, `!` / `-`, and postfix / binary-operator chains (`1 + 1 + ...`, `m.a.a...`); `parser nesting limit exceeded` |
 | Interpolation depth | 32 | Nested `"#{...}"` |
 | Value nesting depth | 64 | Nesting of runtime `Value` arrays / maps. The root is depth 0, and the limit **includes that depth** (depth 64 is allowed; a child beyond it exceeds the limit). Childless values do not exceed the limit, so scalars and empty arrays/maps pass with a limit of 0. `value nesting limit exceeded`. The emulator `Value` ⇔ SDK codec uses the same recursion limit so deeply nested stored documents cannot exhaust the stack **before** runtime validation. |
 | Value nodes | 100,000 | Total nodes in runtime `Value`s. The root counts as one, so a limit of 0 rejects even scalar results. Nodes are counted **when children are added**, before a huge backend array is fully placed on the stack. `value node limit exceeded` |
+| Value bytes | 64 MiB | Aggregate `Str` / `Bytes` content plus `Map` key bytes in one runtime `Value` tree. Container overhead is not counted. Charged incrementally as array/map literals and call arguments are constructed, so `array(b, b, ...)` stops at the budget instead of materializing gigabytes. `value byte limit exceeded` |
 | String size | 10 MiB | Maximum byte size of a single `Value::Str`; `string size limit exceeded` |
 | Bytes size | 50 MiB | Maximum byte size of a single `Value::Bytes`; `bytes size limit exceeded` |
-| Query results | 10,000 | Matching candidates scanned by one query; `query result limit exceeded` |
+| Query results | 10,000 | Matching candidates scanned by one query or count; `query result limit exceeded` |
 | Source length | 1 MiB | UTF-8 bytes |
 | Tokens | 100,000 | Lexical tokens, including interpolation |
 | Backend timeout | 5,000 ms | Per backend operation. Firestore and Auth enforce full operations; Storage applies one deadline across socket I/O but reports support as false because synchronous DNS is not bounded. |
 
-- All budget errors use `ErrorKind::Runtime` (or `Lex` / `Parse` when caused by lexing or parsing) and point to the start of the failed top-level statement. A wall-clock limit exceeded before evaluation starts points to `1:1`.
+- All budget errors use `ErrorKind::Runtime` (or `Lex` / `Parse` when caused by lexing or parsing) and carry a source position. A limit detected while evaluating an expression points at that expression; a limit consumed between statements (such as the step limit) falls back to the nearest enclosing expression, or to the statement start at top level. Errors that exit user function calls carry the same `in <fn> at <line>:<col>` trace lines as other runtime errors (§10). A wall-clock limit exceeded before evaluation starts points to `1:1`.
+- `sort` / `sort_by` are bounded by the wall clock rather than by loop iterations: comparisons (`sort`) and key evaluations (`sort_by`) do not consume the loop-iteration budget, so sorting a shuffled 10,000-element array (the documented query-result ceiling) succeeds under the default budgets regardless of input order. Sorting polls the wall-clock budget every 1024 comparisons/key evaluations, so a pathological comparator still stops with `wall-clock limit exceeded`; step, value-node, and other budgets are unchanged.
 - A budget error aborts `batch` without applying any writes and aborts a `transaction`, preserving the same atomicity as an ordinary runtime error. A budget error after commit is not reported as failure after successful persistent writes.
-- **Call depth protects the native stack.** A user function call uses about 50 KiB of stack in debug builds, including argument and receiver contract validation. On a host with a 2 MiB stack (such as a libtest thread), measurements show stack exhaustion at 40 levels, so the default limit of 32 stops beforehand. Hosts with larger stacks may raise `max_call_depth`; do not disable the budget on stacks smaller than 2 MiB, where deep recursion may cause a process abort from stack overflow.
-- An AST passed by an embedding application to `eval_program` bypasses the parser, so the same depth budget is checked before entering `eval_block`. The error is `Parse` and points to the start of the program, `1:1`.
-- The query-result limit applies to the **matching candidates scanned**. The backend stops when candidates exceed the budget (without materializing the one candidate that proves the excess), then applies `order_by` / `offset` / `limit` to produce the page for the script. Thus `limit(3)` succeeds with 20 candidates if they are within budget and returns three items.
+- **Three layers protect the native stack.** Call depth bounds plain recursion: a shallow user-function call uses about 24 KiB of stack in a debug build, so the default of 32 uses roughly 0.8 MiB. Evaluation nesting bounds the stack used inside a call body: every active evaluator frame is counted because one call whose body contains deeply nested arrays/maps, `if`/`while` bodies, or operator chains can exhaust the stack long before the call-depth budget fires (issue #317). Finally, on hosts where `stacker` can query the OS stack limit (Linux, macOS, Windows, and other targets), every expression, call dispatch, and block body checks the actual remaining native stack and stops with `native stack limit exceeded` when less than the 512 KiB reserve is left. That direct check catches block-invoking builtins, method dispatch, and contract validation, which add native frames the flat frame count cannot see. On a host with a 2 MiB stack (such as a libtest or Tokio worker thread), measurements with a debug build show the four-array repro stopping at about 1.5 MiB, the block/`each`/`map` and interpolation/`try` regressions stopping with the native-stack error, and ordinary recursion still stopped by call depth. On targets where `remaining_stack()` returns `None`, the evaluation-nesting budget is the fallback. `RuntimeLimits::unlimited()` disables both depth budgets and the native-stack guard together, as documented for trusted scripts. `max_eval_depth` defaults to 160, which is above the parser's 128 nesting depth, so non-recursive expressions the parser accepts can be evaluated; if `max_parser_depth` is raised, raise `max_eval_depth` with it. Hosts with larger stacks may raise `max_call_depth` / `max_eval_depth`; do not disable either budget on stacks smaller than 2 MiB, where deep evaluation may cause a process abort from stack overflow.
+- **Parser depth protects the native stack too.** In a debug build on a 2 MiB stack, one level of nested parentheses costs about 22 KiB of native stack, nested array/Map literals about 24-25 KiB, and nested `if` blocks about 28 KiB; 91 nested parentheses exhaust the stack. The default limit of 32 stays below 1 MiB even for the deepest measured construct, so 95 nested parentheses (previously an abort) now report a positioned `parser nesting limit exceeded` error. The iterative postfix and binary-chain loops charge the same budget, so a chain such as `x.a.a...` is rejected while parsing instead of being built and then freed by a recursive `Drop`. Hosts with larger stacks may raise `max_parser_depth`; do not raise it on stacks smaller than 2 MiB.
+- An AST passed by an embedding application to `eval_program` bypasses the parser, so the same depth budget is checked before entering `eval_block`. The error is `Parse` and points at the offending expression's span (the start of the program, `1:1`, when the failing statement has no expression span).
+- The query-result limit applies to the **matching candidates scanned**. The backend stops when candidates exceed the budget (without materializing the one candidate that proves the excess), then applies `order_by` / `offset` / `limit` to produce the page for the script. Thus `limit(3)` succeeds with 20 candidates if they are within budget and returns three items. `count()` uses the same bound on its local fallback: in-memory stops iterating references and the emulator drops the query stream after `max + 1` matches, so neither materializes all candidate payloads. `limit(0)` is the exception: it short-circuits to `[]` before any scan on both backends and is therefore never a budget violation, even with a budget of `0`.
 - The string-size and bytes-size limits apply to runtime `Value::Str` and `Value::Bytes` instances created via concatenation, string interpolation, `bytes(...)` conversions, or `storage_download()`. If a single string or byte sequence exceeds its budget, evaluation stops immediately with `string size limit exceeded` or `bytes size limit exceeded`.
+- The value-byte budget bounds the **aggregate** payload of one value tree, so many individually valid strings or byte sequences cannot be cloned into one value past the limit. It counts the byte length of every `Str` and `Bytes` at any nesting depth plus every `Map` key; container overhead and scalar values count zero. Array literals, map literals, call arguments, and `array(...)` charge each element as it is appended, and array-returning methods (`map`, `map_with_index`, and the `sort_by` key list) charge the values they accumulate, so an amplification such as `array(b, b, ...)` or `[b, b, ...]` fails with `value byte limit exceeded` on the element that crosses the budget instead of allocating gigabytes first. The budget is inclusive: a value at exactly the limit is accepted.
 
 ### Embedding API
 
 Budgets can be configured with `RuntimeLimits`. Finite defaults apply to **both** library embedding and the `fl` CLI.
 
 ```rust
-let limits = RuntimeLimits::default().with_max_call_depth(32);
+let limits = RuntimeLimits::default()
+    .with_max_call_depth(32)
+    .with_max_eval_depth(160);
 let mut rt = Runtime::with_limits(backend, limits);
 let out = rt.run(source)?;
-let usage = rt.usage();   // steps / loop_iterations / max_call_depth / ...
+let usage = rt.usage();   // steps / loop_iterations / max_call_depth / max_eval_depth / ...
 ```
 
-Each budget can be overridden with `RuntimeLimits` builders such as `with_max_steps`, `with_max_loop_iterations`, `with_max_wall_clock`, `with_max_parser_depth`, `with_max_value_depth`, `with_max_string_bytes`, `with_max_bytes_size`, and `with_max_query_results`. `Runtime::set_limits` can change limits on a running runtime.
+Each budget can be overridden with `RuntimeLimits` builders such as `with_max_call_depth`, `with_max_eval_depth`, `with_max_steps`, `with_max_loop_iterations`, `with_max_wall_clock`, `with_max_parser_depth`, `with_max_value_depth`, `with_max_value_bytes`, `with_max_string_bytes`, `with_max_bytes_size`, and `with_max_query_results`. `with_backend_timeout` sets the shared backend deadline; `with_firestore_timeout` overrides it for Firestore only. `Runtime::set_limits` can change limits on a running runtime.
 
 ### Disabling Budgets (Trusted Scripts)
 
 `Runtime::new_unlimited` / `RuntimeLimits::unlimited()` are an **explicit opt-in** that disables all budgets. Use them only with trusted scripts, never with user input, uploaded scripts, or the CLI. `fl --unlimited` is the CLI equivalent.
 
-The generic synchronous `Firestore` trait cannot forcibly interrupt arbitrary implementations, so `backend_timeout` is enforced by the built-in `FirestoreEmulator` (check with `Runtime::backend_timeout_supported()`). Custom backends must implement their own timeout. Backend-call timeouts are reported as `ErrorKind::Backend` to preserve the cause and point to the start of the failed statement.
+The generic synchronous `Firestore` trait cannot forcibly interrupt arbitrary implementations, so `backend_timeout` is enforced by the built-in `FirestoreEmulator` (check with `Runtime::backend_timeout_supported()`). Custom backends must implement their own timeout. A Firestore-only deadline can be set with `RuntimeLimits::firestore_timeout` (or `with_firestore_timeout`); Auth and Storage keep using `backend_timeout`. Backend-call timeouts are reported as `ErrorKind::Backend` to preserve the cause and are positioned like other backend errors (§10).
 
 ## 14. Out of Scope (MVP)
 
 The following are explicitly **unsupported**. Do not implement them or imply support in the README.
 
-- Float (numbers are Int only)
+- Float (numbers are Int only). `JSON.parse` / `YAML.parse` reject non-integer number syntax (for example `1.5` or `1e3`) and integer values outside the 64-bit signed range with a positioned parse error instead of producing an `Opaque` value; §17.2 states the codec number rule and YAML's underlying 128-bit parsing limit.
 - Authenticated access to production Firestore
 - Authenticated access to production Cloud Storage (automatic ID token acquisition, OAuth, etc.). The emulator client accepts an explicit bearer token option for testing; without one, requests are unauthenticated and governed by local rules.
 - **Connecting to production Firebase Authentication** (`AuthEmulator` supports only the local emulator)
@@ -739,7 +800,7 @@ The hierarchical submodule structure `IO.File` is implemented through runtime mo
 
 ### 17.2 Data Format Codecs
 
-Data codecs operate purely in memory and remain available even when `UnavailableIO` is configured.
+Data codecs operate purely in memory and remain available even when `UnavailableIO` is configured. `JSON.generate`, `YAML.generate`, and `CSV.generate` enforce `RuntimeLimits.max_string_bytes` (CLI `--max-string-bytes`) while writing and report `string size limit exceeded`; `max_file_io_bytes` applies only to file IO, not to codecs.
 
 | Module | Method | Return value | Description |
 |------|--------|--------|------|
@@ -749,4 +810,22 @@ Data codecs operate purely in memory and remain available even when `Unavailable
 | `CSV` | `CSV.generate(rows)` | Str | Serializes an Array of Maps (with headers) or Array of Arrays to a CSV string. |
 | `YAML` | `YAML.parse(str)` | Map / Array / Scalar | Parses a YAML string into corresponding flare `Value`s. |
 | `YAML` | `YAML.generate(value)` | Str | Serializes a value to YAML string. |
+
+Numbers follow the Int-only rule (§14). `JSON.parse` and `YAML.parse` return `Value::Int` only for integer values that fit in a 64-bit signed integer, and `-0` parses as `Int(0)`. Errors are positioned at the `JSON.parse` / `YAML.parse` call site:
+
+- Float syntax (a JSON number token containing `.`, `e`, or `E`, or a YAML scalar resolved as a float, such as `1.5` or `1e3`) fails with `JSON.parse error: number 1.5 is not an integer (Float is unsupported)` / `YAML.parse error: ...`. JSON keeps arbitrary-precision integer tokens exactly; exponent spelling may be normalized (`1e3` is reported as `1e+3`).
+- Integers outside the `i64` range fail with `JSON.parse error: number -9223372036854775809 is out of range for Int` / `YAML.parse error: ...`. JSON classifies the number token itself, so every integer token outside `i64` gets this error. YAML uses the same wording for positive `u64` values above `i64::MAX` and for the `u128` / `i128` integer errors raised while deserializing larger integers; integers too large for 128-bit handling are resolved as floats by `serde_yaml` and report the float error instead.
+
+Neither codec returns `Opaque` for a number; `Opaque` is reserved for emulator reads (§3).
+
+Codec conversion errors name the flare type of unsupported values, for example `cannot convert Function to JSON` or `cannot convert Function to YAML`; they do not include Rust `Debug` representations of internal values.
+
+Flare maps are keyed by strings, while YAML mappings accept arbitrary keys. `YAML.parse` converts mapping keys with these rules:
+
+- String keys keep their content.
+- Scalar Boolean, number, and null keys use their YAML spelling: `true`, `false`, the number's text, and `null`.
+- A tagged key is decoded from the tag's value; the tag itself is ignored, matching tagged values elsewhere in the document.
+- Sequence and mapping keys have no string form and produce `YAML.parse error: unsupported mapping key of type Sequence` or `... of type Mapping`.
+
+Keys that collide after conversion, such as the number `1` and the string `"1"`, produce `YAML.parse error: duplicate map key "1"`. Converted scalar keys round-trip as strings: `YAML.generate` quotes any key that would otherwise parse as a non-string scalar.
 
