@@ -6,9 +6,9 @@ use std::time::Duration;
 use flare::value::QueryRef;
 use flare::{
     firestore::{QueryCandidates, WriteOp},
-    run_script_with_services, run_script_with_services_and_limits, CapabilityError, Firestore,
-    InMemoryFirestore, InMemoryStorage, ProjectConfig, Runtime, RuntimeLimits, ServiceId, Services,
-    Storage, Value,
+    run_script_with_services, run_script_with_services_and_limits, Auth, AuthError, AuthSession,
+    AuthUser, CapabilityError, Firestore, InMemoryFirestore, InMemoryStorage, ProjectConfig,
+    Runtime, RuntimeLimits, ServiceId, Services, Storage, StorageMetadata, Value,
 };
 
 #[derive(Default)]
@@ -16,6 +16,7 @@ struct RecordingFirestore {
     inner: RefCell<InMemoryFirestore>,
     reads: Rc<core::cell::Cell<usize>>,
     writes: Rc<core::cell::Cell<usize>>,
+    timeout: Rc<core::cell::Cell<Option<Option<Duration>>>>,
 }
 
 impl Firestore for RecordingFirestore {
@@ -48,6 +49,69 @@ impl Firestore for RecordingFirestore {
     fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
         self.inner.borrow_mut().abort_transaction()
     }
+
+    fn set_timeout(&mut self, timeout: Option<Duration>) {
+        self.timeout.set(Some(timeout));
+    }
+}
+
+/// Records the timeout `Runtime::from_services_with_limits` applies to Auth.
+struct RecordingAuth {
+    timeout: Rc<core::cell::Cell<Option<Option<Duration>>>>,
+}
+
+impl Auth for RecordingAuth {
+    fn set_timeout(&mut self, timeout: Option<Duration>) {
+        self.timeout.set(Some(timeout));
+    }
+
+    fn sign_up(&mut self, _email: &str, _password: &str) -> Result<AuthSession, AuthError> {
+        Err(AuthError::Configuration("unused in this test".into()))
+    }
+
+    fn sign_in(&mut self, _email: &str, _password: &str) -> Result<AuthSession, AuthError> {
+        Err(AuthError::Configuration("unused in this test".into()))
+    }
+
+    fn current_user(&self) -> Result<Option<AuthUser>, AuthError> {
+        Ok(None)
+    }
+
+    fn sign_out(&mut self) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+/// Records the timeout `Runtime::from_services_with_limits` applies to Storage.
+struct RecordingStorage {
+    timeout: Rc<core::cell::Cell<Option<Option<Duration>>>>,
+}
+
+impl Storage for RecordingStorage {
+    fn set_timeout(&mut self, timeout: Option<Duration>) {
+        self.timeout.set(Some(timeout));
+    }
+
+    fn upload(
+        &mut self,
+        _path: &str,
+        _data: &[u8],
+        _content_type: &str,
+    ) -> Result<StorageMetadata, Box<dyn Error>> {
+        Err("unused in this test".into())
+    }
+
+    fn download(&self, _path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+        Err("unused in this test".into())
+    }
+
+    fn metadata(&self, _path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
+        Err("unused in this test".into())
+    }
+
+    fn delete(&mut self, _path: &str) -> Result<(), Box<dyn Error>> {
+        Err("unused in this test".into())
+    }
 }
 
 #[test]
@@ -58,6 +122,7 @@ fn services_combine_independent_backends_and_keep_borrowed_storage() {
         inner: RefCell::default(),
         reads: Rc::clone(&reads),
         writes: Rc::clone(&writes),
+        timeout: Rc::new(core::cell::Cell::new(None)),
     };
     let mut storage = InMemoryStorage::default();
     let services = Services::in_memory()
@@ -181,6 +246,7 @@ fn unavailable_auth_and_storage_do_not_evaluate_side_effecting_arguments() {
         inner: RefCell::default(),
         reads: Rc::new(core::cell::Cell::new(0)),
         writes: Rc::clone(&auth_writes),
+        timeout: Rc::new(core::cell::Cell::new(None)),
     };
     let err = run_script_with_services(
         "auth_sign_up(set(\"users/a\", {n: 1}), \"secret1\")",
@@ -198,6 +264,7 @@ fn unavailable_auth_and_storage_do_not_evaluate_side_effecting_arguments() {
         inner: RefCell::default(),
         reads: Rc::new(core::cell::Cell::new(0)),
         writes: Rc::clone(&storage_writes),
+        timeout: Rc::new(core::cell::Cell::new(None)),
     };
     let err = run_script_with_services(
         "storage_upload(set(\"users/a\", {n: 1}), bytes([1]))",
@@ -268,5 +335,59 @@ fn boxed_firestore_preserves_service_hooks_and_query_methods() {
         )
         .unwrap(),
         Value::Int(1)
+    );
+}
+
+#[test]
+fn firestore_timeout_override_applies_only_to_firestore() {
+    let firestore_timeout = Rc::new(core::cell::Cell::new(None));
+    let auth_timeout = Rc::new(core::cell::Cell::new(None));
+    let storage_timeout = Rc::new(core::cell::Cell::new(None));
+    let services = Services::in_memory()
+        .with_firestore(RecordingFirestore {
+            inner: RefCell::default(),
+            reads: Rc::new(core::cell::Cell::new(0)),
+            writes: Rc::new(core::cell::Cell::new(0)),
+            timeout: Rc::clone(&firestore_timeout),
+        })
+        .with_auth(RecordingAuth {
+            timeout: Rc::clone(&auth_timeout),
+        })
+        .with_storage(RecordingStorage {
+            timeout: Rc::clone(&storage_timeout),
+        });
+    let limits = RuntimeLimits {
+        backend_timeout: Some(Duration::from_secs(5)),
+        firestore_timeout: Some(Duration::from_millis(25)),
+        ..RuntimeLimits::default()
+    };
+    let runtime: Runtime<_, _> = Runtime::from_services_with_limits(services, limits);
+    assert_eq!(runtime.limits(), limits);
+
+    // The Firestore-specific deadline wins for Firestore only; Auth and
+    // Storage keep the shared backend timeout instead of inheriting the
+    // emulator flag.
+    assert_eq!(
+        firestore_timeout.get(),
+        Some(Some(Duration::from_millis(25)))
+    );
+    assert_eq!(auth_timeout.get(), Some(Some(Duration::from_secs(5))));
+    assert_eq!(storage_timeout.get(), Some(Some(Duration::from_secs(5))));
+
+    // Without an override the shared timeout still reaches Firestore.
+    let fallback = Rc::new(core::cell::Cell::new(None));
+    let services = Services::in_memory().with_firestore(RecordingFirestore {
+        inner: RefCell::default(),
+        reads: Rc::new(core::cell::Cell::new(0)),
+        writes: Rc::new(core::cell::Cell::new(0)),
+        timeout: Rc::clone(&fallback),
+    });
+    let _runtime: Runtime<_, _> =
+        Runtime::from_services_with_limits(services, RuntimeLimits::default());
+    assert_eq!(
+        fallback.get(),
+        Some(Some(Duration::from_millis(
+            flare::DEFAULT_BACKEND_TIMEOUT_MS
+        )))
     );
 }

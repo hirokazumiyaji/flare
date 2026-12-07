@@ -296,6 +296,32 @@ impl FirestoreEmulator {
     pub fn operation_timeout(&self) -> Option<Duration> {
         self.client.operation_timeout
     }
+
+    /// Validate nested `update` / merge `set` field paths before a write.
+    ///
+    /// The Firestore emulator replaces a non-Map intermediate value with a Map,
+    /// while the in-memory backend rejects it (spec §6). The adapter therefore
+    /// reads each affected document first: an ordinary read outside a
+    /// transaction, and the transaction snapshot inside one. Documents that no
+    /// write needs to inspect are never read.
+    fn validate_write_paths(&self, writes: &[WriteOp]) -> Result<(), Box<dyn Error>> {
+        writes::validate_write_operations(writes, |path| {
+            let document = if self.transaction_id.is_some() {
+                self.transaction_get(path)?
+            } else {
+                self.get(path)?
+            };
+            match document {
+                Some(Value::Map(fields)) => Ok(Some(fields)),
+                Some(other) => Err(format!(
+                    "document {path} decoded to a non-map value: {}",
+                    other.inspect()
+                )
+                .into()),
+                None => Ok(None),
+            }
+        })
+    }
 }
 
 fn operation_timeout_from_env() -> Result<Duration, Box<dyn Error>> {
@@ -365,6 +391,7 @@ impl Firestore for FirestoreEmulator {
             &writes,
             self.max_value_depth,
         )?;
+        self.validate_write_paths(&writes)?;
         writes::commit_writes(
             &self.client.db,
             &self.client.runtime,
@@ -404,6 +431,12 @@ impl Firestore for FirestoreEmulator {
 
     fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
+        // `limit(0)` is an empty page on both backends: it returns before any
+        // candidate is scanned and is therefore exempt from the query-result
+        // budget (spec §7 / §13).
+        if query.limit == Some(0) {
+            return Ok(vec![]);
+        }
         let server_filters = server_prefilters(&query.filters);
         let (parent, mut sq) = match &query.source {
             QuerySource::Collection(path) => {
@@ -423,9 +456,6 @@ impl Firestore for FirestoreEmulator {
                 structured_query(&self.client.project_id, id, true, &server_filters)?,
             ),
         };
-        if query.limit == Some(0) {
-            return Ok(vec![]);
-        }
         let parent = parent.as_deref();
 
         if can_push_path_page(query) {
@@ -451,6 +481,12 @@ impl Firestore for FirestoreEmulator {
         max_results: usize,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
+        // Same short-circuit as `run_query_page` (and the in-memory backend):
+        // a zero limit is an empty page, not a scan that happens to return
+        // nothing, and it cannot exceed the query-result budget.
+        if query.limit == Some(0) {
+            return Ok(vec![]);
+        }
         let server_filters = server_prefilters(&query.filters);
         let (parent, sq) = match &query.source {
             QuerySource::Collection(path) => {
@@ -470,9 +506,6 @@ impl Firestore for FirestoreEmulator {
                 structured_query(&self.client.project_id, id, true, &server_filters)?,
             ),
         };
-        if query.limit == Some(0) {
-            return Ok(vec![]);
-        }
         let rows =
             run_query_candidates_bounded(self, parent.as_deref(), sq, &query.filters, max_results)?;
         let order_by = super::parse_order_by(query)?;
@@ -503,31 +536,32 @@ impl Firestore for FirestoreEmulator {
         // When any filter still needs local evaluation, skip aggregation and
         // count candidates with the shared matcher so `count()` matches
         // unpaged `get().len()`.
-        if aggregation_covers_filters(&query.filters) {
-            let (parent, aggregation) = match &query.source {
-                QuerySource::Collection(path) => {
-                    let (parent, collection_id) = path::split_collection_path(path)?;
-                    let sq = structured_query(
-                        &self.client.project_id,
-                        collection_id,
-                        false,
-                        &server_filters,
-                    )?;
-                    (parent, count_aggregation_query(sq)?)
-                }
-                QuerySource::CollectionGroup(id) => {
-                    let sq = structured_query(&self.client.project_id, id, true, &server_filters)?;
-                    (None, count_aggregation_query(sq)?)
-                }
-            };
-
-            if let Some(count) = run_count_aggregation(self, parent.as_deref(), aggregation)? {
-                return Ok(count);
-            }
+        if let Some(count) = run_count_aggregation_for_query(self, query, &server_filters)? {
+            return Ok(count);
         }
         // Aggregation unavailable, or filters remain for local evaluation:
         // fetch candidates and apply the full predicate locally.
         run_count_fallback(self, query)
+    }
+
+    /// Count with the query-result budget applied to the candidate scan.
+    ///
+    /// The aggregation path counts without returning payloads, so only the
+    /// local fallback needs to stop early: it drops the query stream as soon
+    /// as `max_results + 1` candidates match and reports the normal budget
+    /// error instead of materializing the remaining documents.
+    fn count_query_bounded(
+        &self,
+        query: &QueryRef,
+        max_results: usize,
+    ) -> Result<i64, Box<dyn Error>> {
+        super::validate_query_filters(&query.filters)?;
+        super::prepare_query_filters(&query.filters)?;
+        let server_filters = server_prefilters(&query.filters);
+        if let Some(count) = run_count_aggregation_for_query(self, query, &server_filters)? {
+            return super::bounded_count_result(count, max_results);
+        }
+        run_count_fallback_bounded(self, query, max_results)
     }
 
     fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
@@ -621,6 +655,10 @@ impl Firestore for FirestoreEmulator {
             &writes,
             self.max_value_depth,
         )?;
+        // transaction 内では snapshot read で検証する。commit 前の read は
+        // server transaction の開始時点の状態を返すので、事前の transaction
+        // 外 read のように古い値を見てしまうことはない。
+        self.validate_write_paths(&writes)?;
         let result = writes::commit_writes(
             &self.client.db,
             &self.client.runtime,
@@ -797,6 +835,31 @@ fn run_count_aggregation(
         },
         _ => Err("count aggregation returned multiple results".into()),
     }
+}
+
+/// Run the `COUNT(*)` aggregation when every filter is server-covered.
+/// `None` means the aggregation RPC is unavailable and the caller must fall
+/// back to counting locally.
+fn run_count_aggregation_for_query(
+    fs: &FirestoreEmulator,
+    query: &QueryRef,
+    server_filters: &[QueryFilter],
+) -> Result<Option<i64>, Box<dyn Error>> {
+    if !aggregation_covers_filters(&query.filters) {
+        return Ok(None);
+    }
+    let (parent, aggregation) = match &query.source {
+        QuerySource::Collection(path) => {
+            let (parent, collection_id) = path::split_collection_path(path)?;
+            let sq = structured_query(&fs.client.project_id, collection_id, false, server_filters)?;
+            (parent, count_aggregation_query(sq)?)
+        }
+        QuerySource::CollectionGroup(id) => {
+            let sq = structured_query(&fs.client.project_id, id, true, server_filters)?;
+            (None, count_aggregation_query(sq)?)
+        }
+    };
+    run_count_aggregation(fs, parent.as_deref(), aggregation)
 }
 
 fn run_query_candidates(
@@ -1048,24 +1111,127 @@ fn is_server_prefilter_safe(filter: &QueryFilter) -> bool {
 
 fn run_count_fallback(fs: &FirestoreEmulator, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
     let server_filters = server_prefilters(&query.filters);
-    let (parent, sq) = match &query.source {
-        QuerySource::Collection(path) => {
-            let (parent, collection_id) = path::split_collection_path(path)?;
-            (
-                parent,
-                structured_query(&fs.client.project_id, collection_id, false, &server_filters)?,
-            )
-        }
-        QuerySource::CollectionGroup(id) => (
-            None,
-            structured_query(&fs.client.project_id, id, true, &server_filters)?,
-        ),
-    };
+    let (parent, sq) = count_candidates_query(fs, query, &server_filters)?;
     // Same candidate path as `get()`: server prefilters narrow, then the
     // shared matcher decides. Needed so locally-evaluated operators
     // (`array_contains`, multi-AND leftovers, …) affect the count.
     let rows = run_query_candidates(fs, parent.as_deref(), sq, &query.filters)?;
     i64::try_from(rows.len()).map_err(|_| "query count overflow".into())
+}
+
+/// Count fallback with the budget applied while streaming candidates.
+///
+/// Unlike [`run_count_fallback`], this never retains a decoded document: each
+/// streamed row is matched and discarded, and the stream is dropped as soon as
+/// the budget is exceeded. The transport therefore only delivers at most
+/// `max_results + 1` matching payloads (plus the non-matching candidates the
+/// server prefilter did not remove).
+fn run_count_fallback_bounded(
+    fs: &FirestoreEmulator,
+    query: &QueryRef,
+    max_results: usize,
+) -> Result<i64, Box<dyn Error>> {
+    let server_filters = server_prefilters(&query.filters);
+    let (parent, sq) = count_candidates_query(fs, query, &server_filters)?;
+    run_count_candidates_bounded(fs, parent.as_deref(), sq, &query.filters, max_results)
+}
+
+/// Build the server query used to generate count-fallback candidates.
+fn count_candidates_query(
+    fs: &FirestoreEmulator,
+    query: &QueryRef,
+    server_filters: &[QueryFilter],
+) -> Result<(Option<String>, StructuredQuery), Box<dyn Error>> {
+    match &query.source {
+        QuerySource::Collection(path) => {
+            let (parent, collection_id) = path::split_collection_path(path)?;
+            Ok((
+                parent,
+                structured_query(&fs.client.project_id, collection_id, false, server_filters)?,
+            ))
+        }
+        QuerySource::CollectionGroup(id) => Ok((
+            None,
+            structured_query(&fs.client.project_id, id, true, server_filters)?,
+        )),
+    }
+}
+
+/// Stream candidates and count matches without materializing the collection.
+///
+/// The loop shares the in-memory matcher decisions and stops at the first
+/// matching candidate beyond `max_results`; dropping the response stream
+/// cancels the remaining RPC, so later document payloads are never delivered
+/// or decoded. Only the current document's decoded fields are alive at a time.
+fn run_count_candidates_bounded(
+    fs: &FirestoreEmulator,
+    parent: Option<&str>,
+    query: StructuredQuery,
+    filters: &[QueryFilter],
+    max_results: usize,
+) -> Result<i64, Box<dyn Error>> {
+    let db = &fs.client.db;
+    let parent = path::parent_path(&fs.client.project_id, parent);
+    let (field_paths, normalized_values) = super::prepare_query_filters(filters)?;
+    let project_id = fs.client.project_id.clone();
+    let resource_root = db.get_documents_path();
+    let max_value_depth = fs.max_value_depth;
+    let filters = filters.to_vec();
+    let (matched, exceeded) = client::run_operation(
+        &fs.client.runtime,
+        fs.client.operation_timeout,
+        "count",
+        async move {
+            let response = db
+                .client()
+                .get()
+                .run_query(Request::new(RunQueryRequest {
+                    parent,
+                    explain_options: None,
+                    query_type: Some(run_query_request::QueryType::StructuredQuery(query)),
+                    consistency_selector: None,
+                    request_options: None,
+                }))
+                .await?;
+            let mut stream = response.into_inner();
+            let mut matched: usize = 0;
+            let mut exceeded = false;
+            while let Some(row) = stream.message().await? {
+                let Some(doc) = row.document else {
+                    continue;
+                };
+                let rel = path::relative_document_name_for(
+                    &doc.name,
+                    &project_id,
+                    path::DEFAULT_DATABASE_ID,
+                )?;
+                let Value::Map(fields) =
+                    codec::decode_document_bounded(&doc, resource_root, max_value_depth)?
+                else {
+                    return Err(QueryStreamError::Local("query result must be a map".into()));
+                };
+                if !super::matches_filters(
+                    &rel,
+                    &fields,
+                    &filters,
+                    &field_paths,
+                    &normalized_values,
+                ) {
+                    continue;
+                }
+                matched += 1;
+                if matched > max_results {
+                    exceeded = true;
+                    break;
+                }
+            }
+            Ok::<_, QueryStreamError>((matched, exceeded))
+        },
+    )?;
+    if exceeded {
+        return Err(super::query_result_limit_error(max_results));
+    }
+    i64::try_from(matched).map_err(|_| "query count overflow".into())
 }
 
 fn structured_query(

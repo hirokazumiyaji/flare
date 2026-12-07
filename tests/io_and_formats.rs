@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -414,6 +415,103 @@ fn yaml_parse_rejects_stringified_key_collision() {
 }
 
 #[test]
+fn codec_errors_use_type_names_without_debug_output() {
+    let json_err = run_script("JSON.generate(fn(a, b) { a + b })")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        json_err.contains("1:1: cannot convert Function to JSON"),
+        "expected positioned type-name error, got: {json_err}"
+    );
+
+    let yaml_err = run_script("YAML.generate(fn(a) { a })")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        yaml_err.contains("1:1: cannot convert Function to YAML"),
+        "expected positioned type-name error, got: {yaml_err}"
+    );
+
+    for msg in [&json_err, &yaml_err] {
+        for debug_fragment in [
+            "UserFunc",
+            "FuncParam",
+            "Expr {",
+            "Span {",
+            "params:",
+            "body:",
+        ] {
+            assert!(
+                !msg.contains(debug_fragment),
+                "codec error leaked Rust Debug ({debug_fragment}): {msg}"
+            );
+        }
+    }
+
+    let module_err = run_script("JSON.generate(JSON)").unwrap_err().to_string();
+    assert!(
+        module_err.contains("cannot convert Module to JSON"),
+        "expected type-name error, got: {module_err}"
+    );
+    assert!(!module_err.contains("BuiltinModule"));
+}
+
+#[test]
+fn yaml_null_key_is_stringified_without_debug_output() {
+    let res = run_script(r#"YAML.parse("~: 1")"#).unwrap();
+    let Value::Map(map) = &res else {
+        panic!("expected map, got: {}", res.inspect());
+    };
+    assert_eq!(map.get("null"), Some(&Value::Int(1)));
+    assert!(!map.contains_key("Null"));
+}
+
+#[test]
+fn yaml_scalar_keys_round_trip_as_strings() {
+    let script = r#"
+src = "~: one\n? true\n: two\n? 3\n: three\n? !x tagged\n: four\nplain: five\n"
+data = YAML.parse(src)
+again = YAML.parse(YAML.generate(data))
+[data, again]
+"#;
+    let expected = Value::Map(BTreeMap::from([
+        ("null".to_string(), Value::Str("one".into())),
+        ("true".to_string(), Value::Str("two".into())),
+        ("3".to_string(), Value::Str("three".into())),
+        ("tagged".to_string(), Value::Str("four".into())),
+        ("plain".to_string(), Value::Str("five".into())),
+    ]));
+    let res = run_script(script).unwrap();
+    assert_eq!(res, Value::Array(vec![expected.clone(), expected]));
+}
+
+#[test]
+fn yaml_parse_rejects_complex_mapping_keys_without_debug_output() {
+    let cases = [
+        (r#"YAML.parse("? [a, b]\n: 1\n")"#, "Sequence", "Sequence ["),
+        (r#"YAML.parse("? {a: b}\n: 1\n")"#, "Mapping", "Mapping {"),
+        (
+            r#"YAML.parse("? !x [a, b]\n: 1\n")"#,
+            "Sequence",
+            "TaggedValue",
+        ),
+    ];
+    for (script, kind, debug_fragment) in cases {
+        let err = run_script(script).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!(
+                "1:1: YAML.parse error: unsupported mapping key of type {kind}"
+            )),
+            "expected positioned unsupported {kind} key error, got: {err}"
+        );
+        assert!(
+            !err.contains(debug_fragment),
+            "YAML key error leaked Rust Debug ({debug_fragment}): {err}"
+        );
+    }
+}
+
+#[test]
 fn yaml_parse_and_generate() {
     let script = r#"
 yaml_text = "
@@ -645,7 +743,7 @@ backup_rows = JSON.parse(backup_content)
     );
 }
 
-fn assert_uncatchable_file_io_budget(err: Box<dyn std::error::Error>, needle: &str) {
+fn assert_uncatchable_budget(err: Box<dyn std::error::Error>, needle: &str) {
     let text = err.to_string();
     assert!(text.contains(needle), "expected {needle:?} in {text:?}");
     assert!(
@@ -656,7 +754,19 @@ fn assert_uncatchable_file_io_budget(err: Box<dyn std::error::Error>, needle: &s
 
 #[test]
 fn data_codecs_respect_resource_limits() {
-    let limits = RuntimeLimits::default().with_max_file_io_bytes(20);
+    let limits = RuntimeLimits::default().with_max_string_bytes(20);
+
+    // Codecs are pure in-memory operations, so the file IO budget must not
+    // constrain their output (issue #335).
+    let io_only = RuntimeLimits::default().with_max_file_io_bytes(5);
+    for script in [
+        "JSON.generate([1, 2, 3])",
+        "YAML.generate([1, 2, 3])",
+        "CSV.generate([[1, 2, 3]])",
+    ] {
+        run_script_with_services_and_limits(script, Services::in_memory(), io_only)
+            .unwrap_or_else(|e| panic!("{script} must ignore max_file_io_bytes: {e}"));
+    }
 
     let ok = run_script_with_services_and_limits(
         r#"CSV.generate([{"a": "1"}])"#,
@@ -676,11 +786,11 @@ try {
 "#;
     let err = run_script_with_services_and_limits(flush_script, Services::in_memory(), limits)
         .unwrap_err();
-    assert_uncatchable_file_io_budget(err, "max file io bytes (20)");
+    assert_uncatchable_budget(err, "string size limit exceeded (max 20)");
 
     // Write-time oversize: exceed the csv writer's 8KiB buffer so the flush
     // happens inside write_record (map_csv_error), not only into_inner.
-    let write_limits = RuntimeLimits::default().with_max_file_io_bytes(100);
+    let write_limits = RuntimeLimits::default().with_max_string_bytes(100);
     let big = "x".repeat(9000);
     let write_script = format!(
         r#"
@@ -693,7 +803,7 @@ try {{
     let err =
         run_script_with_services_and_limits(&write_script, Services::in_memory(), write_limits)
             .unwrap_err();
-    assert_uncatchable_file_io_budget(err, "max file io bytes (100)");
+    assert_uncatchable_budget(err, "string size limit exceeded (max 100)");
 
     // JSON generate exceeding 20 bytes
     let script_json = r#"
@@ -702,7 +812,9 @@ JSON.generate(data)
 "#;
     let err = run_script_with_services_and_limits(script_json, Services::in_memory(), limits)
         .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (20)"));
+    assert!(err
+        .to_string()
+        .contains("string size limit exceeded (max 20)"));
 
     // YAML generate exceeding 20 bytes
     let script_yaml = r#"
@@ -711,7 +823,9 @@ YAML.generate(data)
 "#;
     let err = run_script_with_services_and_limits(script_yaml, Services::in_memory(), limits)
         .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (20)"));
+    assert!(err
+        .to_string()
+        .contains("string size limit exceeded (max 20)"));
 
     // CSV parse exceeding max_value_nodes
     let node_limits = RuntimeLimits::default().with_max_value_nodes(5);

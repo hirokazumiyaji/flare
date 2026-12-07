@@ -51,8 +51,12 @@ pub fn builtin_json_generate(
         false
     };
     let json_val = value_to_json(val)?;
-    let max_bytes = rt.state.limits.max_file_io_bytes;
-    let mut writer = BoundedWriter::new(Vec::new(), max_bytes);
+    let max_bytes = rt.state.limits.max_string_bytes;
+    let mut writer = BoundedWriter::new(
+        Vec::new(),
+        max_bytes,
+        "resource limit exceeded: string size limit exceeded (max {})",
+    );
     if pretty {
         serde_json::to_writer_pretty(&mut writer, &json_val).map_err(|e| -> Box<dyn Error> {
             if e.is_io() {
@@ -199,8 +203,12 @@ pub fn builtin_csv_generate(
     let Value::Array(rows) = val else {
         return Err("CSV.generate expects an array".into());
     };
-    let max_bytes = rt.state.limits.max_file_io_bytes;
-    let mut wtr = csv::Writer::from_writer(BoundedWriter::new(Vec::new(), max_bytes));
+    let max_bytes = rt.state.limits.max_string_bytes;
+    let mut wtr = csv::Writer::from_writer(BoundedWriter::new(
+        Vec::new(),
+        max_bytes,
+        "resource limit exceeded: string size limit exceeded (max {})",
+    ));
 
     if !rows.is_empty() {
         if let Value::Map(_) = &rows[0] {
@@ -317,8 +325,12 @@ pub fn builtin_yaml_generate(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = args.first().ok_or("expected value argument")?;
     let yaml_val = value_to_yaml(val)?;
-    let max_bytes = rt.state.limits.max_file_io_bytes;
-    let mut writer = BoundedWriter::new(Vec::new(), max_bytes);
+    let max_bytes = rt.state.limits.max_string_bytes;
+    let mut writer = BoundedWriter::new(
+        Vec::new(),
+        max_bytes,
+        "resource limit exceeded: string size limit exceeded (max {})",
+    );
     serde_yaml::to_writer(&mut writer, &yaml_val).map_err(|e| -> Box<dyn Error> {
         let msg = e.to_string();
         if msg.contains("resource limit exceeded") {
@@ -453,7 +465,30 @@ fn value_to_json(val: &Value) -> Result<serde_json::Value, Box<dyn Error>> {
         Value::CollectionGroupRef(cg) => serde_json::Value::String(cg.id.clone()),
         Value::AuthSession(session) => value_to_json(&session.user_value())?,
         Value::RedactedToken(tok) => serde_json::Value::String(tok.to_string()),
-        other => return Err(format!("cannot convert {other:?} to JSON").into()),
+        other => return Err(format!("cannot convert {} to JSON", other.type_name()).into()),
+    })
+}
+
+/// Converts a YAML mapping key to the `Str` key used by flare maps.
+///
+/// YAML mappings may use any value as a key, while flare maps are keyed by
+/// strings. Scalar keys use their YAML scalar spelling (`null`, `true`, numbers,
+/// or the string content itself). Tags on a key are ignored, matching how
+/// tagged values are decoded. Sequence and mapping keys have no string form and
+/// are rejected with a `YAML.parse error`.
+fn yaml_key_to_string(key: &serde_yaml::Value) -> Result<String, Box<dyn Error>> {
+    Ok(match key {
+        serde_yaml::Value::String(s) => s.clone(),
+        serde_yaml::Value::Number(n) => n.to_string(),
+        serde_yaml::Value::Bool(b) => b.to_string(),
+        serde_yaml::Value::Null => "null".to_string(),
+        serde_yaml::Value::Tagged(tagged) => yaml_key_to_string(&tagged.value)?,
+        serde_yaml::Value::Sequence(_) => {
+            return Err("YAML.parse error: unsupported mapping key of type Sequence".into())
+        }
+        serde_yaml::Value::Mapping(_) => {
+            return Err("YAML.parse error: unsupported mapping key of type Mapping".into())
+        }
     })
 }
 
@@ -517,12 +552,7 @@ fn yaml_to_value(
             let next_depth = depth.saturating_add(1);
             let mut m = BTreeMap::new();
             for (k, v) in map {
-                let key_str = match k {
-                    serde_yaml::Value::String(s) => s.clone(),
-                    serde_yaml::Value::Number(n) => n.to_string(),
-                    serde_yaml::Value::Bool(b) => b.to_string(),
-                    other => format!("{other:?}"),
-                };
+                let key_str = yaml_key_to_string(k)?;
                 if m.contains_key(&key_str) {
                     return Err(format!("YAML.parse error: duplicate map key \"{key_str}\"").into());
                 }
@@ -584,6 +614,6 @@ fn value_to_yaml(val: &Value) -> Result<serde_yaml::Value, Box<dyn Error>> {
         Value::CollectionGroupRef(cg) => serde_yaml::Value::String(cg.id.clone()),
         Value::AuthSession(session) => value_to_yaml(&session.user_value())?,
         Value::RedactedToken(tok) => serde_yaml::Value::String(tok.to_string()),
-        other => return Err(format!("cannot convert {other:?} to YAML").into()),
+        other => return Err(format!("cannot convert {} to YAML", other.type_name()).into()),
     })
 }

@@ -35,7 +35,7 @@ npm install --global firebase-tools@15.31.0
 firebase --version  # should print 15.31.0
 ```
 
-GitHub Actions are pinned to full commit SHAs. [Dependabot](.github/dependabot.yml) proposes Rust dependency updates and Action updates in separate pull requests.
+GitHub Actions are pinned to full commit SHAs. [Dependabot](https://github.com/hirokazumiyaji/flare/blob/main/.github/dependabot.yml) proposes Rust dependency updates and Action updates in separate pull requests.
 
 ## Usage
 
@@ -94,7 +94,7 @@ firebase emulators:exec --config firebase.emulators.json --only storage --projec
   'cargo test --features emulator --test storage_emulator --locked -- --nocapture'
 ```
 
-To use Firestore and Storage together, pass `--only firestore,storage`. `fl --storage-backend emulator` requires `FIREBASE_STORAGE_EMULATOR_HOST`. With the default `auto` setting, `fl` uses the Storage emulator when a host is set and otherwise uses in-memory storage. The CLI resolves one shared project from `FIREBASE_PROJECT_ID`, `GCLOUD_PROJECT`, and `FIRESTORE_PROJECT_ID`; multiple values must match, and the default is `flare-test`. `FIREBASE_STORAGE_BUCKET` overrides the emulator's default bucket. For local rules tests, you may also set `FIREBASE_STORAGE_AUTH_TOKEN` explicitly. Automatic production token acquisition is outside the MVP scope.
+To use Firestore and Storage together, pass `--only firestore,storage`. `fl --storage-backend emulator` requires `FIREBASE_STORAGE_EMULATOR_HOST`. With the default `auto` setting, `fl` uses the Storage emulator when `FIREBASE_STORAGE_EMULATOR_HOST` is set to a valid host and otherwise uses in-memory storage; a host that is set but invalid, or an emulator that cannot be reached, prints a `warning: storage emulator ...; using in-memory` line to stderr before falling back to in-memory. The CLI resolves one shared project from `FIREBASE_PROJECT_ID`, `GCLOUD_PROJECT`, and `FIRESTORE_PROJECT_ID`; multiple values must match, and the default is `flare-test`. `FIREBASE_STORAGE_BUCKET` overrides the emulator's default bucket. For local rules tests, you may also set `FIREBASE_STORAGE_AUTH_TOKEN` explicitly. Automatic production token acquisition is outside the MVP scope.
 
 To connect to the Auth emulator, set `FIREBASE_AUTH_EMULATOR_HOST`:
 
@@ -130,10 +130,13 @@ The defaults apply both to library embedding and the `fl` CLI.
 | Steps | 1,000,000 | Number of evaluated statements |
 | Loop iterations | 100,000 | `while`, `each`, and `map` iterations, shared across the whole run |
 | Wall-clock time | 5,000 ms | Time spent lexing, parsing, and evaluating |
-| Parser depth | 128 | Nesting of parentheses, literals, `else if` chains, and similar constructs |
+| Parser depth | 32 | Nesting of parentheses, literals, method/index chains, binary operators, `else if` chains, and similar constructs |
 | Interpolation depth | 32 | Nested `"#{...}"` expressions |
 | Value nesting depth | 64 | Nesting of runtime `Value`s (root depth is 0; the limit is inclusive) |
 | Value nodes | 100,000 | Total runtime `Value` nodes (the root counts as one node) |
+| String size | 10 MiB | Maximum byte size of one `Str` |
+| Bytes size | 50 MiB | Maximum byte size of one `Bytes` value |
+| Value bytes | 64 MiB | Total `Str` / `Bytes` content and `Map` key bytes in one value tree (`value byte limit exceeded`) |
 | Query results | 10,000 | Matching candidates scanned by one query (`limit` / `offset` apply afterward) |
 | Source length | 1 MiB | Number of UTF-8 bytes |
 | Tokens | 100,000 | Number of tokens, including those inside interpolation |
@@ -163,11 +166,13 @@ println!("steps={} loops={} max_depth={}", usage.steps, usage.loop_iterations, u
 
 Synchronous custom backends cannot be forcibly interrupted. Firestore and Auth emulator clients enforce operation timeouts; Storage bounds socket I/O but reports full-operation timeout support as false because synchronous DNS lookup is outside its deadline. `Runtime::service_backend_timeout_supported(ServiceId)` reports support for each selected backend. Firestore and Auth clients own a Tokio runtime, so construct and call them outside an active Tokio runtime; async hosts can move that work to a blocking task.
 
-The CLI lets you override each budget individually; see `fl --help` for the full list:
+The CLI lets you override the budgets listed by `fl --help`; emulator builds additionally expose `--emulator-timeout-ms` for backend RPC timeouts:
 
 ```bash
 fl --max-call-depth 32 --max-steps 100000 script.fl
 fl --max-query-results 100 -e 'col("users").get()'
+fl --max-value-bytes 1000000 -e 'array("a", "b")'
+fl --max-source-bytes 1048576 --max-tokens 100000 script.fl
 ```
 
 ## Tests
@@ -209,7 +214,7 @@ When connected to a persistent emulator, rerunning a command or splitting integr
 - **`integration-emulator` job:** starts the Firestore, Storage, and Auth emulators with Firebase CLI 15.31.0, logs tool versions, and runs each integration suite. It runs the Firestore emulator suite twice against the same emulator to detect test interference.
 - CI uses a reusable workflow. CD for a `v*` tag runs the same jobs, including integration tests. The release job depends on this gate and the tag version check, so a tag cannot be published if branch CI was skipped.
 - **CD:** builds and releases the Linux (`linux-x86_64`) and macOS (`aarch64-apple-darwin`) `fl` binaries with `--features emulator` only when the tag without its `v` prefix (for example, `v0.1.0` → `0.1.0`) matches the `flare` package version from `cargo metadata --no-deps`.
-- Release assets are `flare-<version>-linux-x86_64.tar.gz` and `flare-<version>-aarch64-apple-darwin.tar.gz` archives with SHA-256 `.sha256` sidecars, not raw binaries. Each archive contains the executable `fl`, `README.md`, `LICENSE`, `docs/spec.md`, `docs/firebase-security.md`, `docs/release-checklist.md`, `examples/scripts/`, and a per-file `SHA256SUMS` manifest.
+- Release assets are `flare-<version>-linux-x86_64.tar.gz` and `flare-<version>-aarch64-apple-darwin.tar.gz` archives with SHA-256 `.sha256` sidecars, not raw binaries. Each archive contains the executable `fl`, `README.md`, `LICENSE`, `rust-toolchain.toml`, `docs/spec.md`, `docs/firebase-security.md`, `docs/release-checklist.md`, `examples/scripts/`, and a per-file `SHA256SUMS` manifest.
 
 After downloading, place the archive and its sidecar in the same directory and verify them as follows:
 

@@ -24,6 +24,12 @@ use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, Value};
 /// Firestore のフィールド名の上限(UTF-8 バイト数)。
 const MAX_FIELD_NAME_BYTES: usize = 1500;
 
+/// Firestore の 1 フィールドパスの最大セグメント数。`update` / merge `set` の
+/// キー(と、その中の `delete_field` / transform のキー)はこの上限に従う。
+/// 20,000 セグメントのようなパスは、バックエンドがフィールドパスを再帰的に
+/// ネストする前にここで拒否する(#315)。
+const MAX_FIELD_PATH_SEGMENTS: usize = 20;
+
 /// Firestore に書き込む値の共有検証。
 ///
 /// Firestore の `ArrayValue` は直接別の `ArrayValue` を含められない。ただし
@@ -853,8 +859,16 @@ pub(crate) fn plan_update_writes(
 /// 各セグメントは Firestore の単純フィールドパス文法
 /// (`[A-Za-z_][A-Za-z0-9_]*`)に従うこと。バッククォートによるエスケープは
 /// 非対応なので、バッククォートや空セグメントを含むキーはエラーにする。
+/// セグメント数は Firestore と同じく最大 20 で、21 以上は両バックエンド共通の
+/// エラーになる(#315)。
 pub(crate) fn validate_field_path(key: &str) -> Result<(), Box<dyn Error>> {
-    for segment in key.split('.') {
+    for (index, segment) in key.split('.').enumerate() {
+        if index >= MAX_FIELD_PATH_SEGMENTS {
+            return Err(format!(
+                "invalid field path: {key} (field path must have at most {MAX_FIELD_PATH_SEGMENTS} segments)"
+            )
+            .into());
+        }
         if !is_simple_field_name(segment) {
             return Err(format!(
                 "invalid field path: {key} (segment {segment:?} must match [A-Za-z_][A-Za-z0-9_]*)"
@@ -870,24 +884,53 @@ pub(crate) fn validate_field_path(key: &str) -> Result<(), Box<dyn Error>> {
 
 /// フィールドパスに沿って `map` に値を挿入する。中間の Map は必要なら作成し、
 /// 中間が Map でなければエラーにする。
+///
+/// `validate_field_path` が通常は 20 セグメントに制限するが、検証を経ない
+/// 呼び出しでもネイティブスタックを消費しないよう、再帰ではなくループで
+/// たどる(#315)。
 pub(crate) fn insert_at_field_path(
     map: &mut BTreeMap<String, Value>,
     segments: &[&str],
     value: Value,
 ) -> Result<(), Box<dyn Error>> {
+    let Some((last, parents)) = segments.split_last() else {
+        return Err("empty field path".into());
+    };
+    let mut current = map;
+    for segment in parents {
+        if !current.contains_key(*segment) {
+            current.insert((*segment).to_string(), Value::Map(BTreeMap::new()));
+        }
+        current = match current.get_mut(*segment).expect("just inserted or present") {
+            Value::Map(inner) => inner,
+            _ => {
+                return Err(
+                    format!("cannot update field path: field {segment:?} is not a map").into(),
+                )
+            }
+        };
+    }
+    current.insert((*last).to_string(), value);
+    Ok(())
+}
+
+/// フィールドパスでネストした値を削除する。パスが存在しなければ何もしない。
+/// 中間が存在して Map でなければエラー(insert と同じ厳しさ)。
+pub(crate) fn remove_at_field_path(
+    map: &mut BTreeMap<String, Value>,
+    segments: &[&str],
+) -> Result<(), Box<dyn Error>> {
     let Some((first, rest)) = segments.split_first() else {
         return Err("empty field path".into());
     };
     if rest.is_empty() {
-        map.insert(first.to_string(), value);
+        map.remove(*first);
         return Ok(());
     }
-    if !map.contains_key(*first) {
-        map.insert(first.to_string(), Value::Map(BTreeMap::new()));
-    }
-    match map.get_mut(*first).expect("just inserted") {
-        Value::Map(inner) => insert_at_field_path(inner, rest, value),
-        _ => Err(format!("cannot update field path: field {first:?} is not a map").into()),
+    match map.get_mut(*first) {
+        None => Ok(()),
+        Some(Value::Map(inner)) => remove_at_field_path(inner, rest),
+        Some(_) => Err(format!("cannot update field path: field {first:?} is not a map").into()),
     }
 }
 
@@ -937,6 +980,18 @@ impl Error for QueryResultLimitExceeded {}
 /// the runtime's query budget permits.
 pub(crate) fn query_result_limit_error(max_results: usize) -> Box<dyn Error> {
     Box::new(QueryResultLimitExceeded { max_results })
+}
+
+/// Reject a count that exceeds the query-result budget.
+///
+/// Shared by the trait's compatibility fallback and the built-in backends so
+/// every path reports the same `query result limit exceeded (max N)` error.
+pub(crate) fn bounded_count_result(count: i64, max_results: usize) -> Result<i64, Box<dyn Error>> {
+    let scanned = usize::try_from(count).map_err(|_| "query count overflow")?;
+    if scanned > max_results {
+        return Err(query_result_limit_error(max_results));
+    }
+    Ok(count)
 }
 
 /// クエリの決定的な順序とページングを候補へ適用する。
@@ -1072,6 +1127,27 @@ pub trait Firestore {
         Ok(self.run_query(query)?.len() as i64)
     }
 
+    /// Counts matching documents without scanning more than `max_results`
+    /// candidates.
+    ///
+    /// The count itself never reaches the script, so the budget bounds the
+    /// candidates the backend walks, not the returned value. The default is a
+    /// compatibility fallback over [`Firestore::count_query`]: it enforces the
+    /// budget on the returned count but cannot stop the backend's own scan.
+    /// Backends that can bound their scan (the built-in in-memory and emulator
+    /// implementations do) must override this and return the normal
+    /// `query result limit exceeded (max N)` error as soon as `max_results + 1`
+    /// matching candidates are found, so counting cannot materialize the full
+    /// collection.
+    fn count_query_bounded(
+        &self,
+        query: &QueryRef,
+        max_results: usize,
+    ) -> Result<i64, Box<dyn Error>> {
+        let count = self.count_query(query)?;
+        bounded_count_result(count, max_results)
+    }
+
     /// Run a query while refusing to return more than `max_results` matching
     /// candidates.
     ///
@@ -1164,6 +1240,13 @@ impl<T: Firestore + ?Sized> Firestore for Box<T> {
     }
     fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
         (**self).count_query(query)
+    }
+    fn count_query_bounded(
+        &self,
+        query: &QueryRef,
+        max_results: usize,
+    ) -> Result<i64, Box<dyn Error>> {
+        (**self).count_query_bounded(query, max_results)
     }
     fn run_query_bounded(
         &self,
@@ -1577,6 +1660,19 @@ mod tests {
     }
 
     #[test]
+    fn default_bounded_count_enforces_the_budget_on_the_counted_candidates() {
+        let firestore = FallbackFirestore;
+        let query = shaped_page_query();
+        // `count` ignores the query's own limit, so all three candidates count.
+        assert_eq!(firestore.count_query_bounded(&query, 3).unwrap(), 3);
+        let err = firestore.count_query_bounded(&query, 2).unwrap_err();
+        let limit = err
+            .downcast_ref::<QueryResultLimitExceeded>()
+            .expect("budget marker");
+        assert_eq!(limit.max_results, 2);
+    }
+
+    #[test]
     fn filter_values_are_bounded_for_str_and_bytes() {
         let big_bytes = Value::Bytes(vec![0u8; MAX_QUERY_STRING_BYTES]);
         // ちょうど 1,500 バイトの Str / Bytes はどちらも却下する。
@@ -1647,5 +1743,31 @@ mod tests {
             vec![("a.b".to_string(), Value::Increment(1))]
         );
         assert!(plan.deletes.is_empty());
+    }
+
+    #[test]
+    fn field_paths_allow_twenty_segments_and_reject_twenty_one() {
+        let twenty = vec!["a"; MAX_FIELD_PATH_SEGMENTS].join(".");
+        validate_field_path(&twenty).unwrap();
+
+        let twenty_one = vec!["a"; MAX_FIELD_PATH_SEGMENTS + 1].join(".");
+        let err = validate_field_path(&twenty_one).unwrap_err();
+        assert!(
+            err.to_string().contains("must have at most 20 segments"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn insert_at_field_path_handles_twenty_thousand_segments_iteratively() {
+        // `validate_field_path` は通常 20 セグメントで拒否する。それでも
+        // 挿入そのものが再帰でスタックを消費しないことを、検証を経ない
+        // 直接呼び出しで確認する(#315)。
+        let segments = vec!["a"; 20_000];
+        let mut map = BTreeMap::new();
+        insert_at_field_path(&mut map, &segments, Value::Int(1)).unwrap();
+        // 20,000 段の Map を再帰的な Drop で解放すると、このテストの対象外の
+        // 理由でスタックを消費するためリークさせる。
+        std::mem::forget(map);
     }
 }

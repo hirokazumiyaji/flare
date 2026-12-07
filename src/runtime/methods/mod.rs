@@ -228,7 +228,7 @@ fn eval_method_call_unchecked(
         Value::Timestamp(ts) => misc::eval_timestamp_method(ts, name, args),
         Value::Bytes(bytes) => misc::eval_bytes_method(bytes, name, args),
         Value::Map(map) => map::eval_map_method(map, name, args),
-        Value::Str(s) => string::eval_string_method(s, name, args),
+        Value::Str(s) => string::eval_string_method(rt, s, name, args),
         Value::AuthSession(ref session) => misc::eval_auth_session_method(session, name, args),
         Value::Int(n) => int::eval_int_method(rt, n, name, args, block),
         Value::Module(module) => {
