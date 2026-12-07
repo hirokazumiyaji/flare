@@ -1624,8 +1624,12 @@ fn emulator_field_path_depth_matches_in_memory() {
     ] {
         let mem = flare::run_script(&script).unwrap_err();
         let text = format!("{mem}");
+        // 21 segments fails the segment-count rule; the 20,000-segment path
+        // also exceeds the 1,500-byte field-path limit (#330), which is checked
+        // first. Both are positioned, backend-identical errors.
         assert!(
-            text.contains("must have at most 20 segments"),
+            text.contains("must have at most 20 segments")
+                || text.contains("property path is longer than 1500 bytes."),
             "in-memory: {text}"
         );
         assert!(text.starts_with("2:1: "), "in-memory positioned: {text}");
