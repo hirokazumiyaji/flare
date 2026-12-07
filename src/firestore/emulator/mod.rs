@@ -431,6 +431,9 @@ impl Firestore for FirestoreEmulator {
 
     fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
+        // 早期 return(limit 0)や server-safe でない filter でも、field path の
+        // parse と制限は in-memory と同じタイミングで検査する。
+        super::prepare_query_filters(&query.filters)?;
         // `limit(0)` is an empty page on both backends: it returns before any
         // candidate is scanned and is therefore exempt from the query-result
         // budget (spec §7 / §13).
@@ -481,6 +484,7 @@ impl Firestore for FirestoreEmulator {
         max_results: usize,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
+        super::prepare_query_filters(&query.filters)?;
         // Same short-circuit as `run_query_page` (and the in-memory backend):
         // a zero limit is an empty page, not a scan that happens to return
         // nothing, and it cannot exceed the query-result budget.

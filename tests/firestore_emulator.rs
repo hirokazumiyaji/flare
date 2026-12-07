@@ -11,6 +11,7 @@ use common::{test_collection, test_namespace, unique};
 use firestore::{FirestoreDb, FirestoreDbOptions};
 use flare::run_script_with_firestore;
 use flare::run_script_with_firestore_and_limits;
+use flare::run_script_with_limits;
 use flare::runtime::Runtime;
 use flare::value::{QueryFilter, QueryOp, QueryRef, QuerySource};
 use flare::{EmulatorAuth, Firestore, FirestoreEmulator, InMemoryFirestore, RuntimeLimits, Value};
@@ -18,7 +19,7 @@ use gcloud_sdk::google::firestore::v1::{
     value, write, ArrayValue, CommitRequest, Document, MapValue, Value as SdkValue, Write,
 };
 use gcloud_sdk::tonic::Request;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn emulator() -> Option<FirestoreEmulator> {
     match FirestoreEmulator::try_from_env() {
@@ -627,6 +628,180 @@ get("{path}")"#
     );
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(out, map! {"outer" => map! {"inner" => Value::Int(42)}});
+}
+
+/// Firestore の上限を超える fixture は source の 1 MiB budget に収まらない
+/// ことがあるため、source 長だけ広げる。Firestore の制限自体は
+/// `RuntimeLimits` では無効化されない。
+fn firestore_limit_limits() -> RuntimeLimits {
+    RuntimeLimits::default().with_max_source_bytes(4 * 1024 * 1024)
+}
+
+fn nested_map_source(levels: usize) -> String {
+    let mut literal = "1".to_string();
+    for _ in 0..levels {
+        literal = format!("{{a: {literal}}}");
+    }
+    literal
+}
+
+fn nested_map_value(levels: usize) -> Value {
+    let mut value = Value::Int(1);
+    for _ in 0..levels {
+        value = Value::Map(BTreeMap::from([("a".to_string(), value)]));
+    }
+    value
+}
+
+fn document_path_with_pairs(first_document_id: &str, pairs: usize) -> String {
+    let mut segments = vec!["_flare_tests".to_string(), first_document_id.to_string()];
+    for index in 1..pairs {
+        segments.push(format!("c{index}"));
+        segments.push(format!("d{index}"));
+    }
+    segments.join("/")
+}
+
+/// issue #330 の表の全ケースで、in-memory と emulator が同じ位置の同じ文言を
+/// 返すことを確認する。制限は共有 validator が RPC 前に判定するため、
+/// emulator 側は server に到達しない。
+#[test]
+fn emulator_size_depth_path_and_timestamp_limits_match_in_memory() {
+    if emulator().is_none() {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    }
+    let run = unique("limits");
+    let over_value = "x".repeat(1_048_500);
+    let over_entity_a = "x".repeat(600_000);
+    let over_entity_b = "y".repeat(448_575);
+    let deep = nested_map_source(21);
+    let long_field = "x".repeat(1501);
+
+    let cases = [
+        // 1,048,500 バイトの Str
+        format!(r#"set("users/{run}/value", {{payload: "{over_value}"}})"#),
+        // entity 合計 > 1 MiB
+        format!(r#"set("users/{run}/entity", {{a: "{over_entity_a}", b: "{over_entity_b}"}})"#),
+        // 21 段の Map
+        format!(r#"set("users/{run}/depth", {{v: {deep}}})"#),
+        // dotted update key + 20 段の Map は document の 21 段目になる
+        format!(
+            r#"set("users/{run}/dotted_update", {{}})
+update("users/{run}/dotted_update", {{"p.q": {}}})"#,
+            nested_map_source(20)
+        ),
+        // dotted merge set も同じ
+        format!(
+            r#"set("users/{run}/dotted_merge", {{"p.q": {}}}, merge: true)"#,
+            nested_map_source(20)
+        ),
+        // 102 ペア(204 セグメント)の document path
+        format!(
+            r#"set("{}", {{ok: true}})"#,
+            document_path_with_pairs(&run, 102)
+        ),
+        // 1,500 / 1,501 バイトの where field path(emulator は 1,500 で拒否)
+        format!(r#"col("users").where("{long_field}", "==", 1).get()"#),
+        format!(
+            r#"col("users").where("{}", "==", 1).get()"#,
+            "x".repeat(1500)
+        ),
+        // timestamp(i64::MAX)
+        format!(r#"set("users/{run}/timestamp", {{t: timestamp(9223372036854775807)}})"#),
+    ];
+
+    for source in cases {
+        let Some(fs) = emulator() else {
+            eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+            return;
+        };
+        let limits = firestore_limit_limits();
+        let memory_err = run_script_with_limits(&source, limits).unwrap_err();
+        let emulator_err = run_script_with_firestore_and_limits(&source, fs, limits).unwrap_err();
+        assert_eq!(
+            format!("{memory_err}"),
+            format!("{emulator_err}"),
+            "backends must report the same error for {source}"
+        );
+        use flare::{ErrorKind, FlareError};
+        let ferr = memory_err
+            .downcast_ref::<FlareError>()
+            .expect("limit violations should produce a FlareError");
+        assert_eq!(ferr.kind, ErrorKind::Runtime, "{ferr}");
+        assert!(
+            ferr.span.is_some(),
+            "limit errors must carry a source position: {ferr}"
+        );
+    }
+}
+
+#[test]
+fn emulator_accepts_maps_at_the_twenty_level_boundary() {
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let path = format!("{}/depth20", test_collection("depth_boundary"));
+    let script = format!(
+        r#"set("{path}", {{v: {}}})
+get("{path}")"#,
+        nested_map_source(20)
+    );
+    let out = run_script_with_firestore_and_limits(&script, fs, firestore_limit_limits()).unwrap();
+    assert_eq!(out, map! {"v" => nested_map_value(20)});
+}
+
+#[test]
+fn emulator_accepts_query_field_paths_under_1500_bytes() {
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let collection = test_collection("field_path_limit");
+    let field = "x".repeat(1499);
+    let script = format!(
+        r#"set("{collection}/one", {{ok: true}})
+col("{collection}").where("{field}", "==", 1).get().len()"#
+    );
+    let out = run_script_with_firestore_and_limits(&script, fs, firestore_limit_limits()).unwrap();
+    assert_eq!(out, Value::Int(0));
+}
+
+#[test]
+fn emulator_accepts_dotted_updates_at_the_nineteen_map_boundary() {
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let run = unique("dotted_boundary");
+    let value = nested_map_source(19);
+    let script = format!(
+        r#"set("users/{run}/docs/update", {{}})
+update("users/{run}/docs/update", {{"p.q": {value}}})
+set("users/{run}/docs/merge", {{"p.q": {value}}}, merge: true)
+[get("users/{run}/docs/update")["p"]["q"], get("users/{run}/docs/merge")["p"]["q"]]"#
+    );
+    let out = run_script_with_firestore_and_limits(&script, fs, firestore_limit_limits()).unwrap();
+    assert_eq!(
+        out,
+        Value::Array(vec![nested_map_value(19), nested_map_value(19)])
+    );
+}
+
+#[test]
+fn emulator_accepts_a_document_path_at_the_100_pair_boundary() {
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let path = document_path_with_pairs(&unique("path100"), 100);
+    let script = format!(
+        r#"set("{path}", {{ok: true}})
+get("{path}")"#
+    );
+    let out = run_script_with_firestore_and_limits(&script, fs, firestore_limit_limits()).unwrap();
+    assert_eq!(out, map! {"ok" => Value::Bool(true)});
 }
 
 #[test]

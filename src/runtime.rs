@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use crate::ast::{BinOp, Block, Expr, Stmt};
 use crate::auth::Auth;
 use crate::error::{BudgetError, CapabilityError, FlareError, ServiceId, Span, UserRaisedError};
-use crate::firestore::{validate_firestore_id, Firestore, WriteOp};
+use crate::firestore::{
+    validate_document_path_elements, validate_firestore_id, Firestore, WriteOp,
+};
 use crate::limits::{RuntimeLimits, RuntimeUsage};
 use crate::parser::Parser;
 use crate::services::ServiceAccess;
@@ -394,6 +396,16 @@ pub(crate) fn validate_path(path: &str, collection: bool) -> Result<(), Box<dyn 
         )
         .into());
     }
+
+    // Firestore の document path は collection/document のペアを最大 100 個
+    // (document で 200 セグメント)。collection は親 document の 100 ペアに
+    // collection ID を 1 つ加えた 201 セグメントまでを許可する。
+    let elements = if collection {
+        segments.len().saturating_sub(1) / 2
+    } else {
+        segments.len() / 2
+    };
+    validate_document_path_elements(elements)?;
 
     let path_kind = if collection { "collection" } else { "document" };
     for (index, segment) in segments.iter().enumerate() {
