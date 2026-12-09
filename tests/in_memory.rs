@@ -4706,6 +4706,38 @@ test_while_return()
 }
 
 #[test]
+fn while_body_runs_in_a_fresh_scope_per_iteration() {
+    // issue #419: while 本体はループごとに新しいブロックスコープで評価する。
+    // 同じ名前の local を複数回定義しても reassignment エラーにならない。
+    let out = run_script(
+        r#"set("a/d1", {n: 0})
+set("a/d2", {n: 0})
+set("a/d3", {n: 0})
+while len(col("a").get()) < 6 {
+  m = len(col("a").get())
+  set("a/x#{m}", {n: m})
+}
+col("a").count()"#,
+    )
+    .unwrap();
+    assert_eq!(out, Value::Int(6));
+
+    // 外側の名前への代入は依然エラー(ScopeGuard::block は親スコープを隠さない)。
+    let err = run_script(
+        r#"n = 0
+while n < 2 {
+  n = n + 1
+}
+n"#,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("reassignment is not allowed: n"),
+        "{err}"
+    );
+}
+
+#[test]
 fn modulo_operator_and_array_concatenation_work() {
     let out = run_script("10 % 3").unwrap();
     assert_eq!(out, Value::Int(1));

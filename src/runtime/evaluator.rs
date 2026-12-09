@@ -1015,7 +1015,10 @@ impl Evaluator<'_> {
                 break;
             }
             self.consume_loop_iteration()?;
-            match self.eval_block(body)? {
+            let scope = ScopeGuard::block(self);
+            let body_result = scope.runtime.eval_block(body);
+            drop(scope);
+            match body_result? {
                 ExecFlow::Value(v) => last = v,
                 flow @ ExecFlow::Return(_) => return Ok(flow),
             }
