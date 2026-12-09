@@ -2165,3 +2165,35 @@ fn firestore_emulator_rejects_remote_host() {
         "{err}"
     );
 }
+
+#[test]
+fn emulator_replacement_set_transform_on_existing_doc_matches_in_memory() {
+    // Spec §6: a replacement `set` with transforms (`increment` /
+    // `array_union` / `array_remove`) resolves against an EMPTY base on both
+    // backends, even when a prior document exists. The emulator takes a
+    // transform out of the Update payload and applies it to the replaced
+    // document, which Firestore has already cleared for every field named in
+    // the write. A quick probe against the emulator confirmed this: after
+    // `set("d", {n: 5, tags: ["a"]}); set("d", {n: increment(5), tags: array_union(["b"])})`,
+    // the server returns `{n: 5, tags: ["b"]}`.
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let run = unique("replace_transform");
+    let path = format!("users/{run}/docs/x");
+    let script = format!(
+        r#"set("{path}", {{n: 5, tags: ["a"], removable: ["x"]}})
+set("{path}", {{n: increment(5), tags: array_union(["b"]), removable: array_remove(["x"])}})
+get("{path}")"#
+    );
+    assert_parity_ok(
+        &script,
+        fs,
+        map! {
+            "n" => Value::Int(5),
+            "tags" => Value::Array(vec![Value::Str("b".to_string())]),
+            "removable" => Value::Array(vec![]),
+        },
+    );
+}

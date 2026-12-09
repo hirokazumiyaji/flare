@@ -416,6 +416,8 @@ Values written to Firestore are validated both before the runtime stages a write
 
 The five sentinels (ServerTimestamp / ArrayUnion / ArrayRemove / DeleteField / Increment) are valid only as **direct field values** in the `data_map` of `set` / `update`. They are invalid inside nested Maps / Arrays (error: `field transforms cannot be nested`). `delete_field()` is valid only with `update` and merge `set`; replacement `set` reports `delete_field() cannot be used with set() without merge`.
 
+In **replacement** `set` (`merge` is not set), `increment` / `array_union` / `array_remove` resolve against an **empty** base rather than the previously stored document. Firestore's wire protocol extracts transforms into `update_transforms` and applies them to the already-replaced document, which no longer has the fields named in the write, so `set("a/1", {n: increment(5)})` lands `{n: 5}` even when `a/1` already held `{n: 100}`. `update` and merge `set` keep their accumulating semantics (increment adds to the stored value, `array_union` appends only missing elements).
+
 `server_timestamp()` uses the commit request time. Each ordinary `set` / `update` is one write request; `batch` / `transaction` each use one commit request. **All `ServerTimestamp` sentinels in one request resolve to the same Timestamp.** Separate ordinary writes are separate requests and need not have the same Timestamp. This matches the Firestore emulator `REQUEST_TIME` transform and differs from `now()`, which returns the current time on each call.
 
 ```ruby
