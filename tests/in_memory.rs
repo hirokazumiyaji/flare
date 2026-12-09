@@ -2353,6 +2353,46 @@ fn where_validates_nested_filter_string_sizes() {
 }
 
 #[test]
+fn where_rejects_oversized_filter_value_at_construction_not_get() {
+    // Issue #414: `where()` must reject an oversized operand before cloning
+    // it into the QueryRef, or an array of QueryRefs can carry megabytes of
+    // filter payload past the zero-byte-leaf `check_value` walk.
+    let err = run_script(
+        r#"a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+b = a + a + a + a + a + a + a + a
+c = b + b + b + b + b + b + b + b
+d = c + c + c + c + c + c + c + c
+big = d + d
+col("c").where("f", "==", big)"#,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("too large to be used in a query"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_array_of_query_refs_cannot_bypass_the_value_byte_budget() {
+    // Issue #414: a QueryRef is a zero-byte leaf for value budgets, so
+    // `where` must reject the operand itself; otherwise `range(N).map { ... }`
+    // of queries bypasses the aggregate byte budget entirely.
+    let err = run_script(
+        r#"a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+b = a + a + a + a + a + a + a + a
+c = b + b + b + b + b + b + b + b
+d = c + c + c + c + c + c + c + c
+big = d + d
+range(0, 30).map { |_| col("c").where("f", "==", big) }"#,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("too large to be used in a query"),
+        "{err}"
+    );
+}
+
+#[test]
 fn logical_operators_return_operand_with_short_circuit() {
     // `!` は Bool に正規化、`&&` / `||` は Ruby と同じくオペランドそのものを返す。
     let out = run_script("[!true, !false, !nil, !0, !\"\", !!\"x\"]").unwrap();

@@ -697,30 +697,39 @@ fn invalid_query_field_path(path: &str, reason: &str) -> Box<dyn Error> {
 /// - `in` / `not-in` / `array_contains_any` の値は Array で要素は最大 10 個
 pub(crate) fn validate_query_filters(filters: &[QueryFilter]) -> Result<(), Box<dyn Error>> {
     for f in filters {
-        if is_document_name_field(&f.field) {
-            // `__name__` は wire 上では document reference なので indexed
-            // string の 1,500 バイト制限を当てない。代わりに参照の規則で
-            // 検証する(reference は document path として長さが制約される)。
-            validate_document_id_filter_value(&f.field, &f.value)?;
-        } else {
-            check_query_value_size(&f.field, &f.value)?;
-        }
-        match f.op {
-            QueryOp::In | QueryOp::NotIn | QueryOp::ArrayContainsAny => {
-                let op_name = match f.op {
-                    QueryOp::In => "in",
-                    QueryOp::NotIn => "not-in",
-                    _ => "array_contains_any",
-                };
-                let Value::Array(items) = &f.value else {
-                    return Err(format!("{op_name} filter requires an array value").into());
-                };
-                if items.len() > 10 {
-                    return Err(format!("{op_name} filters support at most 10 elements").into());
-                }
+        validate_query_filter(&f.field, f.op, &f.value)?;
+    }
+    Ok(())
+}
+
+/// Validate one `where` operand before the caller clones it. `where()` runs
+/// this at construction so a `QueryRef` cannot smuggle a multi-megabyte filter
+/// value past the value-byte budget (the leaf itself is zero-byte).
+pub(crate) fn validate_query_filter(
+    field: &str,
+    op: QueryOp,
+    value: &Value,
+) -> Result<(), Box<dyn Error>> {
+    if is_document_name_field(field) {
+        validate_document_id_filter_value(field, value)?;
+    } else {
+        check_query_value_size(field, value)?;
+    }
+    match op {
+        QueryOp::In | QueryOp::NotIn | QueryOp::ArrayContainsAny => {
+            let op_name = match op {
+                QueryOp::In => "in",
+                QueryOp::NotIn => "not-in",
+                _ => "array_contains_any",
+            };
+            let Value::Array(items) = value else {
+                return Err(format!("{op_name} filter requires an array value").into());
+            };
+            if items.len() > 10 {
+                return Err(format!("{op_name} filters support at most 10 elements").into());
             }
-            _ => {}
         }
+        _ => {}
     }
     Ok(())
 }
