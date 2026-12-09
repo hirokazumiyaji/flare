@@ -577,20 +577,16 @@ auth_current_user()      # => nil
 
 ### Auth User Record Map Representation
 
-`auth_current_user()` and `session.user` return the same user record as a Map. It may contain the following keys (normalized from Auth emulator field names):
+`auth_current_user()` and `session.user` return the same user record as a Map. It contains the following keys (normalized from Auth emulator field names). The in-memory and emulator backends agree on this set: after `auth_sign_up` or `auth_sign_in`, both produce exactly `{uid, email, emailVerified, disabled}`, because the emulator's `signUp` / `signInWithPassword` responses carry only `localId` and `email` (plus tokens and `expiresIn`).
 
 | Key | Type | Description |
 |------|----|------|
-| `uid` | Str | Firebase user ID |
-| `email` | Str | Canonicalized (lowercase) email |
+| `uid` | Str | Firebase user ID (always present) |
+| `email` | Str | Canonicalized (lowercase) email (always present) |
 | `emailVerified` | Bool | Always present (`false` if unverified) |
 | `disabled` | Bool | Always present (`false` when enabled) |
-| `displayName` | Str | Present only when available |
-| `photoUrl` | Str | Present only when available |
-| `createdAt` / `lastLoginAt` | Str | Present only when available |
-| `providerId` | Str | Present only when available (for example, `"password"`) |
 
-Password hashes and provider secrets are **not included**.
+Password hashes and provider secrets are **not included**. Fields the emulator's sign-up / sign-in responses do not carry (`displayName`, `photoUrl`, `createdAt`, `lastLoginAt`, `providerId`) are therefore omitted; adding `accounts:lookup` to the Auth client is out of MVP scope.
 
 ### Typed Errors
 

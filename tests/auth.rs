@@ -16,7 +16,10 @@ fn sign_up_returns_session_with_redacted_tokens() {
         panic!("expected AuthSession, got {out:?}");
     };
     assert_eq!(session.user.email, "alice@example.com");
-    assert_eq!(session.user.provider_id.as_deref(), Some("password"));
+    // signUp / signInWithPassword do not surface providerId; the record stays
+    // in parity with what the Auth emulator populates from those responses.
+    assert!(session.user.provider_id.is_none());
+    assert!(session.user.created_at.is_none());
     assert!(!session.id_token.is_empty());
     assert!(!session.refresh_token.is_empty());
     assert!(session.expires_at > 0);
@@ -290,4 +293,29 @@ fn backend_errors_are_typed_without_script_access() {
         format!("{err}"),
         "1:1: auth network error: connection refused"
     );
+}
+
+#[test]
+fn user_record_key_set_matches_auth_emulator_contract() {
+    // The Firebase Auth emulator's signUp and signInWithPassword responses
+    // populate only {uid, email}; AuthUser::to_value additionally inserts the
+    // always-present emailVerified and disabled flags. The in-memory backend
+    // must agree so scripts see the same keys on both.
+    let expected: std::collections::BTreeSet<&str> = ["uid", "email", "emailVerified", "disabled"]
+        .into_iter()
+        .collect();
+
+    for script in [
+        "auth_sign_up(\"contract@example.com\", \"password\").user",
+        "auth_sign_up(\"contract2@example.com\", \"password\")
+auth_sign_out()
+auth_sign_in(\"contract2@example.com\", \"password\").user",
+    ] {
+        let out = run_script(script).unwrap();
+        let Value::Map(map) = &out else {
+            panic!("expected Map, got {out:?}");
+        };
+        let keys: std::collections::BTreeSet<&str> = map.keys().map(String::as_str).collect();
+        assert_eq!(keys, expected, "script {script:?} produced {keys:?}");
+    }
 }
