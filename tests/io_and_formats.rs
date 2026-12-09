@@ -1232,3 +1232,55 @@ fn file_write_accepts_255_byte_destination_name() {
     assert_eq!(res, Value::Int(7));
     assert_eq!(fs::read_to_string(&file).unwrap(), "content");
 }
+
+#[cfg(unix)]
+#[test]
+fn file_read_refuses_a_fifo_without_blocking() {
+    use std::ffi::CString;
+    use std::time::{Duration, Instant};
+
+    let temp = TempDirGuard::new("fifo_read");
+    let fifo = temp.path_str("fifo");
+    let c_path = CString::new(fifo.clone()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    let started = Instant::now();
+    let err = run_script(&format!(r#"File.read("{fifo}")"#)).unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "File.read on a FIFO must not block; elapsed = {:?}",
+        started.elapsed()
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&fifo) && msg.contains("FIFO"),
+        "error must be positioned and name the FIFO: {msg}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_write_refuses_a_fifo_without_blocking() {
+    use std::ffi::CString;
+    use std::time::{Duration, Instant};
+
+    let temp = TempDirGuard::new("fifo_write");
+    let fifo = temp.path_str("fifo");
+    let c_path = CString::new(fifo.clone()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    let started = Instant::now();
+    let err = run_script(&format!(r#"File.write("{fifo}", "hello")"#)).unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "File.write on a FIFO must not block; elapsed = {:?}",
+        started.elapsed()
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&fifo) && msg.contains("FIFO"),
+        "error must be positioned and name the FIFO: {msg}"
+    );
+}
