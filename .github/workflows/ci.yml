@@ -21,7 +21,10 @@ concurrency:
   # reusable workflow resolve to the same group, which GitHub Actions treats
   # as a deadlock and cancels the whole run.
   group: "ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
-  cancel-in-progress: true
+  # Only cancel in-flight runs when newer PR commits arrive.  Pushes to `main`
+  # must not cancel each other, so every merge commit has a bisect-able
+  # completed run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Keep the Firebase version in sync with docs/release-checklist.md.  The jobs
 # below log their tools so a runner image or tool update is visible in the log.
