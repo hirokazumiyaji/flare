@@ -73,7 +73,7 @@ firebase emulators:exec --config firebase.emulators.json --only firestore --proj
 
 When run without the feature, `fl --backend emulator` exits without loading the SDK and explains how to enable the `emulator` feature. Consumers that only need in-memory support can use the same API with `cargo build --no-default-features`, which also builds the library without the `cli` feature (and therefore without the `fl` binary or `repl` module).
 
-You can also start the emulator in another terminal (for example, with `firebase emulators:start --only firestore`) and run a one-shot test using the repository's `firebase.json`:
+You can also start the emulator in another terminal (for example, with `firebase emulators:start --config firebase.emulators.json --only firestore --project demo-flare`) and run a one-shot test using the repository's `firebase.emulators.json`:
 
 ```bash
 firebase emulators:exec --config firebase.emulators.json --only firestore --project demo-flare \
@@ -86,7 +86,7 @@ Production Firestore and authenticated production Cloud Storage are not supporte
 
 The MVP Storage CRUD API consists of `Storage.upload`, `Storage.download`, `Storage.metadata`, and `Storage.delete`; the existing global functions remain aliases. `bytes([0, 255])` is a byte sequence, not a UTF-8 string, and downloads are not converted to text. Unlike Firestore document paths, Storage object paths do not require an even or odd number of segments.
 
-`firebase.json` configures local `storage.rules` and the emulator on port 9199. To test Storage by itself:
+`firebase.emulators.json` configures the local Storage emulator on port 9199 with the allow-all `storage.emulator.rules`. To test Storage by itself:
 
 ```bash
 export FIREBASE_PROJECT_ID=demo-flare
@@ -106,7 +106,7 @@ cargo run --locked --features emulator --bin fl -- --auth-backend emulator path/
 
 `--backend` and `--auth-backend` are independent. Setting both to `emulator` connects to both emulators. **Tokens are never shown in `inspect`, `puts`, or `fl` output** (`AuthSession(user={...}, id_token=<redacted>, refresh_token=<redacted>, expires_at=...)`).
 
-Start the emulator with the Firebase CLI in another terminal (for example, with `firebase emulators:start`). To run the tests once using the repository's `firebase.json`:
+Start the emulator with the Firebase CLI in another terminal (for example, with `firebase emulators:start --config firebase.emulators.json --project demo-flare`). To run the tests once using the repository's `firebase.emulators.json`:
 
 ```bash
 firebase emulators:exec --config firebase.emulators.json --only firestore --project demo-flare \
@@ -139,6 +139,7 @@ The defaults apply both to library embedding and the `fl` CLI.
 | String size | 10 MiB | Maximum byte size of one `Str` |
 | Bytes size | 50 MiB | Maximum byte size of one `Bytes` value |
 | Value bytes | 64 MiB | Total `Str` / `Bytes` content and `Map` key bytes in one value tree (`value byte limit exceeded`) |
+| File I/O | 10 MiB | Maximum byte size of one `IO.read` / `IO.write` payload |
 | Query results | 10,000 | Matching candidates scanned by one query (`limit` / `offset` apply afterward) |
 | Source length | 1 MiB | Number of UTF-8 bytes |
 | Tokens | 100,000 | Number of tokens, including those inside interpolation |

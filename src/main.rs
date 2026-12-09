@@ -767,7 +767,7 @@ fn usage_text() -> String {
     line!("    --no-history                disable persistent REPL history");
     line!("    --history-file <path>       custom path for REPL history file");
     line!("    FL_HISTORY_FILE             environment override for history file");
-    line!("    FL_NO_HISTORY               set to 1 to disable history persistence");
+    line!("    FL_NO_HISTORY               set to 1/true/yes to disable history persistence");
     out
 }
 
