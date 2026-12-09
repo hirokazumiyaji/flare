@@ -1,9 +1,16 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{
-    expires_at, validate_email, validate_password, Auth, AuthError, AuthSession, AuthToken,
-    AuthUser, DEFAULT_ID_TOKEN_TTL_SECONDS,
+    validate_email, validate_password, Auth, AuthError, AuthSession, AuthToken, AuthUser,
+    DEFAULT_ID_TOKEN_TTL_SECONDS,
 };
+
+/// Clock for Auth session TTL. Returns Unix time in seconds.
+///
+/// `InMemoryAuth::default()` uses system time; tests inject a closure so
+/// they can advance past `expires_at` without `sleep`.
+pub type AuthClock = Arc<dyn Fn() -> i64 + Send + Sync + 'static>;
 
 #[derive(Debug, Clone)]
 struct StoredUser {
@@ -16,17 +23,50 @@ struct StoredUser {
 /// It intentionally implements the same observable contract as the emulator
 /// adapter, including a local session, token expiry, and typed errors.  The
 /// generated token strings are fake and are never printed by the language.
-#[derive(Debug, Default)]
 pub struct InMemoryAuth {
     users: BTreeMap<String, StoredUser>,
     session: Option<AuthSession>,
     next_id: u64,
     next_token: u64,
+    clock: AuthClock,
+}
+
+impl std::fmt::Debug for InMemoryAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryAuth")
+            .field("users", &self.users)
+            .field("session", &self.session)
+            .field("next_id", &self.next_id)
+            .field("next_token", &self.next_token)
+            .finish()
+    }
+}
+
+impl Default for InMemoryAuth {
+    fn default() -> Self {
+        Self::with_clock(super::now_unix)
+    }
 }
 
 impl InMemoryAuth {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Inject a clock for the Auth session lifetime. `clock` returns Unix
+    /// time in seconds; tests use this to advance past `expires_at`
+    /// without sleeping. Mirrors `InMemoryFirestore::with_clock`.
+    pub fn with_clock<F>(clock: F) -> Self
+    where
+        F: Fn() -> i64 + Send + Sync + 'static,
+    {
+        Self {
+            users: BTreeMap::new(),
+            session: None,
+            next_id: 0,
+            next_token: 0,
+            clock: Arc::new(clock),
+        }
     }
 
     /// Seed a user for tests without going through password validation.
@@ -50,7 +90,11 @@ impl InMemoryAuth {
     fn make_session(&mut self, user: &AuthUser) -> Result<AuthSession, AuthError> {
         self.next_token = self.next_token.saturating_add(1);
         let sequence = self.next_token;
-        let expires_at = expires_at(DEFAULT_ID_TOKEN_TTL_SECONDS)?;
+        let expires_at = (self.clock)()
+            .checked_add(DEFAULT_ID_TOKEN_TTL_SECONDS)
+            .ok_or_else(|| {
+                AuthError::InvalidResponse("token expiration overflows Unix time".into())
+            })?;
         Ok(AuthSession {
             user: user.clone(),
             id_token: AuthToken::new(format!("fake-id-token-{}-{sequence}", user.uid)),
@@ -111,7 +155,7 @@ impl Auth for InMemoryAuth {
         let Some(session) = &self.session else {
             return Ok(None);
         };
-        if session.is_expired_at(super::now_unix()) {
+        if session.is_expired_at((self.clock)()) {
             return Ok(None);
         }
         Ok(Some(session.user.clone()))
