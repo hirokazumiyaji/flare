@@ -1471,6 +1471,27 @@ fn builtin_and_method_call_contracts_validate_block_policies() {
 }
 
 #[test]
+fn unknown_method_is_reported_before_block_or_kwarg_error() {
+    // issue #424: 存在しないメソッドは、ブロックやキーワード引数より先に
+    // unknown-method として報告する。
+    for (source, expected) in [
+        ("{a: 1}.each { |k, v| k }", "unknown map method: each"),
+        ("col(\"a\").each { |x| x }", "unknown query method: each"),
+        ("[1].nope { |x| x }", "unknown array method: nope"),
+        ("{a: 1}.each(foo: 1)", "unknown map method: each"),
+    ] {
+        let err = run_script(source).unwrap_err();
+        assert!(format!("{err}").contains(expected), "{source}: {err}");
+    }
+    // 既知のメソッドがブロックを拒否する場合は、従来のメッセージを保つ。
+    let err = run_script("[1].len() { }").unwrap_err();
+    assert!(
+        format!("{err}").contains("array method len does not take a block"),
+        "{err}"
+    );
+}
+
+#[test]
 fn array_builtin_keeps_variable_arity() {
     let out = run_script("[array(), array(1, 2, 3), array(4)]").unwrap();
     assert_eq!(
