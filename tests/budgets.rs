@@ -140,6 +140,57 @@ range(0, 300).each { |_| g.inspect() }
 }
 
 #[test]
+fn inspect_stops_when_the_output_exceeds_the_string_budget() {
+    // Issue #412: `inspect` used to materialise the entire inflated
+    // representation before measuring it, so a value within the value-byte
+    // budget could blow up to gigabytes once control characters were escaped
+    // as `\u{XXXX}`.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(1024));
+    let src = r#"u = JSON.parse("\"\\u0001\"")
+a = u + u + u + u + u + u + u + u + u + u + u + u + u + u + u + u
+b = a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a
+c = b + b + b + b + b + b + b + b
+inspect(c)"#;
+    assert_budget_error(rt.run(src).unwrap_err(), "string size limit exceeded");
+}
+
+#[test]
+fn to_s_stops_when_the_output_exceeds_the_string_budget() {
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(1024));
+    let src = r#"u = JSON.parse("\"\\u0001\"")
+a = u + u + u + u + u + u + u + u + u + u + u + u + u + u + u + u
+b = a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a
+c = b + b + b + b + b + b + b + b
+to_s([c])"#;
+    assert_budget_error(rt.run(src).unwrap_err(), "string size limit exceeded");
+}
+
+#[test]
+fn interpolation_stops_when_the_output_exceeds_the_string_budget() {
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(1024));
+    let src = r##"u = JSON.parse("\"\\u0001\"")
+a = u + u + u + u + u + u + u + u + u + u + u + u + u + u + u + u
+b = a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a
+c = b + b + b + b + b + b + b + b
+"#{[c]}""##;
+    assert_budget_error(rt.run(src).unwrap_err(), "string size limit exceeded");
+}
+
+#[test]
+fn raise_of_an_oversized_value_is_a_non_rescuable_budget_error() {
+    // `raise` used to stringify its argument without any ceiling, so a value
+    // that fit the value-byte budget could emit a half-gigabyte error. The
+    // budget error bypasses try / rescue so the runtime can still halt.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(1024));
+    let src = r#"u = JSON.parse("\"\\u0001\"")
+a = u + u + u + u + u + u + u + u + u + u + u + u + u + u + u + u
+b = a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a
+c = b + b + b + b + b + b + b + b
+try { raise([c]) } rescue |e| { e }"#;
+    assert_budget_error(rt.run(src).unwrap_err(), "string size limit exceeded");
+}
+
+#[test]
 fn normal_recursion_and_loops_still_work() {
     // Default limits must not break the existing language contract.
     let mut rt = runtime_with(RuntimeLimits::default());

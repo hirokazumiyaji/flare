@@ -25,16 +25,16 @@ pub fn builtin_puts(
 }
 
 pub fn builtin_raise(
-    _rt: &mut Evaluator<'_>,
+    rt: &mut Evaluator<'_>,
     args: Vec<Value>,
     _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = args.first().ok_or("expected 1 argument")?;
-    let msg = match val {
-        Value::Str(s) => s.clone(),
-        other => other.to_string(),
-    };
+    let max = rt.limits.max_string_bytes.unwrap_or(usize::MAX);
+    let msg = val
+        .display_bounded(max)
+        .map_err(|limit| BudgetError::new(format!("string size limit exceeded (max {limit})")))?;
     Err(UserRaisedError::new(msg).into())
 }
 
@@ -45,7 +45,11 @@ pub fn builtin_to_s(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = args.first().ok_or("expected 1 argument")?;
-    let res = Value::Str(val.to_string());
+    let max = rt.limits.max_string_bytes.unwrap_or(usize::MAX);
+    let s = val
+        .display_bounded(max)
+        .map_err(|limit| BudgetError::new(format!("string size limit exceeded (max {limit})")))?;
+    let res = Value::Str(s);
     rt.check_value(&res)?;
     Ok(ExecFlow::Value(res))
 }
@@ -57,7 +61,11 @@ pub fn builtin_inspect(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = args.first().ok_or("expected 1 argument")?;
-    let res = Value::Str(val.inspect());
+    let max = rt.limits.max_string_bytes.unwrap_or(usize::MAX);
+    let s = val
+        .inspect_bounded(usize::MAX, max)
+        .map_err(|limit| BudgetError::new(format!("string size limit exceeded (max {limit})")))?;
+    let res = Value::Str(s);
     rt.check_value(&res)?;
     Ok(ExecFlow::Value(res))
 }
