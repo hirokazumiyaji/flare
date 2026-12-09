@@ -2,8 +2,8 @@ use std::ops::{ControlFlow, Deref, DerefMut};
 
 use crate::ast::{CallArg, ExprKind, FuncParam, StrPiece, UnOp};
 use crate::error::{
-    add_call_frame, BudgetError, CapabilityError, ErrorKind, FlareError, ServiceId, Span,
-    UserRaisedError,
+    add_call_frame, BackendCategory, BudgetError, CapabilityError, ErrorKind, FlareError,
+    ServiceId, Span, UserRaisedError,
 };
 
 /// Attach the statement's span to an error that has no span yet.
@@ -1139,9 +1139,9 @@ impl Evaluator<'_> {
                     }
                 }
 
-                let (kind_str, message_str) =
+                let (kind_str, message_str, code) =
                     if let Some(uerr) = err.downcast_ref::<UserRaisedError>() {
-                        ("Runtime", uerr.message.clone())
+                        ("Runtime", uerr.message.clone(), None)
                     } else if let Some(ferr) = err.downcast_ref::<FlareError>() {
                         let k = match ferr.kind {
                             ErrorKind::Runtime => "Runtime",
@@ -1150,15 +1150,26 @@ impl Evaluator<'_> {
                             ErrorKind::Lex => "Lex",
                             ErrorKind::Budget => "Budget",
                         };
-                        (k, ferr.message.clone())
+                        (k, ferr.message.clone(), backend_code(ferr.backend))
                     } else if let Some(cap) = err.downcast_ref::<CapabilityError>() {
-                        ("Runtime", cap.to_string())
+                        (
+                            "Runtime",
+                            cap.to_string(),
+                            Some(capability_code(cap.service)),
+                        )
                     } else {
-                        ("Runtime", err.to_string())
+                        ("Runtime", err.to_string(), None)
                     };
                 let mut err_map = BTreeMap::new();
                 err_map.insert("kind".to_string(), Value::Str(kind_str.to_string()));
                 err_map.insert("message".to_string(), Value::Str(message_str));
+                err_map.insert(
+                    "code".to_string(),
+                    match code {
+                        Some(c) => Value::Str(c),
+                        None => Value::Nil,
+                    },
+                );
                 let err_val = Value::Map(err_map);
 
                 let scope = ScopeGuard::block(self);
@@ -1585,4 +1596,49 @@ impl Evaluator<'_> {
             Err(CapabilityError::new(service).into())
         }
     }
+}
+
+/// Map a typed backend sub-category to the `rescue` code string. Script
+/// authors branch on this code instead of matching backend messages.
+fn backend_code(backend: Option<BackendCategory>) -> Option<String> {
+    use crate::auth::AuthErrorKind;
+    use crate::storage::StorageErrorKind;
+    let backend = backend?;
+    let code = match backend {
+        BackendCategory::Auth(kind) => match kind {
+            AuthErrorKind::Configuration => "auth/configuration",
+            AuthErrorKind::UserNotFound => "auth/user-not-found",
+            AuthErrorKind::UserAlreadyExists => "auth/user-already-exists",
+            AuthErrorKind::InvalidCredentials => "auth/invalid-credentials",
+            AuthErrorKind::InvalidEmail => "auth/invalid-email",
+            AuthErrorKind::WeakPassword => "auth/weak-password",
+            AuthErrorKind::Network => "auth/network",
+            AuthErrorKind::InvalidResponse => "auth/invalid-response",
+            AuthErrorKind::NotSignedIn => "auth/not-signed-in",
+            AuthErrorKind::SessionExpired => "auth/session-expired",
+        },
+        BackendCategory::Storage(kind) => match kind {
+            StorageErrorKind::InvalidPath => "storage/invalid-path",
+            StorageErrorKind::InvalidContentType => "storage/invalid-content-type",
+            StorageErrorKind::InvalidData => "storage/invalid-data",
+            StorageErrorKind::NotFound => "storage/not-found",
+            StorageErrorKind::PermissionDenied => "storage/permission-denied",
+            StorageErrorKind::InvalidMetadata => "storage/invalid-metadata",
+            StorageErrorKind::Backend => "storage/backend",
+        },
+        BackendCategory::Firestore => return Some("firestore/backend".into()),
+        BackendCategory::IO => return Some("io/backend".into()),
+    };
+    Some(code.to_string())
+}
+
+/// `rescue` code for an unavailable-service capability error.
+fn capability_code(service: ServiceId) -> String {
+    match service {
+        ServiceId::Firestore => "capability/firestore-unavailable",
+        ServiceId::Auth => "capability/auth-unavailable",
+        ServiceId::Storage => "capability/storage-unavailable",
+        ServiceId::IO => "capability/io-unavailable",
+    }
+    .to_string()
 }

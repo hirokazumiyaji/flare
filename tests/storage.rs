@@ -259,3 +259,25 @@ fn runtime_set_limits_updates_storage_emulator_limits() {
         other => panic!("expected bytes value, got {other:?}"),
     }
 }
+
+#[test]
+fn rescue_map_exposes_typed_storage_codes() {
+    // storage/not-found for a missing object
+    let out = run_script(r#"try { storage_download("missing/x.txt") } rescue |e| { e }"#).unwrap();
+    let Value::Map(m) = out else {
+        panic!("expected Map");
+    };
+    assert_eq!(m.get("kind"), Some(&Value::Str("Backend".into())));
+    assert_eq!(m.get("code"), Some(&Value::Str("storage/not-found".into())));
+
+    // storage/invalid-path surfaces as Runtime (validation before backend) with typed code
+    let out = run_script(r#"try { storage_download("") } rescue |e| { e }"#).unwrap();
+    let Value::Map(m) = out else {
+        panic!("expected Map");
+    };
+    assert_eq!(m.get("kind"), Some(&Value::Str("Runtime".into())));
+    assert_eq!(
+        m.get("code"),
+        Some(&Value::Str("storage/invalid-path".into()))
+    );
+}
