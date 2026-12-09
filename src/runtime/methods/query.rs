@@ -1,7 +1,9 @@
 use std::error::Error;
 
 use crate::error::BudgetError;
-use crate::firestore::{normalize_query_field_path, QueryCandidates, QueryResultLimitExceeded};
+use crate::firestore::{
+    normalize_query_field_path, validate_query_filter, QueryCandidates, QueryResultLimitExceeded,
+};
 use crate::runtime::contract::CallContract;
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::Evaluator;
@@ -32,6 +34,7 @@ pub fn eval_query_method(
             let op = QueryOp::parse(expect_string(args.get(1))?)?;
             let value = args.get(2).ok_or("where requires value")?;
             reject_non_document_value(&field, value)?;
+            validate_query_filter(&field, op, value)?;
             query.filters.push(QueryFilter {
                 field,
                 op,
