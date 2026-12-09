@@ -6,8 +6,10 @@ use std::time::Duration;
 #[macro_use]
 mod common;
 
+use common::parity::PARITY_OK_CASES;
 use common::{assert_runtime_write_error, document_path, nested_map_literal, nested_map_value};
 use flare::run_script;
+use flare::run_script_with_firestore;
 use flare::run_script_with_limits;
 use flare::runtime::Runtime;
 use flare::value::Timestamp;
@@ -19,6 +21,19 @@ fn run_in(
     source: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     runtime.run(source)
+}
+
+#[test]
+fn firestore_parity_scripts_run_against_in_memory() {
+    // Each shared parity script's in-memory side runs here so regressions in
+    // the in-memory backend surface in the default-feature test job, not only
+    // when the emulator parity tests run under `--features emulator`.
+    for case in PARITY_OK_CASES {
+        let (script, expected) = (case.build)();
+        let actual = run_script_with_firestore(&script, InMemoryFirestore::default())
+            .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        assert_eq!(actual, expected, "{}", case.name);
+    }
 }
 
 #[test]

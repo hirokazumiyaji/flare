@@ -1,5 +1,7 @@
 //! テスト共有ヘルパー。各 integration test から `mod common;` で使う。
 
+pub mod parity;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
