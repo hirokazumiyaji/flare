@@ -141,9 +141,6 @@ pub fn builtin_batch(
     if !stmts.params.is_empty() {
         return Err(RuntimeError::BlockTakesNoParameters("batch".to_string()).into());
     }
-    if !matches!(rt.exec, ExecCtx::Normal) {
-        return Err("batch cannot be nested inside batch/transaction".into());
-    }
     let (flow, writes) = rt.run_staged_block(ExecCtx::Batch { writes: vec![] }, &stmts.body);
     let flow = flow?;
     rt.check_wall_clock()?;
@@ -166,9 +163,6 @@ pub fn builtin_transaction(
     };
     if !stmts.params.is_empty() {
         return Err(RuntimeError::BlockTakesNoParameters("transaction".to_string()).into());
-    }
-    if !matches!(rt.exec, ExecCtx::Normal) {
-        return Err("transaction cannot be nested inside batch/transaction".into());
     }
     // A previous transaction may have left the backend with an open
     // transaction because its rollback failed. Clear it before starting a
