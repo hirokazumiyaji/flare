@@ -12,7 +12,7 @@ mod unavailable;
 
 #[cfg(feature = "emulator")]
 pub use emulator::{AuthEmulator, AuthEmulatorOptions, DEFAULT_AUTH_OPERATION_TIMEOUT};
-pub use memory::InMemoryAuth;
+pub use memory::{AuthClock, InMemoryAuth};
 pub use unavailable::UnavailableAuth;
 
 use std::error::Error;
@@ -331,6 +331,7 @@ pub(crate) fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(feature = "emulator")]
 pub(crate) fn expires_at(ttl_seconds: i64) -> Result<i64, AuthError> {
     now_unix()
         .checked_add(ttl_seconds)

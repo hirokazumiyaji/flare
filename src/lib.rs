@@ -22,7 +22,8 @@ pub use services::{
 };
 
 pub use auth::{
-    Auth, AuthError, AuthErrorKind, AuthSession, AuthToken, AuthUser, InMemoryAuth, UnavailableAuth,
+    Auth, AuthClock, AuthError, AuthErrorKind, AuthSession, AuthToken, AuthUser, InMemoryAuth,
+    UnavailableAuth, DEFAULT_ID_TOKEN_TTL_SECONDS,
 };
 #[cfg(feature = "emulator")]
 pub use auth::{AuthEmulator, AuthEmulatorOptions, DEFAULT_AUTH_OPERATION_TIMEOUT};
