@@ -446,3 +446,40 @@ fn auth_emulator_does_not_follow_redirects() {
         );
     }
 }
+
+#[test]
+fn emulator_user_record_key_set_matches_in_memory_contract() {
+    // Mirrors `tests/auth.rs::user_record_key_set_matches_auth_emulator_contract`:
+    // both backends must emit exactly the key set the emulator's
+    // signUp / signInWithPassword responses can populate, so a script sees
+    // the same shape whichever backend is active.
+    let Some(auth) = emulator() else {
+        eprintln!("skip: FIREBASE_AUTH_EMULATOR_HOST is not set");
+        return;
+    };
+    let email = unique_email("contract");
+    let mut runtime = Runtime::new_with_auth(InMemoryFirestore::default(), auth);
+
+    let expected: std::collections::BTreeSet<&str> = ["uid", "email", "emailVerified", "disabled"]
+        .into_iter()
+        .collect();
+
+    let sign_up_user = runtime
+        .run(&format!("auth_sign_up(\"{email}\", \"password\").user"))
+        .unwrap();
+    let flare::Value::Map(up) = sign_up_user else {
+        panic!("expected Map, got {sign_up_user:?}");
+    };
+    let up_keys: std::collections::BTreeSet<&str> = up.keys().map(String::as_str).collect();
+    assert_eq!(up_keys, expected, "sign_up: {up_keys:?}");
+
+    runtime.run("auth_sign_out()").unwrap();
+    let sign_in_user = runtime
+        .run(&format!("auth_sign_in(\"{email}\", \"password\").user"))
+        .unwrap();
+    let flare::Value::Map(ins) = sign_in_user else {
+        panic!("expected Map, got {sign_in_user:?}");
+    };
+    let in_keys: std::collections::BTreeSet<&str> = ins.keys().map(String::as_str).collect();
+    assert_eq!(in_keys, expected, "sign_in: {in_keys:?}");
+}

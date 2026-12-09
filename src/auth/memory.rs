@@ -76,9 +76,9 @@ impl Auth for InMemoryAuth {
             display_name: None,
             photo_url: None,
             disabled: false,
-            created_at: Some(super::now_unix().to_string()),
+            created_at: None,
             last_login_at: None,
-            provider_id: Some("password".to_string()),
+            provider_id: None,
         };
         self.users.insert(
             email,
