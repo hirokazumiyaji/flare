@@ -274,6 +274,7 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
         self.budget.check_depth().map_err(A::Error::custom)?;
 
         let mut entries: BTreeMap<String, Value> = BTreeMap::new();
+        let mut merged: BTreeMap<String, Value> = BTreeMap::new();
         if let Some(mut key) = first {
             loop {
                 self.budget
@@ -283,24 +284,67 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
                     budget: &mut *self.budget,
                     kind: self.kind,
                 })?;
-                // JSON objects and YAML mappings both reject duplicate keys at
-                // any depth so an import cannot silently drop a repeated field
-                // (§17.2).
-                if entries.contains_key(&key) {
-                    return Err(A::Error::custom(format!(
-                        "{}: duplicate map key \"{key}\"",
-                        self.kind.prefix()
-                    )));
+                if self.kind == CodecKind::Yaml && key == YAML_MERGE_KEY {
+                    apply_yaml_merge(value, &mut merged).map_err(A::Error::custom)?;
+                } else {
+                    // JSON objects and YAML mappings both reject duplicate keys at
+                    // any depth so an import cannot silently drop a repeated field
+                    // (§17.2).
+                    if entries.contains_key(&key) {
+                        return Err(A::Error::custom(format!(
+                            "{}: duplicate map key \"{key}\"",
+                            self.kind.prefix()
+                        )));
+                    }
+                    entries.insert(key, value);
                 }
-                entries.insert(key, value);
                 match map.next_key_seed(MapKeySeed { kind: self.kind })? {
                     Some(next) => key = next,
                     None => break,
                 }
             }
         }
+        // YAML merge keys contribute defaults; explicit keys always win,
+        // regardless of their position relative to `<<` (§17.2).
+        for (k, v) in entries {
+            merged.insert(k, v);
+        }
         self.budget.depth -= 1;
-        Ok(Value::Map(entries))
+        Ok(Value::Map(merged))
+    }
+}
+
+const YAML_MERGE_KEY: &str = "<<";
+
+/// Merges `value` into `dest` with YAML 1.1 merge semantics: a `Map` is a
+/// single source, a `Sequence` of `Map`s merges in order with earlier sources
+/// winning over later ones, and a non-mapping value is rejected.
+fn apply_yaml_merge(value: Value, dest: &mut BTreeMap<String, Value>) -> Result<(), String> {
+    match value {
+        Value::Map(m) => {
+            for (k, v) in m {
+                dest.entry(k).or_insert(v);
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                let Value::Map(m) = item else {
+                    return Err(format!(
+                        "YAML.parse error: merge key << sequence item must be a mapping, got {}",
+                        item.type_name()
+                    ));
+                };
+                for (k, v) in m {
+                    dest.entry(k).or_insert(v);
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "YAML.parse error: merge key << value must be a mapping or sequence of mappings, got {}",
+            other.type_name()
+        )),
     }
 }
 
