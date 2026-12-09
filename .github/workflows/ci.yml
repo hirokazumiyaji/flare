@@ -309,13 +309,22 @@ jobs:
                cargo test --features emulator --test firestore_emulator --locked production_config_denies_firestore_writes -- --exact --nocapture
              '"'"''
 
-      - name: Run integration tests with Firestore and Storage emulators
+      - name: Run integration tests with Storage emulator
+        # The test skips silently when FIREBASE_STORAGE_EMULATOR_HOST is
+        # missing; the `env | grep -q` check inside emulators:exec fails the
+        # step before the test does, so a rename or firebase-tools change is
+        # visible instead of a silent green run.
         run: |
-          firebase emulators:exec --config firebase.emulators.json --only firestore,storage --project demo-flare \
-            'FIRESTORE_PROJECT_ID=demo-flare FIREBASE_PROJECT_ID=demo-flare cargo test --features emulator --test firestore_emulator --test storage_emulator --locked -- --nocapture'
+          firebase emulators:exec --config firebase.emulators.json --only storage --project demo-flare \
+            'set -eu
+              env | grep -q "^FIREBASE_STORAGE_EMULATOR_HOST="
+              FIREBASE_PROJECT_ID=demo-flare cargo test --features emulator --test storage_emulator --locked -- --nocapture'
 
       - name: Run integration tests with Auth emulator
+        # Same guard as the Storage step, for FIREBASE_AUTH_EMULATOR_HOST.
         run: |
           firebase emulators:exec --config firebase.emulators.json --only auth --project demo-flare \
-            'FIREBASE_PROJECT_ID=demo-flare cargo test --features emulator --test auth_emulator --locked -- --nocapture'
+            'set -eu
+              env | grep -q "^FIREBASE_AUTH_EMULATOR_HOST="
+              FIREBASE_PROJECT_ID=demo-flare cargo test --features emulator --test auth_emulator --locked -- --nocapture'
 

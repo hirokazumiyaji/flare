@@ -33,7 +33,7 @@ firebase emulators:exec \
   --config firebase.emulators.json \
   --only firestore \
   --project demo-flare \
-  'FIRESTORE_PROJECT_ID=demo-flare cargo test --test firestore_emulator -- --nocapture'
+  'FIRESTORE_PROJECT_ID=demo-flare cargo test --features emulator --test firestore_emulator --locked -- --nocapture'
 ```
 
 The repository does not include a `.firebaserc`. No default project is selected after cloning, so the commands in this document specify the project ID explicitly.
