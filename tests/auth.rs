@@ -130,7 +130,7 @@ fn user_not_found_is_a_typed_error_with_position() {
         .downcast_ref::<FlareError>()
         .expect("auth failures should be FlareError");
     assert_eq!(ferr.kind, ErrorKind::Backend);
-    assert_eq!(ferr.auth_kind, Some(AuthErrorKind::UserNotFound));
+    assert_eq!(ferr.auth_kind(), Some(AuthErrorKind::UserNotFound));
     assert_eq!(ferr.span, Some(flare::Span::new(1, 1)));
     assert_eq!(format!("{err}"), "1:1: auth user not found");
 }
@@ -145,7 +145,7 @@ fn invalid_credentials_are_a_typed_error() {
         .run("\nauth_sign_in(\"erin@example.com\", \"wrong-password\")")
         .unwrap_err();
     let ferr = err.downcast_ref::<FlareError>().unwrap();
-    assert_eq!(ferr.auth_kind, Some(AuthErrorKind::InvalidCredentials));
+    assert_eq!(ferr.auth_kind(), Some(AuthErrorKind::InvalidCredentials));
     assert_eq!(ferr.span, Some(flare::Span::new(2, 1)));
     assert!(
         format!("{err}").contains("invalid auth credentials"),
@@ -163,19 +163,19 @@ fn duplicate_sign_up_is_a_typed_error() {
         .run("auth_sign_up(\"frank@example.com\", \"password\")")
         .unwrap_err();
     let ferr = err.downcast_ref::<FlareError>().unwrap();
-    assert_eq!(ferr.auth_kind, Some(AuthErrorKind::UserAlreadyExists));
+    assert_eq!(ferr.auth_kind(), Some(AuthErrorKind::UserAlreadyExists));
 }
 
 #[test]
 fn invalid_email_and_weak_password_are_typed_errors() {
     let err = run_script("auth_sign_up(\"not-an-email\", \"password\")").unwrap_err();
     assert_eq!(
-        err.downcast_ref::<FlareError>().unwrap().auth_kind,
+        err.downcast_ref::<FlareError>().unwrap().auth_kind(),
         Some(AuthErrorKind::InvalidEmail)
     );
     let err = run_script("auth_sign_up(\"gina@example.com\", \"short\")").unwrap_err();
     assert_eq!(
-        err.downcast_ref::<FlareError>().unwrap().auth_kind,
+        err.downcast_ref::<FlareError>().unwrap().auth_kind(),
         Some(AuthErrorKind::WeakPassword)
     );
 }
@@ -184,7 +184,7 @@ fn invalid_email_and_weak_password_are_typed_errors() {
 fn failed_sign_up_does_not_start_a_session() {
     let err = run_script("auth_sign_up(\"hank@example.com\", \"short\")").unwrap_err();
     assert_eq!(
-        err.downcast_ref::<FlareError>().unwrap().auth_kind,
+        err.downcast_ref::<FlareError>().unwrap().auth_kind(),
         Some(AuthErrorKind::WeakPassword)
     );
     assert_eq!(
@@ -287,7 +287,7 @@ fn backend_errors_are_typed_without_script_access() {
         .unwrap_err();
     let ferr = err.downcast_ref::<FlareError>().unwrap();
     assert_eq!(ferr.kind, ErrorKind::Backend);
-    assert_eq!(ferr.auth_kind, Some(AuthErrorKind::Network));
+    assert_eq!(ferr.auth_kind(), Some(AuthErrorKind::Network));
     assert_eq!(ferr.span, Some(flare::Span::new(1, 1)));
     assert_eq!(
         format!("{err}"),

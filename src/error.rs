@@ -2,6 +2,22 @@ use std::error::Error;
 use std::fmt;
 
 use crate::auth::AuthErrorKind;
+use crate::storage::StorageErrorKind;
+
+/// Typed category for a backend-origin failure.
+///
+/// Carries the backend's own sub-category so callers can branch on
+/// `UserNotFound` / `NotFound` / `Backend` without parsing messages. Every
+/// `FlareError` whose `kind == Backend` sets this; evaluation-time errors
+/// leave it `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BackendCategory {
+    Firestore,
+    Auth(AuthErrorKind),
+    Storage(StorageErrorKind),
+    IO,
+}
 
 /// Source position (1-based line and column, in characters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,11 +97,10 @@ pub struct FlareError {
     pub kind: ErrorKind,
     pub message: String,
     pub span: Option<Span>,
-    /// Present when a backend error originated in the Auth adapter.  Keeping
-    /// the category alongside the existing generic Backend kind lets library
-    /// callers make typed decisions while preserving the CLI's line/column
-    /// error format.
-    pub auth_kind: Option<AuthErrorKind>,
+    /// Present when a backend error originated in a specific service. Keeps
+    /// the service-specific sub-category alongside the generic `Backend`
+    /// kind so library callers can branch on it without parsing messages.
+    pub backend: Option<BackendCategory>,
     pub frames: Vec<CallFrame>,
 }
 
@@ -95,7 +110,7 @@ impl FlareError {
             kind,
             message: message.into(),
             span: None,
-            auth_kind: None,
+            backend: None,
             frames: Vec::new(),
         }
     }
@@ -137,8 +152,31 @@ impl FlareError {
 
     pub fn auth(kind: AuthErrorKind, message: impl Into<String>) -> Self {
         let mut error = Self::backend(message);
-        error.auth_kind = Some(kind);
+        error.backend = Some(BackendCategory::Auth(kind));
         error
+    }
+
+    pub fn storage(kind: StorageErrorKind, message: impl Into<String>) -> Self {
+        let mut error = Self::backend(message);
+        error.backend = Some(BackendCategory::Storage(kind));
+        error
+    }
+
+    /// Backwards-compatible accessor for the Auth sub-category. Returns
+    /// `Some` only when `backend` is `BackendCategory::Auth(..)`.
+    pub fn auth_kind(&self) -> Option<AuthErrorKind> {
+        match self.backend {
+            Some(BackendCategory::Auth(kind)) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// Returns the Storage sub-category when `backend` carries one.
+    pub fn storage_kind(&self) -> Option<StorageErrorKind> {
+        match self.backend {
+            Some(BackendCategory::Storage(kind)) => Some(kind),
+            _ => None,
+        }
     }
 }
 
