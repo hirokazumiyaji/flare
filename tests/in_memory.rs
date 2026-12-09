@@ -3367,6 +3367,43 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
 }
 
 #[test]
+fn order_by_sorts_doc_refs_by_path_and_maps_by_entries() {
+    // issue #425: DocRef と Map は order_by の全順序に含まれる。
+    let setup = r#"set("refs/r1", {r: doc("a/z")})
+set("refs/r2", {r: doc("a/b")})
+set("refs/r3", {r: doc("a/m")})
+set("maps/m1", {m: {a: 2}})
+set("maps/m2", {m: {a: 1, b: 9}})
+set("maps/m3", {m: {a: 1}})"#;
+    let out = run_script(&format!(
+        r#"{setup}
+col("refs").order_by("r", "asc").get().map {{ |row| row["__name__"] }}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::Array(vec![
+            Value::Str("refs/r2".into()),
+            Value::Str("refs/r3".into()),
+            Value::Str("refs/r1".into()),
+        ])
+    );
+    let out = run_script(&format!(
+        r#"{setup}
+col("maps").order_by("m", "asc").get().map {{ |row| row["__name__"] }}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::Array(vec![
+            Value::Str("maps/m3".into()),
+            Value::Str("maps/m2".into()),
+            Value::Str("maps/m1".into()),
+        ])
+    );
+}
+
+#[test]
 fn where_supports_not_equal_and_membership_operators() {
     // emulator テスト(emulator_extended_query_matches_in_memory)と
     // 同じケース。`!=` は存在 + 不一致、欠損はマッチしない。
@@ -5104,6 +5141,28 @@ fn array_extended_methods_issue_182() {
             Value::Array(vec![Value::Int(1), Value::Int(2)]),
             Value::Array(vec![Value::Int(2)]),
             Value::Array(vec![Value::Int(2), Value::Int(1)]),
+        ])
+    );
+
+    // issue #425: Map と DocRef の同型比較。
+    let out = run_script(r#"[{a: 2}, {a: 1}].sort().map { |m| m.a }"#).unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(2)]));
+    let out =
+        run_script(r#"[{a: 2}, {a: 1, b: 9}, {a: 1}].sort().map { |m| m.inspect() }"#).unwrap();
+    assert_eq!(
+        out,
+        Value::Array(vec![
+            Value::Str("{\"a\" => 1}".into()),
+            Value::Str("{\"a\" => 1, \"b\" => 9}".into()),
+            Value::Str("{\"a\" => 2}".into()),
+        ])
+    );
+    let out = run_script(r#"[doc("a/z"), doc("a/b")].sort().map { |d| d.inspect() }"#).unwrap();
+    assert_eq!(
+        out,
+        Value::Array(vec![
+            Value::Str("#<DocRef path=\"a/b\">".into()),
+            Value::Str("#<DocRef path=\"a/z\">".into()),
         ])
     );
 
