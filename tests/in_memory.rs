@@ -1719,6 +1719,39 @@ fn parse_errors_use_source_spellings_not_debug_token_names() {
 }
 
 #[test]
+fn block_call_suppression_does_not_leak_into_delimiters() {
+    // Issue #421: inside parens, argument lists, index, and array/map
+    // literals a `{ ... }` can never be the body of the enclosing `if` /
+    // `while`, so the block-call restriction must not apply there.
+    assert_eq!(
+        run_script("if ([1].any { |x| x > 0 }) { 1 }").unwrap(),
+        Value::Int(1)
+    );
+    assert_eq!(
+        run_script("fn f(a) { a }\nif f([1].map { |x| x }) { 1 }").unwrap(),
+        Value::Int(1)
+    );
+    assert_eq!(
+        run_script("if [[1].any { |x| x > 0 }][0] { 1 }").unwrap(),
+        Value::Int(1)
+    );
+    assert_eq!(
+        run_script("if {k: [1].any { |x| x > 0 }}[\"k\"] { 1 }").unwrap(),
+        Value::Int(1)
+    );
+    assert_eq!(
+        run_script("while ([1].any { |x| false }) { 1 }").unwrap(),
+        Value::Nil
+    );
+
+    // Unparenthesised `rows.each { ... } { ... }` in a condition is still an
+    // error, though the exact message reflects the follow-up block being
+    // read as a new statement rather than a condition body.
+    let err = run_script("rows = [1]\nif rows.each { |r| r } { 1 }").unwrap_err();
+    assert!(!format!("{err}").is_empty(), "{err}");
+}
+
+#[test]
 fn failed_function_call_restores_scope_for_runtime_reuse() {
     let mut runtime = Runtime::new(InMemoryFirestore::default());
     let err = run_in(
