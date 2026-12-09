@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::error::Error;
@@ -310,34 +309,22 @@ pub fn eval_array_method(
                 Some(_) => return Err("join separator must be a string".into()),
                 None => "",
             };
-            // Check the joined length while collecting the pieces instead of
-            // building the whole `String` first.  String elements are measured
-            // without copying; other values are stringified one at a time and
-            // the running total is checked before the next element, so the
-            // concatenated result is never allocated until it fits the budget.
-            let max = rt.limits.max_string_bytes;
-            let mut pieces: Vec<Cow<'_, str>> = Vec::with_capacity(items.len());
-            let mut total = 0usize;
+            let max = rt.limits.max_string_bytes.unwrap_or(usize::MAX);
+            let mut out = String::new();
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
-                    total = total.saturating_add(sep.len());
-                }
-                let piece = match item {
-                    Value::Str(s) => Cow::Borrowed(s.as_str()),
-                    other => Cow::Owned(other.to_string()),
-                };
-                total = total.saturating_add(piece.len());
-                if let Some(limit) = max {
-                    if total > limit {
+                    if out.len().saturating_add(sep.len()) > max {
                         return Err(BudgetError::new(format!(
-                            "string size limit exceeded (max {limit})"
+                            "string size limit exceeded (max {max})"
                         ))
                         .into());
                     }
+                    out.push_str(sep);
                 }
-                pieces.push(piece);
+                item.write_display_bounded(&mut out, max).map_err(|limit| {
+                    BudgetError::new(format!("string size limit exceeded (max {limit})"))
+                })?;
             }
-            let out = pieces.join(sep);
             Ok(ExecFlow::Value(Value::Str(out)))
         }
         "len" => Ok(ExecFlow::Value(Value::Int(items.len() as i64))),

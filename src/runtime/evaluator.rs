@@ -775,16 +775,10 @@ impl Evaluator<'_> {
                         ExecFlow::Value(v) => v,
                         flow @ ExecFlow::Return(_) => return Ok(flow),
                     };
-                    let s = v.to_string();
-                    if let Some(max) = self.limits.max_string_bytes {
-                        if out.len().saturating_add(s.len()) > max {
-                            return Err(BudgetError::new(format!(
-                                "string size limit exceeded (max {max})"
-                            ))
-                            .into());
-                        }
-                    }
-                    out.push_str(&s);
+                    let max = self.limits.max_string_bytes.unwrap_or(usize::MAX);
+                    v.write_display_bounded(&mut out, max).map_err(|limit| {
+                        BudgetError::new(format!("string size limit exceeded (max {limit})"))
+                    })?;
                 }
             }
         }

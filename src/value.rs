@@ -587,81 +587,108 @@ enum InspectAction<'a> {
     OwnedValue(Box<Value>, usize),
     Str(&'static str),
     String(String),
+    EscapedStr(&'a str),
+    OwnedEscapedStr(String),
 }
 
-fn format_leaf_value(val: &Value, out: &mut String) -> bool {
+fn format_leaf_value(val: &Value, out: &mut String, max_bytes: usize) -> Result<bool, usize> {
     use std::fmt::Write;
     match val {
         Value::Int(i) => {
             let _ = write!(out, "{i}");
-            true
+            check_inspect_budget(out, max_bytes)?;
+            Ok(true)
         }
         Value::Str(s) => {
-            out.push_str(&inspect_str(s));
-            true
+            write_inspect_str(out, s, max_bytes)?;
+            Ok(true)
         }
         Value::Bool(b) => {
-            out.push_str(if *b { "true" } else { "false" });
-            true
+            push_str_checked(out, if *b { "true" } else { "false" }, max_bytes)?;
+            Ok(true)
         }
         Value::Nil => {
-            out.push_str("nil");
-            true
+            push_str_checked(out, "nil", max_bytes)?;
+            Ok(true)
         }
         Value::Timestamp(ts) => {
             let _ = write!(out, "Timestamp({})", ts.seconds);
-            true
+            check_inspect_budget(out, max_bytes)?;
+            Ok(true)
         }
         Value::Bytes(b) => {
-            out.push_str(&inspect_bytes(b));
-            true
+            write_inspect_bytes(out, b, max_bytes)?;
+            Ok(true)
         }
         Value::ServerTimestamp => {
-            out.push_str("ServerTimestamp");
-            true
+            push_str_checked(out, "ServerTimestamp", max_bytes)?;
+            Ok(true)
         }
         Value::DeleteField => {
-            out.push_str("DeleteField");
-            true
+            push_str_checked(out, "DeleteField", max_bytes)?;
+            Ok(true)
         }
         Value::Increment(n) => {
             let _ = write!(out, "Increment({n})");
-            true
+            check_inspect_budget(out, max_bytes)?;
+            Ok(true)
         }
         Value::Opaque(s) => {
-            out.push_str(s);
-            true
+            push_str_checked(out, s, max_bytes)?;
+            Ok(true)
         }
         Value::RedactedToken(name) => {
             let _ = write!(out, "<redacted:{name}>");
-            true
+            check_inspect_budget(out, max_bytes)?;
+            Ok(true)
         }
         Value::Module(module) => {
-            out.push_str(module.name());
-            true
+            push_str_checked(out, module.name(), max_bytes)?;
+            Ok(true)
         }
         Value::DocRef(d) => {
-            let _ = write!(out, "#<DocRef path={}>", inspect_str(&d.path));
-            true
+            push_str_checked(out, "#<DocRef path=", max_bytes)?;
+            write_inspect_str(out, &d.path, max_bytes)?;
+            push_str_checked(out, ">", max_bytes)?;
+            Ok(true)
         }
         Value::CollectionRef(c) => {
-            let _ = write!(out, "#<CollectionRef path={}>", inspect_str(&c.path));
-            true
+            push_str_checked(out, "#<CollectionRef path=", max_bytes)?;
+            write_inspect_str(out, &c.path, max_bytes)?;
+            push_str_checked(out, ">", max_bytes)?;
+            Ok(true)
         }
         Value::CollectionGroupRef(cg) => {
-            let _ = write!(out, "#<CollectionGroupRef id={}>", inspect_str(&cg.id));
-            true
+            push_str_checked(out, "#<CollectionGroupRef id=", max_bytes)?;
+            write_inspect_str(out, &cg.id, max_bytes)?;
+            push_str_checked(out, ">", max_bytes)?;
+            Ok(true)
         }
         Value::QueryRef(_) => {
-            out.push_str("#<QueryRef>");
-            true
+            push_str_checked(out, "#<QueryRef>", max_bytes)?;
+            Ok(true)
         }
         Value::Func(_) => {
-            out.push_str("<func>");
-            true
+            push_str_checked(out, "<func>", max_bytes)?;
+            Ok(true)
         }
-        _ => false,
+        _ => Ok(false),
     }
+}
+
+#[inline]
+fn check_inspect_budget(out: &str, max_bytes: usize) -> Result<(), usize> {
+    if out.len() > max_bytes {
+        Err(max_bytes)
+    } else {
+        Ok(())
+    }
+}
+
+#[inline]
+fn push_str_checked(out: &mut String, piece: &str, max_bytes: usize) -> Result<(), usize> {
+    out.push_str(piece);
+    check_inspect_budget(out, max_bytes)
 }
 
 impl Value {
@@ -710,195 +737,212 @@ impl Value {
     /// truncate their contents to `[...]` or `{...}`. The traversal is iterative
     /// on the heap to prevent stack overflow even on deeply nested values.
     pub fn inspect_with_depth(&self, max_depth: usize) -> String {
+        self.inspect_bounded(max_depth, usize::MAX)
+            .expect("inspect with usize::MAX budget cannot overflow")
+    }
+
+    /// `inspect` that stops as soon as the output exceeds `max_bytes`.
+    ///
+    /// Callers in `to_s` / `inspect` / `"#{}"` / `raise` / `Array#join` use
+    /// this to turn a `string size limit exceeded` into a budget error before
+    /// the full inflated representation is materialized.
+    pub fn inspect_bounded(&self, max_depth: usize, max_bytes: usize) -> Result<String, usize> {
         let mut out = String::new();
         let mut stack = vec![InspectAction::Value(self, 0)];
+        inspect_loop(&mut out, &mut stack, max_depth, max_bytes)?;
+        Ok(out)
+    }
+}
 
-        while let Some(action) = stack.pop() {
-            match action {
-                InspectAction::Str(s) => out.push_str(s),
-                InspectAction::String(s) => out.push_str(&s),
-                InspectAction::Value(val, depth) => {
-                    if format_leaf_value(val, &mut out) {
-                        continue;
-                    }
-                    match val {
-                        Value::Array(items) => {
-                            if items.is_empty() {
-                                out.push_str("[]");
-                            } else if depth >= max_depth {
-                                out.push_str("[...]");
-                            } else {
-                                out.push('[');
-                                stack.push(InspectAction::Str("]"));
-                                for (i, item) in items.iter().enumerate().rev() {
-                                    if i + 1 < items.len() {
-                                        stack.push(InspectAction::Str(", "));
-                                    }
-                                    stack.push(InspectAction::Value(item, depth + 1));
-                                }
-                            }
-                        }
-                        Value::Map(m) => {
-                            if m.is_empty() {
-                                out.push_str("{}");
-                            } else if depth >= max_depth {
-                                out.push_str("{...}");
-                            } else {
-                                out.push('{');
-                                stack.push(InspectAction::Str("}"));
-                                for (i, (k, v)) in m.iter().enumerate().rev() {
-                                    if i + 1 < m.len() {
-                                        stack.push(InspectAction::Str(", "));
-                                    }
-                                    stack.push(InspectAction::Value(v, depth + 1));
-                                    stack.push(InspectAction::Str(" => "));
-                                    stack.push(InspectAction::String(inspect_str(k)));
-                                }
-                            }
-                        }
-                        Value::ArrayUnion(items) => {
-                            if items.is_empty() {
-                                out.push_str("ArrayUnion([])");
-                            } else if depth >= max_depth {
-                                out.push_str("ArrayUnion([...])");
-                            } else {
-                                out.push_str("ArrayUnion([");
-                                stack.push(InspectAction::Str("])"));
-                                for (i, item) in items.iter().enumerate().rev() {
-                                    if i + 1 < items.len() {
-                                        stack.push(InspectAction::Str(", "));
-                                    }
-                                    stack.push(InspectAction::Value(item, depth + 1));
-                                }
-                            }
-                        }
-                        Value::ArrayRemove(items) => {
-                            if items.is_empty() {
-                                out.push_str("ArrayRemove([])");
-                            } else if depth >= max_depth {
-                                out.push_str("ArrayRemove([...])");
-                            } else {
-                                out.push_str("ArrayRemove([");
-                                stack.push(InspectAction::Str("])"));
-                                for (i, item) in items.iter().enumerate().rev() {
-                                    if i + 1 < items.len() {
-                                        stack.push(InspectAction::Str(", "));
-                                    }
-                                    stack.push(InspectAction::Value(item, depth + 1));
-                                }
-                            }
-                        }
-                        Value::AuthSession(session) => {
-                            out.push_str("AuthSession(user=");
-                            stack.push(InspectAction::String(format!(
-                                ", id_token=<redacted>, refresh_token=<redacted>, expires_at={})",
-                                session.expires_at
-                            )));
-                            stack.push(InspectAction::OwnedValue(
-                                Box::new(session.user.to_value()),
-                                depth + 1,
-                            ));
-                        }
-                        _ => unreachable!(),
-                    }
+fn inspect_loop(
+    out: &mut String,
+    stack: &mut Vec<InspectAction<'_>>,
+    max_depth: usize,
+    max_bytes: usize,
+) -> Result<(), usize> {
+    while let Some(action) = stack.pop() {
+        match action {
+            InspectAction::Str(s) => push_str_checked(out, s, max_bytes)?,
+            InspectAction::String(s) => push_str_checked(out, &s, max_bytes)?,
+            InspectAction::EscapedStr(s) => write_inspect_str(out, s, max_bytes)?,
+            InspectAction::OwnedEscapedStr(s) => write_inspect_str(out, &s, max_bytes)?,
+            InspectAction::Value(val, depth) => {
+                if format_leaf_value(val, out, max_bytes)? {
+                    continue;
                 }
-                InspectAction::OwnedValue(val, depth) => {
-                    if format_leaf_value(&val, &mut out) {
-                        continue;
+                match val {
+                    Value::Array(items) => {
+                        if items.is_empty() {
+                            push_str_checked(out, "[]", max_bytes)?;
+                        } else if depth >= max_depth {
+                            push_str_checked(out, "[...]", max_bytes)?;
+                        } else {
+                            push_str_checked(out, "[", max_bytes)?;
+                            stack.push(InspectAction::Str("]"));
+                            for (i, item) in items.iter().enumerate().rev() {
+                                if i + 1 < items.len() {
+                                    stack.push(InspectAction::Str(", "));
+                                }
+                                stack.push(InspectAction::Value(item, depth + 1));
+                            }
+                        }
                     }
-                    match *val {
-                        Value::Array(items) => {
-                            if items.is_empty() {
-                                out.push_str("[]");
-                            } else if depth >= max_depth {
-                                out.push_str("[...]");
-                            } else {
-                                out.push('[');
-                                stack.push(InspectAction::Str("]"));
-                                let len = items.len();
-                                for (i, item) in items.into_iter().enumerate().rev() {
-                                    if i + 1 < len {
-                                        stack.push(InspectAction::Str(", "));
-                                    }
-                                    stack
-                                        .push(InspectAction::OwnedValue(Box::new(item), depth + 1));
+                    Value::Map(m) => {
+                        if m.is_empty() {
+                            push_str_checked(out, "{}", max_bytes)?;
+                        } else if depth >= max_depth {
+                            push_str_checked(out, "{...}", max_bytes)?;
+                        } else {
+                            push_str_checked(out, "{", max_bytes)?;
+                            stack.push(InspectAction::Str("}"));
+                            for (i, (k, v)) in m.iter().enumerate().rev() {
+                                if i + 1 < m.len() {
+                                    stack.push(InspectAction::Str(", "));
                                 }
+                                stack.push(InspectAction::Value(v, depth + 1));
+                                stack.push(InspectAction::Str(" => "));
+                                stack.push(InspectAction::EscapedStr(k));
                             }
                         }
-                        Value::Map(m) => {
-                            if m.is_empty() {
-                                out.push_str("{}");
-                            } else if depth >= max_depth {
-                                out.push_str("{...}");
-                            } else {
-                                out.push('{');
-                                stack.push(InspectAction::Str("}"));
-                                let len = m.len();
-                                for (i, (k, v)) in m.into_iter().enumerate().rev() {
-                                    if i + 1 < len {
-                                        stack.push(InspectAction::Str(", "));
-                                    }
-                                    stack.push(InspectAction::OwnedValue(Box::new(v), depth + 1));
-                                    stack.push(InspectAction::Str(" => "));
-                                    stack.push(InspectAction::String(inspect_str(&k)));
-                                }
-                            }
-                        }
-                        Value::ArrayUnion(items) => {
-                            if items.is_empty() {
-                                out.push_str("ArrayUnion([])");
-                            } else if depth >= max_depth {
-                                out.push_str("ArrayUnion([...])");
-                            } else {
-                                out.push_str("ArrayUnion([");
-                                stack.push(InspectAction::Str("])"));
-                                let len = items.len();
-                                for (i, item) in items.into_iter().enumerate().rev() {
-                                    if i + 1 < len {
-                                        stack.push(InspectAction::Str(", "));
-                                    }
-                                    stack
-                                        .push(InspectAction::OwnedValue(Box::new(item), depth + 1));
-                                }
-                            }
-                        }
-                        Value::ArrayRemove(items) => {
-                            if items.is_empty() {
-                                out.push_str("ArrayRemove([])");
-                            } else if depth >= max_depth {
-                                out.push_str("ArrayRemove([...])");
-                            } else {
-                                out.push_str("ArrayRemove([");
-                                stack.push(InspectAction::Str("])"));
-                                let len = items.len();
-                                for (i, item) in items.into_iter().enumerate().rev() {
-                                    if i + 1 < len {
-                                        stack.push(InspectAction::Str(", "));
-                                    }
-                                    stack
-                                        .push(InspectAction::OwnedValue(Box::new(item), depth + 1));
-                                }
-                            }
-                        }
-                        Value::AuthSession(session) => {
-                            out.push_str("AuthSession(user=");
-                            stack.push(InspectAction::String(format!(
-                                ", id_token=<redacted>, refresh_token=<redacted>, expires_at={})",
-                                session.expires_at
-                            )));
-                            stack.push(InspectAction::OwnedValue(
-                                Box::new(session.user.to_value()),
-                                depth + 1,
-                            ));
-                        }
-                        _ => unreachable!(),
                     }
+                    Value::ArrayUnion(items) => {
+                        if items.is_empty() {
+                            push_str_checked(out, "ArrayUnion([])", max_bytes)?;
+                        } else if depth >= max_depth {
+                            push_str_checked(out, "ArrayUnion([...])", max_bytes)?;
+                        } else {
+                            push_str_checked(out, "ArrayUnion([", max_bytes)?;
+                            stack.push(InspectAction::Str("])"));
+                            for (i, item) in items.iter().enumerate().rev() {
+                                if i + 1 < items.len() {
+                                    stack.push(InspectAction::Str(", "));
+                                }
+                                stack.push(InspectAction::Value(item, depth + 1));
+                            }
+                        }
+                    }
+                    Value::ArrayRemove(items) => {
+                        if items.is_empty() {
+                            push_str_checked(out, "ArrayRemove([])", max_bytes)?;
+                        } else if depth >= max_depth {
+                            push_str_checked(out, "ArrayRemove([...])", max_bytes)?;
+                        } else {
+                            push_str_checked(out, "ArrayRemove([", max_bytes)?;
+                            stack.push(InspectAction::Str("])"));
+                            for (i, item) in items.iter().enumerate().rev() {
+                                if i + 1 < items.len() {
+                                    stack.push(InspectAction::Str(", "));
+                                }
+                                stack.push(InspectAction::Value(item, depth + 1));
+                            }
+                        }
+                    }
+                    Value::AuthSession(session) => {
+                        push_str_checked(out, "AuthSession(user=", max_bytes)?;
+                        stack.push(InspectAction::String(format!(
+                            ", id_token=<redacted>, refresh_token=<redacted>, expires_at={})",
+                            session.expires_at
+                        )));
+                        stack.push(InspectAction::OwnedValue(
+                            Box::new(session.user.to_value()),
+                            depth + 1,
+                        ));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            InspectAction::OwnedValue(val, depth) => {
+                if format_leaf_value(&val, out, max_bytes)? {
+                    continue;
+                }
+                match *val {
+                    Value::Array(items) => {
+                        if items.is_empty() {
+                            push_str_checked(out, "[]", max_bytes)?;
+                        } else if depth >= max_depth {
+                            push_str_checked(out, "[...]", max_bytes)?;
+                        } else {
+                            push_str_checked(out, "[", max_bytes)?;
+                            stack.push(InspectAction::Str("]"));
+                            let len = items.len();
+                            for (i, item) in items.into_iter().enumerate().rev() {
+                                if i + 1 < len {
+                                    stack.push(InspectAction::Str(", "));
+                                }
+                                stack.push(InspectAction::OwnedValue(Box::new(item), depth + 1));
+                            }
+                        }
+                    }
+                    Value::Map(m) => {
+                        if m.is_empty() {
+                            push_str_checked(out, "{}", max_bytes)?;
+                        } else if depth >= max_depth {
+                            push_str_checked(out, "{...}", max_bytes)?;
+                        } else {
+                            push_str_checked(out, "{", max_bytes)?;
+                            stack.push(InspectAction::Str("}"));
+                            let len = m.len();
+                            for (i, (k, v)) in m.into_iter().enumerate().rev() {
+                                if i + 1 < len {
+                                    stack.push(InspectAction::Str(", "));
+                                }
+                                stack.push(InspectAction::OwnedValue(Box::new(v), depth + 1));
+                                stack.push(InspectAction::Str(" => "));
+                                stack.push(InspectAction::OwnedEscapedStr(k));
+                            }
+                        }
+                    }
+                    Value::ArrayUnion(items) => {
+                        if items.is_empty() {
+                            push_str_checked(out, "ArrayUnion([])", max_bytes)?;
+                        } else if depth >= max_depth {
+                            push_str_checked(out, "ArrayUnion([...])", max_bytes)?;
+                        } else {
+                            push_str_checked(out, "ArrayUnion([", max_bytes)?;
+                            stack.push(InspectAction::Str("])"));
+                            let len = items.len();
+                            for (i, item) in items.into_iter().enumerate().rev() {
+                                if i + 1 < len {
+                                    stack.push(InspectAction::Str(", "));
+                                }
+                                stack.push(InspectAction::OwnedValue(Box::new(item), depth + 1));
+                            }
+                        }
+                    }
+                    Value::ArrayRemove(items) => {
+                        if items.is_empty() {
+                            push_str_checked(out, "ArrayRemove([])", max_bytes)?;
+                        } else if depth >= max_depth {
+                            push_str_checked(out, "ArrayRemove([...])", max_bytes)?;
+                        } else {
+                            push_str_checked(out, "ArrayRemove([", max_bytes)?;
+                            stack.push(InspectAction::Str("])"));
+                            let len = items.len();
+                            for (i, item) in items.into_iter().enumerate().rev() {
+                                if i + 1 < len {
+                                    stack.push(InspectAction::Str(", "));
+                                }
+                                stack.push(InspectAction::OwnedValue(Box::new(item), depth + 1));
+                            }
+                        }
+                    }
+                    Value::AuthSession(session) => {
+                        push_str_checked(out, "AuthSession(user=", max_bytes)?;
+                        stack.push(InspectAction::String(format!(
+                            ", id_token=<redacted>, refresh_token=<redacted>, expires_at={})",
+                            session.expires_at
+                        )));
+                        stack.push(InspectAction::OwnedValue(
+                            Box::new(session.user.to_value()),
+                            depth + 1,
+                        ));
+                    }
+                    _ => unreachable!(),
                 }
             }
         }
-
-        out
     }
+    Ok(())
 }
 
 /// Drop a `Value` iteratively using an explicit heap stack, avoiding native stack
@@ -934,30 +978,28 @@ pub fn drop_value_iteratively(value: Value) {
 
 const BYTES_INSPECT_LIMIT: usize = 32;
 
-fn inspect_bytes(bytes: &[u8]) -> String {
+fn write_inspect_bytes(out: &mut String, bytes: &[u8], max_bytes: usize) -> Result<(), usize> {
     use std::fmt::Write;
     let shown = bytes.len().min(BYTES_INSPECT_LIMIT);
-    let mut out = String::with_capacity(7 + shown.saturating_mul(2));
     out.push_str("Bytes(");
-    // `format!` で 1 バイトごとに使い捨ての String を確保するのを避けて、
-    // 既存のバッファへ直接書き込む(`inspect()` は毎回の文字列表示で動く)。
+    check_inspect_budget(out, max_bytes)?;
     for byte in &bytes[..shown] {
-        // String への書き込みは失敗しない。
         let _ = write!(out, "{byte:02x}");
+        check_inspect_budget(out, max_bytes)?;
     }
-    // `shown = min(len, LIMIT)` なので常に `len >= shown` であり、
-    // `checked_sub` の None 分支には到達しない。
     let omitted = bytes.len() - shown;
     if omitted > 0 {
         let _ = write!(out, ", {omitted} more bytes");
+        check_inspect_budget(out, max_bytes)?;
     }
     out.push(')');
-    out
+    check_inspect_budget(out, max_bytes)
 }
 
-fn inspect_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+fn write_inspect_str(out: &mut String, s: &str, max_bytes: usize) -> Result<(), usize> {
+    use std::fmt::Write;
     out.push('"');
+    check_inspect_budget(out, max_bytes)?;
     let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
@@ -967,12 +1009,15 @@ fn inspect_str(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '#' if chars.peek() == Some(&'{') => out.push_str("\\#"),
-            other if other.is_control() => out.push_str(&format!("\\u{{{:04x}}}", other as u32)),
+            other if other.is_control() => {
+                let _ = write!(out, "\\u{{{:04x}}}", other as u32);
+            }
             other => out.push(other),
         }
+        check_inspect_budget(out, max_bytes)?;
     }
     out.push('"');
-    out
+    check_inspect_budget(out, max_bytes)
 }
 
 impl fmt::Display for Value {
@@ -981,6 +1026,43 @@ impl fmt::Display for Value {
         match self {
             Value::Str(s) => write!(f, "{s}"),
             other => write!(f, "{}", other.inspect()),
+        }
+    }
+}
+
+impl Value {
+    /// `Display`-style conversion that stops once the output exceeds
+    /// `max_bytes`. Used by `to_s` / `"#{}"` / `raise` / `Array#join` so an
+    /// oversized value never allocates its full inflated representation.
+    pub fn display_bounded(&self, max_bytes: usize) -> Result<String, usize> {
+        match self {
+            Value::Str(s) if s.len() > max_bytes => Err(max_bytes),
+            Value::Str(s) => Ok(s.clone()),
+            other => other.inspect_bounded(usize::MAX, max_bytes),
+        }
+    }
+
+    /// Append `display_bounded` output to `out`, propagating the budget.
+    pub fn write_display_bounded(&self, out: &mut String, max_bytes: usize) -> Result<(), usize> {
+        match self {
+            Value::Str(s) => {
+                if out.len().saturating_add(s.len()) > max_bytes {
+                    return Err(max_bytes);
+                }
+                out.push_str(s);
+                Ok(())
+            }
+            other => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                let s = other
+                    .inspect_bounded(usize::MAX, remaining)
+                    .map_err(|_| max_bytes)?;
+                if out.len().saturating_add(s.len()) > max_bytes {
+                    return Err(max_bytes);
+                }
+                out.push_str(&s);
+                Ok(())
+            }
         }
     }
 }
