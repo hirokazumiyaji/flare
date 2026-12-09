@@ -1,5 +1,11 @@
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::fmt;
+
+use serde::de::{
+    self, DeserializeSeed, Deserializer, EnumAccess, Error as _, MapAccess, SeqAccess,
+    VariantAccess, Visitor,
+};
 
 use crate::ast::Block;
 use crate::error::BudgetError;
@@ -16,6 +22,437 @@ fn map_csv_error(e: csv::Error) -> Box<dyn Error> {
     }
 }
 
+/// Tracks the running depth/node/byte totals while a streaming visitor builds
+/// a `Value` from a serde deserializer. Charging during the parse stops
+/// anchor/alias amplification and huge flat payloads before the DOM exists
+/// (§13, §17.2).
+struct ParseBudget {
+    depth: usize,
+    nodes: usize,
+    bytes: usize,
+    max_depth: Option<usize>,
+    max_nodes: Option<usize>,
+    max_bytes: Option<usize>,
+}
+
+impl ParseBudget {
+    fn new(rt: &Evaluator<'_>) -> Self {
+        Self {
+            depth: 0,
+            nodes: 0,
+            bytes: 0,
+            max_depth: rt.state.limits.max_value_depth,
+            max_nodes: rt.state.limits.max_value_nodes,
+            max_bytes: rt.state.limits.max_value_bytes,
+        }
+    }
+
+    fn check_depth(&self) -> Result<(), String> {
+        if let Some(limit) = self.max_depth {
+            if self.depth > limit {
+                return Err(format!(
+                    "resource limit exceeded: max value depth ({limit})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn charge_node(&mut self) -> Result<(), String> {
+        self.nodes = self.nodes.saturating_add(1);
+        if let Some(limit) = self.max_nodes {
+            if self.nodes > limit {
+                return Err(format!(
+                    "resource limit exceeded: max value nodes ({limit})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, added: usize) -> Result<(), String> {
+        self.bytes = self.bytes.saturating_add(added);
+        if let Some(limit) = self.max_bytes {
+            if self.bytes > limit {
+                return Err(format!("value byte limit exceeded (max {limit})"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CodecKind {
+    Json,
+    Yaml,
+}
+
+impl CodecKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            CodecKind::Json => "JSON.parse error",
+            CodecKind::Yaml => "YAML.parse error",
+        }
+    }
+}
+
+const JSON_NUMBER_TAG: &str = "$serde_json::private::Number";
+
+struct ValueSeed<'a> {
+    budget: &'a mut ParseBudget,
+    kind: CodecKind,
+}
+
+impl<'a, 'de> DeserializeSeed<'de> for ValueSeed<'a> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(ValueVisitor {
+            budget: self.budget,
+            kind: self.kind,
+        })
+    }
+}
+
+struct ValueVisitor<'a> {
+    budget: &'a mut ParseBudget,
+    kind: CodecKind,
+}
+
+impl<'a> ValueVisitor<'a> {
+    fn charge_scalar<E: de::Error>(&mut self) -> Result<(), E> {
+        self.budget.charge_node().map_err(E::custom)
+    }
+
+    fn charge_str<E: de::Error>(&mut self, len: usize) -> Result<(), E> {
+        self.budget.charge_node().map_err(E::custom)?;
+        self.budget.charge_bytes(len).map_err(E::custom)
+    }
+
+    fn float_error<E: de::Error>(&self, repr: impl fmt::Display) -> E {
+        E::custom(format!(
+            "{}: number {repr} is not an integer (Float is unsupported)",
+            self.kind.prefix()
+        ))
+    }
+
+    fn out_of_range_error<E: de::Error>(&self, repr: impl fmt::Display) -> E {
+        E::custom(format!(
+            "{}: number {repr} is out of range for Int",
+            self.kind.prefix()
+        ))
+    }
+}
+
+impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self.kind {
+            CodecKind::Json => "a JSON value",
+            CodecKind::Yaml => "a YAML value",
+        })
+    }
+
+    fn visit_bool<E: de::Error>(mut self, v: bool) -> Result<Value, E> {
+        self.charge_scalar()?;
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(mut self, v: i64) -> Result<Value, E> {
+        self.charge_scalar()?;
+        Ok(Value::Int(v))
+    }
+
+    fn visit_u64<E: de::Error>(mut self, v: u64) -> Result<Value, E> {
+        self.charge_scalar()?;
+        match i64::try_from(v) {
+            Ok(i) => Ok(Value::Int(i)),
+            Err(_) => Err(self.out_of_range_error(v)),
+        }
+    }
+
+    fn visit_i128<E: de::Error>(self, v: i128) -> Result<Value, E> {
+        Err(self.out_of_range_error(v))
+    }
+
+    fn visit_u128<E: de::Error>(self, v: u128) -> Result<Value, E> {
+        Err(self.out_of_range_error(v))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+        Err(self.float_error(format_args!("{v:?}")))
+    }
+
+    fn visit_str<E: de::Error>(mut self, v: &str) -> Result<Value, E> {
+        self.charge_str(v.len())?;
+        Ok(Value::Str(v.to_string()))
+    }
+
+    fn visit_string<E: de::Error>(mut self, v: String) -> Result<Value, E> {
+        self.charge_str(v.len())?;
+        Ok(Value::Str(v))
+    }
+
+    fn visit_none<E: de::Error>(mut self) -> Result<Value, E> {
+        self.charge_scalar()?;
+        Ok(Value::Nil)
+    }
+
+    fn visit_unit<E: de::Error>(mut self) -> Result<Value, E> {
+        self.charge_scalar()?;
+        Ok(Value::Nil)
+    }
+
+    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        ValueSeed {
+            budget: self.budget,
+            kind: self.kind,
+        }
+        .deserialize(deserializer)
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Value, A::Error>
+    where
+        A: EnumAccess<'de>,
+    {
+        // serde_yaml exposes a tagged value (`!x foo`) as an enum whose variant
+        // name is the tag; the tag itself is dropped so the inner value is
+        // decoded as normal.
+        let (_tag, variant) = data.variant_seed(IgnoredKeySeed)?;
+        variant.newtype_variant_seed(ValueSeed {
+            budget: self.budget,
+            kind: self.kind,
+        })
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        self.budget.charge_node().map_err(A::Error::custom)?;
+        self.budget.depth = self.budget.depth.saturating_add(1);
+        self.budget.check_depth().map_err(A::Error::custom)?;
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(ValueSeed {
+            budget: &mut *self.budget,
+            kind: self.kind,
+        })? {
+            items.push(item);
+        }
+        self.budget.depth -= 1;
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let first = map.next_key_seed(MapKeySeed { kind: self.kind })?;
+        // `serde_json` with `arbitrary_precision` smuggles a Number as a
+        // single-entry map keyed by `$serde_json::private::Number`; decode its
+        // raw digits as an integer or the exact float / out-of-range error
+        // (§17.2).
+        if self.kind == CodecKind::Json {
+            if let Some(ref k) = first {
+                if k == JSON_NUMBER_TAG {
+                    let raw: String = map.next_value()?;
+                    return self.decode_json_number(&raw).map_err(A::Error::custom);
+                }
+            }
+        }
+
+        self.budget.charge_node().map_err(A::Error::custom)?;
+        self.budget.depth = self.budget.depth.saturating_add(1);
+        self.budget.check_depth().map_err(A::Error::custom)?;
+
+        let mut entries: BTreeMap<String, Value> = BTreeMap::new();
+        if let Some(mut key) = first {
+            loop {
+                self.budget
+                    .charge_bytes(key.len())
+                    .map_err(A::Error::custom)?;
+                let value = map.next_value_seed(ValueSeed {
+                    budget: &mut *self.budget,
+                    kind: self.kind,
+                })?;
+                // YAML mappings reject duplicate keys to prevent silent data loss
+                // (§17.2); JSON preserves "last wins" for now and will tighten it
+                // in a follow-up.
+                if self.kind == CodecKind::Yaml && entries.contains_key(&key) {
+                    return Err(A::Error::custom(format!(
+                        "YAML.parse error: duplicate map key \"{key}\""
+                    )));
+                }
+                entries.insert(key, value);
+                match map.next_key_seed(MapKeySeed { kind: self.kind })? {
+                    Some(next) => key = next,
+                    None => break,
+                }
+            }
+        }
+        self.budget.depth -= 1;
+        Ok(Value::Map(entries))
+    }
+}
+
+impl ValueVisitor<'_> {
+    fn decode_json_number(&self, raw: &str) -> Result<Value, String> {
+        if raw.contains(['.', 'e', 'E']) {
+            return Err(format!(
+                "{}: number {raw} is not an integer (Float is unsupported)",
+                self.kind.prefix()
+            ));
+        }
+        match raw.parse::<i64>() {
+            Ok(i) => Ok(Value::Int(i)),
+            Err(_) => Err(format!(
+                "{}: number {raw} is out of range for Int",
+                self.kind.prefix()
+            )),
+        }
+    }
+}
+
+/// Seed used to decode the tag name of a serde_yaml enum variant; the tag is
+/// transparent, so the name itself is discarded.
+struct IgnoredKeySeed;
+
+impl<'de> DeserializeSeed<'de> for IgnoredKeySeed {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(IgnoredKeyVisitor)
+    }
+}
+
+struct IgnoredKeyVisitor;
+
+impl<'de> Visitor<'de> for IgnoredKeyVisitor {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a YAML tag")
+    }
+    fn visit_str<E: de::Error>(self, _v: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_string<E: de::Error>(self, _v: String) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _v: u64) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+struct MapKeySeed {
+    kind: CodecKind,
+}
+
+impl<'de> DeserializeSeed<'de> for MapKeySeed {
+    type Value = String;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<String, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(MapKeyVisitor { kind: self.kind })
+    }
+}
+
+struct MapKeyVisitor {
+    kind: CodecKind,
+}
+
+impl<'de> Visitor<'de> for MapKeyVisitor {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self.kind {
+            CodecKind::Json => "a JSON object key",
+            CodecKind::Yaml => "a YAML mapping key",
+        })
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
+        Ok(v.to_string())
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<String, E> {
+        Ok(v)
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<String, E> {
+        if self.kind == CodecKind::Yaml {
+            Ok(v.to_string())
+        } else {
+            Err(E::custom("JSON object keys must be strings"))
+        }
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<String, E> {
+        if self.kind == CodecKind::Yaml {
+            Ok(v.to_string())
+        } else {
+            Err(E::custom("JSON object keys must be strings"))
+        }
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<String, E> {
+        if self.kind == CodecKind::Yaml {
+            Ok(v.to_string())
+        } else {
+            Err(E::custom("JSON object keys must be strings"))
+        }
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<String, E> {
+        if self.kind == CodecKind::Yaml {
+            Ok(format!("{v:?}"))
+        } else {
+            Err(E::custom("JSON object keys must be strings"))
+        }
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<String, E> {
+        if self.kind == CodecKind::Yaml {
+            Ok("null".to_string())
+        } else {
+            Err(E::custom("JSON object keys must be strings"))
+        }
+    }
+    fn visit_none<E: de::Error>(self) -> Result<String, E> {
+        self.visit_unit()
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, _seq: A) -> Result<String, A::Error> {
+        Err(A::Error::custom(format!(
+            "{}: unsupported mapping key of type Sequence",
+            self.kind.prefix()
+        )))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, _map: A) -> Result<String, A::Error> {
+        Err(A::Error::custom(format!(
+            "{}: unsupported mapping key of type Mapping",
+            self.kind.prefix()
+        )))
+    }
+    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<String, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        MapKeySeed { kind: self.kind }.deserialize(deserializer)
+    }
+    fn visit_enum<A>(self, data: A) -> Result<String, A::Error>
+    where
+        A: EnumAccess<'de>,
+    {
+        let (_tag, variant) = data.variant_seed(IgnoredKeySeed)?;
+        variant.newtype_variant_seed(MapKeySeed { kind: self.kind })
+    }
+}
+
 pub fn builtin_json_parse(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
@@ -26,16 +463,18 @@ pub fn builtin_json_parse(
     // Accept a leading UTF-8 BOM to match `CSV.parse` / `YAML.parse` and files
     // produced by Windows editors (§17.2).
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let json_val: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| format!("JSON.parse error: {e}"))?;
-    let mut nodes = 0usize;
-    let val = json_to_value(
-        &json_val,
-        0,
-        rt.state.limits.max_value_depth,
-        &mut nodes,
-        rt.state.limits.max_value_nodes,
-    )?;
+    let mut budget = ParseBudget::new(rt);
+    let seed = ValueSeed {
+        budget: &mut budget,
+        kind: CodecKind::Json,
+    };
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let val = seed
+        .deserialize(&mut deserializer)
+        .map_err(|e| codec_parse_error(CodecKind::Json, e.to_string()))?;
+    deserializer
+        .end()
+        .map_err(|e| codec_parse_error(CodecKind::Json, e.to_string()))?;
     Ok(ExecFlow::Value(val))
 }
 
@@ -274,27 +713,6 @@ pub fn builtin_csv_generate(
     Ok(ExecFlow::Value(result))
 }
 
-/// `serde_yaml::Value` cannot represent integers outside `i64` / `u64`, so
-/// its deserializer rejects `i128` / `u128` scalars before our number
-/// conversion runs. Extract the offending digits from that specific error so
-/// the codec can emit the same out-of-range wording as `JSON.parse`.
-fn yaml_out_of_range_number(msg: &str) -> Option<&str> {
-    let marker = "invalid type: integer `";
-    let start = msg.find(marker)? + marker.len();
-    let rest = &msg[start..];
-    let end = rest.find('`')?;
-    let raw = &rest[..end];
-    let suffix = &rest[end + 1..];
-    if !(suffix.contains("as i128") || suffix.contains("as u128")) {
-        return None;
-    }
-    let mut chars = raw.chars();
-    let first = chars.next()?;
-    let valid =
-        (first.is_ascii_digit() || first == '-') && raw != "-" && chars.all(|c| c.is_ascii_digit());
-    valid.then_some(raw)
-}
-
 pub fn builtin_yaml_parse(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
@@ -302,22 +720,44 @@ pub fn builtin_yaml_parse(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let text = expect_string(args.first())?;
-    let yaml_val: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| {
-        let msg = e.to_string();
-        match yaml_out_of_range_number(&msg) {
-            Some(raw) => format!("YAML.parse error: number {raw} is out of range for Int"),
-            None => format!("YAML.parse error: {msg}"),
-        }
-    })?;
-    let mut nodes = 0usize;
-    let val = yaml_to_value(
-        &yaml_val,
-        0,
-        rt.state.limits.max_value_depth,
-        &mut nodes,
-        rt.state.limits.max_value_nodes,
-    )?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut budget = ParseBudget::new(rt);
+    let seed = ValueSeed {
+        budget: &mut budget,
+        kind: CodecKind::Yaml,
+    };
+    let deserializer = serde_yaml::Deserializer::from_str(text);
+    let val = seed
+        .deserialize(deserializer)
+        .map_err(|e| codec_parse_error(CodecKind::Yaml, e.to_string()))?;
     Ok(ExecFlow::Value(val))
+}
+
+/// Normalizes a serde error back to flare's codec wording. Visitor errors
+/// already carry the `{JSON,YAML}.parse error:` prefix, which the deserializer
+/// may wrap in a path (`a: …`) or a trailing location (` at line N column M`);
+/// recover the flare message and keep budget breaches uncatchable (§17.2).
+fn codec_parse_error(kind: CodecKind, msg: String) -> Box<dyn Error> {
+    let prefix = kind.prefix();
+    let core = match msg.find(prefix) {
+        Some(idx) => strip_serde_location(&msg[idx..]).to_string(),
+        None => format!("{prefix}: {}", strip_serde_location(&msg)),
+    };
+    if core.contains("resource limit exceeded") || core.contains("value byte limit exceeded") {
+        BudgetError::new(core).into()
+    } else {
+        core.into()
+    }
+}
+
+fn strip_serde_location(msg: &str) -> &str {
+    if let Some(at) = msg.rfind(" at line ") {
+        let rest = &msg[at + " at line ".len()..];
+        if rest.contains("column ") {
+            return &msg[..at];
+        }
+    }
+    msg
 }
 
 pub fn builtin_yaml_generate(
@@ -347,80 +787,6 @@ pub fn builtin_yaml_generate(
     let result = Value::Str(text);
     validate_value_budget(rt, &result)?;
     Ok(ExecFlow::Value(result))
-}
-
-fn json_to_value(
-    val: &serde_json::Value,
-    depth: usize,
-    max_depth: Option<usize>,
-    nodes: &mut usize,
-    max_nodes: Option<usize>,
-) -> Result<Value, Box<dyn Error>> {
-    if let Some(limit) = max_depth {
-        if depth > limit {
-            return Err(BudgetError::new(format!(
-                "resource limit exceeded: max value depth ({limit})"
-            ))
-            .into());
-        }
-    }
-    *nodes = nodes.saturating_add(1);
-    if let Some(limit) = max_nodes {
-        if *nodes > limit {
-            return Err(BudgetError::new(format!(
-                "resource limit exceeded: max value nodes ({limit})"
-            ))
-            .into());
-        }
-    }
-    Ok(match val {
-        serde_json::Value::Null => Value::Nil,
-        serde_json::Value::Bool(b) => Value::Bool(*b),
-        serde_json::Value::Number(n) => {
-            // `arbitrary_precision` keeps integer tokens exact instead of
-            // widening them to a lossy f64, so classify by syntax: float
-            // tokens (`.`, `e`, or `E`) are unsupported (§14), while any other
-            // token that does not fit `i64` is an out-of-range integer.
-            let raw = n.as_str();
-            if let Some(i) = n.as_i64() {
-                Value::Int(i)
-            } else if raw.contains(['.', 'e', 'E']) {
-                // JSON floats have no flare representation (§14); Opaque is
-                // reserved for values read from the emulator and cannot be
-                // created by a script (§3).
-                return Err(format!(
-                    "JSON.parse error: number {raw} is not an integer (Float is unsupported)"
-                )
-                .into());
-            } else {
-                return Err(
-                    format!("JSON.parse error: number {raw} is out of range for Int").into(),
-                );
-            }
-        }
-        serde_json::Value::String(s) => Value::Str(s.clone()),
-        serde_json::Value::Array(arr) => {
-            let next_depth = depth.saturating_add(1);
-            let mut items = Vec::with_capacity(arr.len());
-            for item in arr {
-                items.push(json_to_value(
-                    item, next_depth, max_depth, nodes, max_nodes,
-                )?);
-            }
-            Value::Array(items)
-        }
-        serde_json::Value::Object(obj) => {
-            let next_depth = depth.saturating_add(1);
-            let mut map = BTreeMap::new();
-            for (k, v) in obj {
-                map.insert(
-                    k.clone(),
-                    json_to_value(v, next_depth, max_depth, nodes, max_nodes)?,
-                );
-            }
-            Value::Map(map)
-        }
-    })
 }
 
 fn value_to_json(val: &Value) -> Result<serde_json::Value, Box<dyn Error>> {
@@ -469,106 +835,6 @@ fn value_to_json(val: &Value) -> Result<serde_json::Value, Box<dyn Error>> {
         Value::AuthSession(session) => value_to_json(&session.user_value())?,
         Value::RedactedToken(tok) => serde_json::Value::String(tok.to_string()),
         other => return Err(format!("cannot convert {} to JSON", other.type_name()).into()),
-    })
-}
-
-/// Converts a YAML mapping key to the `Str` key used by flare maps.
-///
-/// YAML mappings may use any value as a key, while flare maps are keyed by
-/// strings. Scalar keys use their YAML scalar spelling (`null`, `true`, numbers,
-/// or the string content itself). Tags on a key are ignored, matching how
-/// tagged values are decoded. Sequence and mapping keys have no string form and
-/// are rejected with a `YAML.parse error`.
-fn yaml_key_to_string(key: &serde_yaml::Value) -> Result<String, Box<dyn Error>> {
-    Ok(match key {
-        serde_yaml::Value::String(s) => s.clone(),
-        serde_yaml::Value::Number(n) => n.to_string(),
-        serde_yaml::Value::Bool(b) => b.to_string(),
-        serde_yaml::Value::Null => "null".to_string(),
-        serde_yaml::Value::Tagged(tagged) => yaml_key_to_string(&tagged.value)?,
-        serde_yaml::Value::Sequence(_) => {
-            return Err("YAML.parse error: unsupported mapping key of type Sequence".into())
-        }
-        serde_yaml::Value::Mapping(_) => {
-            return Err("YAML.parse error: unsupported mapping key of type Mapping".into())
-        }
-    })
-}
-
-fn yaml_to_value(
-    val: &serde_yaml::Value,
-    depth: usize,
-    max_depth: Option<usize>,
-    nodes: &mut usize,
-    max_nodes: Option<usize>,
-) -> Result<Value, Box<dyn Error>> {
-    if let Some(limit) = max_depth {
-        if depth > limit {
-            return Err(BudgetError::new(format!(
-                "resource limit exceeded: max value depth ({limit})"
-            ))
-            .into());
-        }
-    }
-    *nodes = nodes.saturating_add(1);
-    if let Some(limit) = max_nodes {
-        if *nodes > limit {
-            return Err(BudgetError::new(format!(
-                "resource limit exceeded: max value nodes ({limit})"
-            ))
-            .into());
-        }
-    }
-    Ok(match val {
-        serde_yaml::Value::Null => Value::Nil,
-        serde_yaml::Value::Bool(b) => Value::Bool(*b),
-        serde_yaml::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Int(i)
-            } else if n.is_u64() {
-                // YAML positive integers above i64::MAX land in the u64
-                // representation, so `as_i64` returned None here.
-                return Err(format!("YAML.parse error: number {n} is out of range for Int").into());
-            } else {
-                // YAML floats have no flare representation (§14); Opaque is
-                // reserved for values read from the emulator and cannot be
-                // created by a script (§3). Match the JSON.parse wording so
-                // the same input class fails consistently.
-                return Err(format!(
-                    "YAML.parse error: number {n} is not an integer (Float is unsupported)"
-                )
-                .into());
-            }
-        }
-        serde_yaml::Value::String(s) => Value::Str(s.clone()),
-        serde_yaml::Value::Sequence(seq) => {
-            let next_depth = depth.saturating_add(1);
-            let mut items = Vec::with_capacity(seq.len());
-            for item in seq {
-                items.push(yaml_to_value(
-                    item, next_depth, max_depth, nodes, max_nodes,
-                )?);
-            }
-            Value::Array(items)
-        }
-        serde_yaml::Value::Mapping(map) => {
-            let next_depth = depth.saturating_add(1);
-            let mut m = BTreeMap::new();
-            for (k, v) in map {
-                let key_str = yaml_key_to_string(k)?;
-                if m.contains_key(&key_str) {
-                    return Err(format!("YAML.parse error: duplicate map key \"{key_str}\"").into());
-                }
-                m.insert(
-                    key_str,
-                    yaml_to_value(v, next_depth, max_depth, nodes, max_nodes)?,
-                );
-            }
-            Value::Map(m)
-        }
-        serde_yaml::Value::Tagged(tagged) => {
-            yaml_to_value(&tagged.value, depth, max_depth, nodes, max_nodes)?
-        }
     })
 }
 

@@ -823,3 +823,5 @@ Keys that collide after conversion, such as the number `1` and the string `"1"`,
 
 `JSON.parse`, `CSV.parse`, and `YAML.parse` all strip one leading UTF-8 BOM (`U+FEFF`) before parsing, matching the script reader (§2) so files produced by Windows editors round-trip without a decode error.
 
+`JSON.parse` and `YAML.parse` build the resulting `Value` as a streaming deserializer visits each event, charging `max_value_depth`, `max_value_nodes`, and `max_value_bytes` while the parse runs. A payload that crosses a budget is rejected before the full DOM is allocated; for `YAML.parse` this also stops anchor / alias amplification, because serde_yaml replays each alias as a fresh event stream and every event is charged separately. Exceeding a budget is a positioned, uncatchable `BudgetError` with the usual wording (`resource limit exceeded: max value nodes (N)`, `… max value depth (N)`, or `value byte limit exceeded (max N)`).
+

@@ -1125,3 +1125,47 @@ YAML.generate(data)
             .unwrap();
     assert_eq!(empty_res, Value::Str(String::new()));
 }
+
+/// Streaming visitors charge depth / nodes / bytes while parsing, so a huge
+/// flat JSON array fails before allocating the whole DOM.
+#[test]
+fn json_parse_rejects_huge_flat_array_before_building_dom() {
+    // 400_000 ones well above the default max_value_nodes (100_000).
+    let count = 400_000usize;
+    let mut body = String::with_capacity(count * 2);
+    body.push('[');
+    for i in 0..count {
+        if i > 0 {
+            body.push(',');
+        }
+        body.push('1');
+    }
+    body.push(']');
+    let script = format!("JSON.parse({})", serde_json::to_string(&body).unwrap());
+    let err = run_script(&script).unwrap_err().to_string();
+    assert!(
+        err.contains("max value nodes"),
+        "expected streaming node-budget failure, got: {err}"
+    );
+}
+
+/// serde_yaml replays alias events, so a budget that charges per emitted
+/// scalar stops anchor/alias amplification before the DOM exists.
+#[test]
+fn yaml_parse_rejects_alias_amplification_before_building_dom() {
+    let anchored = "a".repeat(4096);
+    let mut body = format!("- &x \"{anchored}\"\n");
+    for _ in 0..400 {
+        body.push_str("- *x\n");
+    }
+    let limits = RuntimeLimits::default().with_max_value_bytes(1024 * 1024);
+    let yaml_literal = serde_json::to_string(&body).unwrap();
+    let script = format!("YAML.parse({yaml_literal})");
+    let err = run_script_with_services_and_limits(&script, Services::in_memory(), limits)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("value byte limit exceeded"),
+        "expected streaming byte-budget failure, got: {err}"
+    );
+}
