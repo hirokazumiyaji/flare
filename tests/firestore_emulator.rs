@@ -196,18 +196,24 @@ set("{b}", {{n: 2}})
   col("{col}").where("__name__", "==", "{a}").get().map {{ |r| r["__name__"] }},
   col("{col}").where("__name__", "!=", "{a}").get().map {{ |r| r["__name__"] }},
   col("{col}").where("__name__", "in", ["{a}", "{b}"]).get().map {{ |r| r["__name__"] }},
-  col("{col}").where("__name__", ">", "{a}").get()
+  col("{col}").where("__name__", ">", "{a}").get().map {{ |r| r["__name__"] }},
+  col("{col}").where("__name__", "<=", "{a}").get().map {{ |r| r["__name__"] }}
 ]"#
     );
     let out = run_script_with_firestore(&script, fs).unwrap();
     let Value::Array(rows) = out else {
         panic!("expected array");
     };
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
     assert_eq!(rows[0], Value::Array(vec![Value::Str(a.clone())]));
     assert_eq!(rows[1], Value::Array(vec![Value::Str(b.clone())]));
-    assert_eq!(rows[2], Value::Array(vec![Value::Str(a), Value::Str(b)]));
-    assert_eq!(rows[3], Value::Array(vec![]));
+    assert_eq!(
+        rows[2],
+        Value::Array(vec![Value::Str(a.clone()), Value::Str(b.clone())])
+    );
+    // `>` / `<=` on `__name__` compare relative paths lexicographically (#406).
+    assert_eq!(rows[3], Value::Array(vec![Value::Str(b)]));
+    assert_eq!(rows[4], Value::Array(vec![Value::Str(a)]));
 }
 
 #[test]

@@ -64,15 +64,46 @@ fn supports_timestamp_and_query() {
 }
 
 #[test]
-fn document_name_filter_ordering_operators_match_nothing() {
-    // `==` / `!=` / `in` counts are covered by
-    // `document_name_filters_match_relative_paths`; ordering operators have
-    // no document-name ordering, so they match nothing on both backends.
-    let out = run_script(
-        "set(doc(\"users/a\"), {n: 1})\ncol(\"users\").where(\"__name__\", \">\", \"users/a\").get()",
-    )
+fn document_name_range_filters_compare_relative_paths_lexicographically() {
+    // `>` / `>=` / `<` / `<=` on `__name__` use the same lexicographic order
+    // as `order_by("__name__")`, so `where("__name__", ">", last) + limit`
+    // is the supported keyset pagination form (#406).
+    let setup = r#"set("a/1", {n: 1})
+set("a/2", {n: 2})
+set("a/3", {n: 3})"#;
+    let out = run_script(&format!(
+        r#"{setup}
+[
+  col("a").where("__name__", ">", "a/1").get().map {{ |r| r["__name__"] }},
+  col("a").where("__name__", ">=", "a/2").count(),
+  col("a").where("__name__", "<", "a/3").get().map {{ |r| r["__name__"] }},
+  col("a").where("__name__", "<=", "a/2").get().map {{ |r| r["__name__"] }},
+]"#
+    ))
     .unwrap();
-    assert_eq!(out, Value::Array(vec![]));
+    assert_eq!(
+        out,
+        Value::Array(vec![
+            Value::Array(vec![Value::Str("a/2".into()), Value::Str("a/3".into())]),
+            Value::Int(2),
+            Value::Array(vec![Value::Str("a/1".into()), Value::Str("a/2".into())]),
+            Value::Array(vec![Value::Str("a/1".into()), Value::Str("a/2".into())]),
+        ])
+    );
+}
+
+#[test]
+fn document_name_array_contains_filters_are_rejected() {
+    // `__name__` holds a reference, not an array; Firestore rejects
+    // `array_contains*` on it, so flare rejects it at query construction
+    // (#406).
+    for op in ["array_contains", "array_contains_any"] {
+        let err = run_script(&format!(r#"col("a").where("__name__", "{op}", "a/1")"#)).unwrap_err();
+        assert!(
+            format!("{err}").contains(&format!("{op} filter is not supported on __name__")),
+            "{op}: {err}"
+        );
+    }
 }
 
 #[test]

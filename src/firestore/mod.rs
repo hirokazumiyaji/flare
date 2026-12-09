@@ -711,6 +711,16 @@ pub(crate) fn validate_query_filter(
     value: &Value,
 ) -> Result<(), Box<dyn Error>> {
     if is_document_name_field(field) {
+        // `__name__` は reference 型で配列を保持しない。Firestore も
+        // `documentId()` に対する `array_contains` / `array_contains_any` を
+        // 拒否するため、クエリ実行前に同じエラーで止める。
+        if matches!(op, QueryOp::ArrayContains | QueryOp::ArrayContainsAny) {
+            let op_name = match op {
+                QueryOp::ArrayContains => "array_contains",
+                _ => "array_contains_any",
+            };
+            return Err(format!("{op_name} filter is not supported on {field}").into());
+        }
         validate_document_id_filter_value(field, value)?;
     } else {
         check_query_value_size(field, value)?;
@@ -899,6 +909,12 @@ fn matches_document_name_filter(
     // どちらでも同じ意味になるよう、正規化済みの値だけを使う。
     let value = normalized_value.as_ref().unwrap_or(&filter.value);
     let is_path = |value: &Value| matches!(value, Value::Str(actual) if actual == path);
+    // 範囲演算子は `order_by("__name__")` と同じ順序で相対パス文字列を比較する。
+    let compare = |predicate: fn(Ordering) -> bool| match value {
+        Value::Str(expected) => predicate(path.cmp(expected.as_str())),
+        _ => false,
+    };
+    use Ordering::{Equal, Greater, Less};
     match filter.op {
         QueryOp::Eq => is_path(value),
         QueryOp::Ne => !is_path(value),
@@ -913,7 +929,10 @@ fn matches_document_name_filter(
             _ => false,
         },
         QueryOp::ArrayContains | QueryOp::ArrayContainsAny => false,
-        QueryOp::Gt | QueryOp::Ge | QueryOp::Lt | QueryOp::Le => false,
+        QueryOp::Gt => compare(|o| matches!(o, Greater)),
+        QueryOp::Ge => compare(|o| matches!(o, Greater | Equal)),
+        QueryOp::Lt => compare(|o| matches!(o, Less)),
+        QueryOp::Le => compare(|o| matches!(o, Less | Equal)),
     }
 }
 
