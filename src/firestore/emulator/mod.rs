@@ -849,6 +849,11 @@ fn run_count_aggregation_for_query(
     query: &QueryRef,
     server_filters: &[QueryFilter],
 ) -> Result<Option<i64>, Box<dyn Error>> {
+    // `order_by` は暗黙の存在フィルタで、集計 RPC には渡せない。
+    // ローカルの候補スキャンにフォールバックして `get().len()` と揃える。
+    if !query.order_by.is_empty() {
+        return Ok(None);
+    }
     if !aggregation_covers_filters(&query.filters) {
         return Ok(None);
     }
@@ -1120,7 +1125,12 @@ fn run_count_fallback(fs: &FirestoreEmulator, query: &QueryRef) -> Result<i64, B
     // shared matcher decides. Needed so locally-evaluated operators
     // (`array_contains`, multi-AND leftovers, …) affect the count.
     let rows = run_query_candidates(fs, parent.as_deref(), sq, &query.filters)?;
-    i64::try_from(rows.len()).map_err(|_| "query count overflow".into())
+    let order_by = super::parse_order_by(query)?;
+    let matched = rows
+        .iter()
+        .filter(|(_, doc)| super::candidate_has_order_fields(doc, &order_by))
+        .count();
+    i64::try_from(matched).map_err(|_| "query count overflow".into())
 }
 
 /// Count fallback with the budget applied while streaming candidates.
@@ -1137,7 +1147,15 @@ fn run_count_fallback_bounded(
 ) -> Result<i64, Box<dyn Error>> {
     let server_filters = server_prefilters(&query.filters);
     let (parent, sq) = count_candidates_query(fs, query, &server_filters)?;
-    run_count_candidates_bounded(fs, parent.as_deref(), sq, &query.filters, max_results)
+    let order_by = super::parse_order_by(query)?;
+    run_count_candidates_bounded(
+        fs,
+        parent.as_deref(),
+        sq,
+        &query.filters,
+        &order_by,
+        max_results,
+    )
 }
 
 /// Build the server query used to generate count-fallback candidates.
@@ -1172,6 +1190,7 @@ fn run_count_candidates_bounded(
     parent: Option<&str>,
     query: StructuredQuery,
     filters: &[QueryFilter],
+    order_by: &[(super::QueryFieldPath, super::Direction)],
     max_results: usize,
 ) -> Result<i64, Box<dyn Error>> {
     let db = &fs.client.db;
@@ -1181,6 +1200,7 @@ fn run_count_candidates_bounded(
     let resource_root = db.get_documents_path();
     let max_value_depth = fs.max_value_depth;
     let filters = filters.to_vec();
+    let order_by = order_by.to_vec();
     let (matched, exceeded) = client::run_operation(
         &fs.client.runtime,
         fs.client.operation_timeout,
@@ -1221,6 +1241,9 @@ fn run_count_candidates_bounded(
                     &field_paths,
                     &normalized_values,
                 ) {
+                    continue;
+                }
+                if !super::candidate_has_order_fields(&fields, &order_by) {
                     continue;
                 }
                 matched += 1;

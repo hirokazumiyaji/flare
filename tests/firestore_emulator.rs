@@ -1718,6 +1718,28 @@ set("{collection}/m", {{v: 2, tags: ["x"], active: true}})
 }
 
 #[test]
+fn emulator_unpaged_count_matches_get_len_when_order_by_field_is_missing() {
+    // Shared with `unpaged_count_matches_get_len_when_order_by_field_is_missing`.
+    // `order_by` is an implicit existence filter: `count()` must drop
+    // documents that lack any ordered field (#402). With `order_by` present
+    // the emulator skips the `COUNT(*)` aggregation RPC and falls back to
+    // the local matcher.
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let collection = test_collection("count_order_by_existence");
+    let script = format!(
+        r#"set("{collection}/1", {{n: 1}})
+set("{collection}/2", {{m: 1}})
+q = col("{collection}").order_by("n")
+[q.get().len(), q.count()]"#
+    );
+    let out = run_script_with_firestore(&script, fs).unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(1)]));
+}
+
+#[test]
 fn emulator_count_and_path_page_handle_large_payloads() {
     let Some(fs) = emulator() else {
         eprintln!("skip: no emulator");
