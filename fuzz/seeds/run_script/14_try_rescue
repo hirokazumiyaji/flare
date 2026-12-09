@@ -1,0 +1,5 @@
+try {
+  raise("boom")
+} rescue |e| {
+  e
+}

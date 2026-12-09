@@ -1,0 +1,2 @@
+rows = CSV.parse("id,name\n1,alice\n")
+rows.each { |r| puts r["name"] }

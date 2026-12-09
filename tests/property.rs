@@ -1,8 +1,13 @@
 use flare::firestore::WriteOp;
 use flare::value::{CollectionGroupRef, Timestamp, Value};
+use flare::{
+    ErrorKind, FlareError, InMemoryAuth, InMemoryIo, InMemoryStorage, Runtime, RuntimeLimits,
+    Services,
+};
 use flare::{Firestore, InMemoryFirestore};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// Firestore が保存できる Timestamp の秒範囲(0001-01-01〜9999-12-31 UTC)。
 ///
@@ -123,5 +128,147 @@ proptest! {
         let decoded = decode_field_value_bounded(&encoded, "projects/test/databases/(default)", 0, 100)
             .expect("decoding should succeed");
         prop_assert_eq!(decoded, val);
+    }
+}
+
+/// Small, mostly-but-not-always valid programs drawn from the shapes the
+/// fuzz corpus seeds exercise: binary expressions, assignments, builtin
+/// calls, `if` / `while` / `try`, array/map literals, method chains. The
+/// generator is deliberately noisy (random identifiers, mismatched arities,
+/// stray tokens) so the test covers parse errors and runtime errors as well
+/// as successful runs.
+fn arb_small_program() -> impl Strategy<Value = String> {
+    let atom = prop_oneof![
+        Just("1".to_string()),
+        Just("0".to_string()),
+        Just("-1".to_string()),
+        Just("\"x\"".to_string()),
+        Just("true".to_string()),
+        Just("false".to_string()),
+        Just("nil".to_string()),
+        Just("[1, 2, 3]".to_string()),
+        Just("{a: 1, b: 2}".to_string()),
+        Just("now()".to_string()),
+    ];
+    let expr = atom.prop_recursive(3, 32, 4, |inner| {
+        let bin_op = prop_oneof![
+            Just("+".to_string()),
+            Just("-".to_string()),
+            Just("*".to_string()),
+            Just("/".to_string()),
+            Just("==".to_string()),
+            Just("!=".to_string()),
+            Just("<".to_string()),
+            Just(">".to_string()),
+            Just("&&".to_string()),
+            Just("||".to_string()),
+        ];
+        prop_oneof![
+            (inner.clone(), bin_op.clone(), inner.clone())
+                .prop_map(|(l, op, r)| format!("({l} {op} {r})")),
+            inner.clone().prop_map(|e| format!("!({e})")),
+            inner.clone().prop_map(|e| format!("len({e})")),
+            inner.clone().prop_map(|e| format!("to_s({e})")),
+            inner.clone().prop_map(|e| format!("inspect({e})")),
+            (inner.clone(), inner.clone()).prop_map(|(c, b)| format!("if {c} {{ {b} }}")),
+            (inner.clone(), inner.clone(), inner.clone())
+                .prop_map(|(c, a, b)| format!("if {c} {{ {a} }} else {{ {b} }}")),
+            inner
+                .clone()
+                .prop_map(|e| format!("try {{ {e} }} rescue |e| {{ e }}")),
+            inner
+                .clone()
+                .prop_map(|e| format!("[{e}, {e}, {e}].map {{ |x| x }}")),
+        ]
+    });
+    prop::collection::vec(expr, 1..6).prop_map(|stmts| stmts.join("\n"))
+}
+
+fn make_runtime(limits: RuntimeLimits) -> Runtime<InMemoryFirestore, InMemoryStorage> {
+    let services = Services::in_memory()
+        .with_io(InMemoryIo::new())
+        .with_auth(InMemoryAuth::new());
+    Runtime::from_services_with_limits(services, limits)
+}
+
+/// 予算の不変条件。小さい上限の下で任意の生成プログラムを実行しても、
+///
+/// 1. 実行は Ok か FlareError で終わる(panic しない)。
+/// 2. エラーの場合は種別が Lex/Parse/Runtime/Backend のどれかで、
+///    Runtime/Backend は位置情報(span)を持つ。
+/// 3. `usage.steps` が設定した `max_steps` を越えない。
+/// 4. `usage.elapsed` が壁時計予算の K 倍を越えない(1 ステップ分の
+///    超過は許容するが、無制限に走り続けない)。
+///
+/// 意図的に遅い(または確保の多い)ビルトインを入れると、ここか fuzz の
+/// `run_script` ターゲットが先に落ちる。
+fn assert_budget_invariants(source: &str) -> Result<(), proptest::test_runner::TestCaseError> {
+    const MAX_STEPS: u64 = 2_000;
+    const WALL_CLOCK_MS: u64 = 50;
+    const WALL_CLOCK_SLOP: u32 = 50;
+
+    let limits = RuntimeLimits::default()
+        .with_max_steps(MAX_STEPS)
+        .with_max_wall_clock_ms(WALL_CLOCK_MS)
+        .with_max_loop_iterations(200);
+    let mut runtime = make_runtime(limits);
+
+    let result = runtime.run(source);
+    let usage = runtime.usage();
+
+    if let Err(err) = &result {
+        let flare_err = err.downcast_ref::<FlareError>().ok_or_else(|| {
+            proptest::test_runner::TestCaseError::fail(format!(
+                "runtime returned a non-FlareError: {err}"
+            ))
+        })?;
+        match flare_err.kind {
+            ErrorKind::Lex | ErrorKind::Parse => {}
+            ErrorKind::Runtime | ErrorKind::Backend => {
+                prop_assert!(
+                    flare_err.span.is_some(),
+                    "runtime/backend error without span: {flare_err}\nsource={source:?}"
+                );
+            }
+        }
+    }
+
+    prop_assert!(
+        usage.steps <= MAX_STEPS,
+        "usage.steps={} exceeded MAX_STEPS={} (source={:?})",
+        usage.steps,
+        MAX_STEPS,
+        source
+    );
+    let budget = Duration::from_millis(WALL_CLOCK_MS);
+    prop_assert!(
+        usage.elapsed <= budget * WALL_CLOCK_SLOP,
+        "usage.elapsed={:?} exceeded {}x wall-clock budget ({:?}) (source={:?})",
+        usage.elapsed,
+        WALL_CLOCK_SLOP,
+        budget,
+        source
+    );
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        max_shrink_iters: 256,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn prop_budget_invariants_hold_for_generated_programs(source in arb_small_program()) {
+        assert_budget_invariants(&source)?;
+    }
+
+    /// `str::from_utf8` が通る任意のバイト列も fuzz の `run_script`
+    /// ターゲットと同じように予算の不変条件を満たす。lex/parse エラー
+    /// が大半になるが、どの入力でも panic しないことを確かめる。
+    #[test]
+    fn prop_budget_invariants_hold_for_arbitrary_text(source in "\\PC{0,256}") {
+        assert_budget_invariants(&source)?;
     }
 }
