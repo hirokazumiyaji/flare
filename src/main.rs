@@ -824,14 +824,18 @@ fn read_source(
     }
     // Keep the message `read_to_string` used for invalid UTF-8 within the
     // budget; only the oversized-input behaviour is meant to change here.
-    String::from_utf8(bytes)
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "stream did not contain valid UTF-8",
-            )
-        })
-        .map_err(Into::into)
+    let mut text = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })?;
+    // Editors on Windows prepend a UTF-8 BOM; strip one leading occurrence so
+    // the lexer sees the first real character (§2).
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(text)
 }
 
 fn read_stdin(max_source_bytes: Option<usize>) -> Result<String, Box<dyn Error>> {
@@ -956,5 +960,21 @@ mod source_read_tests {
             err.to_string(),
             "1:1: source exceeds maximum size of 32 bytes"
         );
+    }
+
+    #[test]
+    fn leading_utf8_bom_is_stripped() {
+        let mut bytes = Vec::from(b"\xef\xbb\xbf" as &[u8]);
+        bytes.extend_from_slice(b"puts 1\n");
+        let out = read_source(Cursor::new(bytes), Some(64)).unwrap();
+        assert_eq!(out, "puts 1\n");
+    }
+
+    #[test]
+    fn only_the_first_bom_is_stripped() {
+        let mut bytes = Vec::from(b"\xef\xbb\xbf" as &[u8]);
+        bytes.extend_from_slice(b"\xef\xbb\xbfputs 1\n");
+        let out = read_source(Cursor::new(bytes), Some(64)).unwrap();
+        assert_eq!(out, "\u{feff}puts 1\n");
     }
 }
