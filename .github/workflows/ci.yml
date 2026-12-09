@@ -168,11 +168,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: default
-            cargo_args: ""
-          # Issue #99 asks for this leg explicitly. `default` now enables the
+          # Issue #99 asks for this leg explicitly. `default` enables the
           # `cli` feature, so only this leg proves that the library still
-          # compiles when embedders opt out of terminal control.
+          # compiles when embedders opt out of terminal control.  The
+          # `default` leg itself is covered by `Test (ubuntu-24.04)` and is
+          # not duplicated here.
           - name: no-default-features
             cargo_args: "--no-default-features"
           - name: emulator
@@ -191,6 +191,12 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # Per-leg cache key: without it, every leg resolves to the same
+        # key and the first (smallest) leg saves a cache that the emulator
+        # leg then "hits" without the compiled artifacts it needs, forcing
+        # a full rebuild of ~200 crates every run.
+        with:
+          key: ${{ matrix.name }}
 
       - name: Test ${{ matrix.name }} build
         run: cargo test --all-targets --locked ${{ matrix.cargo_args }}

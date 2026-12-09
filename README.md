@@ -214,7 +214,7 @@ When connected to a persistent emulator, rerunning a command or splitting integr
 
 ## CI / CD (GitHub Actions)
 
-- **Required status checks for `main`:** `Dependency check (cargo-deny)`, `Documentation`, `Test (ubuntu-24.04)`, `Test (macos-26)`, `feature-builds (default)`, `feature-builds (no-default-features)`, `feature-builds (emulator)`, and `integration-emulator`. A PR cannot be merged until every one of these checks is green.
+- **Required status checks for `main`:** `Dependency check (cargo-deny)`, `Documentation`, `Test (ubuntu-24.04)`, `Test (macos-26)`, `feature-builds (no-default-features)`, `feature-builds (emulator)`, and `integration-emulator`. A PR cannot be merged until every one of these checks is green.
 - **`test` job:** runs `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --all-targets --locked`, and `cargo build --release --bin fl --locked` with the pinned Rust toolchain and `Cargo.lock`; logs tool versions.
 - **`feature-builds` job:** checks the default, `--no-default-features`, and `--features emulator` build boundaries.
 - **`integration-emulator` job:** starts the Firestore, Storage, and Auth emulators with Firebase CLI 15.31.0, logs tool versions, and runs each integration suite. It runs the Firestore emulator suite twice against the same emulator to detect test interference.
