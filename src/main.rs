@@ -46,8 +46,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut history_file: Option<PathBuf> = None;
     // Every budget is finite by default: `fl` accepts arbitrary scripts, so an
     // unbounded recursion, loop, or nested value must be a reported error
-    // rather than a hang or a stack overflow.
-    let mut limits = RuntimeLimits::default();
+    // rather than a hang or a stack overflow. `--unlimited` is recorded as a
+    // flag and the base limits are chosen after the full argv is parsed, so an
+    // explicit `--max-*` always wins regardless of where it appears.
+    let mut unlimited = false;
+    let mut explicit_limits: Vec<Box<dyn FnOnce(&mut RuntimeLimits)>> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].to_str() {
@@ -125,78 +128,89 @@ fn run() -> Result<(), Box<dyn Error>> {
                 i += 2;
             }
             Some("--max-call-depth") => {
-                limits.max_call_depth = Some(parse_u64(&args, i, "--max-call-depth")? as usize);
+                let v = parse_u64(&args, i, "--max-call-depth")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_call_depth = Some(v)));
                 i += 2;
             }
             Some("--max-eval-depth") => {
-                limits.max_eval_depth = Some(parse_u64(&args, i, "--max-eval-depth")? as usize);
+                let v = parse_u64(&args, i, "--max-eval-depth")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_eval_depth = Some(v)));
                 i += 2;
             }
             Some("--max-steps") => {
-                limits.max_steps = Some(parse_u64(&args, i, "--max-steps")?);
+                let v = parse_u64(&args, i, "--max-steps")?;
+                explicit_limits.push(Box::new(move |l| l.max_steps = Some(v)));
                 i += 2;
             }
             Some("--max-loop-iterations") => {
-                limits.max_loop_iterations = Some(parse_u64(&args, i, "--max-loop-iterations")?);
+                let v = parse_u64(&args, i, "--max-loop-iterations")?;
+                explicit_limits.push(Box::new(move |l| l.max_loop_iterations = Some(v)));
                 i += 2;
             }
             Some("--max-wall-clock-ms") => {
-                limits.max_wall_clock = Some(Duration::from_millis(parse_u64(
-                    &args,
-                    i,
-                    "--max-wall-clock-ms",
-                )?));
+                let ms = parse_u64(&args, i, "--max-wall-clock-ms")?;
+                explicit_limits.push(Box::new(move |l| {
+                    l.max_wall_clock = Some(Duration::from_millis(ms))
+                }));
                 i += 2;
             }
             Some("--max-parser-depth") => {
-                limits.max_parser_depth = Some(parse_u64(&args, i, "--max-parser-depth")? as usize);
+                let v = parse_u64(&args, i, "--max-parser-depth")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_parser_depth = Some(v)));
                 i += 2;
             }
             Some("--max-source-bytes") => {
-                limits.max_source_bytes = Some(parse_u64(&args, i, "--max-source-bytes")? as usize);
+                let v = parse_u64(&args, i, "--max-source-bytes")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_source_bytes = Some(v)));
                 i += 2;
             }
             Some("--max-tokens") => {
-                limits.max_tokens = Some(parse_u64(&args, i, "--max-tokens")? as usize);
+                let v = parse_u64(&args, i, "--max-tokens")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_tokens = Some(v)));
                 i += 2;
             }
             Some("--max-value-nodes") => {
-                limits.max_value_nodes = Some(parse_u64(&args, i, "--max-value-nodes")? as usize);
+                let v = parse_u64(&args, i, "--max-value-nodes")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_value_nodes = Some(v)));
                 i += 2;
             }
             Some("--max-interpolation-depth") => {
-                limits.max_interpolation_depth =
-                    Some(parse_u64(&args, i, "--max-interpolation-depth")? as usize);
+                let v = parse_u64(&args, i, "--max-interpolation-depth")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_interpolation_depth = Some(v)));
                 i += 2;
             }
             Some("--max-value-depth") => {
-                limits.max_value_depth = Some(parse_u64(&args, i, "--max-value-depth")? as usize);
+                let v = parse_u64(&args, i, "--max-value-depth")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_value_depth = Some(v)));
                 i += 2;
             }
             Some("--max-query-results") => {
-                limits.max_query_results =
-                    Some(parse_u64(&args, i, "--max-query-results")? as usize);
+                let v = parse_u64(&args, i, "--max-query-results")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_query_results = Some(v)));
                 i += 2;
             }
             Some("--max-value-bytes") => {
-                limits.max_value_bytes = Some(parse_u64(&args, i, "--max-value-bytes")? as usize);
+                let v = parse_u64(&args, i, "--max-value-bytes")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_value_bytes = Some(v)));
                 i += 2;
             }
             Some("--max-string-bytes") => {
-                limits.max_string_bytes = Some(parse_u64(&args, i, "--max-string-bytes")? as usize);
+                let v = parse_u64(&args, i, "--max-string-bytes")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_string_bytes = Some(v)));
                 i += 2;
             }
             Some("--max-bytes-size") => {
-                limits.max_bytes_size = Some(parse_u64(&args, i, "--max-bytes-size")? as usize);
+                let v = parse_u64(&args, i, "--max-bytes-size")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_bytes_size = Some(v)));
                 i += 2;
             }
             Some("--max-file-io-bytes") => {
-                limits.max_file_io_bytes =
-                    Some(parse_u64(&args, i, "--max-file-io-bytes")? as usize);
+                let v = parse_u64(&args, i, "--max-file-io-bytes")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_file_io_bytes = Some(v)));
                 i += 2;
             }
             Some("--unlimited") => {
-                limits = RuntimeLimits::unlimited();
+                unlimited = true;
                 i += 1;
             }
             Some("--") => {
@@ -247,6 +261,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                 i += 1;
             }
         }
+    }
+
+    let mut limits = if unlimited {
+        RuntimeLimits::unlimited()
+    } else {
+        RuntimeLimits::default()
+    };
+    for apply in explicit_limits {
+        apply(&mut limits);
     }
 
     let project = resolve_project_config(|key| env::var(key).ok())?;
@@ -757,7 +780,11 @@ fn usage_text() -> String {
         flare::DEFAULT_MAX_FILE_IO_BYTES
     );
     line!("    --unlimited                 disable every budget (trusted scripts only;");
-    line!("                                recursion can then overflow the native stack)");
+    line!("                                recursion can then overflow the native stack).");
+    line!("                                Order-independent: an explicit --max-* always wins,");
+    line!(
+        "                                regardless of whether it precedes or follows --unlimited."
+    );
     line!();
     line!("  Storage backends:");
     line!("    auto       use the Storage emulator when FIREBASE_STORAGE_EMULATOR_HOST is set");

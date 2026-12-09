@@ -2495,3 +2495,19 @@ fn fl_version_prints_cargo_pkg_version() {
         assert_eq!(stdout, expected, "{arg}");
     }
 }
+
+#[test]
+fn fl_unlimited_and_max_steps_are_order_independent() {
+    for order in [
+        &["--max-steps", "1", "--unlimited", "-e", "a=1\nb=2\nc=3"][..],
+        &["--unlimited", "--max-steps", "1", "-e", "a=1\nb=2\nc=3"][..],
+    ] {
+        let out = Command::new(FL_EXE).args(order).output().expect("spawn fl");
+        assert!(!out.status.success(), "{order:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("step limit exceeded (max 1)"),
+            "{order:?}: {stderr:?}"
+        );
+    }
+}
