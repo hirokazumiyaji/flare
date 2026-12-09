@@ -110,9 +110,10 @@ impl Parser {
         Ok((out, spans))
     }
     fn parse_stmt(&mut self) -> Result<Stmt, Box<dyn Error>> {
+        let span = self.peek_span().unwrap_or(Span::new(1, 1));
         match self.peek() {
-            Token::Fn if matches!(self.peek_n(1), Some(Token::Ident(_))) => self.parse_def(),
-            Token::Return => self.parse_return(),
+            Token::Fn if matches!(self.peek_n(1), Some(Token::Ident(_))) => self.parse_def(span),
+            Token::Return => self.parse_return(span),
             Token::Ident(name) if self.peek_n(1) == Some(&Token::Eq) => {
                 let name = name.clone();
                 self.bump();
@@ -120,17 +121,23 @@ impl Parser {
                 Ok(Stmt::Assign {
                     name,
                     value: self.parse_expr()?,
+                    span,
                 })
             }
             _ => Ok(Stmt::Expr(self.parse_expr()?)),
         }
     }
-    fn parse_def(&mut self) -> Result<Stmt, Box<dyn Error>> {
+    fn parse_def(&mut self, span: Span) -> Result<Stmt, Box<dyn Error>> {
         self.expect(Token::Fn)?;
         let name = self.expect_ident()?;
         let params = self.parse_fn_params()?;
         let body = self.parse_brace_block()?;
-        Ok(Stmt::Def { name, params, body })
+        Ok(Stmt::Def {
+            name,
+            params,
+            body,
+            span,
+        })
     }
     fn parse_fn_params(&mut self) -> Result<Vec<FuncParam>, Box<dyn Error>> {
         let mut params = vec![];
@@ -164,15 +171,15 @@ impl Parser {
         }
         Ok(params)
     }
-    fn parse_return(&mut self) -> Result<Stmt, Box<dyn Error>> {
+    fn parse_return(&mut self, span: Span) -> Result<Stmt, Box<dyn Error>> {
         self.expect(Token::Return)?;
         if matches!(
             self.peek(),
             Token::Newline | Token::Semicolon | Token::RBrace | Token::Eof
         ) {
-            Ok(Stmt::Return(None))
+            Ok(Stmt::Return(None, span))
         } else {
-            Ok(Stmt::Return(Some(self.parse_expr()?)))
+            Ok(Stmt::Return(Some(self.parse_expr()?), span))
         }
     }
     fn parse_if_expr(&mut self) -> Result<Expr, Box<dyn Error>> {
@@ -1176,17 +1183,11 @@ impl Parser {
         let mut stack = vec![(stmt, initial_depth)];
         while let Some((stmt, depth)) = stack.pop() {
             if depth > max {
-                // Report the statement's own expression span. `Stmt::Def` and
-                // `Return(None)` carry no span, so they keep no position
-                // instead of pointing at EOF.
-                let span = match stmt {
-                    Stmt::Expr(expr) | Stmt::Return(Some(expr)) => Some(expr.span),
-                    Stmt::Assign { value, .. } => Some(value.span),
-                    Stmt::Def { .. } | Stmt::Return(None) => None,
-                };
+                // Report the statement's own span so the error points at the
+                // offending construct, not at EOF.
                 return Err(FlareError::parse(
                     format!("parser nesting limit exceeded (max {max}, observed {depth})"),
-                    span,
+                    Some(stmt.span()),
                 )
                 .into());
             }
@@ -1207,8 +1208,8 @@ impl Parser {
                         stack.push((child, child_depth));
                     }
                 }
-                Stmt::Return(Some(expr)) => self.validate_expr_depth(expr, depth, max)?,
-                Stmt::Return(None) => {}
+                Stmt::Return(Some(expr), _) => self.validate_expr_depth(expr, depth, max)?,
+                Stmt::Return(None, _) => {}
             }
         }
         Ok(())

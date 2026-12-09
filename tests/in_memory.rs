@@ -1893,6 +1893,29 @@ fn trailing_binary_op_or_dot_continues_expression_across_newlines() {
 }
 
 #[test]
+fn statement_level_errors_in_block_bodies_point_at_the_failing_statement() {
+    // Issue #420: reassignment / builtin-redefinition / step-limit errors
+    // raised inside a function, block, or `if` body must report the span of
+    // the failing statement, not the enclosing call site. The trace line
+    // keeps pointing at the call site.
+    let err = run_script("x = 1\nfn f() {\n  y = 1\n  x = 2\n}\nf()").unwrap_err();
+    let msg = format!("{err}");
+    assert!(msg.contains("4:3: reassignment is not allowed: x"), "{msg}");
+    assert!(msg.contains("in f at 6:1"), "{msg}");
+
+    let err = run_script("x = 1\n[1].each { |i|\n  y = 1\n  x = 2\n}").unwrap_err();
+    assert!(
+        format!("{err}").contains("4:3: reassignment is not allowed: x"),
+        "{err}"
+    );
+
+    let err = run_script("fn f() {\n  fn puts() { 1 }\n}\nf()").unwrap_err();
+    let msg = format!("{err}");
+    assert!(msg.contains("2:3: cannot redefine builtin: puts"), "{msg}");
+    assert!(msg.contains("in f at 4:1"), "{msg}");
+}
+
+#[test]
 fn failed_function_call_restores_scope_for_runtime_reuse() {
     let mut runtime = Runtime::new(InMemoryFirestore::default());
     let err = run_in(

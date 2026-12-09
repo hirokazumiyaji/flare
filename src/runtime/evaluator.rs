@@ -2,8 +2,51 @@ use std::ops::{ControlFlow, Deref, DerefMut};
 
 use crate::ast::{CallArg, ExprKind, FuncParam, StrPiece, UnOp};
 use crate::error::{
-    add_call_frame, BudgetError, CapabilityError, ErrorKind, ServiceId, Span, UserRaisedError,
+    add_call_frame, BudgetError, CapabilityError, ErrorKind, FlareError, ServiceId, Span,
+    UserRaisedError,
 };
+
+/// Attach the statement's span to an error that has no span yet.
+///
+/// `eval_block` calls this between statements so that reassignment,
+/// builtin-redefinition and step-limit errors report the failing line
+/// instead of being reported with the enclosing call site later on
+/// (issue #420). Typed errors that already carry a span (`FlareError`,
+/// `BudgetError`, `CapabilityError`) keep it; plain
+/// `RuntimeError`/`UserRaisedError`/others are wrapped into `FlareError`
+/// so the next `add_call_frame` sees a `FlareError` with the stmt span.
+fn attach_stmt_span(err: Box<dyn Error>, span: Span) -> Box<dyn Error> {
+    match err.downcast::<FlareError>() {
+        Ok(mut fe) => {
+            if fe.span.is_none() {
+                fe.span = Some(span);
+            }
+            fe
+        }
+        Err(err) => match err.downcast::<BudgetError>() {
+            Ok(mut berr) => {
+                if berr.span.is_none() {
+                    berr.span = Some(span);
+                }
+                berr
+            }
+            Err(err) => match err.downcast::<CapabilityError>() {
+                Ok(cerr) => cerr,
+                Err(err) => match err.downcast::<UserRaisedError>() {
+                    Ok(uerr) => {
+                        let user_span = uerr.span;
+                        let mut fe = FlareError::runtime(uerr.message);
+                        fe.span = user_span.or(Some(span));
+                        Box::new(fe)
+                    }
+                    Err(err) => Box::new(
+                        FlareError::new(ErrorKind::Runtime, err.to_string()).with_span(span),
+                    ),
+                },
+            },
+        },
+    }
+}
 use crate::firestore::QueryResultLimitExceeded;
 use crate::runtime::builtins::auth::auth_session_field;
 use crate::runtime::builtins::storage::forbid_storage_in_batch_or_transaction;
@@ -489,9 +532,11 @@ impl Evaluator<'_> {
         self.consume_step()?;
         match stmt {
             Stmt::Expr(e) => self.eval_expr(e),
-            Stmt::Assign { name, value } => self.eval_assign_stmt(name, value),
-            Stmt::Def { name, params, body } => self.eval_def_stmt(name, params, body),
-            Stmt::Return(e) => self.eval_return_stmt(e.as_ref()),
+            Stmt::Assign { name, value, .. } => self.eval_assign_stmt(name, value),
+            Stmt::Def {
+                name, params, body, ..
+            } => self.eval_def_stmt(name, params, body),
+            Stmt::Return(e, _) => self.eval_return_stmt(e.as_ref()),
         }
     }
 
@@ -551,7 +596,15 @@ impl Evaluator<'_> {
     pub(super) fn eval_block(&mut self, stmts: &[Stmt]) -> Result<ExecFlow, Box<dyn Error>> {
         let mut last = Value::Nil;
         for stmt in stmts {
-            match self.eval_stmt(stmt)? {
+            // Issue #420: a statement-level error (reassignment, builtin
+            // redefinition, the step-limit check between statements) may
+            // bubble out with no span; attach the statement's own span so
+            // the user sees the failing line, not the enclosing call site.
+            let stmt_span = stmt.span();
+            let result = self
+                .eval_stmt(stmt)
+                .map_err(|err| attach_stmt_span(err, stmt_span))?;
+            match result {
                 ExecFlow::Value(v) => last = v,
                 ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
             }

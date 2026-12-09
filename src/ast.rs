@@ -120,13 +120,29 @@ pub enum Stmt {
     Assign {
         name: String,
         value: Expr,
+        span: Span,
     },
     Def {
         name: String,
         params: Vec<FuncParam>,
         body: Vec<Stmt>,
+        span: Span,
     },
-    Return(Option<Expr>),
+    Return(Option<Expr>, Span),
+}
+
+impl Stmt {
+    /// Position used for a statement-level error that has no span of its own
+    /// (issue #420): reassignment, builtin redefinition, and the step-limit
+    /// check between statements all attach the statement's own position.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Expr(e) => e.span,
+            Self::Assign { span, .. } => *span,
+            Self::Def { span, .. } => *span,
+            Self::Return(_, span) => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
