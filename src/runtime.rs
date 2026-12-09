@@ -692,10 +692,12 @@ pub(crate) fn format_duration(duration: Duration) -> String {
 
 pub(crate) fn backend_err(e: Box<dyn Error>) -> Box<dyn Error> {
     if e.downcast_ref::<FlareError>().is_some() {
-        e
-    } else {
-        FlareError::backend(e.to_string()).into()
+        return e;
     }
+    if let Some(serr) = e.downcast_ref::<crate::storage::StorageError>() {
+        return FlareError::storage(serr.kind, serr.to_string()).into();
+    }
+    FlareError::backend(e.to_string()).into()
 }
 
 /// eval 失敗時にトップレベル文の位置を付与する。既に span を持つ
@@ -736,11 +738,23 @@ pub(crate) fn attach_span(e: Box<dyn Error>, span: Option<Span>) -> Box<dyn Erro
                         ferr.frames = berr.frames;
                         ferr.into()
                     }
-                    Err(e) => FlareError::runtime(e.to_string()).with_span(span).into(),
+                    Err(e) => storage_runtime_error(&*e, span)
+                        .unwrap_or_else(|| FlareError::runtime(e.to_string()).with_span(span))
+                        .into(),
                 },
             },
         },
     }
+}
+
+/// Keep the `BackendCategory::Storage` sub-category when an argument
+/// validation failure bubbles up to the top. Without this, the rescue
+/// `code` would be `nil` for `storage/invalid-path` and friends.
+fn storage_runtime_error(err: &(dyn Error + 'static), span: Span) -> Option<FlareError> {
+    let serr = err.downcast_ref::<crate::storage::StorageError>()?;
+    let mut ferr = FlareError::runtime(serr.to_string()).with_span(span);
+    ferr.backend = Some(crate::error::BackendCategory::Storage(serr.kind));
+    Some(ferr)
 }
 
 pub(crate) fn attach_expr_span(e: Box<dyn Error>, span: Span) -> Box<dyn Error> {
@@ -772,7 +786,9 @@ pub(crate) fn attach_expr_span(e: Box<dyn Error>, span: Span) -> Box<dyn Error> 
                         }
                         uerr as Box<dyn Error>
                     }
-                    Err(e) => FlareError::runtime(e.to_string()).with_span(span).into(),
+                    Err(e) => storage_runtime_error(&*e, span)
+                        .unwrap_or_else(|| FlareError::runtime(e.to_string()).with_span(span))
+                        .into(),
                 },
             },
         },
@@ -790,6 +806,10 @@ pub(crate) fn wrap_as_runtime(e: Box<dyn Error>) -> Box<dyn Error> {
         let mut ferr = FlareError::budget(berr.message.clone());
         ferr.span = berr.span;
         ferr.frames = berr.frames.clone();
+        ferr.into()
+    } else if let Some(serr) = e.downcast_ref::<crate::storage::StorageError>() {
+        let mut ferr = FlareError::runtime(serr.to_string());
+        ferr.backend = Some(crate::error::BackendCategory::Storage(serr.kind));
         ferr.into()
     } else {
         FlareError::runtime(e.to_string()).into()

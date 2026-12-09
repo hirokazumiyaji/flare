@@ -319,3 +319,56 @@ auth_sign_in(\"contract2@example.com\", \"password\").user",
         assert_eq!(keys, expected, "script {script:?} produced {keys:?}");
     }
 }
+
+#[test]
+fn rescue_map_exposes_typed_auth_codes() {
+    // user-not-found via sign-in on a missing email
+    let out =
+        run_script(r#"try { auth_sign_in("missing@example.com", "password") } rescue |e| { e }"#)
+            .unwrap();
+    let Value::Map(m) = out else {
+        panic!("expected Map");
+    };
+    assert_eq!(m.get("kind"), Some(&Value::Str("Backend".into())));
+    assert_eq!(
+        m.get("code"),
+        Some(&Value::Str("auth/user-not-found".into()))
+    );
+
+    // invalid-email surfaces as Runtime (validation before backend) with typed code
+    let out =
+        run_script(r#"try { auth_sign_in("not-an-email", "password") } rescue |e| { e }"#).unwrap();
+    let Value::Map(m) = out else {
+        panic!("expected Map");
+    };
+    assert_eq!(m.get("kind"), Some(&Value::Str("Runtime".into())));
+    assert_eq!(
+        m.get("code"),
+        Some(&Value::Str("auth/invalid-email".into()))
+    );
+
+    // invalid-credentials code when the password does not match
+    let out = run_script(
+        r#"auth_sign_up("rescue@example.com", "password")
+auth_sign_out()
+try { auth_sign_in("rescue@example.com", "wrong_password") } rescue |e| { e }"#,
+    )
+    .unwrap();
+    let Value::Map(m) = out else {
+        panic!("expected Map");
+    };
+    assert_eq!(
+        m.get("code"),
+        Some(&Value::Str("auth/invalid-credentials".into()))
+    );
+}
+
+#[test]
+fn rescue_exposes_nil_code_for_user_raised_errors() {
+    let out = run_script(r#"try { raise("boom") } rescue |e| { e }"#).unwrap();
+    let Value::Map(m) = out else {
+        panic!("expected Map");
+    };
+    assert_eq!(m.get("kind"), Some(&Value::Str("Runtime".into())));
+    assert_eq!(m.get("code"), Some(&Value::Nil));
+}

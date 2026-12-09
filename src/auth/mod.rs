@@ -303,7 +303,7 @@ impl<T: Auth + ?Sized> Auth for &mut T {
     }
 }
 
-pub(crate) fn validate_email(email: &str) -> Result<String, AuthError> {
+pub fn validate_email(email: &str) -> Result<String, AuthError> {
     let email = email.trim();
     if email.is_empty() || email.chars().any(char::is_whitespace) {
         return Err(AuthError::InvalidEmail);
@@ -317,7 +317,7 @@ pub(crate) fn validate_email(email: &str) -> Result<String, AuthError> {
     Ok(email.to_ascii_lowercase())
 }
 
-pub(crate) fn validate_password(password: &str) -> Result<(), AuthError> {
+pub fn validate_password(password: &str) -> Result<(), AuthError> {
     if password.chars().count() < 6 {
         return Err(AuthError::WeakPassword);
     }

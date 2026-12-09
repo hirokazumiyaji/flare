@@ -392,3 +392,33 @@ fn firestore_timeout_override_applies_only_to_firestore() {
         )))
     );
 }
+
+#[test]
+fn rescue_map_exposes_capability_code_for_unavailable_services() {
+    let out = run_script_with_services(
+        r#"try { auth_sign_in("missing@example.com", "password") } rescue |e| { e }"#,
+        Services::empty(ProjectConfig::default()),
+    )
+    .unwrap();
+    let Value::Map(m) = out else {
+        panic!("expected Map");
+    };
+    assert_eq!(m.get("kind"), Some(&Value::Str("Runtime".into())));
+    assert_eq!(
+        m.get("code"),
+        Some(&Value::Str("capability/auth-unavailable".into()))
+    );
+
+    let out = run_script_with_services(
+        r#"try { storage_download("x/y") } rescue |e| { e }"#,
+        Services::empty(ProjectConfig::default()),
+    )
+    .unwrap();
+    let Value::Map(m) = out else {
+        panic!("expected Map");
+    };
+    assert_eq!(
+        m.get("code"),
+        Some(&Value::Str("capability/storage-unavailable".into()))
+    );
+}
