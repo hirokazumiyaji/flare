@@ -153,6 +153,16 @@ jobs:
             echo "rustyline must not be in the minimal dependency graph" >&2
             exit 1
           fi
+          # The emulator client talks to the loopback over plain HTTP. OpenSSL
+          # (via `native-tls`) must not re-enter the graph through the Firestore
+          # SDK defaults; `firestore` and `gcloud-sdk` are declared with
+          # `default-features = false` precisely so the graph stays on rustls.
+          if cargo tree --locked --features emulator --target x86_64-unknown-linux-gnu \
+            --prefix none --edges normal \
+            | grep -E '^(openssl-sys|native-tls) v'; then
+            echo "openssl-sys / native-tls must not be in the emulator graph" >&2
+            exit 1
+          fi
 
       - name: Build release binary
         run: cargo build --release --bin fl --locked
