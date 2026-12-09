@@ -26,6 +26,20 @@ fn is_complete_input_detects_delimiters_and_strings() {
     assert!(is_complete_input("[\n  1,\n  2\n]"));
     assert!(is_complete_input("{\n  a: 1,\n  b: 2\n}"));
     assert!(is_complete_input("puts(\n  1,\n  2\n)"));
+
+    // Issue #385 / #427: continuations must match the parser. The REPL
+    // treats a trailing `.` or binary operator as incomplete so the next
+    // line can continue the expression, and completed forms go through.
+    assert!(!is_complete_input("m.")); // trailing dot waits for the method name
+    assert!(is_complete_input("m = {a: 1}\nm.\na"));
+    assert!(is_complete_input("col(\"a\")\n  .limit(1)"));
+    assert!(!is_complete_input("1 +"));
+    assert!(!is_complete_input("true &&"));
+    assert!(is_complete_input("1 +\n2"));
+    // A new line that starts with `(` / `[` / unary `-` remains a new
+    // statement, so the earlier buffer is already complete.
+    assert!(is_complete_input("x = 5"));
+    assert!(is_complete_input("a"));
 }
 
 #[test]
