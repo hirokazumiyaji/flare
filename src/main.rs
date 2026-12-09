@@ -42,6 +42,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut inline: Vec<String> = vec![];
     let mut use_stdin = false;
     let mut repl = false;
+    let mut quiet = false;
     let mut no_history = false;
     let mut history_file: Option<PathBuf> = None;
     // Every budget is finite by default: `fl` accepts arbitrary scripts, so an
@@ -64,6 +65,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             Some("--repl" | "-i") => {
                 repl = true;
+                i += 1;
+            }
+            Some("--quiet" | "-q") => {
+                quiet = true;
                 i += 1;
             }
             Some("--no-history") => {
@@ -520,7 +525,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     let src = src.expect("source script is present when not in repl mode");
     let out = rt.run(&src)?;
 
-    println!("=> {}", out.inspect());
+    if !quiet {
+        println!("=> {}", out.inspect());
+    }
     Ok(())
 }
 
@@ -688,6 +695,9 @@ fn usage_text() -> String {
     line!("    (no args)     start REPL when interactive (TTY), or read from stdin when piped");
     line!("    --help, -h    print this help message");
     line!("    --version, -V print \"fl <version>\" (with \" (emulator)\" when built with that feature)");
+    line!(
+        "    --quiet, -q   suppress the final \"=> ...\" result line (puts and errors unchanged)"
+    );
     line!();
     line!("  Firestore backend:");
     line!("    in-memory   (default) use the in-memory Firestore stub");
