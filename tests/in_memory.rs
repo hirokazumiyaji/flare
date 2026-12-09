@@ -1588,10 +1588,13 @@ fn newlines_before_else_and_after_try_inside_delimiters_are_ignored() {
     // Outside delimiters the same newline is a statement separator, so those
     // positions must stay errors.
     let err = run_script("if true { 1 }\nelse { 2 }").unwrap_err();
-    assert!(format!("{err}").contains("unexpected token: Else"), "{err}");
+    assert!(
+        format!("{err}").contains("unexpected token: `else`"),
+        "{err}"
+    );
     let err = run_script("try\n{ 1 } rescue { 2 }").unwrap_err();
     assert!(
-        format!("{err}").contains("expected LBrace, got Newline"),
+        format!("{err}").contains("expected `{`, got newline"),
         "{err}"
     );
 }
@@ -1611,9 +1614,9 @@ fn newlines_before_operators_outside_delimiters_keep_statement_boundaries() {
     // 演算子の前にある改行も delimiter 外では文の区切りのまま。postfix 側と
     // 並べて固定し、depth ゲートが無条件にならないようにする。
     for (source, token) in [
-        ("a = 1\n+ 2", "Plus"),
-        ("a = 1\n* 2", "Star"),
-        ("a = true\n&& false", "AndAnd"),
+        ("a = 1\n+ 2", "`+`"),
+        ("a = 1\n* 2", "`*`"),
+        ("a = true\n&& false", "`&&`"),
     ] {
         let err = run_script(source).unwrap_err();
         assert!(
@@ -1625,6 +1628,38 @@ fn newlines_before_operators_outside_delimiters_keep_statement_boundaries() {
     // `-` は二項演算子として続行せず、单項の新しい文になる。
     let out = run_script("a = 1\n- 2").unwrap();
     assert_eq!(out, Value::Int(-2));
+}
+
+#[test]
+fn parse_errors_use_source_spellings_not_debug_token_names() {
+    // Issue #423: parse / lex errors must use readable token names and point
+    // at the opening quote of an unterminated string.
+    let cases: &[(&str, &str)] = &[
+        ("x = [1, 2\ny = 3", "expected `]`, got identifier `y`"),
+        ("{a 1}", "expected `:`, got integer `1`"),
+        ("try { 1 }", "expected `rescue`, got end of input"),
+        (
+            "if get \"a/b\" { 1 } else { 2 }",
+            "expected `{`, got string",
+        ),
+        ("1.5", "floating-point literals are not supported"),
+    ];
+    for (source, needle) in cases {
+        let err = run_script(source).unwrap_err();
+        let msg = format!("{err}");
+        for banned in ["Str([", "Ident(", "Int(", "Eof"] {
+            assert!(
+                !msg.contains(banned),
+                "{source} -> {msg}: contains {banned}"
+            );
+        }
+        assert!(msg.contains(needle), "{source} -> {msg}: missing {needle}");
+    }
+
+    let err = run_script("x = 1\ny = \"abc\nz = 3\nw = 4").unwrap_err();
+    let msg = format!("{err}");
+    assert!(msg.contains("2:5"), "{msg}");
+    assert!(msg.contains("unterminated string literal"), "{msg}");
 }
 
 #[test]

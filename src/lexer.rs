@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::fmt;
 
 use crate::error::{FlareError, Span};
 use crate::limits::ParserLimits;
@@ -54,6 +55,69 @@ pub enum Token {
     Colon,
     Newline,
     Eof,
+}
+
+impl fmt::Display for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int(n) => write!(f, "integer `{n}`"),
+            Self::Str(_) => f.write_str("string"),
+            Self::Ident(s) => {
+                f.write_str("identifier `")?;
+                write_ident_escaped(f, s)?;
+                f.write_str("`")
+            }
+            Self::True => f.write_str("`true`"),
+            Self::False => f.write_str("`false`"),
+            Self::Nil => f.write_str("`nil`"),
+            Self::Fn => f.write_str("`fn`"),
+            Self::Return => f.write_str("`return`"),
+            Self::If => f.write_str("`if`"),
+            Self::Else => f.write_str("`else`"),
+            Self::While => f.write_str("`while`"),
+            Self::Try => f.write_str("`try`"),
+            Self::Rescue => f.write_str("`rescue`"),
+            Self::Plus => f.write_str("`+`"),
+            Self::Minus => f.write_str("`-`"),
+            Self::Star => f.write_str("`*`"),
+            Self::Slash => f.write_str("`/`"),
+            Self::Percent => f.write_str("`%`"),
+            Self::Eq => f.write_str("`=`"),
+            Self::EqEq => f.write_str("`==`"),
+            Self::Ne => f.write_str("`!=`"),
+            Self::Gt => f.write_str("`>`"),
+            Self::Lt => f.write_str("`<`"),
+            Self::Ge => f.write_str("`>=`"),
+            Self::Le => f.write_str("`<=`"),
+            Self::AndAnd => f.write_str("`&&`"),
+            Self::OrOr => f.write_str("`||`"),
+            Self::Bang => f.write_str("`!`"),
+            Self::LParen => f.write_str("`(`"),
+            Self::RParen => f.write_str("`)`"),
+            Self::Comma => f.write_str("`,`"),
+            Self::Dot => f.write_str("`.`"),
+            Self::LBrace => f.write_str("`{`"),
+            Self::RBrace => f.write_str("`}`"),
+            Self::LBracket => f.write_str("`[`"),
+            Self::RBracket => f.write_str("`]`"),
+            Self::Pipe => f.write_str("`|`"),
+            Self::Semicolon => f.write_str("`;`"),
+            Self::Colon => f.write_str("`:`"),
+            Self::Newline => f.write_str("newline"),
+            Self::Eof => f.write_str("end of input"),
+        }
+    }
+}
+
+fn write_ident_escaped(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+    for ch in s.chars() {
+        if ch.is_control() {
+            write!(f, "U+{:04X}", ch as u32)?;
+        } else {
+            f.write_str(ch.encode_utf8(&mut [0; 4]))?;
+        }
+    }
+    Ok(())
 }
 
 /// Token with its start position (1-based line/col).
@@ -213,7 +277,7 @@ impl<'a> Lexer<'a> {
                 '"' => {
                     let span = self.span();
                     self.bump();
-                    let token = self.lex_string_token()?;
+                    let token = self.lex_string_token(span)?;
                     return Ok(Some(self.spanned(token, span)));
                 }
                 '(' | ')' | ',' | '{' | '}' | '[' | ']' | '.' | ':' | '+' | '-' | '*' | '/'
@@ -313,18 +377,19 @@ impl<'a> Lexer<'a> {
     }
 
     /// 文字列リテラルの中身を読む。開始 `"` は消費済みであること。
-    fn lex_string_token(&mut self) -> Result<Token, Box<dyn Error>> {
+    /// `open` は開き引用符の位置で、未終端のときはそれを指す。
+    fn lex_string_token(&mut self, open: Span) -> Result<Token, Box<dyn Error>> {
         let mut parts: Vec<StrPart> = vec![];
         let mut lit = String::new();
         loop {
             let ch = self.bump().ok_or_else(|| {
-                FlareError::lex("unterminated string literal", self.line, self.col)
+                FlareError::lex("unterminated string literal", open.line, open.col)
             })?;
             match ch {
                 '"' => break,
                 '\\' => {
                     let esc = self.bump().ok_or_else(|| {
-                        FlareError::lex("unterminated string literal", self.line, self.col)
+                        FlareError::lex("unterminated string literal", open.line, open.col)
                     })?;
                     lit.push(match esc {
                         'n' => '\n',
@@ -337,11 +402,12 @@ impl<'a> Lexer<'a> {
                     });
                 }
                 '#' if self.peek() == Some('{') => {
+                    let interp_open = Span::new(self.line, self.col - 1);
                     self.bump();
                     if !lit.is_empty() {
                         parts.push(StrPart::Lit(std::mem::take(&mut lit)));
                     }
-                    parts.push(StrPart::Interp(self.lex_interp_tokens()?));
+                    parts.push(StrPart::Interp(self.lex_interp_tokens(interp_open)?));
                 }
                 other => lit.push(other),
             }
@@ -355,7 +421,7 @@ impl<'a> Lexer<'a> {
     /// `#{` の直後から対応する `}` までをトークン列として切り出す。
     /// トークン単位で `{` `}` を数えるため、中の文字列リテラル内の
     /// 括弧に惑わされない。末尾に Eof を付けて返す。
-    fn lex_interp_tokens(&mut self) -> Result<Vec<SpannedToken>, Box<dyn Error>> {
+    fn lex_interp_tokens(&mut self, open: Span) -> Result<Vec<SpannedToken>, Box<dyn Error>> {
         if let Some(max) = self.limits.max_interpolation_depth {
             if self.interpolation_depth >= max {
                 return Err(FlareError::lex(
@@ -367,20 +433,20 @@ impl<'a> Lexer<'a> {
             }
         }
         self.interpolation_depth += 1;
-        let result = self.lex_interp_tokens_inner();
+        let result = self.lex_interp_tokens_inner(open);
         self.interpolation_depth -= 1;
         result
     }
 
-    fn lex_interp_tokens_inner(&mut self) -> Result<Vec<SpannedToken>, Box<dyn Error>> {
+    fn lex_interp_tokens_inner(&mut self, open: Span) -> Result<Vec<SpannedToken>, Box<dyn Error>> {
         let mut out = vec![];
         let mut depth = 0usize;
         loop {
             let Some(st) = self.next_token()? else {
                 return Err(FlareError::lex(
                     "unterminated string interpolation",
-                    self.line,
-                    self.col,
+                    open.line,
+                    open.col,
                 )
                 .into());
             };
