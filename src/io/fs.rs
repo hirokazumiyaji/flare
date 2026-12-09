@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 #[cfg(unix)]
 use std::fs::OpenOptions;
 #[cfg(unix)]
@@ -148,6 +148,16 @@ fn write_destination(path: &Path, content: &[u8]) -> std::io::Result<()> {
             return Err(error);
         }
     }
+    // Only regular files (and still-missing destinations) get the atomic
+    // temp-file + rename path. Writing to a device node, FIFO, or socket
+    // through a rename would silently replace the special file with a regular
+    // one; fall back to a direct write so these work like the original
+    // `std::fs::write`.
+    if let Ok(metadata) = std::fs::metadata(path) {
+        if !metadata.file_type().is_file() {
+            return std::fs::write(path, content);
+        }
+    }
     let destination_permissions = std::fs::metadata(path)
         .ok()
         .map(|metadata| metadata.permissions());
@@ -205,15 +215,13 @@ static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 #[cfg(unix)]
 fn create_temp_file(path: &Path, mode: u32) -> std::io::Result<(PathBuf, std::fs::File)> {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let file_name = path
-        .file_name()
-        .map(OsStr::to_os_string)
-        .unwrap_or_else(|| OsString::from("file"));
     for _ in 0..32 {
         let id = NEXT_TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
-        let mut temp_name = OsString::from(".");
-        temp_name.push(&file_name);
-        temp_name.push(format!(".tmp.{}.{}", std::process::id(), id));
+        // The name is independent of the destination's own file name so a
+        // 255-byte destination (NAME_MAX) can still be written through this
+        // path without `File name too long`. A leading `.` keeps the file
+        // hidden; pid + process-local counter keep it unique.
+        let temp_name = OsString::from(format!(".fl-tmp.{}.{}", std::process::id(), id));
         let temp_path = parent.join(temp_name);
         match OpenOptions::new()
             .write(true)

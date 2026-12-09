@@ -1169,3 +1169,31 @@ fn yaml_parse_rejects_alias_amplification_before_building_dom() {
         "expected streaming byte-budget failure, got: {err}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn file_write_to_dev_null_is_a_direct_write() {
+    use std::os::unix::fs::FileTypeExt;
+
+    let script = r#"File.write("/dev/null", "hello\n")"#;
+    let res = run_script(script).unwrap();
+    assert_eq!(res, Value::Int(6));
+
+    let metadata = fs::symlink_metadata("/dev/null").unwrap();
+    assert!(
+        metadata.file_type().is_char_device(),
+        "/dev/null must stay a character device after File.write"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_write_accepts_255_byte_destination_name() {
+    let temp = TempDirGuard::new("long_name");
+    let name = "a".repeat(255);
+    let file = temp.path_str(&name);
+    let script = format!(r#"File.write("{file}", "content")"#);
+    let res = run_script(&script).unwrap();
+    assert_eq!(res, Value::Int(7));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "content");
+}
