@@ -119,6 +119,27 @@ fn wall_clock_budget_bounds_a_slow_script() {
 }
 
 #[test]
+fn wall_clock_budget_is_checked_inside_blocks_and_no_arg_methods() {
+    // Issue #411: before the fix, the wall-clock budget was only consulted
+    // every 1024 steps / loop iterations, so an expensive no-arg method call
+    // inside a block could run for seconds past a short budget. The check must
+    // trigger within a small constant factor of the budget.
+    let budget = Duration::from_millis(50);
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_wall_clock(budget));
+    let src = r#"
+g = range(0, 20000).map { |i| {id: i, name: "user"} }
+range(0, 300).each { |_| g.inspect() }
+"#;
+    let err = rt.run(src).unwrap_err();
+    assert_budget_error(err, "wall-clock limit exceeded");
+    let elapsed = rt.usage().elapsed;
+    assert!(
+        elapsed < budget * 8,
+        "elapsed {elapsed:?} exceeded 8x budget {budget:?}"
+    );
+}
+
+#[test]
 fn normal_recursion_and_loops_still_work() {
     // Default limits must not break the existing language contract.
     let mut rt = runtime_with(RuntimeLimits::default());

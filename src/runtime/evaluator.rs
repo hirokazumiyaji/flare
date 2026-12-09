@@ -304,7 +304,7 @@ impl Evaluator<'_> {
     }
 
     pub(super) fn consume_step(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.usage.steps & 1023 == 0 {
+        if self.usage.steps & 15 == 0 {
             self.check_wall_clock()?;
         }
         if let Some(max) = self.limits.max_steps {
@@ -317,7 +317,7 @@ impl Evaluator<'_> {
     }
 
     pub(super) fn consume_loop_iteration(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.usage.loop_iterations & 1023 == 0 {
+        if self.usage.loop_iterations & 15 == 0 {
             self.check_wall_clock()?;
         }
         if let Some(max) = self.limits.max_loop_iterations {
@@ -333,9 +333,7 @@ impl Evaluator<'_> {
 
     pub(super) fn enter_call(&mut self) -> Result<(), Box<dyn Error>> {
         self.check_native_stack()?;
-        if self.call_depth & 127 == 0 {
-            self.check_wall_clock()?;
-        }
+        self.check_wall_clock()?;
         if let Some(max) = self.limits.max_call_depth {
             if self.call_depth >= max {
                 return Err(
