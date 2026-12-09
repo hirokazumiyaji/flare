@@ -698,6 +698,7 @@ Budgets reset for each `run` / `eval_program` call (they accumulate during that 
 | Value nesting depth | 64 | Nesting of runtime `Value` arrays / maps. The root is depth 0, and the limit **includes that depth** (depth 64 is allowed; a child beyond it exceeds the limit). Childless values do not exceed the limit, so scalars and empty arrays/maps pass with a limit of 0. `value nesting limit exceeded`. The emulator `Value` ⇔ SDK codec uses the same recursion limit so deeply nested stored documents cannot exhaust the stack **before** runtime validation. |
 | Value nodes | 100,000 | Total nodes in runtime `Value`s. The root counts as one, so a limit of 0 rejects even scalar results. Nodes are counted **when children are added**, before a huge backend array is fully placed on the stack. `value node limit exceeded` |
 | Value bytes | 64 MiB | Aggregate `Str` / `Bytes` content plus `Map` key bytes in one runtime `Value` tree. Container overhead is not counted. Charged incrementally as array/map literals and call arguments are constructed, so `array(b, b, ...)` stops at the budget instead of materializing gigabytes. `value byte limit exceeded` |
+| Live binding bytes | 256 MiB | Aggregate `Str` / `Bytes` content plus `Map` key bytes across every live variable binding. Charged in `set_var` (reassignment subtracts the previous value first) and released when the enclosing scope is dropped. Bounds the total memory the stack of bindings can hold; without it a one-line `v = big_string` is unmetered after the value itself passes the per-tree budget. `live binding byte limit exceeded` |
 | String size | 10 MiB | Maximum byte size of a single `Value::Str`; `string size limit exceeded` |
 | Bytes size | 50 MiB | Maximum byte size of a single `Value::Bytes`; `bytes size limit exceeded` |
 | Query results | 10,000 | Matching candidates scanned by one query or count; `query result limit exceeded` |
@@ -728,7 +729,7 @@ let out = rt.run(source)?;
 let usage = rt.usage();   // steps / loop_iterations / max_call_depth / max_eval_depth / ...
 ```
 
-Each budget can be overridden with `RuntimeLimits` builders such as `with_max_call_depth`, `with_max_eval_depth`, `with_max_steps`, `with_max_loop_iterations`, `with_max_wall_clock`, `with_max_parser_depth`, `with_max_value_depth`, `with_max_value_bytes`, `with_max_string_bytes`, `with_max_bytes_size`, and `with_max_query_results`. `with_backend_timeout` sets the shared backend deadline; `with_firestore_timeout` overrides it for Firestore only. `Runtime::set_limits` can change limits on a running runtime.
+Each budget can be overridden with `RuntimeLimits` builders such as `with_max_call_depth`, `with_max_eval_depth`, `with_max_steps`, `with_max_loop_iterations`, `with_max_wall_clock`, `with_max_parser_depth`, `with_max_value_depth`, `with_max_value_bytes`, `with_max_string_bytes`, `with_max_bytes_size`, `with_max_live_binding_bytes`, and `with_max_query_results`. `with_backend_timeout` sets the shared backend deadline; `with_firestore_timeout` overrides it for Firestore only. `Runtime::set_limits` can change limits on a running runtime.
 
 ### Disabling Budgets (Trusted Scripts)
 

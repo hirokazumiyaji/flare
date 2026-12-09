@@ -1651,3 +1651,35 @@ fn eval_program_and_run_return_the_same_error_type() {
         .expect("run should normalise BudgetError to FlareError");
     assert_eq!(ferr.kind, ErrorKind::Budget, "{ferr}");
 }
+
+#[test]
+fn binding_many_large_strings_hits_the_live_binding_byte_budget() {
+    // Issue #415: each distinct name binds a large string. With an
+    // 80 KiB live-binding budget, the fifth binding should trip the
+    // non-rescuable `FlareError::budget`.
+    let limits = RuntimeLimits::default().with_max_live_binding_bytes(80 * 1024);
+    let mut rt = runtime_with(limits);
+    let src = r#"a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+b = a + a + a + a + a + a + a + a
+c = b + b + b + b + b + b + b + b
+d = c + c + c + c + c + c + c + c
+big = d + d + d + d"#;
+    let err = rt.run(src).unwrap_err();
+    assert_budget_error(err, "live binding byte limit exceeded");
+}
+
+#[test]
+fn dropping_a_scope_releases_its_live_binding_bytes() {
+    // Issue #415: a block scope's bindings are released when the scope
+    // drops, so looping a block that binds a large local must not grow
+    // the live-binding budget monotonically.
+    let limits = RuntimeLimits::default().with_max_live_binding_bytes(80 * 1024);
+    let mut rt = runtime_with(limits);
+    let src = r#"a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+b = a + a + a + a + a + a + a + a
+c = b + b + b + b + b + b + b + b
+d = c + c + c + c + c + c + c + c
+10.times { |_| local = d + d }"#;
+    rt.run(src)
+        .expect("each iteration drops the prior scope, freeing bytes");
+}

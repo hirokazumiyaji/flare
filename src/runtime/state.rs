@@ -18,6 +18,12 @@ pub(crate) struct RuntimeState {
     pub(super) started_at: Option<Instant>,
     pub(super) execution_active: bool,
     pub(super) repl_mode: bool,
+    /// Aggregate content bytes of every live variable binding, charged on
+    /// `set_var` and released when the enclosing scope is dropped. Bounds
+    /// the total memory the stack of bindings can hold; without it, each
+    /// top-level `v = big_string` is unmetered after the value itself passes
+    /// the per-tree budget.
+    pub(super) live_binding_bytes: usize,
     /// Set to `true` whenever a sensitive auth builtin (`auth_sign_in`,
     /// `auth_sign_up`, or their `Auth.*` method dispatch) is invoked during
     /// `run`. The REPL resets it at the start of every run and reads it after
@@ -40,6 +46,7 @@ impl RuntimeState {
             execution_active: false,
             repl_mode: false,
             sensitive_auth_called: false,
+            live_binding_bytes: 0,
         }
     }
 }
