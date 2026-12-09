@@ -137,8 +137,7 @@ impl Parser {
         if self.at(&Token::LParen) {
             self.bump();
             // Newlines inside default expressions must be transparent, as in `parse_args`.
-            self.enter_nesting()?;
-            self.depth += 1;
+            let saved = self.enter_delimiter()?;
             let mut seen = HashSet::new();
             let mut seen_default = false;
             let parsed = self.parse_comma_separated(Token::RParen, |p| {
@@ -159,8 +158,7 @@ impl Parser {
                 };
                 Ok(FuncParam { name, default })
             });
-            self.depth -= 1;
-            self.leave_nesting();
+            self.leave_delimiter(saved);
             params = parsed?;
             self.expect(Token::RParen)?;
         }
@@ -442,9 +440,12 @@ impl Parser {
                 let span = expr.span;
                 self.bump();
                 self.depth += 1;
+                let saved_suppress = self.suppress_block_calls;
+                self.suppress_block_calls = 0;
                 self.skip_newlines();
                 let index = self.parse_expr();
                 self.skip_newlines();
+                self.suppress_block_calls = saved_suppress;
                 self.depth -= 1;
                 let index = index?;
                 self.expect(Token::RBracket)?;
@@ -539,13 +540,11 @@ impl Parser {
             }
             Token::LParen => {
                 self.bump();
-                self.enter_nesting()?;
-                self.depth += 1;
+                let saved = self.enter_delimiter()?;
                 self.skip_newlines();
                 let out = self.parse_expr();
                 self.skip_newlines();
-                self.depth -= 1;
-                self.leave_nesting();
+                self.leave_delimiter(saved);
                 let mut out = out?;
                 self.expect(Token::RParen)?;
                 out.span = span;
@@ -566,11 +565,9 @@ impl Parser {
     }
     fn parse_map_literal(&mut self, span: Span) -> Result<Expr, Box<dyn Error>> {
         self.expect(Token::LBrace)?;
-        self.enter_nesting()?;
-        self.depth += 1;
+        let saved = self.enter_delimiter()?;
         let entries = self.parse_map_entries();
-        self.depth -= 1;
-        self.leave_nesting();
+        self.leave_delimiter(saved);
         let entries = entries?;
         self.expect(Token::RBrace)?;
         Ok(Expr::new(ExprKind::Map(entries), span))
@@ -609,11 +606,9 @@ impl Parser {
     }
     fn parse_array_literal(&mut self, span: Span) -> Result<Expr, Box<dyn Error>> {
         self.expect(Token::LBracket)?;
-        self.enter_nesting()?;
-        self.depth += 1;
+        let saved = self.enter_delimiter()?;
         let items = self.parse_array_items();
-        self.depth -= 1;
-        self.leave_nesting();
+        self.leave_delimiter(saved);
         let items = items?;
         self.expect(Token::RBracket)?;
         Ok(Expr::new(ExprKind::Array(items), span))
@@ -661,11 +656,9 @@ impl Parser {
     fn parse_args(&mut self) -> Result<ParsedArgs, Box<dyn Error>> {
         if self.at(&Token::LParen) {
             self.bump();
-            self.enter_nesting()?;
-            self.depth += 1;
+            let saved = self.enter_delimiter()?;
             let parsed = self.parse_comma_separated(Token::RParen, |p| p.parse_arg());
-            self.depth -= 1;
-            self.leave_nesting();
+            self.leave_delimiter(saved);
             let args = parsed?;
             self.expect(Token::RParen)?;
             return Ok(args);
@@ -946,6 +939,27 @@ impl Parser {
         let result = f(self);
         self.leave_nesting();
         result
+    }
+
+    /// Enter a delimiter (parens, index, argument list, array/map literal).
+    ///
+    /// Inside a `(`/`[`/`{` literal, a trailing `{ ... }` can never start a
+    /// block-call body, so the `if`/`while` restriction that forbids them in
+    /// a condition does not apply here (issue #421). This mirrors
+    /// `parse_brace_block`, which also drops `suppress_block_calls` to 0
+    /// while reading the block body.
+    fn enter_delimiter(&mut self) -> Result<usize, Box<dyn Error>> {
+        self.enter_nesting()?;
+        self.depth += 1;
+        let saved = self.suppress_block_calls;
+        self.suppress_block_calls = 0;
+        Ok(saved)
+    }
+
+    fn leave_delimiter(&mut self, saved: usize) {
+        self.suppress_block_calls = saved;
+        self.depth -= 1;
+        self.leave_nesting();
     }
 
     /// Validate an externally constructed AST against the parser-depth budget.

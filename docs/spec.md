@@ -341,7 +341,7 @@ try { ... } rescue |err| { ... }                    # err binding is optional; r
 
 Blocks always use `{ ... }`. `if`, `while`, and `try / rescue` are expressions that return the last evaluated value (`while` returns nil if it never runs).
 
-A method call inside an `if` / `while` **condition cannot have a block**, to distinguish it from the body `{ ... }`. Conditions such as `if m.active { ... }` and `if f() { ... }` are valid, but calls with blocks such as `rows.each { ... }` must be written as statements.
+A method call inside an `if` / `while` **condition cannot have a block**, to distinguish it from the body `{ ... }`. Conditions such as `if m.active { ... }` and `if f() { ... }` are valid, but calls with blocks such as `rows.each { ... }` must be written as statements. The restriction does not apply inside parentheses, argument lists, index expressions, or array / map literals: a `{ ... }` there can never be the body of the enclosing `if` / `while`, so `if ([1].any { |x| x > 0 }) { 1 }` and `if f([1].map { |x| x }) { 1 }` parse.
 
 `try { ... } rescue |err| { ... }` evaluates the `try` body. If an error occurs (such as from `raise(message)` or a backend failure like updating a missing document), the error is caught and `err` is bound to a Map `{kind: "...", message: "..."}` (with `err.kind` and `err.message` accessible via dot syntax or map index).
 Budget exceeded errors (step, wall-clock, call depth, memory limits) are uncatchable to prevent scripts from bypassing resource controls.
