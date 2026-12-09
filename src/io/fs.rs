@@ -24,6 +24,35 @@ fn error_with_path(path: &Path, error: std::io::Error) -> Box<dyn Error> {
     std::io::Error::new(error.kind(), format!("{}: {error}", path.display())).into()
 }
 
+/// Reject file types whose `open(2)` can block indefinitely (FIFO without a
+/// peer, UNIX socket). Regular files, directories, device nodes, and still-
+/// missing paths pass through: the subsequent `open` either succeeds or fails
+/// with the same `io::Error` the caller would have seen without this check.
+#[cfg(unix)]
+fn reject_blocking_file_type(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            if file_type.is_fifo() || file_type.is_socket() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to operate on a FIFO or socket (would block)",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn reject_blocking_file_type(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StdIo;
 
@@ -33,6 +62,7 @@ impl Io for StdIo {
     }
 
     fn read(&self, path: &Path, max_bytes: Option<usize>) -> Result<Vec<u8>, Box<dyn Error>> {
+        reject_blocking_file_type(path).map_err(|e| error_with_path(path, e))?;
         let mut file = std::fs::File::open(path).map_err(|e| error_with_path(path, e))?;
         if let Ok(metadata) = file.metadata() {
             if let Some(limit) = max_bytes {
@@ -76,6 +106,7 @@ impl Io for StdIo {
         // over the link path would replace the link instead of updating the
         // file it points at, which is what `std::fs::write` used to do.
         let destination = resolve_destination(path).map_err(|e| error_with_path(path, e))?;
+        reject_blocking_file_type(&destination).map_err(|e| error_with_path(path, e))?;
         if let Some(parent) = destination.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| error_with_path(path, e))?;
