@@ -938,13 +938,15 @@ pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
 pub(crate) fn validate_no_overlapping_paths<'a>(
     paths: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), Box<dyn Error>> {
+    // フィールドパスの各セグメントは `[A-Za-z0-9_]` で、
+    // セパレータ `.` (0x2E) はこれら全ての文字より小さくソートされるため、
+    // ソート後に `P` の子孫パス群は `P` の直後に連続して並ぶ。
+    // そのため隣接ペアだけを比較すれば重複と祖先/子孫関係を検出できる。
     let mut vec: Vec<&str> = paths.into_iter().collect();
     vec.sort();
-    for i in 0..vec.len() {
-        for j in (i + 1)..vec.len() {
-            if paths_overlap(vec[i], vec[j]) {
-                return Err(format!("overlapping field paths: {} and {}", vec[i], vec[j]).into());
-            }
+    for pair in vec.windows(2) {
+        if paths_overlap(pair[0], pair[1]) {
+            return Err(format!("overlapping field paths: {} and {}", pair[0], pair[1]).into());
         }
     }
     Ok(())
@@ -2213,5 +2215,27 @@ mod tests {
         // 20,000 段の Map を再帰的な Drop で解放すると、このテストの対象外の
         // 理由でスタックを消費するためリークさせる。
         std::mem::forget(map);
+    }
+
+    #[test]
+    fn validate_no_overlapping_paths_scales_linearly() {
+        // 数万キーでも破綻しないことを確認する (旧実装は O(k^2) で
+        // 40,000 キーだと wall-clock 5 秒を大きく超過していた)。
+        let paths: Vec<String> = (0..40_000).map(|i| format!("k{i}")).collect();
+        validate_no_overlapping_paths(paths.iter().map(String::as_str)).unwrap();
+    }
+
+    #[test]
+    fn validate_no_overlapping_paths_detects_ancestor_with_many_siblings() {
+        // ソートすると祖先 `a` の直後に子孫 `a.b` が続くため、隣接比較で
+        // 検出できる。間に大量の無関係なキーがあっても見逃さない。
+        let mut paths: Vec<String> = (0..1_000).map(|i| format!("k{i}")).collect();
+        paths.push("a".to_string());
+        paths.push("a.b".to_string());
+        let err = validate_no_overlapping_paths(paths.iter().map(String::as_str)).unwrap_err();
+        assert!(
+            format!("{err}").contains("overlapping field paths: a and a.b"),
+            "{err}"
+        );
     }
 }
