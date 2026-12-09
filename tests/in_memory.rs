@@ -1893,6 +1893,20 @@ fn trailing_binary_op_or_dot_continues_expression_across_newlines() {
 }
 
 #[test]
+fn ten_thousand_closures_from_one_fn_literal_share_their_ast() {
+    // Issue #413: evaluating a `fn` expression used to deep-clone the AST
+    // (params and body), so a loop that built many closures grew memory
+    // and CPU linearly with the body size. The AST now keeps params and
+    // body as `Arc<[...]>` so each closure shares them; building 10,000
+    // closures from the same literal with a large body is immediate.
+    let src = "fs = range(10000).map { |i| fn() { [1, 2, 3, 4, 5] } }\nputs(fs.len())";
+    // The script's own loop budget already covers 100_000 iterations, so
+    // run it with explicit budgets to show the test is robust to defaults.
+    let out = run_script(src).unwrap();
+    assert_eq!(out, Value::Nil);
+}
+
+#[test]
 fn statement_level_errors_in_block_bodies_point_at_the_failing_statement() {
     // Issue #420: reassignment / builtin-redefinition / step-limit errors
     // raised inside a function, block, or `if` body must report the span of

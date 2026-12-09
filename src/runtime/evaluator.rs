@@ -1,4 +1,5 @@
 use std::ops::{ControlFlow, Deref, DerefMut};
+use std::sync::Arc;
 
 use crate::ast::{CallArg, ExprKind, FuncParam, StrPiece, UnOp};
 use crate::error::{
@@ -563,8 +564,8 @@ impl Evaluator<'_> {
     fn eval_def_stmt(
         &mut self,
         name: &str,
-        params: &[FuncParam],
-        body: &[Stmt],
+        params: &Arc<[FuncParam]>,
+        body: &Arc<[Stmt]>,
     ) -> Result<ExecFlow, Box<dyn Error>> {
         validate_func_params(params, "function")?;
         if is_builtin_name(name) {
@@ -575,9 +576,12 @@ impl Evaluator<'_> {
         {
             return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
         }
+        // The AST stores the params and body as `Arc<[...]>` (issue #413),
+        // so the bound `UserFunc` shares them with the AST and with every
+        // other call of this `fn` definition. Cloning is an Arc bump.
         self.set_var(
             name,
-            Value::Func(UserFunc::new(params.to_vec(), body.to_vec())),
+            Value::Func(UserFunc::new(Arc::clone(params), Arc::clone(body))),
         )?;
         Ok(ExecFlow::Value(Value::Nil))
     }
@@ -795,9 +799,13 @@ impl Evaluator<'_> {
             unreachable!()
         };
         validate_func_params(params, "function")?;
+        // `params` and `body` are `Arc<[...]>`, so each `fn` expression
+        // evaluated at runtime shares the AST with every other evaluation
+        // of the same literal (issue #413): the clone is an Arc bump, not a
+        // deep copy of the statement tree.
         Ok(ExecFlow::Value(Value::Func(UserFunc::new(
-            params.clone(),
-            body.clone(),
+            Arc::clone(params),
+            Arc::clone(body),
         ))))
     }
 

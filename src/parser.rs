@@ -134,8 +134,8 @@ impl Parser {
         let body = self.parse_brace_block()?;
         Ok(Stmt::Def {
             name,
-            params,
-            body,
+            params: params.into(),
+            body: body.into(),
             span,
         })
     }
@@ -524,7 +524,13 @@ impl Parser {
                 }
                 let params = self.parse_fn_params()?;
                 let body = self.parse_brace_block()?;
-                Ok(Expr::new(ExprKind::Fn { params, body }, span))
+                Ok(Expr::new(
+                    ExprKind::Fn {
+                        params: params.into(),
+                        body: body.into(),
+                    },
+                    span,
+                ))
             }
             Token::Ident(name) => {
                 self.bump();
@@ -1136,12 +1142,12 @@ impl Parser {
                     }
                 }
                 ExprKind::Fn { params, body } => {
-                    for param in params {
+                    for param in params.iter() {
                         if let Some(default) = &param.default {
                             stack.push((default, child_depth));
                         }
                     }
-                    for child in body {
+                    for child in body.iter() {
                         self.validate_stmt_depth_iterative(child, child_depth, max)?;
                     }
                 }
@@ -1199,12 +1205,12 @@ impl Parser {
                 Stmt::Assign { value, .. } => self.validate_expr_depth(value, depth, max)?,
                 Stmt::Def { params, body, .. } => {
                     let child_depth = depth.saturating_add(1);
-                    for param in params {
+                    for param in params.iter() {
                         if let Some(default) = &param.default {
                             self.validate_expr_depth(default, child_depth, max)?;
                         }
                     }
-                    for child in body {
+                    for child in body.iter() {
                         stack.push((child, child_depth));
                     }
                 }
