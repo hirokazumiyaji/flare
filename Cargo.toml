@@ -31,12 +31,18 @@ emulator = [
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 csv = "1"
-firestore = { version = "0.67", optional = true }
+# The emulator client talks to `http://127.0.0.1:...` only: no TLS, no Google
+# authentication. `default-features = false` drops both SDKs' defaults so the
+# graph does not drag in OpenSSL (`tls-roots`) or `aws-lc-sys`
+# (`auth-default-crypto` / `jwt-aws-lc-rs`). `tls-webpki-roots` keeps TLS
+# available on the `reqwest` and `tonic` clients the SDKs build, but routes it
+# through `rustls` with bundled webpki roots instead of the system OpenSSL.
+firestore = { version = "0.67", default-features = false, features = ["tls-webpki-roots"], optional = true }
 # `google-firestore-v1` must be requested here, not inherited from `firestore`.
 # Both crates have to resolve to the same gcloud-sdk version for the generated
 # Firestore types to unify, and the feature is what generates the
 # `google::firestore::v1` and `google::r#type` modules this crate uses.
-gcloud-sdk = { version = "0.34", optional = true, features = ["google-firestore-v1"] }
+gcloud-sdk = { version = "0.34", default-features = false, features = ["google-firestore-v1", "tls-webpki-roots"], optional = true }
 http = { version = "1", optional = true }
 prost-types = { version = "0.14", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json"], optional = true }
