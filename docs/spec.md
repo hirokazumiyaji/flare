@@ -247,7 +247,7 @@ g()      # Error: undefined variable: x
 - **Constructs that create a nested scope:**
   - `fn` bodies open a fresh function scope (no caller locals are visible).
   - Method-call blocks (`each`, `map`, `times`, `sort_by`, etc.) open a block scope per iteration; the block parameters and any local binding introduced in the body are invisible outside the block.
-  - `while` opens a fresh block scope **per iteration**: `while cond { n = get(...) }` is valid because `n` is a new local each time. Assigning to a name that already exists in an outer scope still errors with `reassignment is not allowed`.
+  - `while` opens a fresh block scope **per iteration**: `while cond { n = get(...) }` is valid because `n` is a new local each time. Assigning to a name that already exists in an outer scope still errors with `reassignment is not allowed`. Exception: a `while` at the REPL top level runs its body in the top-level scope, where the REPL allows rebinding, so `i = 0` followed by `while i < 3 { i = i + 1 }` works at the prompt (§10).
   - `try { ... } rescue (e) { ... }` opens a block scope for each of the `try` and `rescue` bodies; the rescue parameter is local to the rescue scope.
   - `batch { ... }` and `transaction { ... }` open a block scope for the body.
   - `if` / `else` do **not** open a new scope: `if true { q = 1 }; q` sees `q`. This is the one exception; use it to compute a value in a conditional and read it afterward.

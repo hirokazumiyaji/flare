@@ -559,9 +559,7 @@ impl Evaluator<'_> {
         // 変数参照時(Expr::Var)は変数テーブルから読み出されるため構文上区別できる。
         // 一方で fn 定義(Stmt::Def)は定義してもビルトインに隠されて呼び出せないため
         // 禁止している。
-        if self.var_exists(name)
-            && !(self.repl_mode && self.current_frame_base == 0 && self.scopes.len() == 1)
-        {
+        if self.var_exists(name) && !self.at_repl_top_level() {
             return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
         }
         let flow = self.eval_expr(value)?;
@@ -583,9 +581,7 @@ impl Evaluator<'_> {
         if is_builtin_name(name) {
             return Err(RuntimeError::CannotRedefineBuiltin(name.to_string()).into());
         }
-        if self.var_exists(name)
-            && !(self.repl_mode && self.current_frame_base == 0 && self.scopes.len() == 1)
-        {
+        if self.var_exists(name) && !self.at_repl_top_level() {
             return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
         }
         // The AST stores the params and body as `Arc<[...]>` (issue #413),
@@ -1113,9 +1109,14 @@ impl Evaluator<'_> {
                 break;
             }
             self.consume_loop_iteration()?;
-            let scope = ScopeGuard::block(self);
-            let body_result = scope.runtime.eval_block(body);
-            drop(scope);
+            // At the REPL prompt the body stays in the top-level scope so a
+            // counter such as `i = i + 1` keeps rebinding the prompt's `i`.
+            let body_result = if self.at_repl_top_level() {
+                self.eval_block(body)
+            } else {
+                let scope = ScopeGuard::block(self);
+                scope.runtime.eval_block(body)
+            };
             match body_result? {
                 ExecFlow::Value(v) => last = v,
                 flow @ ExecFlow::Return(_) => return Ok(flow),
@@ -1583,9 +1584,7 @@ impl Evaluator<'_> {
 
     pub(super) fn set_var(&mut self, name: &str, value: Value) -> Result<(), Box<dyn Error>> {
         let is_reassign = self.scopes.last().expect("scope").contains_key(name);
-        if is_reassign
-            && !(self.repl_mode && self.current_frame_base == 0 && self.scopes.len() == 1)
-        {
+        if is_reassign && !self.at_repl_top_level() {
             return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
         }
         let added = value::value_bytes(&value);
@@ -1617,6 +1616,12 @@ impl Evaluator<'_> {
             .expect("scope")
             .insert(name.to_string(), value);
         Ok(())
+    }
+
+    // The REPL lets the user rebind names at the prompt, so its top-level scope
+    // is the one place where reassignment is allowed.
+    fn at_repl_top_level(&self) -> bool {
+        self.repl_mode && self.current_frame_base == 0 && self.scopes.len() == 1
     }
 
     pub(super) fn var_exists(&self, name: &str) -> bool {

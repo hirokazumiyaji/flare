@@ -82,6 +82,21 @@ fn runtime_repl_mode_allows_top_level_reassignment_and_redefinition() {
 }
 
 #[test]
+fn runtime_repl_mode_top_level_while_rebinds_counter() {
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    rt.set_repl_mode(true);
+    assert_eq!(
+        rt.run("i = 0\nwhile i < 3 { i = i + 1 }\ni").unwrap(),
+        Value::Int(3)
+    );
+
+    rt.run("fn count() { j = 0\n while j < 3 { j = j + 1 }\n j }")
+        .unwrap();
+    let err = rt.run("count()").unwrap_err();
+    assert!(err.to_string().contains("reassignment is not allowed: j"));
+}
+
+#[test]
 fn repl_stream_runs_statements_preserves_state_and_handles_errors() {
     let mut rt = Runtime::new(InMemoryFirestore::default());
 
