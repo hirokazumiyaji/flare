@@ -303,15 +303,10 @@ pub fn is_sensitive_input(input: &str) -> bool {
     }
 
     let stripped: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-    if stripped.contains("auth.sign_in")
+    stripped.contains("auth.sign_in")
         || stripped.contains("auth.sign_up")
         || stripped.contains("auth.auth_sign_in")
         || stripped.contains("auth.auth_sign_up")
-    {
-        return true;
-    }
-
-    false
 }
 
 fn is_sensitive_auth_method(method: &str) -> bool {

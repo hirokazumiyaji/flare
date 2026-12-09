@@ -156,9 +156,8 @@ pub(crate) fn assert_parity_ok_with_limits<F, G>(
     F: Firestore,
     G: Fn() -> F,
 {
-    let memory =
-        run_script_with_firestore_and_limits(script, InMemoryFirestore::default(), limits.clone())
-            .map_err(|e| e.to_string());
+    let memory = run_script_with_firestore_and_limits(script, InMemoryFirestore::default(), limits)
+        .map_err(|e| e.to_string());
     let emulated = run_script_with_firestore_and_limits(script, make_firestore(), limits)
         .map_err(|e| e.to_string());
     assert_eq!(

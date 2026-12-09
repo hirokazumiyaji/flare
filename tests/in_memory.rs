@@ -816,8 +816,7 @@ fn nested_batch_is_rejected() {
 
 #[test]
 fn nested_transaction_is_rejected() {
-    let err =
-        run_script("transaction { transaction { set(\"users/n\", {x: 1}) } }").unwrap_err();
+    let err = run_script("transaction { transaction { set(\"users/n\", {x: 1}) } }").unwrap_err();
     assert_eq!(
         format!("{err}"),
         "1:15: nested transaction is not allowed",
