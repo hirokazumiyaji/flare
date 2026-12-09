@@ -4,6 +4,14 @@ on:
   push:
     tags:
       - 'v*'
+  # Manual dry runs exercise the full release path without publishing assets,
+  # so the first real tag is not the first time any of this has executed.
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag to simulate (e.g. v0.0.0). Must have the form vX.Y.Z.'
+        required: true
+        default: 'v0.0.0'
 
 # The release job is the only job that needs to write to the repository.  The
 # reusable CI workflow is deliberately called below instead of being copied
@@ -48,7 +56,10 @@ jobs:
 
       - name: Validate tag against Cargo metadata
         # validate-release-tag.sh compares the tag with the package version
-        # returned by cargo metadata --no-deps --format-version 1.
+        # returned by cargo metadata --no-deps --format-version 1.  Manual
+        # dry runs supply the tag via workflow input because github.ref_name
+        # is the branch there, not a tag.
+        if: github.event_name != 'workflow_dispatch'
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: scripts/validate-release-tag.sh "$RELEASE_TAG"
@@ -92,6 +103,8 @@ jobs:
       - name: Record build toolchain
         # Shipped next to the archive so a downloaded release can be traced
         # back to the exact tool versions and lockfile that produced it.
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -101,7 +114,7 @@ jobs:
             lock_sha="$(shasum -a 256 Cargo.lock | awk '{print $1}')"
           fi
           {
-            echo "release_tag=${GITHUB_REF_NAME}"
+            echo "release_tag=${RELEASE_TAG}"
             echo "commit=${GITHUB_SHA}"
             echo "runner_os=${RUNNER_OS}"
             echo "runner_arch=${RUNNER_ARCH}"
@@ -126,12 +139,12 @@ jobs:
         # package-release.sh chmods fl to 0755 and creates SHA256SUMS plus
         # the archive's .sha256 sidecar.
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: scripts/package-release.sh "$RELEASE_TAG" target/release/fl dist "${{ matrix.platform }}"
 
       - name: Verify release package before upload
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
@@ -176,6 +189,9 @@ jobs:
     name: Publish GitHub Release assets
     needs:
       - build-release
+    # Manual dry runs stop here: everything up to and including the packaged
+    # archives is exercised, but no GitHub Release is created.
+    if: github.event_name != 'workflow_dispatch'
     permissions:
       contents: write
     runs-on: ubuntu-24.04
