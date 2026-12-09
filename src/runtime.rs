@@ -59,6 +59,7 @@ fn apply_backend_limits<F: Firestore>(fs: &mut F, limits: &RuntimeLimits) {
             .max_value_depth
             .unwrap_or(crate::limits::DEFAULT_MAX_VALUE_DEPTH),
     );
+    fs.set_max_total_bytes(limits.max_in_memory_backend_bytes);
 }
 
 pub struct Runtime<F: Firestore, S: Storage = InMemoryStorage> {
@@ -133,6 +134,9 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         services.auth.set_timeout(limits.backend_timeout);
         services.storage.set_timeout(limits.backend_timeout);
         services.storage.set_max_bytes_size(limits.max_bytes_size);
+        services
+            .storage
+            .set_max_total_bytes(limits.max_in_memory_backend_bytes);
         Self {
             services,
             state: RuntimeState::new(limits),
@@ -197,6 +201,9 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         self.services
             .storage
             .set_max_bytes_size(limits.max_bytes_size);
+        self.services
+            .storage
+            .set_max_total_bytes(limits.max_in_memory_backend_bytes);
     }
 
     /// Return a snapshot of the counters consumed by the most recent run.
@@ -692,6 +699,15 @@ pub(crate) fn format_duration(duration: Duration) -> String {
 
 pub(crate) fn backend_err(e: Box<dyn Error>) -> Box<dyn Error> {
     if e.downcast_ref::<FlareError>().is_some() {
+        return e;
+    }
+    // Backends surface the shared in-memory byte ceiling (#416) as a
+    // typed marker; convert it to a positioned, uncatchable BudgetError
+    // now so `backend_err` does not bury it as a regular backend error.
+    if let Some(limit) = e.downcast_ref::<crate::error::BackendByteLimitExceeded>() {
+        return BudgetError::new(limit.to_string()).into();
+    }
+    if e.downcast_ref::<BudgetError>().is_some() {
         return e;
     }
     if let Some(serr) = e.downcast_ref::<crate::storage::StorageError>() {

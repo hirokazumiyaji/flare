@@ -346,6 +346,29 @@ impl fmt::Display for BudgetError {
 
 impl Error for BudgetError {}
 
+/// Signals that a backend write would push its aggregate memory footprint
+/// past the configured `max_in_memory_backend_bytes` budget.
+///
+/// A dedicated type lets the runtime tell a budget failure apart from a
+/// regular backend error and convert it to a positioned, uncatchable
+/// [`BudgetError`] with the configured ceiling in the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendByteLimitExceeded {
+    pub max: usize,
+}
+
+impl fmt::Display for BackendByteLimitExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "in-memory backend byte limit exceeded (max {})",
+            self.max
+        )
+    }
+}
+
+impl Error for BackendByteLimitExceeded {}
+
 /// Add a call frame to an error, preserving typed FlareError, CapabilityError, and BudgetError.
 pub fn add_call_frame(e: Box<dyn Error>, name: impl Into<String>, span: Span) -> Box<dyn Error> {
     match e.downcast::<FlareError>() {

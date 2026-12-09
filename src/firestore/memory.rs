@@ -3,7 +3,8 @@ use std::error::Error;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::{prepare_query_filters, validate_write_op, Firestore, WriteOp};
+use super::{entity_bytes, prepare_query_filters, validate_write_op, Firestore, WriteOp};
+use crate::error::BackendByteLimitExceeded;
 use crate::value::{QueryRef, QuerySource, Timestamp, Value};
 
 /// in-memory backend が `server_timestamp()` の request time を取得する時計。
@@ -42,6 +43,8 @@ pub struct InMemoryFirestore {
     docs: DocStore,
     in_tx: bool,
     request_clock: RequestClock,
+    total_bytes: usize,
+    max_total_bytes: Option<usize>,
 }
 
 impl Default for InMemoryFirestore {
@@ -66,6 +69,8 @@ impl InMemoryFirestore {
             docs: HashMap::new(),
             in_tx: false,
             request_clock: Arc::new(clock),
+            total_bytes: 0,
+            max_total_bytes: None,
         }
     }
 
@@ -76,6 +81,10 @@ impl InMemoryFirestore {
 }
 
 impl Firestore for InMemoryFirestore {
+    fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
+        self.max_total_bytes = max_total_bytes;
+    }
+
     fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
         Ok(self
             .docs
@@ -94,7 +103,13 @@ impl Firestore for InMemoryFirestore {
         // prior `Rc<DocMap>` entries so a failed batch rolls back without
         // ever cloning the whole store. Shared payloads stay shared until a
         // write `make_mut`s that entry, as before.
-        apply_writes_in_place(&mut self.docs, writes, &mut request_time)
+        apply_writes_in_place(
+            &mut self.docs,
+            writes,
+            &mut request_time,
+            &mut self.total_bytes,
+            self.max_total_bytes,
+        )
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<super::QueryCandidates, Box<dyn Error>> {
@@ -238,7 +253,13 @@ impl Firestore for InMemoryFirestore {
             clock: &self.request_clock,
             value: None,
         };
-        apply_writes_in_place(&mut self.docs, writes, &mut request_time)?;
+        apply_writes_in_place(
+            &mut self.docs,
+            writes,
+            &mut request_time,
+            &mut self.total_bytes,
+            self.max_total_bytes,
+        )?;
         self.in_tx = false;
         Ok(())
     }
@@ -301,32 +322,56 @@ fn path_in_group(id: &str, doc_path: &str) -> bool {
 /// `Rc<DocMap>` entry for its path and, on the first failure, rollback
 /// restores those entries in reverse order. Unrelated documents are never
 /// touched, and failed batches leave the store unchanged.
+///
+/// `total_bytes` tracks the aggregate `entity_bytes` of every stored
+/// document and is reconciled per write; `max_total` turns a push past
+/// the ceiling into a [`BackendByteLimitExceeded`] and rolls back so
+/// the store never exposes the rejected state (#416).
 fn apply_writes_in_place(
     docs: &mut DocStore,
     writes: Vec<WriteOp>,
     request_time: &mut RequestTime<'_>,
+    total_bytes: &mut usize,
+    max_total: Option<usize>,
 ) -> Result<(), Box<dyn Error>> {
     let mut undo: Vec<(String, Option<Rc<DocMap>>)> = Vec::with_capacity(writes.len());
+    let original_total = *total_bytes;
     for op in writes {
-        undo.push((
-            write_op_path(&op).to_string(),
-            docs.get(write_op_path(&op)).cloned(),
-        ));
+        let path = write_op_path(&op).to_string();
+        let prev = docs.get(&path).cloned();
+        let prev_bytes = prev.as_deref().map(entity_bytes).unwrap_or(0);
+        undo.push((path.clone(), prev));
         if let Err(e) = apply_write_to_docs(docs, op, request_time) {
-            for (path, prev) in undo.into_iter().rev() {
-                match prev {
-                    Some(doc) => {
-                        docs.insert(path, doc);
-                    }
-                    None => {
-                        docs.remove(&path);
-                    }
-                }
-            }
+            rollback_writes(docs, undo);
+            *total_bytes = original_total;
             return Err(e);
+        }
+        let new_bytes = docs.get(&path).map(|d| entity_bytes(d)).unwrap_or(0);
+        *total_bytes = total_bytes
+            .saturating_sub(prev_bytes)
+            .saturating_add(new_bytes);
+        if let Some(max) = max_total {
+            if *total_bytes > max {
+                rollback_writes(docs, undo);
+                *total_bytes = original_total;
+                return Err(Box::new(BackendByteLimitExceeded { max }));
+            }
         }
     }
     Ok(())
+}
+
+fn rollback_writes(docs: &mut DocStore, undo: Vec<(String, Option<Rc<DocMap>>)>) {
+    for (path, prev) in undo.into_iter().rev() {
+        match prev {
+            Some(doc) => {
+                docs.insert(path, doc);
+            }
+            None => {
+                docs.remove(&path);
+            }
+        }
+    }
 }
 
 fn write_op_path(op: &WriteOp) -> &str {

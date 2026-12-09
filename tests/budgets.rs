@@ -1683,3 +1683,57 @@ d = c + c + c + c + c + c + c + c
     rt.run(src)
         .expect("each iteration drops the prior scope, freeing bytes");
 }
+
+#[test]
+fn in_memory_firestore_rejects_writes_past_the_shared_byte_ceiling() {
+    // #416: the in-memory backend tolerated unbounded growth within the
+    // wall-clock budget. A finite `max_in_memory_backend_bytes` must
+    // surface a positioned, uncatchable BudgetError.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(500));
+    let err = rt
+        .run("range(100).each { |i| set(doc(\"c/d#{i}\"), {v: \"pad padding padding padding padding padding\"}) }")
+        .unwrap_err();
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 500)");
+}
+
+#[test]
+fn in_memory_firestore_byte_ceiling_is_uncatchable() {
+    // A BudgetError must bypass try / rescue (same contract as the other
+    // budget errors).
+    let script = "try { range(100).each { |i| set(doc(\"c/d#{i}\"), {v: \"pad padding padding padding padding padding\"}) } } rescue { 0 }";
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(500));
+    let err = rt.run(script).unwrap_err();
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 500)");
+}
+
+#[test]
+fn in_memory_firestore_byte_ceiling_leaves_store_unchanged_on_rejection() {
+    // The rejected batch must roll back cleanly so the store never shows
+    // the over-budget state (atomicity contract shared with #400).
+    // Entity bytes count field names + value byte lengths.
+    // {v: "small"} = 1 + 5 = 6 bytes.
+    // {v: <40-char Str>} = 1 + 40 = 41 bytes. 6 + 41 = 47 > 40, so the
+    // second write crosses a 40-byte ceiling.
+    let big = "x".repeat(40);
+    let script =
+        format!("set(doc(\"c/a\"), {{v: \"small\"}})\nset(doc(\"c/b\"), {{v: \"{big}\"}})");
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(40));
+    let err = rt.run(&script).unwrap_err();
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 40)");
+    // `c/a` was accepted (under the ceiling at the time); `c/b` was rejected.
+    let out = rt.run("get(doc(\"c/a\"))").unwrap();
+    assert!(matches!(out, Value::Map(_)));
+    let missing = rt.run("get(doc(\"c/b\"))").unwrap();
+    assert_eq!(missing, Value::Nil);
+}
+
+#[test]
+fn in_memory_storage_rejects_uploads_past_the_shared_byte_ceiling() {
+    // Same ceiling applies to Storage so a repeated upload cannot
+    // exhaust host memory (#416).
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(50));
+    let err = rt
+        .run("storage_upload(\"p/a\", bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1]))")
+        .unwrap_err();
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 50)");
+}

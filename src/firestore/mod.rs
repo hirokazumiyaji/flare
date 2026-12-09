@@ -183,7 +183,7 @@ pub(crate) fn validate_firestore_entity_size(
     Ok(())
 }
 
-fn entity_bytes(fields: &BTreeMap<String, Value>) -> usize {
+pub(crate) fn entity_bytes(fields: &BTreeMap<String, Value>) -> usize {
     fields.iter().fold(0usize, |total, (name, value)| {
         total
             .saturating_add(name.len())
@@ -1513,6 +1513,11 @@ pub trait Firestore {
     /// is a no-op for source compatibility.
     fn set_max_value_depth(&mut self, _max_depth: usize) {}
 
+    /// Set the aggregate byte ceiling for the in-memory store. Remote
+    /// backends (the emulator) already answer to the real server's quota
+    /// and keep the compatibility no-op.
+    fn set_max_total_bytes(&mut self, _max_total_bytes: Option<usize>) {}
+
     /// Whether this backend actually enforces the configured timeout.
     ///
     /// This is a capability query, not another limit. It lets embedders
@@ -1585,6 +1590,9 @@ impl<T: Firestore + ?Sized> Firestore for Box<T> {
     fn set_max_value_depth(&mut self, max_depth: usize) {
         (**self).set_max_value_depth(max_depth)
     }
+    fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
+        (**self).set_max_total_bytes(max_total_bytes)
+    }
     fn supports_backend_timeout(&self) -> bool {
         (**self).supports_backend_timeout()
     }
@@ -1640,6 +1648,9 @@ impl<T: Firestore + ?Sized> Firestore for &mut T {
     }
     fn set_max_value_depth(&mut self, max_depth: usize) {
         (**self).set_max_value_depth(max_depth)
+    }
+    fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
+        (**self).set_max_total_bytes(max_total_bytes)
     }
     fn supports_backend_timeout(&self) -> bool {
         (**self).supports_backend_timeout()
