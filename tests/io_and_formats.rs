@@ -768,6 +768,51 @@ again = YAML.parse(YAML.generate(data))
 }
 
 #[test]
+fn yaml_parse_applies_merge_keys() {
+    // Single-mapping merge: `<<: *base` and `<<: {inline}`.
+    let script = r#"
+data = YAML.parse("base: &b {a: 1, b: 2}\nchild:\n  <<: *b\n  z: 9\ninline:\n  <<: {a: 10, c: 3}\n  b: 20\n")
+[data["child"], data["inline"]]
+"#;
+    let res = run_script(script).unwrap();
+    let Value::Array(items) = res else { panic!() };
+    assert_eq!(
+        items[0],
+        Value::Map(BTreeMap::from([
+            ("a".to_string(), Value::Int(1)),
+            ("b".to_string(), Value::Int(2)),
+            ("z".to_string(), Value::Int(9)),
+        ])),
+        "<<: *base merges the aliased mapping",
+    );
+    assert_eq!(
+        items[1],
+        Value::Map(BTreeMap::from([
+            ("a".to_string(), Value::Int(10)),
+            ("b".to_string(), Value::Int(20)),
+            ("c".to_string(), Value::Int(3)),
+        ])),
+        "explicit b: 20 wins over merged b: 2",
+    );
+
+    // Sequence-of-mappings merge: earlier sources win.
+    let seq_script = r#"
+data = YAML.parse("x: &x {a: 1, b: 2}\ny: &y {a: 99, c: 3}\nmerged:\n  <<: [*x, *y]\n")
+data["merged"]
+"#;
+    let seq = run_script(seq_script).unwrap();
+    assert_eq!(
+        seq,
+        Value::Map(BTreeMap::from([
+            ("a".to_string(), Value::Int(1)),
+            ("b".to_string(), Value::Int(2)),
+            ("c".to_string(), Value::Int(3)),
+        ])),
+        "<<: [*x, *y] merges in order; earlier sources win",
+    );
+}
+
+#[test]
 fn yaml_parse_rejects_complex_mapping_keys_without_debug_output() {
     let cases = [
         (r#"YAML.parse("? [a, b]\n: 1\n")"#, "Sequence", "Sequence ["),
