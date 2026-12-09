@@ -116,19 +116,12 @@ impl Storage for RecordingStorage {
 
 #[test]
 fn services_combine_independent_backends_and_keep_borrowed_storage() {
-    let reads = Rc::new(core::cell::Cell::new(0));
-    let writes = Rc::new(core::cell::Cell::new(0));
-    let firestore = RecordingFirestore {
-        inner: RefCell::default(),
-        reads: Rc::clone(&reads),
-        writes: Rc::clone(&writes),
-        timeout: Rc::new(core::cell::Cell::new(None)),
-    };
+    let mut firestore = RecordingFirestore::default();
     let mut storage = InMemoryStorage::default();
     let services = Services::in_memory()
-        .with_firestore(firestore)
+        .with_firestore(&mut firestore)
         .with_storage(&mut storage);
-    let mut runtime: Runtime<RecordingFirestore, &mut InMemoryStorage> =
+    let mut runtime: Runtime<&mut RecordingFirestore, &mut InMemoryStorage> =
         Runtime::from_services(services);
 
     let result = runtime
@@ -150,10 +143,26 @@ storage_upload("avatars/alice", bytes([1, 2]))
         runtime.auth().current_user().unwrap().unwrap().email,
         "alice@example.com"
     );
-    assert_eq!(reads.get(), 1);
-    assert_eq!(writes.get(), 1);
     drop(runtime);
+    assert_eq!(firestore.reads.get(), 1);
+    assert_eq!(firestore.writes.get(), 1);
     assert_eq!(storage.download("avatars/alice").unwrap(), vec![1, 2]);
+}
+
+#[test]
+fn runtime_borrows_firestore_so_caller_can_inspect_after_run() {
+    let mut fs = InMemoryFirestore::default();
+    Runtime::new(&mut fs)
+        .run(r#"set("users/1", {name: "Ada"})"#)
+        .unwrap();
+    assert_eq!(
+        fs.get("users/1").unwrap(),
+        Some(Value::Map(
+            [("name".to_string(), Value::Str("Ada".into()))]
+                .into_iter()
+                .collect()
+        ))
+    );
 }
 
 #[test]
