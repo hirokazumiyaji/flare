@@ -1818,6 +1818,35 @@ fn block_call_suppression_does_not_leak_into_delimiters() {
 }
 
 #[test]
+fn trailing_binary_op_or_dot_continues_expression_across_newlines() {
+    // Issue #427: outside delimiters, a newline continues the expression
+    // when the line ends with a binary operator, ends with `.`, or when the
+    // next line starts with `.`.
+    assert_eq!(run_script("1 +\n2").unwrap(), Value::Int(3));
+    assert_eq!(run_script("1 +\n\n2").unwrap(), Value::Int(3));
+    assert_eq!(
+        run_script("true &&\nfalse || true").unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(run_script("1 ==\n1").unwrap(), Value::Bool(true));
+    let m = run_script("m = {a: 1}\nm\n.a").unwrap();
+    assert_eq!(m, Value::Int(1));
+    let m = run_script("m = {a: 1}\nm.\na").unwrap();
+    assert_eq!(m, Value::Int(1));
+    // `1 +\n2 +\n3` keeps chaining; interior lines end with an operator too.
+    assert_eq!(run_script("1 +\n2 +\n3").unwrap(), Value::Int(6));
+
+    // Continuation does not extend to leading `-`, `[`, `(` — those keep
+    // statement boundaries.
+    assert_eq!(run_script("x = 5\n(1)").unwrap(), Value::Int(1));
+    assert_eq!(
+        run_script("a = [10, 20]\na\n[0]").unwrap(),
+        Value::Array(vec![Value::Int(0)])
+    );
+    assert_eq!(run_script("a = 1\n- 2").unwrap(), Value::Int(-2));
+}
+
+#[test]
 fn failed_function_call_restores_scope_for_runtime_reuse() {
     let mut runtime = Runtime::new(InMemoryFirestore::default());
     let err = run_in(
