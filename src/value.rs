@@ -491,8 +491,9 @@ impl Value {
     }
 
     /// クエリ `order_by` 用の全順序。同型は自然順(Int 数値順 / Str 辞書順 /
-    /// Bool `false < true` / Timestamp 秒 / Bytes の辞書順)、異型は Nil <
-    /// Bool < Int < Timestamp < Str < Bytes < Array < Map < その他の
+    /// Bool `false < true` / Timestamp 秒 / Bytes の辞書順 / DocRef はパスの
+    /// 辞書順 / Map はソート済みエントリをキー→値の順で比較)、異型は Nil <
+    /// Bool < Int < Timestamp < Str < Bytes < DocRef < Array < Map < その他の
     /// 型ランクで比べる。両バックエンドの決定性を同じコードで保証するために
     /// 使う(spec §7)。
     pub fn cmp_for_order(&self, other: &Self) -> std::cmp::Ordering {
@@ -502,10 +503,17 @@ impl Value {
             (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
             (Value::Timestamp(x), Value::Timestamp(y)) => x.seconds.cmp(&y.seconds),
             (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
+            (Value::DocRef(x), Value::DocRef(y)) => x.path.cmp(&y.path),
             (Value::Array(x), Value::Array(y)) => x
                 .iter()
                 .zip(y.iter())
                 .map(|(a, b)| a.cmp_for_order(b))
+                .find(|o| o.is_ne())
+                .unwrap_or_else(|| x.len().cmp(&y.len())),
+            (Value::Map(x), Value::Map(y)) => x
+                .iter()
+                .zip(y.iter())
+                .map(|((xk, xv), (yk, yv))| xk.cmp(yk).then_with(|| xv.cmp_for_order(yv)))
                 .find(|o| o.is_ne())
                 .unwrap_or_else(|| x.len().cmp(&y.len())),
             _ => type_rank(self).cmp(&type_rank(other)),
@@ -537,9 +545,10 @@ fn type_rank(v: &Value) -> u8 {
         Value::Timestamp(_) => 3,
         Value::Str(_) => 4,
         Value::Bytes(_) => 5,
-        Value::Array(_) => 6,
-        Value::Map(_) => 7,
-        _ => 8,
+        Value::DocRef(_) => 6,
+        Value::Array(_) => 7,
+        Value::Map(_) => 8,
+        _ => 9,
     }
 }
 
