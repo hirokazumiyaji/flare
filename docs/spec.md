@@ -72,7 +72,7 @@ puts "found #{rows}"
 |----|----|------|
 | Int | `42` | 64-bit signed integer. **Numbers are integers only** (Float is unsupported). |
 | Str | `"hello"` | UTF-8 string |
-| Bytes | `bytes("fire")` / `bytes([0, 255])` | Arbitrary immutable byte sequence independent of UTF-8 strings; Storage content round-trips losslessly. Strings become UTF-8 bytes; every integer array element must be in `0..=255`. |
+| Bytes | `bytes("fire")` / `bytes([0, 255])` | Arbitrary immutable byte sequence independent of UTF-8 strings; Storage content round-trips losslessly. Strings become UTF-8 bytes; every integer array element must be in `0..=255`. Decode back with `b.to_str()` (errors on invalid UTF-8) or `b.to_array()` (bytes as Ints). |
 | Bool | `true` / `false` | Boolean |
 | Nil | `nil` | No value. `get` for a missing document also returns nil. |
 | Array | `[1, 2, "a"]` | Sequence of arbitrary values |
@@ -318,7 +318,9 @@ total = len(rows)                                            # Number of items
 | `str.slice(start, len)` | Returns a substring of up to `len` Unicode characters starting at `start`; truncated to the available range when `start` or `start + len` is past the end |
 | `str.trim()` | Returns a copy of the string with leading and trailing whitespace removed |
 | `str.len()` / `len(str)` | Number of Unicode characters in the string (Int) |
-| `len(bytes)` | Number of Bytes bytes |
+| `len(bytes)` / `bytes.len()` | Number of Bytes bytes |
+| `bytes.to_str()` | Decodes the Bytes as UTF-8 and returns a Str. Invalid UTF-8 errors at the offending byte offset (`invalid UTF-8 at byte N`); replacement characters are not inserted. |
+| `bytes.to_array()` | Returns an Array of Int where each element is one byte in `0..=255`. |
 | `val.to_s()` / `to_s(val)` | String representation of the value (matching string interpolation) |
 | `val.inspect()` / `inspect(val)` | Developer-oriented inspect string representation |
 | `val.type_of()` / `type_of(val)` | Type name as string (`"Int"`, `"Str"`, `"Bool"`, `"Nil"`, `"Array"`, `"Map"`, `"Timestamp"`, `"Bytes"`, etc.) |
@@ -332,7 +334,7 @@ total = len(rows)                                            # Number of items
 | `array.reject { \|item\| expr }` | Returns a new Array of items for which the block evaluates to a falsey value |
 - `contains`, `has_key`, `split`, `starts_with`, `ends_with`, `str.contains`, `map.delete`, `map.merge`, `to_s(val)`, `inspect(val)`, `type_of(val)`, `to_i(val)` take exactly 1 argument. `array.slice`, `str.slice`, `str.replace` take exactly 2 arguments. `array.join` and `array.reduce` take 0 or 1 argument. `range` takes 1 to 3 arguments.
 - A block is required for `each`, `map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `reduce`, `inject`, `sort_by`, `any`, `all`, and `int.times`. The number of block parameters must match the number supplied by the caller (`[1].each { \|a, b\| ... }` errors; **this is checked even for empty arrays**).
-- `each`, `map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()` take no positional arguments.
+- `each`, `map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
 - Assigning to an outer-scope name inside a block errors, consistent with variable immutability.
 - A `return` inside a block exits the block and becomes the return value of the **enclosing function**. Iteration in `each` / `map` / `reduce` / `times` / `find` / `filter` / `sort_by` / `any` / `all` stops there, so later items are not processed. This propagation applies only when returning from a block to an outer function. A `Return` within the function itself (the body or a block in that body) is consumed as that function’s result. A nested block’s `return` belongs to the innermost **function**.
 - There is no `for` statement. For bounded loops and iteration without reassignment, use `range(...)`, `n.times { ... }`, `each`, `each_with_index`, `map`, `map_with_index`, `reduce`, and `select`. `while` remains for special cases such as waiting on external side effects.

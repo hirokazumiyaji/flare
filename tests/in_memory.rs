@@ -285,6 +285,52 @@ b = bytes([102, 105, 114, 101])
 }
 
 #[test]
+fn bytes_to_str_and_to_array_round_trip_and_reject_bad_utf8() {
+    // issue #422: Bytes から Str / Array への変換。
+    let out = run_script(r#"bytes("hello").to_str()"#).unwrap();
+    assert_eq!(out, Value::Str("hello".into()));
+    let out = run_script(r#"bytes([102, 105, 114, 101]).to_array()"#).unwrap();
+    assert_eq!(
+        out,
+        Value::Array(vec![
+            Value::Int(102),
+            Value::Int(105),
+            Value::Int(114),
+            Value::Int(101),
+        ])
+    );
+    // 空 Bytes も往復する。
+    assert_eq!(
+        run_script(r#"bytes([]).to_str()"#).unwrap(),
+        Value::Str(String::new())
+    );
+    assert_eq!(
+        run_script(r#"bytes("").to_array()"#).unwrap(),
+        Value::Array(vec![])
+    );
+    // マルチバイト UTF-8。
+    assert_eq!(
+        run_script(r#"bytes("日本").to_str()"#).unwrap(),
+        Value::Str("日本".into())
+    );
+
+    // 不正な UTF-8 は置換文字ではなく位置付きの runtime error。
+    let err = run_script(r#"bytes([255, 128]).to_str()"#).unwrap_err();
+    assert!(format!("{err}").contains("invalid UTF-8 at byte"), "{err}");
+    // storage_download の結果を JSON.parse できる(repro)。
+    let out = run_script(
+        r#"storage_upload("b/x.json", bytes("{\"a\": 1}"))
+d = storage_download("b/x.json")
+JSON.parse(d.to_str())"#,
+    )
+    .unwrap();
+    let Value::Map(m) = out else {
+        panic!("expected map");
+    };
+    assert_eq!(m.get("a"), Some(&Value::Int(1)));
+}
+
+#[test]
 fn bytes_roundtrip_in_maps_arrays_and_queries() {
     let out = run_script(
         r#"

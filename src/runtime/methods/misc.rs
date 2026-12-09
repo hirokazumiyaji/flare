@@ -17,7 +17,7 @@ pub fn timestamp_method_contract(name: &str) -> Option<CallContract> {
 
 pub fn bytes_method_contract(name: &str) -> Option<CallContract> {
     match name {
-        "len" => Some(CallContract::exact(0)),
+        "len" | "to_str" | "to_array" => Some(CallContract::exact(0)),
         _ => None,
     }
 }
@@ -53,16 +53,23 @@ pub fn eval_timestamp_method(
 pub fn eval_bytes_method(
     bytes: Vec<u8>,
     name: &str,
-    args: Vec<Value>,
+    _args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    if name == "len" && args.is_empty() {
-        Ok(ExecFlow::Value(Value::Int(bytes.len() as i64)))
-    } else {
-        Err(RuntimeError::UnknownMethod {
+    match name {
+        "len" => Ok(ExecFlow::Value(Value::Int(bytes.len() as i64))),
+        "to_str" => {
+            let s = String::from_utf8(bytes)
+                .map_err(|e| format!("invalid UTF-8 at byte {}", e.utf8_error().valid_up_to()))?;
+            Ok(ExecFlow::Value(Value::Str(s)))
+        }
+        "to_array" => Ok(ExecFlow::Value(Value::Array(
+            bytes.into_iter().map(|b| Value::Int(b as i64)).collect(),
+        ))),
+        _ => Err(RuntimeError::UnknownMethod {
             receiver: "bytes".to_string(),
             name: name.to_string(),
         }
-        .into())
+        .into()),
     }
 }
 
