@@ -29,6 +29,10 @@ pub enum ErrorKind {
     Parse,
     Runtime,
     Backend,
+    /// Engine-enforced budget breach (step/call/eval-depth/wall-clock/value
+    /// limit). Kept distinct from `Runtime` so a host can tell "sandbox
+    /// stopped the script" from "the script raised".
+    Budget,
 }
 
 impl fmt::Display for ErrorKind {
@@ -38,6 +42,7 @@ impl fmt::Display for ErrorKind {
             Self::Parse => "parse",
             Self::Runtime => "runtime",
             Self::Backend => "backend",
+            Self::Budget => "budget",
         };
         write!(f, "{s}")
     }
@@ -122,6 +127,10 @@ impl FlareError {
 
     pub fn backend(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Backend, message)
+    }
+
+    pub fn budget(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Budget, message)
     }
 
     pub fn auth(kind: AuthErrorKind, message: impl Into<String>) -> Self {

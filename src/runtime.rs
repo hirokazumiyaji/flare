@@ -723,7 +723,7 @@ pub(crate) fn attach_span(e: Box<dyn Error>, span: Option<Span>) -> Box<dyn Erro
                 Err(e) => match e.downcast::<BudgetError>() {
                     Ok(berr) => {
                         let err_span = berr.span.or(Some(span));
-                        let mut ferr = FlareError::runtime(berr.message);
+                        let mut ferr = FlareError::budget(berr.message);
                         ferr.span = err_span;
                         ferr.frames = berr.frames;
                         ferr.into()
@@ -779,7 +779,7 @@ pub(crate) fn wrap_as_runtime(e: Box<dyn Error>) -> Box<dyn Error> {
         ferr.span = uerr.span;
         ferr.into()
     } else if let Some(berr) = e.downcast_ref::<BudgetError>() {
-        let mut ferr = FlareError::runtime(berr.message.clone());
+        let mut ferr = FlareError::budget(berr.message.clone());
         ferr.span = berr.span;
         ferr.frames = berr.frames.clone();
         ferr.into()
