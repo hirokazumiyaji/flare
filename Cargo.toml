@@ -98,3 +98,8 @@ required-features = ["emulator"]
 name = "auth_emulator"
 path = "tests/auth_emulator.rs"
 required-features = ["emulator"]
+
+[[test]]
+name = "storage_emulator"
+path = "tests/storage_emulator.rs"
+required-features = ["emulator"]
