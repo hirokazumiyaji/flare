@@ -51,14 +51,16 @@ fn fib(n) {
     }
     let method_chain_elapsed = start.elapsed();
 
-    // 4. While loop benchmark (in REPL mode)
-    let mut repl_rt = Runtime::new(InMemoryFirestore::default());
-    repl_rt.set_repl_mode(true);
+    // 4. Range-driven iteration benchmark. Flare while bodies are
+    // fresh block scopes per iteration (spec §5, #483), so counter
+    // reassignment is not legal; `range(0, n).each { }` is the
+    // documented replacement and exercises the same per-iteration
+    // dispatch overhead the old bench measured.
     let start = Instant::now();
     for _ in 0..50 {
         let val = black_box(
-            repl_rt
-                .run("i = 0\nwhile i < 100 { i = i + 1 }\ni")
+            runtime
+                .run("range(0, 100).map { |x| x + 1 }.len()")
                 .unwrap(),
         );
         assert_eq!(val, flare::value::Value::Int(100));
@@ -78,6 +80,6 @@ fn fib(n) {
     println!("  recursion (fib(20) x5):           {recursion_elapsed:?}");
     println!("  loop (items.each x100):           {loop_elapsed:?}");
     println!("  method chain (map/filter/len x100): {method_chain_elapsed:?}");
-    println!("  while loop (100 iterations x50):  {while_elapsed:?}");
+    println!("  range iteration (100 steps x50):  {while_elapsed:?}");
     println!("  index scan (big[i] x10000):       {index_scan_elapsed:?}");
 }
