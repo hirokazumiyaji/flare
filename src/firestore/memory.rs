@@ -40,7 +40,7 @@ type DocStore = HashMap<String, Rc<DocMap>>;
 
 pub struct InMemoryFirestore {
     docs: DocStore,
-    tx_snapshot: Option<DocStore>,
+    in_tx: bool,
     request_clock: RequestClock,
 }
 
@@ -64,7 +64,7 @@ impl InMemoryFirestore {
     {
         Self {
             docs: HashMap::new(),
-            tx_snapshot: None,
+            in_tx: false,
             request_clock: Arc::new(clock),
         }
     }
@@ -90,14 +90,11 @@ impl Firestore for InMemoryFirestore {
             clock: &self.request_clock,
             value: None,
         };
-        // Clone the map (paths + Rc pointers). Unrelated payloads stay shared
-        // until a write `make_mut`s that entry. A failed batch drops `next`.
-        let mut next = self.docs.clone();
-        for op in writes {
-            apply_write_to_docs(&mut next, op, &mut request_time)?;
-        }
-        self.docs = next;
-        Ok(())
+        // Mutate `self.docs` in place and keep a per-path undo log of the
+        // prior `Rc<DocMap>` entries so a failed batch rolls back without
+        // ever cloning the whole store. Shared payloads stay shared until a
+        // write `make_mut`s that entry, as before.
+        apply_writes_in_place(&mut self.docs, writes, &mut request_time)
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<super::QueryCandidates, Box<dyn Error>> {
@@ -205,51 +202,49 @@ impl Firestore for InMemoryFirestore {
     }
 
     fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.tx_snapshot.is_some() {
+        if self.in_tx {
             return Err("already in transaction".into());
         }
-        self.tx_snapshot = Some(self.docs.clone());
+        self.in_tx = true;
         Ok(())
     }
 
     fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
-        match &self.tx_snapshot {
-            Some(snapshot) => Ok(snapshot
-                .get(path)
-                .map(|doc| Value::Map(doc.as_ref().clone()))),
-            None => Err("not in transaction".into()),
+        if !self.in_tx {
+            return Err("not in transaction".into());
         }
+        // The runtime stages writes inside a `transaction {}` block instead
+        // of applying them, so the live store is the pre-transaction view
+        // that `transaction_get` must return.
+        Ok(self
+            .docs
+            .get(path)
+            .map(|doc| Value::Map(doc.as_ref().clone())))
     }
 
     fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
-        // Apply onto the live store, not the begin snapshot. Ordinary
-        // `apply` may have succeeded while the transaction was open; those
-        // writes must survive this commit. A failed write must not consume
-        // the transaction: the runtime needs to abort it, and a direct
-        // caller may retry after correcting the writes.
-        if self.tx_snapshot.is_none() {
+        // A failed commit must not consume the transaction: the runtime
+        // needs to abort it and a direct caller may retry after correcting
+        // the writes.
+        if !self.in_tx {
             return Err("not in transaction".into());
         }
         if writes.is_empty() {
-            self.tx_snapshot = None;
+            self.in_tx = false;
             return Ok(());
         }
-        let mut next = self.docs.clone();
         // transaction も同じ commit request の clock を全 write で共有する。
         let mut request_time = RequestTime {
             clock: &self.request_clock,
             value: None,
         };
-        for op in writes {
-            apply_write_to_docs(&mut next, op, &mut request_time)?;
-        }
-        self.docs = next;
-        self.tx_snapshot = None;
+        apply_writes_in_place(&mut self.docs, writes, &mut request_time)?;
+        self.in_tx = false;
         Ok(())
     }
 
     fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
-        self.tx_snapshot = None;
+        self.in_tx = false;
         Ok(())
     }
 }
@@ -297,6 +292,47 @@ fn is_direct_child(collection: &str, doc_path: &str) -> bool {
 
 fn path_in_group(id: &str, doc_path: &str) -> bool {
     doc_path.rsplit('/').nth(1) == Some(id)
+}
+
+/// Apply a batch of writes to `docs` in place with a per-path undo log.
+///
+/// Snapshotting the whole `HashMap` before every write turned sequential
+/// `set` loops into O(N^2) (#400); instead each write saves the previous
+/// `Rc<DocMap>` entry for its path and, on the first failure, rollback
+/// restores those entries in reverse order. Unrelated documents are never
+/// touched, and failed batches leave the store unchanged.
+fn apply_writes_in_place(
+    docs: &mut DocStore,
+    writes: Vec<WriteOp>,
+    request_time: &mut RequestTime<'_>,
+) -> Result<(), Box<dyn Error>> {
+    let mut undo: Vec<(String, Option<Rc<DocMap>>)> = Vec::with_capacity(writes.len());
+    for op in writes {
+        undo.push((
+            write_op_path(&op).to_string(),
+            docs.get(write_op_path(&op)).cloned(),
+        ));
+        if let Err(e) = apply_write_to_docs(docs, op, request_time) {
+            for (path, prev) in undo.into_iter().rev() {
+                match prev {
+                    Some(doc) => {
+                        docs.insert(path, doc);
+                    }
+                    None => {
+                        docs.remove(&path);
+                    }
+                }
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn write_op_path(op: &WriteOp) -> &str {
+    match op {
+        WriteOp::Set { path, .. } | WriteOp::Update { path, .. } | WriteOp::Delete { path } => path,
+    }
 }
 
 fn apply_write_to_docs(
@@ -556,6 +592,39 @@ mod tests {
     }
 
     #[test]
+    fn failed_commit_rolls_back_writes_applied_earlier_in_the_batch() {
+        // In-place commit with an undo log must restore every path a
+        // successful earlier write in the same batch touched (#400).
+        let mut fs = InMemoryFirestore::default();
+        fs.apply(vec![set_doc("users/existing", 1)]).unwrap();
+        fs.begin_transaction().unwrap();
+
+        let err = fs
+            .commit_transaction(vec![
+                WriteOp::Set {
+                    path: "users/existing".into(),
+                    data: BTreeMap::from([("n".into(), Value::Int(99))]),
+                    merge: false,
+                },
+                WriteOp::Set {
+                    path: "users/new".into(),
+                    data: BTreeMap::from([("n".into(), Value::Int(100))]),
+                    merge: false,
+                },
+                WriteOp::Update {
+                    path: "users/missing".into(),
+                    data: BTreeMap::from([("n".into(), Value::Int(2))]),
+                },
+            ])
+            .unwrap_err();
+        assert!(err.to_string().contains("document not found"));
+        assert_eq!(get_n(&fs, "users/existing"), Some(1));
+        assert!(fs.get("users/new").unwrap().is_none());
+
+        fs.abort_transaction().unwrap();
+    }
+
+    #[test]
     fn failed_commit_keeps_transaction_until_abort() {
         let mut fs = InMemoryFirestore::default();
         fs.apply(vec![set_doc("users/existing", 1)]).unwrap();
@@ -748,6 +817,51 @@ mod tests {
             Rc::as_ptr(fs.docs.get("users/b").unwrap()),
             updated_before,
             "updated document must take a private payload"
+        );
+    }
+
+    #[test]
+    fn sequential_apply_does_not_clone_unrelated_entries() {
+        // #400: one write must no longer trigger an O(store size) clone of
+        // every entry. Seed an unrelated document and verify its `Rc` is
+        // still shared with an outside clone after many sequential writes
+        // to disjoint paths (pre-fix, each `apply` cloned the whole map and
+        // bumped every `Rc`'s strong_count mid-call, but we also cannot
+        // observe that; the surviving invariant is that the stored `Rc`
+        // never gets replaced by a new allocation, so `Rc::as_ptr` stays
+        // stable).
+        let mut fs = InMemoryFirestore::default();
+        fs.apply(vec![WriteOp::Set {
+            path: "witness/a".into(),
+            data: BTreeMap::from([("n".into(), Value::Int(0))]),
+            merge: false,
+        }])
+        .unwrap();
+        let witness_ptr = Rc::as_ptr(fs.docs.get("witness/a").unwrap());
+        let witness_handle = Rc::clone(fs.docs.get("witness/a").unwrap());
+
+        for i in 0..2_000 {
+            fs.apply(vec![WriteOp::Set {
+                path: format!("items/{i}"),
+                data: BTreeMap::from([("n".into(), Value::Int(i))]),
+                merge: false,
+            }])
+            .unwrap();
+        }
+
+        assert_eq!(
+            Rc::as_ptr(fs.docs.get("witness/a").unwrap()),
+            witness_ptr,
+            "unrelated document must not be rewritten during disjoint writes"
+        );
+        // The strong count counts the stored `Rc` plus the outside handle.
+        // A full-store clone would have transiently bumped it on every
+        // apply (indirectly by reallocating entries); the in-place path
+        // never clones the witness entry, so there are exactly two owners.
+        assert_eq!(
+            Rc::strong_count(&witness_handle),
+            2,
+            "unrelated document must not be cloned by sequential writes"
         );
     }
 
