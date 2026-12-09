@@ -160,6 +160,7 @@ The defaults apply both to library embedding and the `fl` CLI.
 | Live binding bytes | 256 MiB | Aggregate `Str` / `Bytes` content and `Map` key bytes across every live variable binding; charged on `set_var` and released when the scope is dropped (`live binding byte limit exceeded`) |
 | File I/O | 10 MiB | Maximum byte size of one `IO.read` / `IO.write` payload |
 | Query results | 10,000 | Matching candidates scanned by one query (`limit` / `offset` apply afterward) |
+| In-memory backend bytes | 256 MiB | Aggregate payload of the in-memory Firestore documents plus the in-memory Storage objects. Rejected writes report `in-memory backend byte limit exceeded (max N)` and roll back; emulator backends are unaffected. |
 | Source length | 1 MiB | Number of UTF-8 bytes |
 | Tokens | 100,000 | Number of tokens, including those inside interpolation |
 | Backend timeout | 5,000 ms | Per backend operation; Auth covers its HTTP request, Firestore covers emulator RPCs, Storage applies socket timeouts but reports full-operation support as unavailable because synchronous DNS is not bounded |

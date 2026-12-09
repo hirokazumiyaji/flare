@@ -237,6 +237,11 @@ pub trait Storage {
 
     fn set_max_bytes_size(&mut self, _max_bytes_size: Option<usize>) {}
 
+    /// Set the aggregate byte ceiling for the in-memory store. Remote
+    /// backends (the emulator) already answer to the real server's quota
+    /// and keep the compatibility no-op.
+    fn set_max_total_bytes(&mut self, _max_total_bytes: Option<usize>) {}
+
     fn supports_backend_timeout(&self) -> bool {
         false
     }
@@ -268,6 +273,9 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
     }
     fn set_max_bytes_size(&mut self, max_bytes_size: Option<usize>) {
         (**self).set_max_bytes_size(max_bytes_size)
+    }
+    fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
+        (**self).set_max_total_bytes(max_total_bytes)
     }
     fn supports_backend_timeout(&self) -> bool {
         (**self).supports_backend_timeout()
@@ -305,6 +313,9 @@ impl<T: Storage + ?Sized> Storage for &mut T {
     }
     fn set_max_bytes_size(&mut self, max_bytes_size: Option<usize>) {
         (**self).set_max_bytes_size(max_bytes_size)
+    }
+    fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
+        (**self).set_max_total_bytes(max_total_bytes)
     }
     fn supports_backend_timeout(&self) -> bool {
         (**self).supports_backend_timeout()

@@ -229,6 +229,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 explicit_limits.push(Box::new(move |l| l.max_file_io_bytes = Some(v)));
                 i += 2;
             }
+            Some("--max-in-memory-backend-bytes") => {
+                let v = parse_u64(&args, i, "--max-in-memory-backend-bytes")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_in_memory_backend_bytes = Some(v)));
+                i += 2;
+            }
             Some("--unlimited") => {
                 unlimited = true;
                 i += 1;
@@ -812,6 +817,10 @@ fn usage_text() -> String {
     line!(
         "    --max-file-io-bytes <n>     file read/write size in bytes (default {})",
         flare::DEFAULT_MAX_FILE_IO_BYTES
+    );
+    line!(
+        "    --max-in-memory-backend-bytes <n>  aggregate in-memory Firestore+Storage bytes (default {})",
+        flare::DEFAULT_MAX_IN_MEMORY_BACKEND_BYTES
     );
     line!("    --unlimited                 disable every budget (trusted scripts only;");
     line!("                                recursion can then overflow the native stack).");

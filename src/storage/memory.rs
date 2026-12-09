@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use super::{validate_content_type, validate_storage_path, Storage, StorageError, StorageMetadata};
+use crate::error::BackendByteLimitExceeded;
 
 /// Deterministic in-memory Storage backend used by the default runtime and
 /// by unit tests. It stores bytes as `Vec<u8>`; no UTF-8 conversion occurs.
@@ -9,6 +10,8 @@ use super::{validate_content_type, validate_storage_path, Storage, StorageError,
 pub struct InMemoryStorage {
     objects: BTreeMap<String, StoredObject>,
     next_generation: u64,
+    total_bytes: usize,
+    max_total_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +21,10 @@ struct StoredObject {
 }
 
 impl Storage for InMemoryStorage {
+    fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
+        self.max_total_bytes = max_total_bytes;
+    }
+
     fn upload(
         &mut self,
         path: &str,
@@ -28,6 +35,23 @@ impl Storage for InMemoryStorage {
         validate_content_type(content_type)?;
         let size = u64::try_from(data.len())
             .map_err(|_| StorageError::invalid_data("storage object is too large"))?;
+        // Reject an upload that would push the aggregate footprint past
+        // the configured ceiling before any bytes are copied in, so the
+        // store never holds the rejected object (#416).
+        let prev_bytes = self
+            .objects
+            .get(path)
+            .map(|object| object.data.len())
+            .unwrap_or(0);
+        let new_total = self
+            .total_bytes
+            .saturating_sub(prev_bytes)
+            .saturating_add(data.len());
+        if let Some(max) = self.max_total_bytes {
+            if new_total > max {
+                return Err(Box::new(BackendByteLimitExceeded { max }));
+            }
+        }
         self.next_generation = self.next_generation.saturating_add(1);
         let generation = self.next_generation.max(1).to_string();
         let metadata = StorageMetadata {
@@ -46,6 +70,7 @@ impl Storage for InMemoryStorage {
                 metadata: metadata.clone(),
             },
         );
+        self.total_bytes = new_total;
         Ok(metadata)
     }
 
@@ -67,10 +92,11 @@ impl Storage for InMemoryStorage {
 
     fn delete(&mut self, path: &str) -> Result<(), Box<dyn Error>> {
         validate_storage_path(path)?;
-        self.objects
-            .remove(path)
-            .map(|_| ())
-            .ok_or_else(|| StorageError::not_found(path).into())
+        let Some(removed) = self.objects.remove(path) else {
+            return Err(StorageError::not_found(path).into());
+        };
+        self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
+        Ok(())
     }
 }
 

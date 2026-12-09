@@ -28,8 +28,8 @@ pub use auth::{
 #[cfg(feature = "emulator")]
 pub use auth::{AuthEmulator, AuthEmulatorOptions, DEFAULT_AUTH_OPERATION_TIMEOUT};
 pub use error::{
-    add_call_frame, BackendCategory, BudgetError, CallFrame, CapabilityError, ErrorKind,
-    FlareError, ServiceId, Span, UserRaisedError,
+    add_call_frame, BackendByteLimitExceeded, BackendCategory, BudgetError, CallFrame,
+    CapabilityError, ErrorKind, FlareError, ServiceId, Span, UserRaisedError,
 };
 #[cfg(feature = "emulator")]
 pub use firestore::{
@@ -43,9 +43,10 @@ pub use io::{InMemoryIo, Io, StdIo, UnavailableIO};
 pub use limits::{
     ParserLimits, RuntimeLimits, RuntimeUsage, DEFAULT_BACKEND_TIMEOUT_MS, DEFAULT_MAX_BYTES_SIZE,
     DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_EVAL_DEPTH, DEFAULT_MAX_FILE_IO_BYTES,
-    DEFAULT_MAX_INTERPOLATION_DEPTH, DEFAULT_MAX_LIVE_BINDING_BYTES, DEFAULT_MAX_LOOP_ITERATIONS,
-    DEFAULT_MAX_PARSER_DEPTH, DEFAULT_MAX_QUERY_RESULTS, DEFAULT_MAX_SOURCE_BYTES,
-    DEFAULT_MAX_STEPS, DEFAULT_MAX_STRING_BYTES, DEFAULT_MAX_TOKENS, DEFAULT_MAX_VALUE_BYTES,
+    DEFAULT_MAX_INTERPOLATION_DEPTH, DEFAULT_MAX_IN_MEMORY_BACKEND_BYTES,
+    DEFAULT_MAX_LIVE_BINDING_BYTES, DEFAULT_MAX_LOOP_ITERATIONS, DEFAULT_MAX_PARSER_DEPTH,
+    DEFAULT_MAX_QUERY_RESULTS, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_MAX_STEPS,
+    DEFAULT_MAX_STRING_BYTES, DEFAULT_MAX_TOKENS, DEFAULT_MAX_VALUE_BYTES,
     DEFAULT_MAX_VALUE_DEPTH, DEFAULT_MAX_VALUE_NODES, DEFAULT_MAX_WALL_CLOCK_MS,
     NATIVE_STACK_RED_ZONE_BYTES,
 };

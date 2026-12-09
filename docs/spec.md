@@ -702,6 +702,7 @@ Budgets reset for each `run` / `eval_program` call (they accumulate during that 
 | String size | 10 MiB | Maximum byte size of a single `Value::Str`; `string size limit exceeded` |
 | Bytes size | 50 MiB | Maximum byte size of a single `Value::Bytes`; `bytes size limit exceeded` |
 | Query results | 10,000 | Matching candidates scanned by one query or count; `query result limit exceeded` |
+| In-memory backend bytes | 256 MiB | Aggregate `entity_bytes` of every in-memory Firestore document plus every in-memory Storage object. Exceeding it is a positioned, uncatchable `BudgetError`: `in-memory backend byte limit exceeded (max N)`. Rejected writes roll back so the store never exposes the over-budget state. Emulator backends are governed by the real server quotas and are unaffected. |
 | Source length | 1 MiB | UTF-8 bytes |
 | Tokens | 100,000 | Lexical tokens, including interpolation |
 | Backend timeout | 5,000 ms | Per backend operation. Firestore and Auth enforce full operations; Storage applies one deadline across socket I/O but reports support as false because synchronous DNS is not bounded. |
@@ -729,7 +730,7 @@ let out = rt.run(source)?;
 let usage = rt.usage();   // steps / loop_iterations / max_call_depth / max_eval_depth / ...
 ```
 
-Each budget can be overridden with `RuntimeLimits` builders such as `with_max_call_depth`, `with_max_eval_depth`, `with_max_steps`, `with_max_loop_iterations`, `with_max_wall_clock`, `with_max_parser_depth`, `with_max_value_depth`, `with_max_value_bytes`, `with_max_string_bytes`, `with_max_bytes_size`, `with_max_live_binding_bytes`, and `with_max_query_results`. `with_backend_timeout` sets the shared backend deadline; `with_firestore_timeout` overrides it for Firestore only. `Runtime::set_limits` can change limits on a running runtime.
+Each budget can be overridden with `RuntimeLimits` builders such as `with_max_call_depth`, `with_max_eval_depth`, `with_max_steps`, `with_max_loop_iterations`, `with_max_wall_clock`, `with_max_parser_depth`, `with_max_value_depth`, `with_max_value_bytes`, `with_max_string_bytes`, `with_max_bytes_size`, `with_max_live_binding_bytes`, `with_max_in_memory_backend_bytes`, and `with_max_query_results`. `with_backend_timeout` sets the shared backend deadline; `with_firestore_timeout` overrides it for Firestore only. `Runtime::set_limits` can change limits on a running runtime.
 
 ### Disabling Budgets (Trusted Scripts)
 

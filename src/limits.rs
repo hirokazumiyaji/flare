@@ -113,6 +113,16 @@ pub const DEFAULT_MAX_BYTES_SIZE: usize = 50 * 1024 * 1024;
 pub const DEFAULT_MAX_LIVE_BINDING_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_BACKEND_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_MAX_FILE_IO_BYTES: usize = 10 * 1024 * 1024;
+/// Default aggregate byte ceiling for the in-memory Firestore and Storage
+/// backends.
+///
+/// `InMemoryFirestore::apply` and `InMemoryStorage::upload` store every byte
+/// unconditionally, so without a shared ceiling the default CLI backends can
+/// grow to the host's memory while the wall-clock budget still permits more
+/// writes (#416). 256 MiB is a few times the single-document / single-object
+/// limits and leaves generous room for seed scripts, while cutting the
+/// pathological reproducers short at a positioned, uncatchable budget error.
+pub const DEFAULT_MAX_IN_MEMORY_BACKEND_BYTES: usize = 256 * 1024 * 1024;
 
 /// Resource limits for one [`crate::runtime::Runtime`] execution.
 ///
@@ -207,6 +217,16 @@ pub struct RuntimeLimits {
     pub firestore_timeout: Option<Duration>,
     /// Maximum number of bytes allowed for one file read or write.
     pub max_file_io_bytes: Option<usize>,
+    /// Maximum aggregate byte total shared by the in-memory Firestore
+    /// documents and in-memory Storage objects.
+    ///
+    /// Protects CLI users who run untrusted scripts on the default
+    /// in-memory backends: the wall-clock budget alone lets a script
+    /// allocate tens of gigabytes of document / object payloads (#416).
+    /// Exceeding it is a positioned, uncatchable `BudgetError`
+    /// (`in-memory backend byte limit exceeded (max N)`). Does not apply
+    /// to the emulator backends, which the real server bounds.
+    pub max_in_memory_backend_bytes: Option<usize>,
 }
 
 impl Default for RuntimeLimits {
@@ -231,6 +251,7 @@ impl Default for RuntimeLimits {
             backend_timeout: Some(Duration::from_millis(DEFAULT_BACKEND_TIMEOUT_MS)),
             firestore_timeout: None,
             max_file_io_bytes: Some(DEFAULT_MAX_FILE_IO_BYTES),
+            max_in_memory_backend_bytes: Some(DEFAULT_MAX_IN_MEMORY_BACKEND_BYTES),
         }
     }
 }
@@ -261,6 +282,7 @@ impl RuntimeLimits {
             backend_timeout: None,
             firestore_timeout: None,
             max_file_io_bytes: None,
+            max_in_memory_backend_bytes: None,
         }
     }
 
@@ -376,6 +398,11 @@ impl RuntimeLimits {
 
     pub fn with_max_file_io_bytes(mut self, limit: usize) -> Self {
         self.max_file_io_bytes = Some(limit);
+        self
+    }
+
+    pub fn with_max_in_memory_backend_bytes(mut self, limit: usize) -> Self {
+        self.max_in_memory_backend_bytes = Some(limit);
         self
     }
 
