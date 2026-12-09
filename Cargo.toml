@@ -9,6 +9,9 @@ repository = "https://github.com/hirokazumiyaji/flare"
 readme = "README.md"
 keywords = ["firebase", "firestore", "scripting", "language", "repl"]
 categories = ["command-line-utilities", "development-tools"]
+# The crates.io name `flare` is already taken by an unrelated astronomy
+# library, so this crate is distributed only through GitHub Releases.
+publish = false
 autobins = false
 
 [features]

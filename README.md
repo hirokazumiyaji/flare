@@ -37,6 +37,24 @@ firebase --version  # should print 15.31.0
 
 GitHub Actions are pinned to full commit SHAs. [Dependabot](https://github.com/hirokazumiyaji/flare/blob/main/.github/dependabot.yml) proposes Rust dependency updates and Action updates in separate pull requests.
 
+## Install
+
+The crates.io name `flare` is already taken by an unrelated astronomy library, so this crate is not published there. Install one of these ways instead.
+
+Download a prebuilt release archive from the [GitHub Releases](https://github.com/hirokazumiyaji/flare/releases) page (`flare-<version>-linux-x86_64.tar.gz` or `flare-<version>-aarch64-apple-darwin.tar.gz`), verify the `.sha256` sidecar and `SHA256SUMS` manifest, and put `fl` on your `PATH`:
+
+```bash
+sha256sum -c flare-0.1.0-linux-x86_64.tar.gz.sha256
+tar -xzf flare-0.1.0-linux-x86_64.tar.gz
+install -m 0755 flare-0.1.0-linux-x86_64/fl ~/.local/bin/fl
+```
+
+Or build from source with `cargo install`. Add `--features emulator` to include the Firestore/Auth/Storage emulator backends:
+
+```bash
+cargo install --git https://github.com/hirokazumiyaji/flare --locked --features emulator
+```
+
 ## Usage
 
 ```bash
