@@ -23,6 +23,9 @@ pub fn builtin_json_parse(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let text = expect_string(args.first())?;
+    // Accept a leading UTF-8 BOM to match `CSV.parse` / `YAML.parse` and files
+    // produced by Windows editors (§17.2).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let json_val: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("JSON.parse error: {e}"))?;
     let mut nodes = 0usize;

@@ -523,6 +523,22 @@ fn json_parse_rejects_float_and_out_of_range_numbers() {
 }
 
 #[test]
+fn json_parse_accepts_leading_utf8_bom() {
+    // U+FEFF written literally so the source file itself stays BOM-free.
+    let script = "JSON.parse(\"\u{feff}{\\\"a\\\":1}\")";
+    let res = run_script(script).unwrap();
+    let Value::Map(m) = res else { panic!() };
+    assert_eq!(m.get("a"), Some(&Value::Int(1)));
+
+    let double = "JSON.parse(\"\u{feff}\u{feff}{\\\"a\\\":1}\")";
+    let err = run_script(double).unwrap_err().to_string();
+    assert!(
+        err.starts_with("1:1: JSON.parse error:"),
+        "only the first BOM is stripped: {err}"
+    );
+}
+
+#[test]
 fn json_generate_pretty_option() {
     let script = r#"
 data = {b: 2, a: 1}
