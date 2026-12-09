@@ -29,8 +29,8 @@ pub(super) fn commit_writes(
     transaction: Vec<u8>,
 ) -> Result<(), Box<dyn Error>> {
     let database = db.get_database_path().clone();
-    let not_found_context = write_targets(&writes);
-    let has_exists_precondition = writes.iter().any(write_requires_existing_document);
+    let not_found_context = exists_precondition_targets(&writes);
+    let has_exists_precondition = not_found_context.is_some();
     let result = client::run_operation(runtime, operation_timeout, "commit", async move {
         db.client()
             .get()
@@ -45,12 +45,7 @@ pub(super) fn commit_writes(
     match result {
         Ok(_) => Ok(()),
         Err(error) if status_is_missing_document(error.as_ref(), has_exists_precondition) => {
-            // Preserve the existing not-found contract while retaining the
-            // typed timeout error for cancellation.
-            let status = error
-                .downcast_ref::<Status>()
-                .expect("commit error should be a gRPC status");
-            Err(not_found_error(status, not_found_context.as_deref()).into())
+            Err(not_found_error(not_found_context.as_deref()).into())
         }
         Err(error) => Err(error),
     }
@@ -70,18 +65,22 @@ fn missing_document_status(status: &Status, has_exists_precondition: bool) -> bo
         || (status.code() == Code::FailedPrecondition && has_exists_precondition)
 }
 
-fn not_found_error(status: &Status, context: Option<&str>) -> String {
-    let detail = status.message();
-    match (context, detail.is_empty()) {
-        (Some(context), false) => format!("document not found: {context}: {detail}"),
-        (Some(context), true) => format!("document not found: {context}"),
-        (None, false) => format!("document not found: {detail}"),
-        (None, true) => "document not found".to_string(),
+fn not_found_error(context: Option<&str>) -> String {
+    match context {
+        Some(context) => format!("document not found: {context}"),
+        None => "document not found".to_string(),
     }
 }
 
-fn write_targets(writes: &[Write]) -> Option<String> {
-    let mut targets: Vec<String> = writes.iter().filter_map(write_target).collect();
+/// Only writes that assert `exists == true` can trigger a NOT_FOUND; the
+/// message lists just their targets so the in-memory and emulator contracts
+/// stay identical regardless of other writes in the same batch.
+fn exists_precondition_targets(writes: &[Write]) -> Option<String> {
+    let mut targets: Vec<String> = writes
+        .iter()
+        .filter(|write| write_requires_existing_document(write))
+        .filter_map(write_target)
+        .collect();
     targets.sort();
     targets.dedup();
     match targets.as_slice() {
@@ -578,20 +577,27 @@ mod tests {
     }
 
     #[test]
-    fn not_found_error_includes_write_target_and_status_message() {
+    fn not_found_error_lists_only_exists_precondition_targets() {
         let writes = writes(
             "p",
-            &[WriteOp::Update {
-                path: "users/missing".to_string(),
-                data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
-            }],
+            &[
+                WriteOp::Set {
+                    path: "users/present".to_string(),
+                    data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
+                    merge: false,
+                },
+                WriteOp::Update {
+                    path: "users/missing".to_string(),
+                    data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
+                },
+            ],
         )
         .unwrap();
-        let status = Status::not_found("No document to update");
-        let error = not_found_error(&status, write_targets(&writes).as_deref());
+        let context = exists_precondition_targets(&writes);
+        assert_eq!(context.as_deref(), Some("users/missing"));
         assert_eq!(
-            error,
-            "document not found: users/missing: No document to update"
+            not_found_error(context.as_deref()),
+            "document not found: users/missing"
         );
     }
 

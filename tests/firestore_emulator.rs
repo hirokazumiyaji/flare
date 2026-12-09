@@ -1086,16 +1086,47 @@ get("{path_a}")"#
 
 #[test]
 fn emulator_update_missing_fails() {
+    // The not-found message for `update` on a missing document must be
+    // byte-identical across backends: `document not found: <path>` with no
+    // server-detail suffix (#408, spec §6).
     let Some(fs) = emulator() else {
         eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
         return;
     };
     let path = format!("{}/missing", test_collection("update_missing"));
     let script = format!(r#"update("{path}", {{x: 1}})"#);
-    let err = run_script_with_firestore(&script, fs).unwrap_err();
+    let result = assert_parity_result(&script, fs);
+    let err = result.expect_err("update on a missing document must fail");
+    assert_eq!(err, format!("1:1: document not found: {path}"));
+}
+
+#[test]
+fn emulator_batch_not_found_lists_only_update_targets() {
+    // A batch that `set`s one document and `update`s another missing one
+    // must report only the `update` target, not both. The in-memory and
+    // emulator backends share the message (#408).
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let run = unique("batch_nf");
+    let set_path = format!("users/{run}/docs/a");
+    let missing_path = format!("users/{run}/docs/zz");
+    let script = format!(
+        r#"batch {{
+set("{set_path}", {{n: 1}})
+update("{missing_path}", {{n: 1}})
+}}"#
+    );
+    let result = assert_parity_result(&script, fs);
+    let err = result.expect_err("a missing `update` target must reject the batch");
     assert!(
-        format!("{err}").contains("not found") || format!("{err}").contains("NOT_FOUND"),
-        "{err}"
+        err.contains(&format!("document not found: {missing_path}")),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !err.contains(&set_path),
+        "unrelated set target leaked into message: {err}"
     );
 }
 
