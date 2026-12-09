@@ -3395,10 +3395,27 @@ fn where_supports_array_contains_operators() {
 }
 
 #[test]
+fn unpaged_count_matches_get_len_when_order_by_field_is_missing() {
+    // `order_by` is Firestore's implicit existence filter: `count()` must
+    // also drop documents missing any ordered field (#402).
+    let setup = r#"set("a/1", {n: 1})
+set("a/2", {m: 1})"#;
+    let out = run_script(&format!(
+        r#"{setup}
+q = col("a").order_by("n")
+[q.get().len(), q.count()]"#,
+    ))
+    .unwrap();
+    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(1)]));
+}
+
+#[test]
 fn unpaged_count_matches_get_len_for_local_and_multi_and_filters() {
     // Contract shared with `emulator_unpaged_count_matches_get_len_for_local_filters`.
     // Local-only operators and multi-AND must keep get().len() == count(), and
-    // order_by / offset / limit must not change the count.
+    // `offset` / `limit` must not change the count. `order_by` acts as an
+    // existence filter, but every candidate here has `v`, so it also leaves
+    // the count unchanged.
     let setup = r#"set("users/a", {v: 1, tags: []})
 set("users/z", {v: 1, tags: ["x"]})
 set("users/m", {v: 2, tags: ["x"], active: true})"#;

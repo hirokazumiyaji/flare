@@ -138,10 +138,12 @@ impl Firestore for InMemoryFirestore {
     fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
         let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
+        let order_by = super::parse_order_by(query)?;
         Ok(self
             .candidates(&query.source)
             .filter(|(path, doc)| {
                 super::matches_filters(path, doc, &query.filters, &field_paths, &normalized_values)
+                    && super::candidate_has_order_fields(doc, &order_by)
             })
             .count() as i64)
     }
@@ -156,9 +158,11 @@ impl Firestore for InMemoryFirestore {
     ) -> Result<i64, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
         let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
+        let order_by = super::parse_order_by(query)?;
         count_candidates_bounded(
             self.candidates(&query.source).filter(|(path, doc)| {
                 super::matches_filters(path, doc, &query.filters, &field_paths, &normalized_values)
+                    && super::candidate_has_order_fields(doc, &order_by)
             }),
             max_results,
         )

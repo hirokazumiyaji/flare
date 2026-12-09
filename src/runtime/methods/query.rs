@@ -65,9 +65,9 @@ pub fn eval_query_method(
         }
         "count" => {
             rt.forbid_query_in_batch_or_transaction()?;
-            // 集計はフィルタ一致件数を数える。順序・offset・limit は無視する。
+            // `order_by` は Firestore では暗黙の存在フィルタで、`get()` と
+            // 同様に `count()` もそれに従う。offset / limit だけを外す。
             let mut unpaged = query.clone();
-            unpaged.order_by.clear();
             unpaged.offset = None;
             unpaged.limit = None;
             // `count` returns a number, not rows. Counting still walks
