@@ -714,7 +714,7 @@ Each budget can be overridden with `RuntimeLimits` builders such as `with_max_ca
 
 ### Disabling Budgets (Trusted Scripts)
 
-`Runtime::new_unlimited` / `RuntimeLimits::unlimited()` are an **explicit opt-in** that disables all budgets. Use them only with trusted scripts, never with user input, uploaded scripts, or the CLI. `fl --unlimited` is the CLI equivalent.
+`Runtime::new_unlimited` / `RuntimeLimits::unlimited()` are an **explicit opt-in** that disables all budgets. Use them only with trusted scripts, never with user input, uploaded scripts, or the CLI. `fl --unlimited` is the CLI equivalent. `--unlimited` and explicit `--max-*` flags compose order-independently: `--unlimited` selects the all-disabled base, and every explicit `--max-*` is applied on top, so `fl --max-steps 1 --unlimited` and `fl --unlimited --max-steps 1` both keep the explicit step cap.
 
 The generic synchronous `Firestore` trait cannot forcibly interrupt arbitrary implementations, so `backend_timeout` is enforced by the built-in `FirestoreEmulator` (check with `Runtime::backend_timeout_supported()`). Custom backends must implement their own timeout. A Firestore-only deadline can be set with `RuntimeLimits::firestore_timeout` (or `with_firestore_timeout`); Auth and Storage keep using `backend_timeout`. Backend-call timeouts are reported as `ErrorKind::Backend` to preserve the cause and are positioned like other backend errors (§10).
 
