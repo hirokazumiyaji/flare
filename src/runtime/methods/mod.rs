@@ -4,7 +4,7 @@ use std::error::Error;
 use crate::ast::Block;
 use crate::error::ServiceId;
 use crate::runtime::builtins::{lookup_module_builtin, universal_value_builtin, BuiltinSpec};
-use crate::runtime::contract::{unknown_keyword_arguments, validate_call_contract, CallContract};
+use crate::runtime::contract::{validate_call_contract, CallContract};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::{expect_string, validate_document_id};
@@ -109,15 +109,9 @@ pub fn validate_method_call(
         );
     }
 
-    // Even an unknown method must not silently accept keyword arguments or a
-    // block.  The eventual dispatch error (unknown method / unsupported
-    // receiver) is returned only after these contract-level mistakes.
-    if !kwargs.is_empty() {
-        return Err(unknown_keyword_arguments(kwargs));
-    }
-    if block.is_some() {
-        return Err(RuntimeError::BlockNotAllowed(method_call_label(receiver, name)).into());
-    }
+    // No contract: the method name is unknown. Report unknown-method before
+    // kwargs/block errors so `.each { ... }` on a Map or query says "unknown
+    // method", not "does not take a block".
     Err(match receiver {
         Value::CollectionRef(_) | Value::CollectionGroupRef(_) | Value::QueryRef(_) => {
             RuntimeError::UnknownMethod {

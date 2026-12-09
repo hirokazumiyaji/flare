@@ -281,11 +281,6 @@ pub fn validate_call_contract(
     }
 }
 
-pub fn unknown_keyword_arguments(kwargs: &BTreeMap<String, Value>) -> Box<dyn Error> {
-    let keys: Vec<String> = kwargs.keys().cloned().collect();
-    RuntimeError::UnknownKeywordArguments(keys).into()
-}
-
 pub fn check_block_arity(block: &Block, yielded: usize) -> Result<(), Box<dyn Error>> {
     if block.params.len() != yielded {
         Err(RuntimeError::WrongBlockArity {
