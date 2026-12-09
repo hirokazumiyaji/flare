@@ -870,6 +870,38 @@ rows = col("files/{run}/docs").where("payload", "==", bytes([0, 255])).get()
 }
 
 #[test]
+fn emulator_doc_ref_field_round_trips_through_get_and_set() {
+    // Spec §6: `DocRef` is a writable value on both backends. The emulator
+    // used to reject the write with `unsupported value in emulator write`,
+    // which broke `get -> set` round trips for documents whose fields hold
+    // references.
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let run = unique("docref");
+    let doc = format!("users/{run}/docs/original");
+    let owner = format!("users/{run}/refs/owner");
+    let tag = format!("users/{run}/refs/t1");
+    let script = format!(
+        r#"set("{doc}", {{owner: doc("{owner}"), tags: [doc("{tag}")], meta: {{owner: doc("{owner}")}}, n: 1}})
+get("{doc}")"#
+    );
+    assert_parity_ok(
+        &script,
+        fs,
+        map! {
+            "owner" => Value::DocRef(flare::value::DocRef { path: owner.clone() }),
+            "tags" => Value::Array(vec![Value::DocRef(flare::value::DocRef { path: tag })]),
+            "meta" => map! {
+                "owner" => Value::DocRef(flare::value::DocRef { path: owner }),
+            },
+            "n" => Value::Int(1),
+        },
+    );
+}
+
+#[test]
 fn emulator_server_timestamp_resolves() {
     let Some(fs) = emulator() else {
         eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
@@ -1981,21 +2013,19 @@ fn emulator_set_rejects_unsupported_values_recursively() {
         assert_runtime_write_error(err);
     }
 
-    // `doc()` は runtime では許可される(参照は保存可能な値なので)。emulator の
-    // write codec だけが拒否し、そのメッセージは backend エラーになる(spec §7)。
-    let err = rt
-        .run(&format!(
-            "set(\"users/{run}/docs/doc\", {{value: doc(\"users/ref\")}})"
-        ))
-        .unwrap_err();
-    let message = err.to_string();
-    assert!(
-        message.contains("unsupported value in emulator write"),
-        "{message}"
-    );
+    // `doc()` fields are writable on both backends: in-memory stores the
+    // `DocRef`, the emulator encodes it as a `ReferenceValue` using the
+    // enclosing project's default database (spec §6).
+    rt.run(&format!(
+        "set(\"users/{run}/docs/doc\", {{value: doc(\"users/ref\")}})"
+    ))
+    .unwrap();
     assert_eq!(
-        rt.run(&format!("get(\"users/{run}/docs/doc\")")).unwrap(),
-        Value::Nil
+        rt.run(&format!("get(\"users/{run}/docs/doc\")[\"value\"]"))
+            .unwrap(),
+        Value::DocRef(flare::value::DocRef {
+            path: "users/ref".to_string(),
+        }),
     );
 }
 

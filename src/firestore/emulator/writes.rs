@@ -257,10 +257,14 @@ fn build_write(
                     .into_iter()
                     .map(|(key, value)| (quote_field_name(&key), value))
                     .collect();
-                let fields = encode_fields_bounded(&split.plain, 0, max_value_depth)?;
+                let fields = encode_fields_bounded(project_id, &split.plain, 0, max_value_depth)?;
                 Ok(Write {
                     update_mask: None,
-                    update_transforms: encode_field_transforms(&transforms, max_value_depth)?,
+                    update_transforms: encode_field_transforms(
+                        project_id,
+                        &transforms,
+                        max_value_depth,
+                    )?,
                     current_document: None,
                     operation: Some(write::Operation::Update(Document {
                         name: document_name(project_id, path),
@@ -299,10 +303,15 @@ fn build_masked_write(
 
     let mut field_paths: Vec<String> = split.plain.keys().cloned().collect();
     field_paths.extend(split.deletes);
-    let fields = encode_fields_bounded(&nest_field_paths(split.plain)?, 0, max_value_depth)?;
+    let fields = encode_fields_bounded(
+        project_id,
+        &nest_field_paths(split.plain)?,
+        0,
+        max_value_depth,
+    )?;
     Ok(Write {
         update_mask: Some(DocumentMask { field_paths }),
-        update_transforms: encode_field_transforms(&split.transforms, max_value_depth)?,
+        update_transforms: encode_field_transforms(project_id, &split.transforms, max_value_depth)?,
         current_document: require_existing.then_some(Precondition {
             condition_type: Some(precondition::ConditionType::Exists(true)),
         }),
@@ -330,17 +339,24 @@ fn nest_field_paths(
 }
 
 fn encode_field_transforms(
+    project_id: &str,
     transforms: &[(String, Value)],
     max_value_depth: usize,
 ) -> Result<Vec<document_transform::FieldTransform>, Box<dyn Error>> {
     let mut out = vec![];
     for (path, v) in transforms {
-        out.push(encode_field_transform(path, v, max_value_depth)?);
+        out.push(encode_field_transform(
+            project_id,
+            path,
+            v,
+            max_value_depth,
+        )?);
     }
     Ok(out)
 }
 
 fn encode_field_transform(
+    project_id: &str,
     field_path: &str,
     v: &Value,
     max_value_depth: usize,
@@ -355,12 +371,22 @@ fn encode_field_transform(
         }
         Value::ArrayUnion(items) => {
             document_transform::field_transform::TransformType::AppendMissingElements(ArrayValue {
-                values: super::codec::encode_array_items_bounded(items, 1, max_value_depth)?,
+                values: super::codec::encode_array_items_bounded(
+                    project_id,
+                    items,
+                    1,
+                    max_value_depth,
+                )?,
             })
         }
         Value::ArrayRemove(items) => {
             document_transform::field_transform::TransformType::RemoveAllFromArray(ArrayValue {
-                values: super::codec::encode_array_items_bounded(items, 1, max_value_depth)?,
+                values: super::codec::encode_array_items_bounded(
+                    project_id,
+                    items,
+                    1,
+                    max_value_depth,
+                )?,
             })
         }
         Value::Increment(n) => {

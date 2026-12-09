@@ -17,34 +17,40 @@ fn too_deep(max_depth: usize) -> Box<dyn Error> {
 }
 
 pub(super) fn encode_array_items_bounded(
+    project_id: &str,
     items: &[Value],
     depth: usize,
     max_depth: usize,
 ) -> Result<Vec<SdkValue>, Box<dyn Error>> {
     items
         .iter()
-        .map(|item| encode_field_value_bounded(item, depth, max_depth))
+        .map(|item| encode_field_value_bounded(project_id, item, depth, max_depth))
         .collect()
 }
 
 pub(super) fn encode_fields_bounded(
+    project_id: &str,
     map: &BTreeMap<String, Value>,
     depth: usize,
     max_depth: usize,
 ) -> Result<HashMap<String, SdkValue>, Box<dyn Error>> {
     let mut out = HashMap::new();
     for (k, v) in map {
-        out.insert(k.clone(), encode_field_value_bounded(v, depth, max_depth)?);
+        out.insert(
+            k.clone(),
+            encode_field_value_bounded(project_id, v, depth, max_depth)?,
+        );
     }
     Ok(out)
 }
 
 /// Encodes a value for a document write, refusing to recurse past `max_depth`.
 ///
-/// `DocRef` is deliberately not accepted here. In this API references are
-/// query-filter values; the write codec remains restricted to the documented
-/// writable field values and reports an unsupported value for references.
+/// `DocRef` values are encoded as fully qualified `ReferenceValue`s so both
+/// backends can round-trip documents that store references. The shared
+/// write validator already lists them as writable values (spec §6).
 pub fn encode_field_value_bounded(
+    project_id: &str,
     v: &Value,
     depth: usize,
     max_depth: usize,
@@ -63,11 +69,14 @@ pub fn encode_field_value_bounded(
                 nanos: 0,
             }),
             Value::Bytes(bytes) => value::ValueType::BytesValue(bytes.clone()),
+            Value::DocRef(doc_ref) => {
+                value::ValueType::ReferenceValue(query_reference_name(project_id, doc_ref)?)
+            }
             Value::Array(items) => value::ValueType::ArrayValue(ArrayValue {
-                values: encode_array_items_bounded(items, depth + 1, max_depth)?,
+                values: encode_array_items_bounded(project_id, items, depth + 1, max_depth)?,
             }),
             Value::Map(m) => value::ValueType::MapValue(MapValue {
-                fields: encode_fields_bounded(m, depth + 1, max_depth)?,
+                fields: encode_fields_bounded(project_id, m, depth + 1, max_depth)?,
             }),
             _ => return Err(format!("unsupported value in emulator write: {v:?}").into()),
         }),
@@ -247,7 +256,7 @@ mod tests {
     }
 
     fn encode_field_value(v: &Value) -> Result<SdkValue, Box<dyn Error>> {
-        encode_field_value_bounded(v, 0, DEFAULT_MAX_VALUE_DEPTH)
+        encode_field_value_bounded("p", v, 0, DEFAULT_MAX_VALUE_DEPTH)
     }
 
     /// Build a value nested `depth` levels: `0` at the root, then `depth - 1`
@@ -263,8 +272,8 @@ mod tests {
     #[test]
     fn encode_rejects_values_deeper_than_the_budget() {
         // The root is depth 0, so a 4-deep value is legal at max 4.
-        assert!(encode_field_value_bounded(&nested(4), 0, 4).is_ok());
-        let err = encode_field_value_bounded(&nested(5), 0, 4).unwrap_err();
+        assert!(encode_field_value_bounded("p", &nested(4), 0, 4).is_ok());
+        let err = encode_field_value_bounded("p", &nested(5), 0, 4).unwrap_err();
         assert!(
             format!("{err}").contains("value nesting limit exceeded"),
             "{err}"
@@ -665,14 +674,16 @@ mod tests {
     }
 
     #[test]
-    fn write_encoder_still_rejects_doc_ref() {
-        let err = encode_field_value(&Value::DocRef(DocRef {
+    fn write_encoder_emits_fully_qualified_reference_for_doc_ref() {
+        let encoded = encode_field_value(&Value::DocRef(DocRef {
             path: "users/1".to_string(),
         }))
-        .unwrap_err();
-        assert!(
-            format!("{err}").contains("unsupported value in emulator write"),
-            "{err}"
+        .unwrap();
+        assert_eq!(
+            encoded.value_type,
+            Some(value::ValueType::ReferenceValue(
+                "projects/p/databases/(default)/documents/users/1".to_string()
+            ))
         );
     }
 }
