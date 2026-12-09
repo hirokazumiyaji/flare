@@ -157,6 +157,7 @@ The defaults apply both to library embedding and the `fl` CLI.
 | String size | 10 MiB | Maximum byte size of one `Str` |
 | Bytes size | 50 MiB | Maximum byte size of one `Bytes` value |
 | Value bytes | 64 MiB | Total `Str` / `Bytes` content and `Map` key bytes in one value tree (`value byte limit exceeded`) |
+| Live binding bytes | 256 MiB | Aggregate `Str` / `Bytes` content and `Map` key bytes across every live variable binding; charged on `set_var` and released when the scope is dropped (`live binding byte limit exceeded`) |
 | File I/O | 10 MiB | Maximum byte size of one `IO.read` / `IO.write` payload |
 | Query results | 10,000 | Matching candidates scanned by one query (`limit` / `offset` apply afterward) |
 | Source length | 1 MiB | Number of UTF-8 bytes |

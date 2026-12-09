@@ -219,6 +219,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 explicit_limits.push(Box::new(move |l| l.max_bytes_size = Some(v)));
                 i += 2;
             }
+            Some("--max-live-binding-bytes") => {
+                let v = parse_u64(&args, i, "--max-live-binding-bytes")? as usize;
+                explicit_limits.push(Box::new(move |l| l.max_live_binding_bytes = Some(v)));
+                i += 2;
+            }
             Some("--max-file-io-bytes") => {
                 let v = parse_u64(&args, i, "--max-file-io-bytes")? as usize;
                 explicit_limits.push(Box::new(move |l| l.max_file_io_bytes = Some(v)));
@@ -799,6 +804,10 @@ fn usage_text() -> String {
     line!(
         "    --max-bytes-size <n>        maximum bytes size in bytes (default {})",
         flare::DEFAULT_MAX_BYTES_SIZE
+    );
+    line!(
+        "    --max-live-binding-bytes <n> total live variable content bytes (default {})",
+        flare::DEFAULT_MAX_LIVE_BINDING_BYTES
     );
     line!(
         "    --max-file-io-bytes <n>     file read/write size in bytes (default {})",

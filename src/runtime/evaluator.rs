@@ -137,10 +137,22 @@ impl Drop for ScopeGuard<'_, '_> {
             // Keep the caller frames and discard every frame created while the
             // function was running before restoring the caller frame base.
             let base = self.runtime.current_frame_base;
-            self.runtime.scopes.truncate(base);
+            let mut released: usize = 0;
+            for scope in self.runtime.scopes.drain(base..) {
+                for value in scope.values() {
+                    released = released.saturating_add(value::value_bytes(value));
+                }
+            }
+            self.runtime.live_binding_bytes =
+                self.runtime.live_binding_bytes.saturating_sub(released);
             self.runtime.current_frame_base = saved_base;
-        } else {
-            self.runtime.scopes.pop();
+        } else if let Some(scope) = self.runtime.scopes.pop() {
+            let mut released: usize = 0;
+            for value in scope.values() {
+                released = released.saturating_add(value::value_bytes(value));
+            }
+            self.runtime.live_binding_bytes =
+                self.runtime.live_binding_bytes.saturating_sub(released);
         }
     }
 }
@@ -1576,6 +1588,30 @@ impl Evaluator<'_> {
         {
             return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
         }
+        let added = value::value_bytes(&value);
+        let released = if is_reassign {
+            self.scopes
+                .last()
+                .expect("scope")
+                .get(name)
+                .map(value::value_bytes)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let new_total = self
+            .live_binding_bytes
+            .saturating_sub(released)
+            .saturating_add(added);
+        if let Some(max) = self.limits.max_live_binding_bytes {
+            if new_total > max {
+                return Err(BudgetError::new(format!(
+                    "live binding byte limit exceeded (max {max})"
+                ))
+                .into());
+            }
+        }
+        self.live_binding_bytes = new_total;
         self.scopes
             .last_mut()
             .expect("scope")
