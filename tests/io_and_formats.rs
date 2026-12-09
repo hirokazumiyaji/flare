@@ -539,6 +539,25 @@ fn json_parse_accepts_leading_utf8_bom() {
 }
 
 #[test]
+fn json_parse_rejects_duplicate_map_keys_at_any_depth() {
+    let flat = run_script(r#"JSON.parse("{\"a\":1,\"a\":2}")"#)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(flat, "1:1: JSON.parse error: duplicate map key \"a\"");
+
+    let nested = run_script(r#"JSON.parse("{\"outer\":{\"a\":1,\"a\":2}}")"#)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(nested, "1:1: JSON.parse error: duplicate map key \"a\"");
+
+    // A unique-keyed object is unaffected, including the arbitrary-precision
+    // number fast path.
+    let ok = run_script(r#"JSON.parse("{\"a\":1,\"b\":2,\"c\":3}")"#).unwrap();
+    let Value::Map(m) = ok else { panic!() };
+    assert_eq!(m.len(), 3);
+}
+
+#[test]
 fn json_generate_pretty_option() {
     let script = r#"
 data = {b: 2, a: 1}

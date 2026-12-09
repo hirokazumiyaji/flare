@@ -282,12 +282,13 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
                     budget: &mut *self.budget,
                     kind: self.kind,
                 })?;
-                // YAML mappings reject duplicate keys to prevent silent data loss
-                // (§17.2); JSON preserves "last wins" for now and will tighten it
-                // in a follow-up.
-                if self.kind == CodecKind::Yaml && entries.contains_key(&key) {
+                // JSON objects and YAML mappings both reject duplicate keys at
+                // any depth so an import cannot silently drop a repeated field
+                // (§17.2).
+                if entries.contains_key(&key) {
                     return Err(A::Error::custom(format!(
-                        "YAML.parse error: duplicate map key \"{key}\""
+                        "{}: duplicate map key \"{key}\"",
+                        self.kind.prefix()
                     )));
                 }
                 entries.insert(key, value);
