@@ -857,3 +857,48 @@ fn prepare_history_file_respects_disabled_history() {
     );
     assert!(!path.exists(), "--no-history must not create the file");
 }
+
+/// A wrapper function that hides the literal `Auth.sign_in` method name must
+/// still cause its call line to be skipped by `add_history`, because the
+/// runtime records that a sensitive auth builtin was invoked during the run.
+/// Passwords assigned to a variable on a separate line are still recorded,
+/// matching the spec.
+#[test]
+fn repl_skips_history_for_wrapper_sign_in_and_records_variable_assignments() {
+    use flare::repl::run_repl_loop;
+    use rustyline::error::ReadlineError;
+    use std::cell::RefCell;
+
+    let inputs = [
+        "fn login(e, p) { auth_sign_in(e, p) }",
+        r#"login("a@b.co", "hunter22")"#,
+        r#"pw = "hunter22""#,
+    ];
+    let mut iter = inputs
+        .iter()
+        .map(|line| Ok((*line).to_string()))
+        .chain(std::iter::once(Err(ReadlineError::Eof)));
+
+    let history: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    run_repl_loop(
+        &mut rt,
+        |_rt, _prompt| iter.next().unwrap_or(Err(ReadlineError::Eof)),
+        |entry| history.borrow_mut().push(entry.to_string()),
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap();
+
+    let recorded = history.into_inner();
+    assert!(
+        !recorded.iter().any(|e| e.contains("login(\"a@b.co\"")),
+        "a wrapper call that invoked sign_in must not be recorded: {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|e| e == "pw = \"hunter22\""),
+        "a password assigned on its own line must still be recorded: {recorded:?}"
+    );
+}

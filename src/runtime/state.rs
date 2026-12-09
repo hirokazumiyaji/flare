@@ -18,6 +18,11 @@ pub(crate) struct RuntimeState {
     pub(super) started_at: Option<Instant>,
     pub(super) execution_active: bool,
     pub(super) repl_mode: bool,
+    /// Set to `true` whenever a sensitive auth builtin (`auth_sign_in`,
+    /// `auth_sign_up`, or their `Auth.*` method dispatch) is invoked during
+    /// `run`. The REPL resets it at the start of every run and reads it after
+    /// the run to decide whether the input line may be persisted to history.
+    pub(super) sensitive_auth_called: bool,
 }
 
 impl RuntimeState {
@@ -34,6 +39,7 @@ impl RuntimeState {
             started_at: None,
             execution_active: false,
             repl_mode: false,
+            sensitive_auth_called: false,
         }
     }
 }

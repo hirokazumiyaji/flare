@@ -577,11 +577,13 @@ where
                     continue;
                 }
 
-                if !is_sensitive_input(trimmed_input) {
+                let lex_sensitive = is_sensitive_input(trimmed_input);
+                let result = rt.run(&input);
+                let runtime_sensitive = rt.took_sensitive_auth_call();
+                if !lex_sensitive && !runtime_sensitive {
                     add_history(trimmed_input);
                 }
-
-                match rt.run(&input) {
+                match result {
                     Ok(val) => {
                         writeln!(stdout, "=> {}", val.inspect())?;
                     }

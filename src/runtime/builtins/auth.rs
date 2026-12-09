@@ -17,6 +17,7 @@ pub fn builtin_auth_sign_up(
     reject_auth_call_args("auth_sign_up", &args, &kwargs, block)?;
     let email = expect_string(args.first())?.to_string();
     let password = expect_string(args.get(1))?.to_string();
+    rt.state.sensitive_auth_called = true;
     let session = rt
         .services
         .auth
@@ -34,6 +35,7 @@ pub fn builtin_auth_sign_in(
     reject_auth_call_args("auth_sign_in", &args, &kwargs, block)?;
     let email = expect_string(args.first())?.to_string();
     let password = expect_string(args.get(1))?.to_string();
+    rt.state.sensitive_auth_called = true;
     let session = rt
         .services
         .auth
