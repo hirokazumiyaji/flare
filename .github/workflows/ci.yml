@@ -16,7 +16,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+  # The `ci-` prefix keeps this group distinct from the caller's group when CD
+  # reuses this workflow via `workflow_call`.  Without it the caller and the
+  # reusable workflow resolve to the same group, which GitHub Actions treats
+  # as a deadlock and cancels the whole run.
+  group: "ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
   cancel-in-progress: true
 
 # Keep the Firebase version in sync with docs/release-checklist.md.  The jobs
