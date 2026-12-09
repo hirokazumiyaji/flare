@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 
 use crate::error::Span;
 
@@ -64,8 +65,8 @@ pub enum ExprKind {
         rescue_body: Vec<Stmt>,
     },
     Fn {
-        params: Vec<FuncParam>,
-        body: Vec<Stmt>,
+        params: Arc<[FuncParam]>,
+        body: Arc<[Stmt]>,
     },
     Invoke {
         callee: Box<Expr>,
@@ -124,8 +125,8 @@ pub enum Stmt {
     },
     Def {
         name: String,
-        params: Vec<FuncParam>,
-        body: Vec<Stmt>,
+        params: Arc<[FuncParam]>,
+        body: Arc<[Stmt]>,
         span: Span,
     },
     Return(Option<Expr>, Span),
