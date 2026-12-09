@@ -16,9 +16,10 @@ use crate::value::Value;
 use super::io::{promote_resource_limit, validate_value_budget, BoundedWriter};
 
 fn map_csv_error(e: csv::Error) -> Box<dyn Error> {
-    match e.kind() {
-        csv::ErrorKind::Io(io_err) => promote_resource_limit(io_err.to_string().into()),
-        _ => format!("CSV.generate error: {e}").into(),
+    let message = format!("CSV.generate error: {e}");
+    match e.into_kind() {
+        csv::ErrorKind::Io(io_err) => promote_resource_limit(io_err.into()),
+        _ => message.into(),
     }
 }
 
@@ -775,11 +776,13 @@ pub fn builtin_yaml_generate(
         "resource limit exceeded: string size limit exceeded (max {})",
     );
     serde_yaml::to_writer(&mut writer, &yaml_val).map_err(|e| -> Box<dyn Error> {
-        let msg = e.to_string();
-        if msg.contains("resource limit exceeded") {
-            BudgetError::new(msg).into()
+        let fallback = format!("YAML.generate error: {e}");
+        let boxed: Box<dyn Error> = Box::new(e);
+        let promoted = promote_resource_limit(boxed);
+        if promoted.downcast_ref::<BudgetError>().is_some() {
+            promoted
         } else {
-            format!("YAML.generate error: {e}").into()
+            fallback.into()
         }
     })?;
     let bytes = writer.into_inner();

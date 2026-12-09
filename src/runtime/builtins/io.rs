@@ -16,15 +16,27 @@ pub fn builtin_io_file(
     Ok(ExecFlow::Value(Value::Module(BuiltinModule::File)))
 }
 
-/// Maps an I/O or codec error that carries Flare's internal `resource limit
-/// exceeded` prefix (set by `io/*` and `BoundedWriter`) to `BudgetError` so
-/// `try/rescue` cannot swallow a budget breach.
+/// Promote a budget-origin error produced by `io/*` or `BoundedWriter` to a
+/// top-level [`BudgetError`] so `try/rescue` cannot swallow an engine budget
+/// breach. Any ordinary IO or codec error is returned unchanged. Classification
+/// is purely typed: the chain is walked with `Error::source` so a `BudgetError`
+/// wrapped by `serde` or `std::io::Error` is still recognised.
 pub(super) fn promote_resource_limit(e: Box<dyn Error>) -> Box<dyn Error> {
-    if e.to_string().contains("resource limit exceeded") {
-        BudgetError::new(e.to_string()).into()
-    } else {
-        e
+    if let Some(budget) = find_budget_error(&*e) {
+        return budget.clone().into();
     }
+    e
+}
+
+fn find_budget_error<'a>(e: &'a (dyn Error + 'static)) -> Option<&'a BudgetError> {
+    let mut current: Option<&(dyn Error + 'static)> = Some(e);
+    while let Some(err) = current {
+        if let Some(budget) = err.downcast_ref::<BudgetError>() {
+            return Some(budget);
+        }
+        current = err.source();
+    }
+    None
 }
 
 /// Validate a builtin's result against the value budgets and promote the
@@ -116,9 +128,9 @@ impl<W: std::io::Write> std::io::Write for BoundedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if let Some(limit) = self.max_bytes {
             if self.written.saturating_add(buf.len()) > limit {
-                return Err(std::io::Error::other(
+                return Err(std::io::Error::other(BudgetError::new(
                     self.limit_template.replace("{}", &limit.to_string()),
-                ));
+                )));
             }
         }
         let n = self.inner.write(buf)?;

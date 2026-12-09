@@ -409,6 +409,22 @@ File.read("fixture.txt")
 }
 
 #[test]
+fn file_read_not_found_with_budget_lookalike_path_is_rescuable() {
+    // Before the budget error was typed, a path containing "resource limit
+    // exceeded" turned a plain not-found error into an uncatchable budget
+    // breach.
+    let script = r#"
+try { File.read("resource limit exceeded.txt") } rescue |e| { e["kind"] }
+"#;
+    assert_eq!(run_script(script).unwrap(), Value::Str("Runtime".into()));
+
+    let plain = r#"
+try { File.read("nope.txt") } rescue |e| { e["kind"] }
+"#;
+    assert_eq!(run_script(plain).unwrap(), Value::Str("Runtime".into()));
+}
+
+#[test]
 fn max_file_io_bytes_budget_enforced() {
     let temp = TempDirGuard::new("budget");
     let file = temp.path_str("oversized.txt");

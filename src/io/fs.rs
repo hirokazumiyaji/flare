@@ -13,7 +13,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::Io;
+use super::{file_io_budget_error, Io};
 
 /// Prefix an operating-system error with the path the operation was issued
 /// against, e.g. `"/tmp/missing.txt: No such file or directory (os error 2)"`.
@@ -37,9 +37,7 @@ impl Io for StdIo {
         if let Ok(metadata) = file.metadata() {
             if let Some(limit) = max_bytes {
                 if metadata.len() > limit as u64 {
-                    return Err(
-                        format!("resource limit exceeded: max file io bytes ({limit})").into(),
-                    );
+                    return Err(file_io_budget_error(limit).into());
                 }
             }
         }
@@ -50,9 +48,7 @@ impl Io for StdIo {
                 take.read_to_end(&mut buf)
                     .map_err(|e| error_with_path(path, e))?;
                 if buf.len() > limit {
-                    return Err(
-                        format!("resource limit exceeded: max file io bytes ({limit})").into(),
-                    );
+                    return Err(file_io_budget_error(limit).into());
                 }
             }
             None => {
@@ -73,7 +69,7 @@ impl Io for StdIo {
         // over-budget write never creates directories or replaces a file.
         if let Some(limit) = max_bytes {
             if content.len() > limit {
-                return Err(format!("resource limit exceeded: max file io bytes ({limit})").into());
+                return Err(file_io_budget_error(limit).into());
             }
         }
         // Follow a symlink to its target before doing anything else: renaming
