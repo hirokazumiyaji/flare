@@ -286,6 +286,7 @@ impl Parser {
             chain += 1;
             let span = left.span;
             self.bump();
+            self.skip_newlines();
             let right = self.parse_and()?;
             left = Expr::new(
                 ExprKind::Binary {
@@ -309,6 +310,7 @@ impl Parser {
             chain += 1;
             let span = left.span;
             self.bump();
+            self.skip_newlines();
             let right = self.parse_comparison()?;
             left = Expr::new(
                 ExprKind::Binary {
@@ -346,6 +348,7 @@ impl Parser {
             chain += 1;
             let span = left.span;
             self.bump();
+            self.skip_newlines();
             let right = if level + 1 < BINARY_LEVELS.len() {
                 self.parse_binary_level(level + 1)?
             } else {
@@ -402,12 +405,13 @@ impl Parser {
         let mut chain = 0usize;
         loop {
             self.skip_newlines_inside_delimiter();
+            self.skip_newlines_if_followed_by(&[Token::Dot]);
             if self.at(&Token::Dot) {
                 self.enter_nesting()?;
                 chain += 1;
                 let span = expr.span;
                 self.bump();
-                self.skip_newlines_inside_delimiter();
+                self.skip_newlines();
                 if matches!(expr.kind, ExprKind::Int(_)) && matches!(self.peek(), Token::Int(_)) {
                     return Err(self.parse_err("floating-point literals are not supported"));
                 }
@@ -884,6 +888,21 @@ impl Parser {
     fn skip_newlines(&mut self) {
         while self.at(&Token::Newline) {
             self.bump();
+        }
+    }
+    /// 次の非改行トークンが `tokens` のいずれかなら、その間の改行を読み飛ばす。
+    /// 一致しない場合は位置を元に戻す。delimiter の内外によらず使える。
+    /// 式継続判定(行末の二項演算子 / 行末 `.` / 次行先頭の `.` = 仕様 §2)に使う。
+    fn skip_newlines_if_followed_by(&mut self, tokens: &[Token]) {
+        let start = self.pos;
+        while self.at(&Token::Newline) {
+            self.bump();
+        }
+        if start == self.pos {
+            return;
+        }
+        if !tokens.iter().any(|t| self.at(t)) {
+            self.pos = start;
         }
     }
     /// `max_tokens` を検査する。

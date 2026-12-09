@@ -54,6 +54,14 @@ puts "found #{rows}"
   ]
   ```
   In contrast, newlines remain statement separators inside `{ ... }` statement blocks for `fn`, `if`, `while`, and methods with blocks. Newlines outside delimiters also separate statements. Inside delimiters, `;` is not equivalent to a newline; elements are separated only by commas, so forms such as `[;1]` are errors.
+- Outside every delimiter, a newline also continues the expression when (a) the line ends with a binary operator (`+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`), (b) the line ends with `.`, or (c) the next line starts with `.`. Method-chain and arithmetic continuations can therefore be written without wrapping parentheses:
+  ```ruby
+  col("users")
+    .where("age", ">=", 20)
+    .order_by("age")
+    .get()
+  ```
+  The continuation applies only to `.`; a line that begins with `-`, `[`, or `(` is a new statement, so `x = 5` followed by `(1)` is two statements, and `x` followed by `[0]` is two statements.
 - `#` starts a comment that continues to the end of the line, except inside string literals.
 - The program result is the value of the last evaluated statement. If `return` executes at the top level, its value is the result. A `return` propagated out of a block also stops the remaining top-level statements and becomes the program result.
 - The `fl` CLI prints the evaluation result to stdout as `=> <inspect representation>`.

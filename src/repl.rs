@@ -178,7 +178,28 @@ pub fn is_complete_input_with_limits(source: &str, limits: ParserLimits) -> bool
         .rev()
         .map(|st| &st.token)
         .find(|t| !matches!(t, Token::Newline | Token::Eof));
-    if let Some(Token::Dot) = last_meaningful {
+    // Spec §2: a line ending with `.` or a binary operator continues the
+    // expression. Keep this list in sync with the parser's continuation
+    // tokens (`Token::Dot` in the postfix chain, each binary-level entry).
+    if matches!(
+        last_meaningful,
+        Some(
+            Token::Dot
+                | Token::Plus
+                | Token::Minus
+                | Token::Star
+                | Token::Slash
+                | Token::Percent
+                | Token::EqEq
+                | Token::Ne
+                | Token::Gt
+                | Token::Lt
+                | Token::Ge
+                | Token::Le
+                | Token::AndAnd
+                | Token::OrOr,
+        )
+    ) {
         return false;
     }
 
