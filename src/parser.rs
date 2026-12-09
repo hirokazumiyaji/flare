@@ -930,6 +930,19 @@ impl Parser {
                 return Err(self.parse_err(format!("parser nesting limit exceeded (max {max})")));
             }
         }
+        // Same guard as the evaluator (issue #317): raising `max_depth` on a
+        // small stack must still fail with a positioned error instead of
+        // aborting the process with a stack overflow (issue #417). Each
+        // parser nesting level spans several `parse_*` frames, so reserve
+        // extra headroom above the evaluator's red zone: one level uses
+        // ~24 KiB of native stack in a debug build, and the check only fires
+        // at delimiter boundaries.
+        if self.limits.max_depth.is_some() {
+            let needed = crate::limits::NATIVE_STACK_RED_ZONE_BYTES + 256 * 1024;
+            if stacker::remaining_stack().is_some_and(|remaining| remaining < needed) {
+                return Err(self.parse_err("native stack limit exceeded"));
+            }
+        }
         self.nesting = self.nesting.saturating_add(1);
         Ok(())
     }

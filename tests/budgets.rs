@@ -354,6 +354,27 @@ fn rejected_deep_binary_chain_does_not_abort_on_a_2_mib_stack() {
 }
 
 #[test]
+fn raised_parser_depth_stays_safe_on_a_2_mib_stack() {
+    // Issue #417: raising the parser-depth budget alone used to abort the
+    // process with a stack overflow before the budget could fire. The
+    // parser's depth-entry helper now runs the same native-stack red-zone
+    // check as the evaluator, so a 400-deep array literal with a 10_000
+    // budget on a 2 MiB thread stops with a positioned error instead.
+    on_two_mib_stack(|| {
+        let src = format!("{}1{}", "[".repeat(400), "]".repeat(400));
+        let mut rt = runtime_with(RuntimeLimits::default().with_max_parser_depth(10_000));
+        let err = rt.run(&src).unwrap_err();
+        let ferr = err.downcast_ref::<FlareError>().expect("typed error");
+        assert_eq!(ferr.kind, ErrorKind::Parse, "{ferr:?}");
+        assert!(ferr.span.is_some(), "positioned error: {ferr:?}");
+        assert!(
+            ferr.message.contains("native stack limit exceeded"),
+            "{ferr:?}"
+        );
+    });
+}
+
+#[test]
 fn chain_nesting_is_released_between_sibling_expressions() {
     // Each array item holds a 20-operand chain, well under the default of 32.
     // If a completed chain did not return its nesting charges, the later
