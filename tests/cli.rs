@@ -2511,3 +2511,30 @@ fn fl_unlimited_and_max_steps_are_order_independent() {
         );
     }
 }
+
+#[test]
+fn fl_quiet_suppresses_only_the_result_line() {
+    for arg in ["--quiet", "-q"] {
+        let out = Command::new(FL_EXE)
+            .args([arg, "-e", "puts(\"hello\")"])
+            .output()
+            .expect("spawn fl");
+        assert!(out.status.success(), "{arg}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n", "{arg}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{arg}");
+    }
+}
+
+#[test]
+fn fl_quiet_leaves_errors_and_exit_codes_alone() {
+    let out = Command::new(FL_EXE)
+        .args(["--quiet", "-e", "nope()"])
+        .output()
+        .expect("spawn fl");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("error:"),
+        "quiet should still report errors: {stderr:?}"
+    );
+}
