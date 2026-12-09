@@ -336,6 +336,12 @@ pub(crate) fn validate_write_op(op: &WriteOp) -> Result<(), Box<dyn Error>> {
     match op {
         WriteOp::Set { data, merge, .. } => {
             validate_firestore_fields_with_keys(data, *merge)?;
+            if *merge {
+                // #405: defense in depth — direct Firestore-trait callers
+                // skip the runtime pre-flight, so the expansion check also
+                // runs at apply time.
+                expand_merge_set_leaves(data.clone())?;
+            }
         }
         WriteOp::Update { data, .. } => validate_firestore_fields_with_keys(data, true)?,
         WriteOp::Delete { .. } => {}
@@ -457,6 +463,16 @@ pub(crate) fn validate_write_data(
     }
     validate_firestore_entity_size(data)?;
     Ok(())
+}
+
+/// Merge `set` の pre-flight: runtime 層で入れ子の `Map` を leaf path へ
+/// 展開した結果が共有 validator の field-path 制限 (長さ・20 セグメント) に
+/// 収まるかを確認する。超過は runtime 層のエラーとして報告するため
+/// `validate_write_data` の後にここで走らせる(#405)。
+pub(crate) fn validate_merge_set_expansion(
+    data: &BTreeMap<String, Value>,
+) -> Result<(), Box<dyn Error>> {
+    expand_merge_set_leaves(data.clone()).map(|_| ())
 }
 
 /// `__name__` は保存されたフィールドではなく相対ドキュメントパスを指す
@@ -1071,6 +1087,59 @@ pub(crate) fn reject_nested_sentinels(value: &Value, nested: bool) -> Result<(),
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Firebase SDK 互換の merge `set` セマンティクスに合わせ、プレーンな入れ子
+/// `Map` 値をリーフのフィールドパスへ展開する(#405)。トップレベル値が transform
+/// / `DeleteField` / `Array` / 非 `Map` のときはそのまま残し、空の `Map` も
+/// リーフとして保持する(その位置を `{}` に置き換える)。入れ子キーは単純名でなけれ
+/// ばならず、違反した場合は `validate_field_path` と同じ形式のエラーを返す。
+pub(crate) fn expand_merge_set_leaves(
+    data: BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
+    let mut out = BTreeMap::new();
+    for (key, value) in data {
+        expand_merge_set_into(&mut out, &key, value)?;
+    }
+    Ok(out)
+}
+
+fn expand_merge_set_into(
+    out: &mut BTreeMap<String, Value>,
+    path: &str,
+    value: Value,
+) -> Result<(), Box<dyn Error>> {
+    match value {
+        Value::Map(ref map) if !map.is_empty() => {
+            // Transform sentinels inside a Map are rejected later by
+            // `reject_nested_sentinels`; here we only expand plain Maps.
+            let map = match value {
+                Value::Map(m) => m,
+                _ => unreachable!(),
+            };
+            for (child_key, child_value) in map {
+                if !is_simple_field_name(&child_key) {
+                    return Err(format!(
+                        "invalid field path: {path}.{child_key} (segment {child_key:?} must match [A-Za-z_][A-Za-z0-9_]*)"
+                    )
+                    .into());
+                }
+                let child_path = format!("{path}.{child_key}");
+                // Validate the expanded path at each step so it still fits
+                // the shared field-path limits (length + 20-segment cap).
+                // Reporting it here keeps the error inside the shared
+                // validator path, where it is classified as a Runtime error.
+                validate_field_path(&child_path)?;
+                expand_merge_set_into(out, &child_path, child_value)?;
+            }
+        }
+        other => {
+            if out.insert(path.to_string(), other).is_some() {
+                return Err(format!("merge set produced duplicate field path \"{path}\"").into());
+            }
+        }
     }
     Ok(())
 }
@@ -1957,39 +2026,46 @@ mod tests {
     fn dotted_update_and_merge_keys_account_for_target_depth() {
         let data = |levels: usize| BTreeMap::from([("p.q".to_string(), nested_map(levels))]);
 
-        // "p.q" の値は document の 2 段目に置かれる。19 段の値なら最深部は
-        // ちょうど 20 段目なので、update / merge set の両方で許可される。
-        let at_limit = MAX_MAP_NESTING_LEVELS - 1;
+        // `update` の "p.q" の値は展開されず document の 2 段目に置かれる。
+        // 19 段の値なら最深部はちょうど 20 段目で許可される。
+        let update_at_limit = MAX_MAP_NESTING_LEVELS - 1;
         assert!(validate_write_op(&WriteOp::Update {
             path: "users/u".to_string(),
-            data: data(at_limit),
-        })
-        .is_ok());
-        assert!(validate_write_op(&WriteOp::Set {
-            path: "users/u".to_string(),
-            data: data(at_limit),
-            merge: true,
+            data: data(update_at_limit),
         })
         .is_ok());
 
-        // 20 段の値は 21 段目になるため、dotted key を使っても拒否される。
-        for op in [
-            WriteOp::Update {
-                path: "users/u".to_string(),
-                data: data(MAX_MAP_NESTING_LEVELS),
-            },
-            WriteOp::Set {
-                path: "users/u".to_string(),
-                data: data(MAX_MAP_NESTING_LEVELS),
-                merge: true,
-            },
-        ] {
-            let err = validate_write_op(&op).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "Property p contains an invalid nested entity."
-            );
-        }
+        // merge set は入れ子の Map をリーフの field path へ展開する (#405)。
+        // dotted key `p.q` + 18 段 = 20 セグメントが境界で、19 段なら 21
+        // セグメントになり validate_field_path が拒否する。
+        let merge_at_limit = MAX_MAP_NESTING_LEVELS - 2;
+        assert!(validate_write_op(&WriteOp::Set {
+            path: "users/u".to_string(),
+            data: data(merge_at_limit),
+            merge: true,
+        })
+        .is_ok());
+        let err = validate_write_op(&WriteOp::Set {
+            path: "users/u".to_string(),
+            data: data(merge_at_limit + 1),
+            merge: true,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("field path must have at most"),
+            "{err}"
+        );
+
+        // 20 段の値は update でも 21 段目になるため dotted key では迂回できない。
+        let err = validate_write_op(&WriteOp::Update {
+            path: "users/u".to_string(),
+            data: data(MAX_MAP_NESTING_LEVELS),
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Property p contains an invalid nested entity."
+        );
 
         // replacement set の "p.q" はリテラルのフィールド名なので、値の Map は
         // document 直下の 1 段目から数える。20 段でも許可される。
@@ -2239,6 +2315,49 @@ mod tests {
         assert_eq!(quote_field_name("1start_digit"), r#"`1start_digit`"#);
         assert_eq!(quote_field_name("a`b"), r#"`a\`b`"#);
         assert_eq!(quote_field_name(r"a\b"), r#"`a\\b`"#);
+    }
+
+    #[test]
+    fn expand_merge_set_leaves_expands_nested_maps_but_keeps_empty_as_leaf() {
+        // #405: a nested plain `Map` becomes dotted field paths; an empty
+        // `Map` stays as a leaf so the subtree is replaced with `{}`.
+        let input = BTreeMap::from([
+            (
+                "p".to_string(),
+                Value::Map(BTreeMap::from([
+                    ("x".to_string(), Value::Int(9)),
+                    (
+                        "deep".to_string(),
+                        Value::Map(BTreeMap::from([("y".to_string(), Value::Int(1))])),
+                    ),
+                ])),
+            ),
+            ("z".to_string(), Value::Map(BTreeMap::new())),
+            ("n".to_string(), Value::Int(0)),
+            ("arr".to_string(), Value::Array(vec![Value::Int(1)])),
+            ("t".to_string(), Value::Increment(3)),
+        ]);
+        let out = expand_merge_set_leaves(input).unwrap();
+        assert_eq!(out.get("p.x"), Some(&Value::Int(9)));
+        assert_eq!(out.get("p.deep.y"), Some(&Value::Int(1)));
+        assert_eq!(out.get("z"), Some(&Value::Map(BTreeMap::new())));
+        assert_eq!(out.get("n"), Some(&Value::Int(0)));
+        assert_eq!(out.get("arr"), Some(&Value::Array(vec![Value::Int(1)])));
+        assert_eq!(out.get("t"), Some(&Value::Increment(3)));
+        assert!(!out.contains_key("p"));
+    }
+
+    #[test]
+    fn expand_merge_set_leaves_rejects_non_simple_child_key() {
+        let input = BTreeMap::from([(
+            "p".to_string(),
+            Value::Map(BTreeMap::from([("a-b".to_string(), Value::Int(1))])),
+        )]);
+        let err = expand_merge_set_leaves(input).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid field path: p.a-b"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

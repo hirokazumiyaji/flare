@@ -49,6 +49,10 @@ pub const PARITY_OK_CASES: &[ParityCase] = &[
         name: "value_validation_valid_write",
         build: value_validation_valid_write,
     },
+    ParityCase {
+        name: "merge_set_expands_nested_map_to_leaf_paths",
+        build: merge_set_expands_nested_map_to_leaf_paths,
+    },
 ];
 
 pub fn query_field_paths() -> (String, Value) {
@@ -224,6 +228,34 @@ set("users/{run}/rows/n5", {{v: 2, tags: [1, 2]}})
         Value::Int(1),
         Value::Int(1),
     ]);
+    (script, expected)
+}
+
+pub fn merge_set_expands_nested_map_to_leaf_paths() -> (String, Value) {
+    // #405: a merge `set` whose value is a nested Map must expand to leaf
+    // field paths (Firebase SDK semantics). Sibling fields under `p` and `q`
+    // survive, a deep nest reaches into level 3, and an EMPTY Map replaces
+    // the whole subtree (acts as a leaf).
+    let run = unique("merge405");
+    let path = format!("users/{run}/docs/x");
+    let script = format!(
+        r#"set("{path}", {{p: {{x: 1, y: 2}}, q: {{a: {{b: 10, c: 20}}}}, z: {{keep: true}}}})
+set("{path}", {{p: {{x: 9}}, q: {{a: {{b: 99}}}}, z: {{}}}}, merge: true)
+get("{path}")"#
+    );
+    let expected = map! {
+        "p" => map! {
+            "x" => Value::Int(9),
+            "y" => Value::Int(2)
+        },
+        "q" => map! {
+            "a" => map! {
+                "b" => Value::Int(99),
+                "c" => Value::Int(20)
+            }
+        },
+        "z" => Value::Map(std::collections::BTreeMap::new())
+    };
     (script, expected)
 }
 

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::ast::Block;
-use crate::firestore::{validate_write_data, WriteOp};
+use crate::firestore::{validate_merge_set_expansion, validate_write_data, WriteOp};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::{
@@ -101,6 +101,9 @@ pub fn builtin_set(
     // merge set のキーは update と同じ field path なので、Map 深さの起点を
     // セグメント数から決める。replacement set はリテラル名として扱う。
     validate_write_data(&data, merge)?;
+    if merge {
+        validate_merge_set_expansion(&data)?;
+    }
     rt.dispatch_write(WriteOp::Set { path, data, merge })?;
     Ok(ExecFlow::Value(Value::Nil))
 }

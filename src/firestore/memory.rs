@@ -348,6 +348,9 @@ fn apply_write_to_docs(
             merge,
         } => {
             if merge {
+                // Firebase SDK 互換の merge: 入れ子の Map を葉のフィールドパスへ
+                // 展開してから update と同じ経路に流す(#405)。
+                let mut data = super::expand_merge_set_leaves(data)?;
                 let current = Rc::make_mut(docs.entry(path).or_default());
                 apply_update_map(current, &mut data, request_time)?;
                 // merge 後の entity 全体を検査する。payload 単体が小さくても
