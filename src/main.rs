@@ -757,9 +757,11 @@ fn usage_text() -> String {
         flare::DEFAULT_MAX_WALL_CLOCK_MS
     );
     line!(
-        "    --max-parser-depth <n>      parser/AST nesting (default {})",
+        "    --max-parser-depth <n>      parser/AST nesting (default {}; raising it on",
         flare::DEFAULT_MAX_PARSER_DEPTH
     );
+    line!("                                a small (2 MiB) thread stack can abort the");
+    line!("                                process before the budget fires)");
     line!(
         "    --max-source-bytes <n>      script source size in bytes (default {})",
         flare::DEFAULT_MAX_SOURCE_BYTES
@@ -777,9 +779,11 @@ fn usage_text() -> String {
         flare::DEFAULT_MAX_VALUE_NODES
     );
     line!(
-        "    --max-value-depth <n>       runtime Value nesting (default {})",
+        "    --max-value-depth <n>       runtime Value nesting (default {}; deep Value",
         flare::DEFAULT_MAX_VALUE_DEPTH
     );
+    line!("                                clone/drop/compare is recursive, so raising it");
+    line!("                                beyond ~3000 on a 2 MiB stack can abort)");
     line!(
         "    --max-query-results <n>     query candidates materialized (default {})",
         flare::DEFAULT_MAX_QUERY_RESULTS
