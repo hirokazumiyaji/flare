@@ -3,7 +3,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[cfg(feature = "emulator")]
@@ -419,8 +419,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Some(read_stdin(limits.max_source_bytes)?)
     } else if paths.len() == 1 {
-        let file = fs::File::open(&paths[0])?;
-        Some(read_source(file, limits.max_source_bytes)?)
+        Some(read_script_file(&paths[0], limits.max_source_bytes)?)
     } else if paths.is_empty() && !std::io::stdin().is_terminal() {
         // 引数なし + パイプ時は stdin から読む。
         Some(read_stdin(limits.max_source_bytes)?)
@@ -819,6 +818,21 @@ fn read_source(
 
 fn read_stdin(max_source_bytes: Option<usize>) -> Result<String, Box<dyn Error>> {
     read_source(std::io::stdin().lock(), max_source_bytes)
+}
+
+fn read_script_file(
+    path: &Path,
+    max_source_bytes: Option<usize>,
+) -> Result<String, Box<dyn Error>> {
+    let file = fs::File::open(path).map_err(|e| script_read_error(path, e))?;
+    read_source(file, max_source_bytes).map_err(|e| match e.downcast::<std::io::Error>() {
+        Ok(io) => script_read_error(path, io),
+        Err(other) => other,
+    })
+}
+
+fn script_read_error(path: &Path, source: impl std::fmt::Display) -> Box<dyn Error> {
+    format!("cannot read script {}: {source}", path.display()).into()
 }
 
 #[cfg(test)]
