@@ -97,6 +97,10 @@ impl<F: Firestore> Runtime<F, InMemoryStorage> {
     }
 
     /// Alias for [`Runtime::new_with_auth`] that reads naturally at call sites.
+    #[deprecated(
+        since = "0.1.0",
+        note = "use `Runtime::new_with_auth`, or build a `Services` and call `Runtime::from_services`"
+    )]
     pub fn with_auth<A: Auth + 'static>(fs: F, auth: A) -> Self {
         Self::new_with_auth(fs, auth)
     }
@@ -260,7 +264,6 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
             storage: &mut self.services.storage,
             auth: self.services.auth.as_mut(),
             io: self.services.io.as_mut(),
-            project: &self.services.project,
         };
         Evaluator::new(services, &mut self.state)
     }

@@ -22,8 +22,6 @@ pub(crate) struct ServiceAccess<'a> {
     pub(crate) storage: &'a mut dyn Storage,
     pub(crate) auth: &'a mut dyn Auth,
     pub(crate) io: &'a mut dyn Io,
-    #[allow(dead_code)]
-    pub(crate) project: &'a ProjectConfig,
 }
 
 impl Services<InMemoryFirestore, InMemoryStorage> {

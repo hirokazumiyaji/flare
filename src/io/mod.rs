@@ -7,7 +7,9 @@ mod unavailable;
 
 pub use fs::StdIo;
 pub use memory::InMemoryIo;
-pub use unavailable::{UnavailableIO, UnavailableIo};
+pub use unavailable::UnavailableIO;
+#[allow(deprecated)]
+pub use unavailable::UnavailableIo;
 
 pub trait Io {
     fn is_available(&self) -> bool {

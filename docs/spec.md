@@ -622,19 +622,14 @@ The crate exposes the following `run_script*` entry points. Unless a `RuntimeLim
 | `run_script_with_firestore(source, firestore)` | argument | in-memory | in-memory | default |
 | `run_script_with_storage(source, storage)` | in-memory | argument | in-memory | default |
 | `run_script_with_auth(source, auth)` | in-memory | in-memory | argument | default |
-| `run_script_with_firestore_and_auth(source, firestore, auth)` | argument | in-memory | argument | default |
-| `run_script_with_backends(source, firestore, storage)` | argument | argument | in-memory | default |
-| `run_script_with_firestore_and_storage(source, firestore, storage)` | argument | argument | in-memory | default (compatibility alias for `run_script_with_backends`) |
-| `run_script_with_all_backends(source, firestore, storage, auth)` | argument | argument | argument | default |
 | `run_script_with_limits(source, limits)` | in-memory | in-memory | in-memory | explicit `RuntimeLimits` |
 | `run_script_with_firestore_and_limits(source, firestore, limits)` | argument | in-memory | in-memory | explicit `RuntimeLimits` |
-| `run_script_with_all_backends_and_limits(source, firestore, storage, auth, limits)` | argument | argument | argument | explicit `RuntimeLimits` |
 | `run_script_with_services(source, services)` | `Services` | `Services` | `Services` | default |
 | `run_script_with_services_and_limits(source, services, limits)` | `Services` | `Services` | `Services` | explicit `RuntimeLimits` |
 | `fl` CLI | `--backend` | `--storage-backend` | `--auth-backend` | defaults, `--max-*`, or `--unlimited` |
 
 - "in-memory" means `InMemoryFirestore` / `InMemoryStorage` / `InMemoryAuth`; "argument" means the caller supplies that backend. The fixed-backend entry points (everything except `_with_services*`) use `StdIo` for IO. `run_script_with_services*` take a caller-composed `Services`, which also selects IO (`with_io`; `Services::empty` uses `UnavailableIO`) and the project configuration (`with_project`).
-- `run_script_with_firestore_and_storage` is a **compatibility alias** for `run_script_with_backends`: it calls the same implementation and is retained for backwards compatibility. New code should use `run_script_with_backends`.
+- Scripts needing two or more non-default backends compose a `Services` and call `run_script_with_services` (or `run_script_with_services_and_limits`); earlier backend-tuple wrappers (`run_script_with_firestore_and_auth`, `run_script_with_backends`, `run_script_with_firestore_and_storage`, `run_script_with_all_backends`, `run_script_with_all_backends_and_limits`) remain exported as `#[deprecated]` shims pointing at that path.
 - Every `run_script*` function is available without Cargo features. Passing `FirestoreEmulator` or `AuthEmulator` requires the `emulator` feature; `StorageEmulator` is available without it. The `fl` CLI selects Firestore with `--backend emulator`, Storage with `--storage-backend`, and Auth with `--auth-backend emulator`.
 
 ### Build Features and Public API
