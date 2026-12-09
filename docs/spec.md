@@ -791,6 +791,10 @@ The hierarchical submodule structure `IO.File` is implemented through runtime mo
 - `RuntimeLimits.max_file_io_bytes` (default 10 MiB, CLI `--max-file-io-bytes`) bounds file reads and writes. Oversized reads are stopped before allocating excessive memory.
 - `Services` provides `UnavailableIO` for sandboxed or embedded environments where local file access is forbidden. Invoking any file IO function returns `CapabilityError(ServiceId::IO)` before evaluating argument side effects.
 
+#### Atomic Writes and Special Files
+- On POSIX, `IO.File.write` to a regular file (or a not-yet-existing destination) is atomic: the content is written to a temporary file in the destination directory and renamed over the destination, so a reader never observes a truncated file. Because the destination is replaced by a new inode, any existing hard links to the previous destination keep pointing at the old content (they are not updated in place). Preserve the hard link by copying the new content into one of the existing names with a tool that writes in place, or by reading, truncating, and rewriting through the same inode.
+- If the destination already exists and is **not** a regular file (a device node such as `/dev/null` or `/dev/stdout`, a FIFO, a UNIX socket, etc.), `IO.File.write` writes to it directly, preserving the special file. This keeps `File.write("/dev/stdout", JSON.generate(...))` working and prevents a root process from replacing a device node with a regular file.
+
 ### 17.2 Data Format Codecs
 
 Data codecs operate purely in memory and remain available even when `UnavailableIO` is configured. `JSON.generate`, `YAML.generate`, and `CSV.generate` enforce `RuntimeLimits.max_string_bytes` (CLI `--max-string-bytes`) while writing and report `string size limit exceeded`; `max_file_io_bytes` applies only to file IO, not to codecs.
