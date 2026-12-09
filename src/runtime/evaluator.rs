@@ -262,6 +262,7 @@ impl Evaluator<'_> {
         self.eval_depth = 0;
         self.started_at = Some(Instant::now());
         self.execution_active = true;
+        self.sensitive_auth_called = false;
         Ok(())
     }
 

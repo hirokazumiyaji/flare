@@ -246,6 +246,14 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         self.state.repl_mode
     }
 
+    /// Returns `true` if the last `run` invoked a sensitive auth builtin
+    /// (`auth_sign_in`, `auth_sign_up`, or their `Auth.*` method dispatch) —
+    /// used by the REPL to skip persisting that input to history after a
+    /// wrapper function hid the literal method name.
+    pub fn took_sensitive_auth_call(&self) -> bool {
+        self.state.sensitive_auth_called
+    }
+
     pub fn global_variable_names(&self) -> Vec<String> {
         self.state
             .scopes
