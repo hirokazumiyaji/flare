@@ -677,10 +677,17 @@ impl Evaluator<'_> {
         self.enter_eval()?;
         let outcome = match self.eval_expr_inner(expr) {
             Ok(flow) => {
+                // `Var` returns a value that was already validated when it
+                // was bound. Re-walking it on every read made `xs[i]` inside
+                // a loop quadratic in the collection's size.
                 if let ExecFlow::Value(value) = &flow {
-                    self.check_value(value)
-                        .map_err(|e| attach_expr_span(e, expr.span))
-                        .map(|()| flow)
+                    if !matches!(expr.kind, ExprKind::Var(_)) {
+                        self.check_value(value)
+                            .map_err(|e| attach_expr_span(e, expr.span))
+                            .map(|()| flow)
+                    } else {
+                        Ok(flow)
+                    }
                 } else {
                     Ok(flow)
                 }
@@ -934,11 +941,19 @@ impl Evaluator<'_> {
         let ExprKind::Index { base, index } = &expr.kind else {
             unreachable!()
         };
-        let base = match self.eval_expr(base)? {
+        // When the base is a plain variable, clone only the selected
+        // element. Evaluating `xs[i]` by cloning the whole `xs` on every
+        // read made the loop in issue #410 quadratic.
+        let index = match self.eval_expr(index)? {
             ExecFlow::Value(v) => v,
             flow @ ExecFlow::Return(_) => return Ok(flow),
         };
-        let index = match self.eval_expr(index)? {
+        if let ExprKind::Var(name) = &base.kind {
+            if let Some(base_ref) = self.get_var(name) {
+                return eval_index_ref(base_ref, index).map(ExecFlow::Value);
+            }
+        }
+        let base = match self.eval_expr(base)? {
             ExecFlow::Value(v) => v,
             flow @ ExecFlow::Return(_) => return Ok(flow),
         };
@@ -949,6 +964,21 @@ impl Evaluator<'_> {
         let ExprKind::FieldAccess { receiver, name } = &expr.kind else {
             unreachable!()
         };
+        if let ExprKind::Var(var_name) = &receiver.kind {
+            if let Some(base_ref) = self.get_var(var_name) {
+                match base_ref {
+                    Value::Map(map) => {
+                        return Ok(ExecFlow::Value(
+                            map.get(name).cloned().unwrap_or(Value::Nil),
+                        ));
+                    }
+                    Value::AuthSession(session) => {
+                        return Ok(ExecFlow::Value(auth_session_field(session, name)));
+                    }
+                    _ => {}
+                }
+            }
+        }
         let base = match self.eval_expr(receiver)? {
             ExecFlow::Value(v) => v,
             flow @ ExecFlow::Return(_) => return Ok(flow),

@@ -65,9 +65,19 @@ fn fib(n) {
     }
     let while_elapsed = start.elapsed();
 
+    // 5. Large-array index scan: `xs[i]` inside a loop. This was quadratic
+    // before issue #410 and is the documented 10,000-row query ceiling.
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    rt.run("big = range(0, 10000)").unwrap();
+    let start = Instant::now();
+    let val = black_box(rt.run("range(0, 10000).map { |i| big[i] }.len()").unwrap());
+    assert_eq!(val, flare::value::Value::Int(10_000));
+    let index_scan_elapsed = start.elapsed();
+
     println!("Interpreter Benchmarks:");
     println!("  recursion (fib(20) x5):           {recursion_elapsed:?}");
     println!("  loop (items.each x100):           {loop_elapsed:?}");
     println!("  method chain (map/filter/len x100): {method_chain_elapsed:?}");
     println!("  while loop (100 iterations x50):  {while_elapsed:?}");
+    println!("  index scan (big[i] x10000):       {index_scan_elapsed:?}");
 }
