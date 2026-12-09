@@ -133,6 +133,7 @@ pub enum StorageErrorKind {
     InvalidContentType,
     InvalidData,
     NotFound,
+    PermissionDenied,
     InvalidMetadata,
     Backend,
 }
@@ -144,6 +145,7 @@ impl fmt::Display for StorageErrorKind {
             Self::InvalidContentType => "invalid-content-type",
             Self::InvalidData => "invalid-data",
             Self::NotFound => "not-found",
+            Self::PermissionDenied => "permission-denied",
             Self::InvalidMetadata => "invalid-metadata",
             Self::Backend => "backend",
         };
@@ -207,6 +209,10 @@ impl StorageError {
 
     pub fn backend(message: impl Into<String>) -> Self {
         Self::new(StorageErrorKind::Backend, message)
+    }
+
+    pub fn permission_denied(message: impl Into<String>) -> Self {
+        Self::new(StorageErrorKind::PermissionDenied, message)
     }
 }
 

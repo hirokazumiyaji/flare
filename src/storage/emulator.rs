@@ -583,6 +583,7 @@ impl<T: StorageTransport> StorageEmulator<T> {
         request: &StorageRequest,
         path: &str,
         max_response_body: Option<usize>,
+        op: StorageOp,
     ) -> Result<StorageResponse, Box<dyn Error>> {
         let response = self.transport.send(request)?;
         if let Some(max) = max_response_body {
@@ -597,8 +598,25 @@ impl<T: StorageTransport> StorageEmulator<T> {
         if (200..300).contains(&response.status) {
             return Ok(response);
         }
+        let detail = emulator_error_detail(&response.body);
         if response.status == 404 {
-            return Err(StorageError::not_found(path).into());
+            return match op {
+                StorageOp::Upload => Err(StorageError::backend(format!(
+                    "storage emulator upload failed with HTTP 404 (bucket {} or endpoint not found){}",
+                    self.bucket,
+                    append_detail(&detail),
+                ))
+                .into()),
+                _ => Err(StorageError::not_found(path).into()),
+            };
+        }
+        if response.status == 401 || response.status == 403 {
+            return Err(StorageError::permission_denied(format!(
+                "storage emulator request rejected with HTTP {}{}",
+                response.status,
+                append_detail(&detail),
+            ))
+            .into());
         }
         if response.status == 413 {
             return Err(StorageError::invalid_data(
@@ -612,11 +630,55 @@ impl<T: StorageTransport> StorageEmulator<T> {
             );
         }
         Err(StorageError::backend(format!(
-            "storage emulator request failed with HTTP {}",
-            response.status
+            "storage emulator request failed with HTTP {}{}",
+            response.status,
+            append_detail(&detail),
         ))
         .into())
     }
+}
+
+#[derive(Clone, Copy)]
+enum StorageOp {
+    Upload,
+    Download,
+    Metadata,
+    Delete,
+}
+
+const EMULATOR_ERROR_DETAIL_MAX: usize = 200;
+
+fn emulator_error_detail(body: &[u8]) -> Option<String> {
+    let parsed: JsonValue = serde_json::from_slice(body).ok()?;
+    let message = parsed
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(JsonValue::as_str)?;
+    let mut cleaned: String = message
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() > EMULATOR_ERROR_DETAIL_MAX {
+        let mut end = EMULATOR_ERROR_DETAIL_MAX;
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned.truncate(end);
+        cleaned.push('…');
+    }
+    Some(cleaned)
+}
+
+fn append_detail(detail: &Option<String>) -> String {
+    detail
+        .as_deref()
+        .map(|d| format!(": {d}"))
+        .unwrap_or_default()
 }
 
 impl<T: StorageTransport> Storage for StorageEmulator<T> {
@@ -646,7 +708,12 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
             headers: self.request_headers(Some(content_type)),
             body: data.to_vec(),
         };
-        let response = self.send_checked(&request, path, self.metadata_response_limit())?;
+        let response = self.send_checked(
+            &request,
+            path,
+            self.metadata_response_limit(),
+            StorageOp::Upload,
+        )?;
         parse_metadata(
             &response.body,
             path,
@@ -664,7 +731,9 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
             headers: self.request_headers(None),
             body: vec![],
         };
-        Ok(self.send_checked(&request, path, self.max_bytes_size)?.body)
+        Ok(self
+            .send_checked(&request, path, self.max_bytes_size, StorageOp::Download)?
+            .body)
     }
 
     fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
@@ -675,7 +744,12 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
             headers: self.request_headers(None),
             body: vec![],
         };
-        let response = self.send_checked(&request, path, self.metadata_response_limit())?;
+        let response = self.send_checked(
+            &request,
+            path,
+            self.metadata_response_limit(),
+            StorageOp::Metadata,
+        )?;
         parse_metadata(&response.body, path, &self.bucket, None, None)
     }
 
@@ -687,7 +761,12 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
             headers: self.request_headers(None),
             body: vec![],
         };
-        self.send_checked(&request, path, self.metadata_response_limit())?;
+        self.send_checked(
+            &request,
+            path,
+            self.metadata_response_limit(),
+            StorageOp::Delete,
+        )?;
         Ok(())
     }
 }
@@ -1268,6 +1347,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::StorageErrorKind;
 
     struct FakeTransport {
         requests: RefCell<Vec<StorageRequest>>,
@@ -1380,6 +1460,75 @@ mod tests {
         let err = emulator.download("object").unwrap_err().to_string();
         assert!(err.contains("HTTP 500"), "{err}");
         assert!(!err.contains("private-token"), "{err}");
+    }
+
+    #[test]
+    fn upload_404_reports_bucket_or_endpoint_not_object_missing() {
+        let transport = FakeTransport::new(vec![StorageResponse::new(404, b"")]);
+        let mut emulator = StorageEmulator::with_transport("missing-project", transport).unwrap();
+        let err = emulator
+            .upload("x/y", &[1], "application/octet-stream")
+            .unwrap_err();
+        let storage = err.downcast_ref::<StorageError>().expect("storage error");
+        assert_eq!(storage.kind, StorageErrorKind::Backend);
+        let text = err.to_string();
+        assert!(text.contains("HTTP 404"), "{text}");
+        assert!(text.contains("bucket"), "{text}");
+        assert!(text.contains("missing-project.appspot.com"), "{text}");
+        assert!(!text.contains("storage object not found"), "{text}");
+    }
+
+    #[test]
+    fn upload_401_and_403_become_permission_denied_with_server_message() {
+        for status in [401_u16, 403] {
+            let body =
+                br#"{"error":{"code":403,"message":"Permission denied. No WRITE permission."}}"#
+                    .to_vec();
+            let transport = FakeTransport::new(vec![StorageResponse::new(status, body)]);
+            let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
+            let err = emulator
+                .upload("x/y", &[1], "application/octet-stream")
+                .unwrap_err();
+            let storage = err.downcast_ref::<StorageError>().expect("storage error");
+            assert_eq!(storage.kind, StorageErrorKind::PermissionDenied);
+            let text = err.to_string();
+            assert!(text.contains(&format!("HTTP {status}")), "{text}");
+            assert!(text.contains("Permission denied"), "{text}");
+        }
+    }
+
+    #[test]
+    fn server_error_message_strips_control_characters_and_truncates() {
+        let long_message = "x".repeat(400);
+        let body =
+            format!(r#"{{"error":{{"code":400,"message":"line1\nline2\t{long_message}"}}}}"#,);
+        let transport =
+            FakeTransport::new(vec![StorageResponse::new(400, body.as_bytes().to_vec())]);
+        let emulator = StorageEmulator::with_transport("p", transport).unwrap();
+        let text = emulator.download("file").unwrap_err().to_string();
+        assert!(text.contains("HTTP 400"), "{text}");
+        assert!(!text.contains('\n'), "{text}");
+        assert!(!text.contains('\t'), "{text}");
+        assert!(text.ends_with('…'), "{text}");
+    }
+
+    #[test]
+    fn authorization_token_never_leaks_into_any_error() {
+        let secret = "hunter2-token-abcdefghij";
+        for status in [401_u16, 403, 404, 500] {
+            let body = br#"{"error":{"code":403,"message":"policy denied"}}"#.to_vec();
+            let transport = FakeTransport::new(vec![StorageResponse::new(status, body)]);
+            let mut emulator = StorageEmulator::with_transport("p", transport)
+                .unwrap()
+                .with_auth_token(secret)
+                .unwrap();
+            let err = emulator
+                .upload("x/y", &[1], "application/octet-stream")
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains(secret), "status {status}: {err}");
+            assert!(!err.contains("Bearer"), "status {status}: {err}");
+        }
     }
 
     #[test]
