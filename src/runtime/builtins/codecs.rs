@@ -6,6 +6,7 @@ use serde::de::{
     self, DeserializeSeed, Deserializer, EnumAccess, Error as _, MapAccess, SeqAccess,
     VariantAccess, Visitor,
 };
+use serde::ser::{Error as _SerError, Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use crate::ast::Block;
 use crate::error::BudgetError;
@@ -538,35 +539,38 @@ pub fn builtin_json_generate(
     } else {
         false
     };
-    let json_val = value_to_json(val)?;
     let max_bytes = rt.state.limits.max_string_bytes;
     let mut writer = BoundedWriter::new(
         Vec::new(),
         max_bytes,
         "resource limit exceeded: string size limit exceeded (max {})",
     );
-    if pretty {
-        serde_json::to_writer_pretty(&mut writer, &json_val).map_err(|e| -> Box<dyn Error> {
-            if e.is_io() {
-                BudgetError::new(e.to_string()).into()
-            } else {
-                format!("JSON.generate error: {e}").into()
-            }
-        })?;
+    let result = if pretty {
+        let mut ser = serde_json::Serializer::pretty(&mut writer);
+        JsonValue(val).serialize(&mut ser)
     } else {
-        serde_json::to_writer(&mut writer, &json_val).map_err(|e| -> Box<dyn Error> {
-            if e.is_io() {
-                BudgetError::new(e.to_string()).into()
-            } else {
-                format!("JSON.generate error: {e}").into()
-            }
-        })?;
+        let mut ser = serde_json::Serializer::new(&mut writer);
+        JsonValue(val).serialize(&mut ser)
     };
+    result.map_err(map_json_generate_error)?;
     let bytes = writer.into_inner();
     let text = String::from_utf8(bytes).map_err(|e| format!("JSON.generate error: {e}"))?;
     let result = Value::Str(text);
     validate_value_budget(rt, &result)?;
     Ok(ExecFlow::Value(result))
+}
+
+fn map_json_generate_error(e: serde_json::Error) -> Box<dyn Error> {
+    if e.is_io() {
+        BudgetError::new(e.to_string()).into()
+    } else {
+        let msg = e.to_string();
+        if msg.starts_with("cannot convert ") {
+            msg.into()
+        } else {
+            format!("JSON.generate error: {msg}").into()
+        }
+    }
 }
 
 pub fn builtin_csv_parse(
@@ -813,23 +817,32 @@ pub fn builtin_yaml_generate(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = args.first().ok_or("expected value argument")?;
-    let yaml_val = value_to_yaml(val)?;
     let max_bytes = rt.state.limits.max_string_bytes;
     let mut writer = BoundedWriter::new(
         Vec::new(),
         max_bytes,
         "resource limit exceeded: string size limit exceeded (max {})",
     );
-    serde_yaml::to_writer(&mut writer, &yaml_val).map_err(|e| -> Box<dyn Error> {
-        let fallback = format!("YAML.generate error: {e}");
-        let boxed: Box<dyn Error> = Box::new(e);
-        let promoted = promote_resource_limit(boxed);
-        if promoted.downcast_ref::<BudgetError>().is_some() {
-            promoted
-        } else {
-            fallback.into()
-        }
-    })?;
+    YamlValue(val)
+        .serialize(&mut serde_yaml::Serializer::new(&mut writer))
+        .map_err(|e| -> Box<dyn Error> {
+            let msg = e.to_string();
+            if msg.contains("resource limit exceeded") {
+                BudgetError::new(msg).into()
+            } else if msg.starts_with("cannot convert ") {
+                msg.into()
+            } else {
+                // serde_yaml wraps our I/O error; try the generic promotion
+                // first so BudgetError still wins over `try/rescue`.
+                let boxed: Box<dyn Error> = Box::new(e);
+                let promoted = promote_resource_limit(boxed);
+                if promoted.downcast_ref::<BudgetError>().is_some() {
+                    promoted
+                } else {
+                    format!("YAML.generate error: {msg}").into()
+                }
+            }
+        })?;
     let bytes = writer.into_inner();
     let text = String::from_utf8(bytes).map_err(|e| format!("YAML.generate error: {e}"))?;
     let result = Value::Str(text);
@@ -837,100 +850,129 @@ pub fn builtin_yaml_generate(
     Ok(ExecFlow::Value(result))
 }
 
-fn value_to_json(val: &Value) -> Result<serde_json::Value, Box<dyn Error>> {
-    Ok(match val {
-        Value::Nil => serde_json::Value::Null,
-        Value::Bool(b) => serde_json::Value::Bool(*b),
-        Value::Int(i) => serde_json::Value::Number((*i).into()),
-        Value::Str(s) => serde_json::Value::String(s.clone()),
-        Value::Bytes(b) => {
-            let nums = b
-                .iter()
-                .map(|&byte| serde_json::Value::Number((byte as i64).into()))
-                .collect();
-            serde_json::Value::Array(nums)
-        }
-        Value::Array(arr) | Value::ArrayUnion(arr) | Value::ArrayRemove(arr) => {
-            let items = arr
-                .iter()
-                .map(value_to_json)
-                .collect::<Result<Vec<_>, _>>()?;
-            serde_json::Value::Array(items)
-        }
-        Value::Map(m) => {
-            let mut obj = serde_json::Map::new();
-            for (k, v) in m {
-                obj.insert(k.clone(), value_to_json(v)?);
-            }
-            serde_json::Value::Object(obj)
-        }
-        Value::Timestamp(ts) => match ts.to_rfc3339() {
-            Ok(rfc) => serde_json::Value::String(rfc),
-            Err(_) => serde_json::Value::Number(ts.seconds.into()),
-        },
-        Value::Opaque(s) => {
-            if let Ok(i) = s.parse::<i64>() {
-                serde_json::Value::Number(i.into())
-            } else if let Ok(n) = s.parse::<serde_json::Number>() {
-                serde_json::Value::Number(n)
-            } else {
-                serde_json::Value::String(s.clone())
-            }
-        }
-        Value::DocRef(d) => serde_json::Value::String(d.path.clone()),
-        Value::CollectionRef(c) => serde_json::Value::String(c.path.clone()),
-        Value::CollectionGroupRef(cg) => serde_json::Value::String(cg.id.clone()),
-        Value::AuthSession(session) => value_to_json(&session.user_value())?,
-        Value::RedactedToken(tok) => serde_json::Value::String(tok.to_string()),
-        other => return Err(format!("cannot convert {} to JSON", other.type_name()).into()),
-    })
+struct JsonValue<'a>(&'a Value);
+
+impl Serialize for JsonValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_value(self.0, serializer, Format::Json)
+    }
 }
 
-fn value_to_yaml(val: &Value) -> Result<serde_yaml::Value, Box<dyn Error>> {
-    Ok(match val {
-        Value::Nil => serde_yaml::Value::Null,
-        Value::Bool(b) => serde_yaml::Value::Bool(*b),
-        Value::Int(i) => serde_yaml::Value::Number((*i).into()),
-        Value::Str(s) => serde_yaml::Value::String(s.clone()),
+struct YamlValue<'a>(&'a Value);
+
+impl Serialize for YamlValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_value(self.0, serializer, Format::Yaml)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Format {
+    Json,
+    Yaml,
+}
+
+impl Format {
+    fn label(self) -> &'static str {
+        match self {
+            Format::Json => "JSON",
+            Format::Yaml => "YAML",
+        }
+    }
+}
+
+fn serialize_value<S: Serializer>(
+    value: &Value,
+    serializer: S,
+    format: Format,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Value::Nil => serializer.serialize_unit(),
+        Value::Bool(b) => serializer.serialize_bool(*b),
+        Value::Int(i) => serializer.serialize_i64(*i),
+        Value::Str(s) => serializer.serialize_str(s),
         Value::Bytes(b) => {
-            let nums = b
-                .iter()
-                .map(|&byte| serde_yaml::Value::Number((byte as i64).into()))
-                .collect();
-            serde_yaml::Value::Sequence(nums)
+            // Stream the bytes as a sequence of small integers directly into
+            // the serializer; no intermediate per-byte DOM is allocated.
+            let mut seq = serializer.serialize_seq(Some(b.len()))?;
+            for &byte in b.iter() {
+                seq.serialize_element(&(byte as i64))?;
+            }
+            seq.end()
         }
         Value::Array(arr) | Value::ArrayUnion(arr) | Value::ArrayRemove(arr) => {
-            let items = arr
-                .iter()
-                .map(value_to_yaml)
-                .collect::<Result<Vec<_>, _>>()?;
-            serde_yaml::Value::Sequence(items)
+            let mut seq = serializer.serialize_seq(Some(arr.len()))?;
+            for item in arr {
+                seq.serialize_element(&FormattedValue {
+                    value: item,
+                    format,
+                })?;
+            }
+            seq.end()
         }
         Value::Map(m) => {
-            let mut map = serde_yaml::Mapping::new();
+            let mut map = serializer.serialize_map(Some(m.len()))?;
             for (k, v) in m {
-                map.insert(serde_yaml::Value::String(k.clone()), value_to_yaml(v)?);
+                map.serialize_entry(k, &FormattedValue { value: v, format })?;
             }
-            serde_yaml::Value::Mapping(map)
+            map.end()
         }
         Value::Timestamp(ts) => match ts.to_rfc3339() {
-            Ok(rfc) => serde_yaml::Value::String(rfc),
-            Err(_) => serde_yaml::Value::Number(ts.seconds.into()),
+            Ok(rfc) => serializer.serialize_str(&rfc),
+            Err(_) => serializer.serialize_i64(ts.seconds),
         },
-        Value::Opaque(s) => {
-            if let Ok(i) = s.parse::<i64>() {
-                serde_yaml::Value::Number(i.into())
-            } else if let Ok(n) = s.parse::<f64>() {
-                serde_yaml::Value::Number(n.into())
+        Value::DocRef(d) => serializer.serialize_str(&d.path),
+        Value::CollectionRef(c) => serializer.serialize_str(&c.path),
+        Value::CollectionGroupRef(cg) => serializer.serialize_str(&cg.id),
+        Value::AuthSession(session) => serialize_value(&session.user_value(), serializer, format),
+        Value::RedactedToken(tok) => serializer.serialize_str(tok),
+        Value::Opaque(s) => serialize_opaque(s, serializer, format),
+        other => Err(S::Error::custom(format!(
+            "cannot convert {} to {}",
+            other.type_name(),
+            format.label()
+        ))),
+    }
+}
+
+fn serialize_opaque<S: Serializer>(
+    raw: &str,
+    serializer: S,
+    format: Format,
+) -> Result<S::Ok, S::Error> {
+    if let Ok(i) = raw.parse::<i64>() {
+        return serializer.serialize_i64(i);
+    }
+    match format {
+        Format::Json => {
+            if let Ok(n) = raw.parse::<serde_json::Number>() {
+                // Emit via Number's own Serialize impl to preserve its spelling
+                // (including arbitrary-precision float tokens).
+                n.serialize(serializer)
             } else {
-                serde_yaml::Value::String(s.clone())
+                serializer.serialize_str(raw)
             }
         }
-        Value::DocRef(d) => serde_yaml::Value::String(d.path.clone()),
-        Value::CollectionRef(c) => serde_yaml::Value::String(c.path.clone()),
-        Value::CollectionGroupRef(cg) => serde_yaml::Value::String(cg.id.clone()),
-        Value::AuthSession(session) => value_to_yaml(&session.user_value())?,
-        Value::RedactedToken(tok) => serde_yaml::Value::String(tok.to_string()),
-        other => return Err(format!("cannot convert {} to YAML", other.type_name()).into()),
-    })
+        Format::Yaml => {
+            if let Ok(f) = raw.parse::<f64>() {
+                serializer.serialize_f64(f)
+            } else {
+                serializer.serialize_str(raw)
+            }
+        }
+    }
+}
+
+/// Lightweight `Serialize` adapter that carries the output format into nested
+/// container serializers.  Avoids boxing and keeps the per-element overhead
+/// identical to the previous `serde_*::Value` approach.
+struct FormattedValue<'a> {
+    value: &'a Value,
+    format: Format,
+}
+
+impl Serialize for FormattedValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_value(self.value, serializer, self.format)
+    }
 }

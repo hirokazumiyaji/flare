@@ -595,6 +595,93 @@ pretty = JSON.generate(data, pretty: true)
     assert!(pretty_str.contains("  \"a\": 1"));
 }
 
+/// Streaming `Serialize` impl must reproduce the previous DOM-based output
+/// byte-for-byte on representative values; otherwise downstream consumers
+/// would see a silent format change.
+#[test]
+fn json_and_yaml_generate_outputs_are_byte_identical_to_the_previous_dom() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            r#"JSON.generate({"name": "a", "age": 1, "tags": ["x","y"]})"#,
+            r#"{"age":1,"name":"a","tags":["x","y"]}"#,
+            "flat scalar/array map",
+        ),
+        (
+            r#"JSON.generate({"t": timestamp(1700000000), "r": doc("users/a")})"#,
+            r#"{"r":"users/a","t":"2023-11-14T22:13:20+00:00"}"#,
+            "Timestamp + DocRef",
+        ),
+        (
+            "JSON.generate(bytes([0, 255, 128]))",
+            "[0,255,128]",
+            "Bytes become an integer array (compat)",
+        ),
+        (
+            r#"JSON.generate({"nested": {"m": {"k": [1,2]}, "n": nil}})"#,
+            r#"{"nested":{"m":{"k":[1,2]},"n":null}}"#,
+            "nested containers + nil",
+        ),
+        (
+            r#"YAML.generate({"name": "a", "age": 1, "tags": ["x","y"]})"#,
+            "age: 1\nname: a\ntags:\n- x\n- y\n",
+            "YAML flat map",
+        ),
+        (
+            r#"YAML.generate({"t": timestamp(1700000000), "r": doc("users/a")})"#,
+            "r: users/a\nt: 2023-11-14T22:13:20+00:00\n",
+            "YAML Timestamp + DocRef",
+        ),
+        (
+            "YAML.generate(bytes([0, 255, 128]))",
+            "- 0\n- 255\n- 128\n",
+            "YAML Bytes become an integer sequence",
+        ),
+        (
+            r#"YAML.generate({"nested": {"m": {"k": [1,2]}, "n": nil}})"#,
+            "nested:\n  m:\n    k:\n    - 1\n    - 2\n  n: null\n",
+            "YAML nested containers + null",
+        ),
+    ];
+    for (script, expected, label) in cases {
+        let res = run_script(script).unwrap();
+        let Value::Str(actual) = res else {
+            panic!("{label}: expected a string, got: {res:?}");
+        };
+        assert_eq!(&actual, expected, "{label}: output drifted");
+    }
+}
+
+/// Over-budget `JSON.generate` / `YAML.generate` on a Bytes payload must
+/// report an uncatchable BudgetError (`string size limit exceeded`), so
+/// `try/rescue` can neither swallow it nor observe a partial string.
+#[test]
+fn json_and_yaml_generate_bytes_fail_with_budget_error() {
+    let limits = RuntimeLimits::default().with_max_string_bytes(32);
+    let script = r#"
+b = bytes("hello world, this is more than 32 bytes")
+JSON.generate(b)
+"#;
+    let err = run_script_with_services_and_limits(script, Services::in_memory(), limits)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("string size limit exceeded"),
+        "expected BudgetError for JSON.generate, got: {err}"
+    );
+
+    let script_yaml = r#"
+b = bytes("hello world, this is more than 32 bytes")
+YAML.generate(b)
+"#;
+    let err = run_script_with_services_and_limits(script_yaml, Services::in_memory(), limits)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("string size limit exceeded"),
+        "expected BudgetError for YAML.generate, got: {err}"
+    );
+}
+
 #[test]
 fn csv_parse_with_and_without_headers() {
     let script = r#"
