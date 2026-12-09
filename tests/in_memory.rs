@@ -4842,6 +4842,54 @@ fn modulo_operator_and_array_concatenation_work() {
 }
 
 #[test]
+fn integer_divide_and_modulo_truncate_toward_zero() {
+    // issue #428 item 1: `/` and `%` truncate toward zero (not toward
+    // negative infinity as in Ruby / mruby). Lock the exact outputs for
+    // -7/2 and -7%2 and symmetric cases.
+    for (source, expected) in [
+        ("(0 - 7) / 2", -3),
+        ("(0 - 7) % 2", -1),
+        ("7 / (0 - 2)", -3),
+        ("7 % (0 - 2)", 1),
+        ("(0 - 7) / (0 - 2)", 3),
+        ("(0 - 7) % (0 - 2)", -1),
+        // positive stays positive.
+        ("7 / 2", 3),
+        ("7 % 2", 1),
+    ] {
+        assert_eq!(
+            run_script(source).unwrap(),
+            Value::Int(expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn variables_and_params_named_like_builtins_do_not_shadow_calls() {
+    // issue #428 item 2: 変数・引数がビルトイン名でも受理されるが、
+    // `name(...)` 呼び出しは常にビルトインが解決される。モジュール名は
+    // 再束縛できるが、`JSON.parse(...)` のようなドット経由はローカルが
+    // シャドウする。
+    let out = run_script("len = fn(x) { 99 }\nlen([1])").unwrap();
+    assert_eq!(out, Value::Int(1));
+
+    let out = run_script("fn g(puts) { puts(5) }\ng(fn(x) { 99 })").unwrap();
+    assert_eq!(out, Value::Nil);
+
+    // モジュール名の再束縛と property のシャドウ。
+    let err = run_script(
+        r#"JSON = 1
+JSON.parse("1")"#,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("unknown int method: parse"),
+        "{err}"
+    );
+}
+
+#[test]
 fn to_s_and_inspect_methods_and_functions() {
     // to_s
     assert_eq!(run_script("1.to_s()").unwrap(), Value::Str("1".into()));
