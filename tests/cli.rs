@@ -2538,3 +2538,39 @@ fn fl_quiet_leaves_errors_and_exit_codes_alone() {
         "quiet should still report errors: {stderr:?}"
     );
 }
+
+#[test]
+fn fl_broken_stdout_pipe_exits_cleanly() {
+    use std::io::{Read as _, Write as _};
+    // Child writes many lines of output; we close stdin on our side after
+    // reading the first line, simulating `| head -1`.
+    for args in [
+        &["--help"][..],
+        &["-e", "1"][..],
+        &["-e", "range(20000).each { |i| puts i }"][..],
+    ] {
+        let mut child = Command::new(FL_EXE)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fl");
+        let mut stdout = child.stdout.take().expect("stdout");
+        let mut buf = [0u8; 1];
+        let _ = stdout.read(&mut buf);
+        drop(stdout);
+        let out = child.wait_with_output().expect("wait fl");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("panicked"),
+            "{args:?}: stderr should not contain a Rust panic: {stderr:?}"
+        );
+        assert_ne!(
+            out.status.code(),
+            Some(101),
+            "{args:?}: must not exit with Rust's panic code 101"
+        );
+    }
+    // Keep the clippy import happy on platforms where neither branch above is reached.
+    let _ = std::io::stdout().flush();
+}

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::io::Write;
 
 use crate::ast::Block;
 use crate::error::{BudgetError, UserRaisedError};
@@ -15,8 +16,10 @@ pub fn builtin_puts(
     _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
     for v in args {
-        println!("{v}");
+        writeln!(out, "{v}")?;
     }
     Ok(ExecFlow::Value(Value::Nil))
 }

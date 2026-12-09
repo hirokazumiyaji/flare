@@ -2,7 +2,7 @@ use std::env;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,9 +22,17 @@ const EMULATOR_FEATURE_ERROR: &str =
     "emulator backend requires the `emulator` Cargo feature; rebuild with --features emulator";
 
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("error: {e}");
-        std::process::exit(1);
+    match run() {
+        Ok(()) => {}
+        Err(e) => {
+            if let Some(io) = e.downcast_ref::<std::io::Error>() {
+                if io.kind() == std::io::ErrorKind::BrokenPipe {
+                    std::process::exit(0);
+                }
+            }
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -56,11 +64,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     while i < args.len() {
         match args[i].to_str() {
             Some("--help" | "-h") => {
-                print_usage();
+                print_usage()?;
                 return Ok(());
             }
             Some("--version" | "-V") => {
-                print_version();
+                print_version()?;
                 return Ok(());
             }
             Some("--repl" | "-i") => {
@@ -526,7 +534,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let out = rt.run(&src)?;
 
     if !quiet {
-        println!("=> {}", out.inspect());
+        let stdout = std::io::stdout();
+        writeln!(stdout.lock(), "=> {}", out.inspect())?;
     }
     Ok(())
 }
@@ -813,8 +822,9 @@ fn usage_text() -> String {
     out
 }
 
-fn print_usage() {
-    print!("{}", usage_text());
+fn print_usage() -> std::io::Result<()> {
+    let stdout = std::io::stdout();
+    write!(stdout.lock(), "{}", usage_text())
 }
 
 fn print_usage_to_stderr() {
@@ -829,8 +839,9 @@ fn version_text() -> String {
     format!("fl {}{}", env!("CARGO_PKG_VERSION"), suffix)
 }
 
-fn print_version() {
-    println!("{}", version_text());
+fn print_version() -> std::io::Result<()> {
+    let stdout = std::io::stdout();
+    writeln!(stdout.lock(), "{}", version_text())
 }
 
 /// Read a script source under the same byte budget the lexer enforces.
