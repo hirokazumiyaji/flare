@@ -36,8 +36,8 @@ pub const DEFAULT_MAX_CALL_DEPTH: usize = 32;
 /// the most expensive construct measured (nested `try`/`rescue` inside
 /// recursive calls) at about 1.6 MiB. Both leave headroom before a stack
 /// overflow, which the check interval between expression levels needs. The
-/// limit is also comfortably above the parser's default nesting depth of 128
-/// (the deepest parser-accepted `!` chain evaluates at depth 129), so every
+/// limit is also comfortably above the parser's default nesting depth of 32,
+/// so every
 /// non-recursive expression the parser accepts can still be evaluated.
 /// Release builds use much smaller
 /// frames, so the limit is conservative there. Embedders with a larger stack
@@ -75,9 +75,9 @@ pub const DEFAULT_MAX_WALL_CLOCK_MS: u64 = 5_000;
 /// a debug build on a 2 MiB thread (aarch64 macOS, rustc 1.98.1): one level of
 /// nested parentheses costs about 22 KiB of native stack, nested array/Map
 /// literals about 24-25 KiB, and nested `if` blocks (the deepest construct
-/// measured) about 28 KiB. 91 nested parentheses overflow the stack before a
-/// limit of 128 can fire; 32 levels stay below 1 MiB even for the worst
-/// measured construct, leaving more than a MiB of margin. The limit is charged
+/// measured) about 28 KiB. 91 nested parentheses overflow the stack, and the
+/// default of 32 levels stays below 1 MiB even for the worst measured
+/// construct, leaving more than a MiB of margin. The limit is charged
 /// by the iterative postfix and binary chains as well, so a rejected deep
 /// chain is never built and the recursive AST `Drop` stays shallow. That keeps
 /// the default safe for hosts with a small stack (libtest threads, wasm,
