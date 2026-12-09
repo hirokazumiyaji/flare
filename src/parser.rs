@@ -410,6 +410,9 @@ impl Parser {
                 let span = expr.span;
                 self.bump();
                 self.skip_newlines_inside_delimiter();
+                if matches!(expr.kind, ExprKind::Int(_)) && matches!(self.peek(), Token::Int(_)) {
+                    return Err(self.parse_err("floating-point literals are not supported"));
+                }
                 let name = self.expect_ident()?;
                 if self.at(&Token::LParen)
                     || (self.at(&Token::LBrace) && self.suppress_block_calls == 0)
@@ -558,7 +561,7 @@ impl Parser {
                 self.bump();
                 self.with_nesting(|parser| parser.parse_primary())
             }
-            t => Err(self.parse_err(format!("unexpected token: {t:?}"))),
+            t => Err(self.parse_err(format!("unexpected token: {t}"))),
         }
     }
     fn parse_map_literal(&mut self, span: Span) -> Result<Expr, Box<dyn Error>> {
@@ -594,9 +597,9 @@ impl Parser {
                     s
                 }
                 t => {
-                    return Err(p.parse_err(format!(
-                        "object key must be string or identifier, got {t:?}"
-                    )))
+                    return Err(
+                        p.parse_err(format!("object key must be string or identifier, got {t}"))
+                    )
                 }
             };
             p.expect(Token::Colon)?;
@@ -1188,7 +1191,7 @@ impl Parser {
             self.bump();
             Ok(())
         } else {
-            Err(self.parse_err(format!("expected {token:?}, got {:?}", self.peek())))
+            Err(self.parse_err(format!("expected {token}, got {}", self.peek())))
         }
     }
     fn expect_ident(&mut self) -> Result<String, Box<dyn Error>> {
@@ -1197,7 +1200,7 @@ impl Parser {
                 self.bump();
                 Ok(s)
             }
-            t => Err(self.parse_err(format!("expected ident, got {t:?}"))),
+            t => Err(self.parse_err(format!("expected ident, got {t}"))),
         }
     }
 }
