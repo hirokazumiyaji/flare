@@ -2466,3 +2466,17 @@ fn fl_max_value_bytes_limits_execution() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 2\n");
 }
+
+#[test]
+fn fl_missing_script_path_included_in_error() {
+    let out = Command::new(FL_EXE)
+        .args(["does-not-exist-9876.fl"])
+        .output()
+        .expect("spawn fl");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot read script does-not-exist-9876.fl"),
+        "{stderr:?}"
+    );
+}
