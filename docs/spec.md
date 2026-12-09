@@ -78,8 +78,8 @@ puts "found #{rows}"
 | Array | `[1, 2, "a"]` | Sequence of arbitrary values |
 | Map | `{name: "a", age: 1}` | Dictionary with string keys, stored in key order |
 | Timestamp | `timestamp(100)` / `now()` | Unix seconds (integer); no nanosecond precision |
-| Func | `fn f(a) { a }` | User-defined function |
-| BuiltinModule | `Firestore`, `Auth`, `Storage`, `IO`, `File`, `JSON`, `CSV`, `YAML` | Immutable namespace value whose methods use the current Runtime's configured service |
+| Function | `fn f(a) { a }` | User-defined function. `type_of` returns `"Function"`. |
+| Module | `Firestore`, `Auth`, `Storage`, `IO`, `File`, `JSON`, `CSV`, `YAML` | Immutable namespace value whose methods use the current Runtime's configured service. `type_of` returns `"Module"`. |
 
 Special values for Firestore operations:
 
@@ -174,7 +174,7 @@ rows[0]["__name__"]  # => "users/1" (query-result Map indexing; __name__ is acce
 | 3 | `==` `!=` | Any values (structural equality) |
 | 3 | `>` `<` `>=` `<=` | Int / Timestamp / Bytes / Str pairs (Bytes use unsigned-byte lexicographic order, Str use UTF-8 lexicographic order); other types are errors |
 | 4 | `+` `-` | `+`: Int pairs / Str pairs (concatenation) / Array pairs (concatenation). `-`: Int pairs / Timestamp − Timestamp → Int (difference in seconds). Other types are errors |
-| 5 | `*` `/` `%` | Int only. `/ 0` and `% 0` report `division by zero`. |
+| 5 | `*` `/` `%` | Int only. `/` and `%` **truncate toward zero**: `-7 / 2 == -3`, `-7 % 2 == -1` (Ruby and mruby return `-4` / `1`); this matters for shard arithmetic such as `hash % n` when `hash` can be negative. `/ 0` and `% 0` report `division by zero`. |
 | 6 | `!` `-` (unary) | `!v` accepts any value and returns `Bool(!truthy(v))`. `-v` accepts Int only (`integer overflow` on overflow). |
 | 7 (highest) | `.method(...)` / `expr[expr]` | Method calls and indexing (see §4, Indexing) |
 
@@ -183,6 +183,7 @@ rows[0]["__name__"]  # => "users/1" (query-result Map indexing; __name__ is acce
 - Unary `!` / `-` are right-associative: `!!x` means `!(!x)` and `--5` means `-(-5)`. The lexer distinguishes `!=` (`a != b` is a comparison) from `!` (`!a` is negation).
 - Truthiness follows §3: only `false` and `nil` are false.
 - Unary minus cannot be used as the first argument of a call without parentheses. `puts -1` is parsed as `puts - 1` (subtraction), so use parentheses to pass a negative value (`puts(-1)`). `!` is allowed (`puts !x` means `puts(!x)`).
+- Method calls bind tighter than unary minus: `-1.times { |i| puts i }` parses as `-(1.times { |i| puts i })`, so the block runs once with `i = 0` and the overall expression is `-1`. Wrap the receiver to iterate on a negated value (`(-1).times { ... }`, which does nothing because the receiver is negative).
 
 If an arithmetic operation (`+`, `-`, `*`, `/`, `%`) on Int values exceeds the i64 range, it reports `integer overflow` (it does not panic in debug builds). `/ 0` and `% 0` report `division by zero`.
 
@@ -204,6 +205,8 @@ a = 2   # Error: reassignment is not allowed: a
 
 - Variables cannot be reassigned. Function names share the same namespace and cannot be redefined.
 - Defining a function with a built-in name (`puts`, `raise`, `get`, `set`, `update`, `delete`, `batch`, `transaction`, `doc`, `col`, `col_group`, `array`, `range`, `len`, `now`, `timestamp`, `bytes`, `server_timestamp`, `array_union`, `array_remove`, `delete_field`, `increment`, `storage_upload`, `storage_download`, `storage_metadata`, `storage_delete`, `auth_sign_up`, `auth_sign_in`, `auth_current_user`, `auth_sign_out`, `to_s`, `inspect`, `type_of`, `to_i`, or one of the global aliases in [Global Built-in Aliases](#global-built-in-aliases)) errors with `cannot redefine builtin: <name>`. Built-in calls always take precedence.
+- **Variables and parameters named like a built-in are allowed, but a `name(...)` call always resolves to the built-in.** `len = fn(x) { 99 }\nlen([1])` returns `1` (the built-in `len`), and `fn g(puts) { puts(5) }` calls the built-in `puts` instead of the parameter. For Firestore callbacks this is a trap: a parameter named `get` / `set` / `update` / `delete` can only be read as data; `get(...)` always runs Firestore. Pick a parameter name that is not a built-in when the value is a callable you intend to call.
+- **Module names (`Firestore`, `Auth`, `Storage`, `IO`, `File`, `JSON`, `CSV`, `YAML`) can be rebound as variables.** `JSON = 1\nJSON.parse("1")` errors with `unknown int method: parse` — the local shadows the Module for property access. Module values are not reserved; avoid rebinding them unless you have a specific reason.
 - Assigning to a name visible from an outer scope inside a function errors; shadowing is not allowed. **Function parameters** may have the same names as outer variables.
 - Parameter names cannot repeat within a function or block definition. Duplicate parameters cause a parse or definition error.
 
@@ -366,7 +369,7 @@ When an error is rescued inside a `batch` or `transaction`, Firestore writes sta
 
 ### Built-in Output and Error Handling
 
-`puts(v, ...)` prints each value on its own line using `to_s` and returns nil. `to_s` prints Str without quotes and all other values in `inspect` form. `inspect` is Ruby-like: `[1, "x"]`, `{"a" => 1}`, `nil`, and `"str"` (Str is double-quoted; Map keys are sorted). Bytes are shown as hex, up to the first 32 bytes, as `Bytes(00ff)`. Longer values use `Bytes(<first 32 bytes>, <omitted byte count> more bytes)`; Bytes are not decoded as Unicode. The final `fl` result prints as `=> <inspect>` (top-level Str values are quoted too). Interpolation (`#{expression}`) embeds `to_s` output, so Bytes use the same bounded `Bytes(...)` representation.
+`puts(v, ...)` prints each value on its own line using `to_s` and returns nil. `to_s` prints Str without quotes and all other values in `inspect` form. `inspect` is Ruby-like: `[1, "x"]`, `{"a" => 1}`, `nil`, and `"str"` (Str is double-quoted; Map keys are sorted). Bytes are shown as hex, up to the first 32 bytes, as `Bytes(00ff)`. Longer values use `Bytes(<first 32 bytes>, <omitted byte count> more bytes)`; Bytes are not decoded as Unicode. The final `fl` result prints as `=> <inspect>` (top-level Str values are quoted too). Interpolation (`#{expression}`) embeds `to_s` output, so Bytes use the same bounded `Bytes(...)` representation. **`inspect` output is not round-trippable through the lexer:** it may escape control characters as `\u{HHHH}`, and the lexer has no `\u{...}` escape, so you cannot paste `inspect` output back into a script and get the same value. Use it for display and debugging, not serialization — see `JSON.stringify` / `JSON.parse` in §17.2 for a round-trip format.
 
 `raise(message)` raises a runtime error with the given message string (or value converted to string) causing `fl` to exit with status 1 when uncaught.
 
