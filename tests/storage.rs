@@ -154,10 +154,7 @@ fn storage_emulator_rejects_response_exceeding_max_bytes_budget() {
         }
     }
     let storage = StorageEmulator::with_transport("p", HugeTransport).unwrap();
-    let limits = flare::limits::RuntimeLimits {
-        max_bytes_size: Some(100),
-        ..flare::limits::RuntimeLimits::default()
-    };
+    let limits = flare::limits::RuntimeLimits::default().with_max_bytes_size(100);
     let mut runtime = flare::runtime::Runtime::with_storage_and_limits(
         flare::InMemoryFirestore::default(),
         storage,
@@ -185,10 +182,7 @@ fn storage_upload_within_bytes_budget_tolerates_normal_metadata_json() {
         }
     }
     let storage = StorageEmulator::with_transport("p", MetaTransport).unwrap();
-    let limits = flare::limits::RuntimeLimits {
-        max_bytes_size: Some(1),
-        ..flare::limits::RuntimeLimits::default()
-    };
+    let limits = flare::limits::RuntimeLimits::default().with_max_bytes_size(1);
     let mut runtime = flare::runtime::Runtime::with_storage_and_limits(
         flare::InMemoryFirestore::default(),
         storage,
@@ -250,10 +244,7 @@ fn runtime_set_limits_updates_storage_emulator_limits() {
     }
 
     // Lowering limit via set_limits constrains the storage emulator.
-    runtime.set_limits(flare::limits::RuntimeLimits {
-        max_bytes_size: Some(100),
-        ..flare::limits::RuntimeLimits::default()
-    });
+    runtime.set_limits(flare::limits::RuntimeLimits::default().with_max_bytes_size(100));
     let err = runtime
         .run("storage_download(\"file.bin\")")
         .unwrap_err()

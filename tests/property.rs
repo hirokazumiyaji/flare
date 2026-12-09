@@ -230,6 +230,7 @@ fn assert_budget_invariants(source: &str) -> Result<(), proptest::test_runner::T
                     "runtime/backend/budget error without span: {flare_err}\nsource={source:?}"
                 );
             }
+            _ => {}
         }
     }
 

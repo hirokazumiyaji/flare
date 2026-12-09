@@ -210,7 +210,10 @@ pub fn validate_value_depth(value: &Value, max_depth: usize) -> Result<(), Box<d
 /// than predicting it from the parent.
 fn check_value_depth_budget(depth: usize, max_depth: Option<usize>) -> Result<(), Box<dyn Error>> {
     match max_depth {
-        Some(max) if depth > max => Err(format!("value nesting limit exceeded (max {max})").into()),
+        Some(max) if depth > max => Err(crate::error::BudgetError::new(format!(
+            "value nesting limit exceeded (max {max})"
+        ))
+        .into()),
         _ => Ok(()),
     }
 }
@@ -227,7 +230,10 @@ fn check_value_node_budget(
 ) -> Result<(), Box<dyn Error>> {
     *nodes = nodes.saturating_add(1);
     match max_nodes {
-        Some(max) if *nodes > max => Err(format!("value node limit exceeded (max {max})").into()),
+        Some(max) if *nodes > max => Err(crate::error::BudgetError::new(format!(
+            "value node limit exceeded (max {max})"
+        ))
+        .into()),
         _ => Ok(()),
     }
 }
@@ -285,7 +291,10 @@ fn check_value_byte_budget(
     };
     *bytes = bytes.saturating_add(added);
     if *bytes > max {
-        return Err(format!("value byte limit exceeded (max {max})").into());
+        return Err(crate::error::BudgetError::new(format!(
+            "value byte limit exceeded (max {max})"
+        ))
+        .into());
     }
     Ok(())
 }
@@ -312,14 +321,20 @@ fn check_value_size_leaf(
         Value::Str(s) => {
             if let Some(max) = max_string_bytes {
                 if s.len() > max {
-                    return Err(format!("string size limit exceeded (max {max})").into());
+                    return Err(crate::error::BudgetError::new(format!(
+                        "string size limit exceeded (max {max})"
+                    ))
+                    .into());
                 }
             }
         }
         Value::Bytes(b) => {
             if let Some(max) = max_bytes_size {
                 if b.len() > max {
-                    return Err(format!("bytes size limit exceeded (max {max})").into());
+                    return Err(crate::error::BudgetError::new(format!(
+                        "bytes size limit exceeded (max {max})"
+                    ))
+                    .into());
                 }
             }
         }

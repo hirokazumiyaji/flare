@@ -320,18 +320,12 @@ fn firestore_references_and_query_builders_do_not_require_a_backend() {
 fn runtime_reports_timeout_support_for_selected_services() {
     let mut runtime = Runtime::from_services_with_limits(
         Services::in_memory(),
-        RuntimeLimits {
-            backend_timeout: Some(Duration::from_millis(123)),
-            ..RuntimeLimits::default()
-        },
+        RuntimeLimits::default().with_backend_timeout(Duration::from_millis(123)),
     );
     assert!(!runtime.service_backend_timeout_supported(ServiceId::Auth));
     assert!(!runtime.service_backend_timeout_supported(ServiceId::Storage));
     assert_eq!(runtime.project_config(), &ProjectConfig::default());
-    runtime.set_limits(RuntimeLimits {
-        backend_timeout: None,
-        ..RuntimeLimits::default()
-    });
+    runtime.set_limits(RuntimeLimits::default().without_backend_timeout());
 }
 
 #[test]
@@ -365,11 +359,9 @@ fn firestore_timeout_override_applies_only_to_firestore() {
         .with_storage(RecordingStorage {
             timeout: Rc::clone(&storage_timeout),
         });
-    let limits = RuntimeLimits {
-        backend_timeout: Some(Duration::from_secs(5)),
-        firestore_timeout: Some(Duration::from_millis(25)),
-        ..RuntimeLimits::default()
-    };
+    let limits = RuntimeLimits::default()
+        .with_backend_timeout(Duration::from_secs(5))
+        .with_firestore_timeout(Duration::from_millis(25));
     let runtime: Runtime<_, _> = Runtime::from_services_with_limits(services, limits);
     assert_eq!(runtime.limits(), limits);
 

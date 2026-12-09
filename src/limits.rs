@@ -119,6 +119,7 @@ pub const DEFAULT_MAX_FILE_IO_BYTES: usize = 10 * 1024 * 1024;
 /// for one type make it unclear which is the real API surface while adding no
 /// behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RuntimeLimits {
     /// Maximum nested call depth.  Calls include built-ins and user functions.
     ///
@@ -336,6 +337,13 @@ impl RuntimeLimits {
 
     pub fn with_backend_timeout(mut self, limit: Duration) -> Self {
         self.backend_timeout = Some(limit);
+        self
+    }
+
+    /// Opt out of the shared backend timeout. Auth, Storage, and Firestore
+    /// then run without a deadline unless Firestore carries its own.
+    pub fn without_backend_timeout(mut self) -> Self {
+        self.backend_timeout = None;
         self
     }
 
