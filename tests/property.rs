@@ -224,10 +224,10 @@ fn assert_budget_invariants(source: &str) -> Result<(), proptest::test_runner::T
         })?;
         match flare_err.kind {
             ErrorKind::Lex | ErrorKind::Parse => {}
-            ErrorKind::Runtime | ErrorKind::Backend => {
+            ErrorKind::Runtime | ErrorKind::Backend | ErrorKind::Budget => {
                 prop_assert!(
                     flare_err.span.is_some(),
-                    "runtime/backend error without span: {flare_err}\nsource={source:?}"
+                    "runtime/backend/budget error without span: {flare_err}\nsource={source:?}"
                 );
             }
         }

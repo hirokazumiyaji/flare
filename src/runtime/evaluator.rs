@@ -158,6 +158,7 @@ impl Evaluator<'_> {
             rt.check_wall_clock_at_source()
                 .and_then(|_| rt.eval_block(stmts).map(ExecFlow::into_value))
         })
+        .map_err(wrap_as_runtime)
     }
 
     /// トップレベル文の開始位置付きで評価し、失敗した文の位置を
@@ -1064,6 +1065,7 @@ impl Evaluator<'_> {
                             ErrorKind::Backend => "Backend",
                             ErrorKind::Parse => "Parse",
                             ErrorKind::Lex => "Lex",
+                            ErrorKind::Budget => "Budget",
                         };
                         (k, ferr.message.clone())
                     } else if let Some(cap) = err.downcast_ref::<CapabilityError>() {

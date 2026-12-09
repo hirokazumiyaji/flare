@@ -16,11 +16,11 @@ fn runtime_with(limits: RuntimeLimits) -> Runtime<InMemoryFirestore> {
 }
 
 fn assert_budget_error(err: Box<dyn std::error::Error>, needle: &str) {
-    assert_budget_error_kind(err, ErrorKind::Runtime, needle)
+    assert_budget_error_kind(err, ErrorKind::Budget, needle)
 }
 
 /// Every budget failure carries a position and a known kind. The kind is
-/// `Runtime` for evaluation-time budgets and `Parse` for the nesting budget,
+/// `Budget` for evaluation-time budgets and `Parse` for the nesting budget,
 /// which the parser and the external-AST guard report with one shared message.
 fn assert_budget_error_kind(err: Box<dyn std::error::Error>, kind: ErrorKind, needle: &str) {
     let text = format!("{err}");
@@ -1535,4 +1535,53 @@ fn array_sort_by_keys_cannot_accumulate_past_the_value_byte_budget() {
     let mut rt = runtime_with(limits);
     let err = rt.run(src).unwrap_err();
     assert_budget_error(err, "value byte limit exceeded (max 1000000)");
+}
+
+#[test]
+fn raised_step_limit_message_is_runtime_not_budget() {
+    // A script that calls `raise(...)` with the same text as a real budget
+    // failure must stay `ErrorKind::Runtime`: the sandbox host uses the kind,
+    // not the message, to tell "I stopped the script" from "the script
+    // failed itself".
+    let mut rt = runtime_with(RuntimeLimits::default());
+    let err = rt
+        .run("raise(\"step limit exceeded (max 3)\")")
+        .unwrap_err();
+    let ferr = err
+        .downcast_ref::<FlareError>()
+        .expect("raise should produce a FlareError");
+    assert_eq!(ferr.kind, ErrorKind::Runtime, "{ferr}");
+
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_steps(3));
+    let err = rt.run("a = 1\nb = 2\nc = 3\nd = 4\ne = 5").unwrap_err();
+    let ferr = err
+        .downcast_ref::<FlareError>()
+        .expect("step-limit breach should produce a FlareError");
+    assert_eq!(ferr.kind, ErrorKind::Budget, "{ferr}");
+}
+
+#[test]
+fn eval_program_and_run_return_the_same_error_type() {
+    // `Runtime::eval_program` must normalise failures the same way `run` does,
+    // so an embedder that feeds a pre-parsed AST sees FlareError::budget and
+    // FlareError::runtime, not the raw BudgetError / UserRaisedError.
+    use flare::lexer::lex;
+    use flare::parser::Parser;
+    let src = "a = 1\nb = 2\nc = 3\nd = 4";
+    let tokens = lex(src).unwrap();
+    let program = Parser::new(tokens).parse_program().unwrap();
+
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_steps(2));
+    let err = rt.eval_program(&program).unwrap_err();
+    let ferr = err
+        .downcast_ref::<FlareError>()
+        .expect("eval_program should normalise BudgetError to FlareError");
+    assert_eq!(ferr.kind, ErrorKind::Budget, "{ferr}");
+
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_steps(2));
+    let err = rt.run(src).unwrap_err();
+    let ferr = err
+        .downcast_ref::<FlareError>()
+        .expect("run should normalise BudgetError to FlareError");
+    assert_eq!(ferr.kind, ErrorKind::Budget, "{ferr}");
 }
