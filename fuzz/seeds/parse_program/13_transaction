@@ -1,0 +1,4 @@
+transaction {
+  set("c/1", {n: 1})
+  update("c/1", {n: increment(1)})
+}

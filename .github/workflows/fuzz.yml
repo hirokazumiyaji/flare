@@ -55,7 +55,20 @@ jobs:
         run: mkdir -p "fuzz/corpus/${{ matrix.target }}"
 
       - name: Run fuzz target (${{ matrix.target }})
-        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=60
+        # `-timeout` and `-rss_limit_mb` explicit (instead of the libFuzzer
+        # defaults) so a slow- or allocation-bloat regression trips the oracle
+        # here even when the process never crashes. `-max_len=65536` lets the
+        # mutator reach source sizes closer to the 1 MiB token/source budget
+        # the runtime enforces. `-dict` and the committed seed corpus seed the
+        # input distribution with real tokens and example programs so the
+        # grammar branches are exercised from the first iteration.
+        run: |
+          cargo +nightly fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} fuzz/seeds/${{ matrix.target }} -- \
+            -dict=fuzz/dict/flare.dict \
+            -max_len=65536 \
+            -timeout=25 \
+            -rss_limit_mb=1024 \
+            -max_total_time=60
 
       - name: Save fuzz corpus
         if: always()
