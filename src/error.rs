@@ -24,6 +24,7 @@ impl fmt::Display for Span {
 
 /// Error phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     Lex,
     Parse,
@@ -75,6 +76,7 @@ impl fmt::Display for CallFrame {
 /// Display is `line:col: message` when a span is present, otherwise `message`.
 /// When user function call frames are present, they are printed indented on subsequent lines.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FlareError {
     pub kind: ErrorKind,
     pub message: String,
@@ -157,6 +159,7 @@ impl fmt::Display for FlareError {
 impl Error for FlareError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ServiceId {
     Firestore,
     Auth,

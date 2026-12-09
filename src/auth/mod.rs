@@ -28,6 +28,7 @@ pub const DEFAULT_ID_TOKEN_TTL_SECONDS: i64 = 60 * 60;
 /// The human-readable message is deliberately separate from the category so
 /// callers can make decisions without parsing Firebase's HTTP error strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AuthErrorKind {
     Configuration,
     UserNotFound,

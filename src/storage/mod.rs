@@ -130,6 +130,7 @@ fn clamp_i64(value: u64) -> i64 {
 /// failures distinguishable without forcing callers to parse a transport's
 /// status string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StorageErrorKind {
     InvalidPath,
     InvalidContentType,
