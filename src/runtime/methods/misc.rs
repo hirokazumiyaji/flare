@@ -4,7 +4,7 @@ use crate::auth::AuthSession;
 use crate::runtime::contract::CallContract;
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::ExecFlow;
-use crate::runtime::expect_int;
+use crate::runtime::{check_timestamp_range, expect_int};
 use crate::value::{Timestamp, Value};
 
 pub fn timestamp_method_contract(name: &str) -> Option<CallContract> {
@@ -34,12 +34,14 @@ pub fn eval_timestamp_method(
     match name {
         "to_unix" => Ok(ExecFlow::Value(Value::Int(ts.seconds))),
         "to_rfc3339" => Ok(ExecFlow::Value(Value::Str(ts.to_rfc3339()?))),
-        "add_seconds" => Ok(ExecFlow::Value(Value::Timestamp(Timestamp {
-            seconds: ts
+        "add_seconds" => {
+            let seconds = ts
                 .seconds
                 .checked_add(expect_int(args.first())?)
-                .ok_or(RuntimeError::IntegerOverflow)?,
-        }))),
+                .ok_or(RuntimeError::IntegerOverflow)?;
+            check_timestamp_range(seconds)?;
+            Ok(ExecFlow::Value(Value::Timestamp(Timestamp { seconds })))
+        }
         _ => Err(RuntimeError::UnknownMethod {
             receiver: "timestamp".to_string(),
             name: name.to_string(),

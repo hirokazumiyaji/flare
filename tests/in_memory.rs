@@ -162,6 +162,33 @@ fn parses_timestamp_from_rfc3339_string() {
 }
 
 #[test]
+fn rejects_timestamp_leap_second_and_out_of_range() {
+    for value in [
+        "2026-02-01T12:30:60Z",
+        "2026-12-31T23:59:60Z",
+        "2026-02-01T12:30:60+09:00",
+    ] {
+        let err = run_script(&format!("timestamp(\"{value}\")")).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("invalid RFC3339 timestamp"),
+            "expected RFC3339 rejection for {value}, got: {msg}"
+        );
+    }
+    for expr in [
+        "timestamp(9223372036854775807)",
+        "timestamp(-253402300801)",
+        "timestamp(0).add_seconds(9223372036854775807)",
+    ] {
+        let err = run_script(expr).unwrap_err();
+        assert!(
+            format!("{err}").contains("timestamp out of range"),
+            "expected out-of-range error for {expr}, got: {err}"
+        );
+    }
+}
+
+#[test]
 fn bytes_constructor_comparison_and_interpolation_contract() {
     let out = run_script(
         r#"
@@ -3006,29 +3033,21 @@ get("users/timestamp_ok")"#
         }
     );
 
-    // issue #330 の再現ケース: timestamp(9223372036854775807)。
+    // issue #426: timestamp() コンストラクタが範囲外を拒否する(issue #330
+    // の Firestore 書き込み境界より手前)。write/query に到達するより前に、
+    // どの経路でも同じメッセージになる。
     for seconds in [i64::MAX, min - 1, max + 1] {
-        let err = run_script(&format!(
-            r#"set("users/timestamp_bad", {{t: timestamp({seconds})}})"#
-        ))
-        .unwrap_err();
-        assert!(
-            format!("{err}").contains("Timestamp seconds exceeds limit for field \"t\"."),
-            "{seconds}: {err}"
-        );
-        assert_positioned_firestore_error(err.as_ref());
+        for expr in [
+            format!(r#"set("users/timestamp_bad", {{t: timestamp({seconds})}})"#),
+            format!(r#"col("users").where("t", "==", timestamp({seconds})).get()"#),
+        ] {
+            let err = run_script(&expr).unwrap_err();
+            assert!(
+                format!("{err}").contains("timestamp out of range"),
+                "{seconds}: {err}"
+            );
+        }
     }
-
-    // query filter 値も write と同じ範囲を共有する。
-    let err = run_script(&format!(
-        r#"col("users").where("t", "==", timestamp({max_plus})).get()"#,
-        max_plus = i64::MAX
-    ))
-    .unwrap_err();
-    assert!(
-        format!("{err}").contains("Timestamp seconds exceeds limit"),
-        "{err}"
-    );
 }
 
 #[test]
@@ -3231,14 +3250,19 @@ fn string_comparison_operators_support_utf8_lexicographical_order() {
 
 #[test]
 fn timestamp_add_seconds_overflow_is_an_error_not_a_panic() {
-    // add_seconds の加算は i64 の境界で panic / wraparound しない。
+    // issue #426: timestamp() コンストラクタ自体が 0001..=9999 範囲外を
+    // 拒否するので、add_seconds 以前の段階で位置付きエラーになる。
     let err = run_script("timestamp(9223372036854775807).add_seconds(1)").unwrap_err();
-    assert!(format!("{err}").contains("integer overflow"), "{err}");
-    let err = run_script("timestamp(-9223372036854775807 - 1).add_seconds(-1)").unwrap_err();
+    assert!(format!("{err}").contains("timestamp out of range"), "{err}");
+    // max を境界値にして add_seconds が範囲を踏み越えると、同じメッセージ。
+    let err = run_script("timestamp(253402300799).add_seconds(1)").unwrap_err();
+    assert!(format!("{err}").contains("timestamp out of range"), "{err}");
+    // 加算自体が i64 で overflow するケースは、従来どおり integer overflow。
+    let err = run_script("timestamp(253402300799).add_seconds(9223372036854775807)").unwrap_err();
     assert!(format!("{err}").contains("integer overflow"), "{err}");
     // 境界の反対側は wraparound せずそのまま計算できる。
-    let out = run_script("timestamp(-9223372036854775807 - 1).add_seconds(1).to_unix()").unwrap();
-    assert_eq!(out, Value::Int(-9223372036854775807));
+    let out = run_script("timestamp(-62135596800).add_seconds(1).to_unix()").unwrap();
+    assert_eq!(out, Value::Int(-62_135_596_799));
 }
 
 #[test]

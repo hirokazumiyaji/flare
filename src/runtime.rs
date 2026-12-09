@@ -280,10 +280,21 @@ const BYTES_ELEMENT_ERR: &str = "bytes array elements must be integers from 0 to
 
 pub(crate) fn parse_timestamp_arg(v: Option<&Value>) -> Result<i64, Box<dyn Error>> {
     match v {
-        Some(Value::Int(i)) => Ok(*i),
+        Some(Value::Int(i)) => {
+            check_timestamp_range(*i)?;
+            Ok(*i)
+        }
         Some(Value::Str(s)) => parse_rfc3339_to_unix(s),
         _ => Err("timestamp(...) expects unix seconds int or RFC3339 string".into()),
     }
+}
+
+pub(crate) fn check_timestamp_range(seconds: i64) -> Result<(), Box<dyn Error>> {
+    use crate::firestore::limits::{MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS};
+    if !(MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&seconds) {
+        return Err("timestamp out of range (year 0001..=9999)".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_rfc3339_to_unix(s: &str) -> Result<i64, Box<dyn Error>> {
@@ -299,9 +310,12 @@ pub(crate) fn parse_rfc3339_to_unix(s: &str) -> Result<i64, Box<dyn Error>> {
     if time_without_zone.contains('.') {
         return Err("fractional seconds are not supported".into());
     }
-    Ok(chrono::DateTime::parse_from_rfc3339(s)
-        .map_err(|e| format!("invalid RFC3339 timestamp: {e}"))?
-        .timestamp())
+    let parsed = chrono::DateTime::parse_from_rfc3339(s)
+        .map_err(|e| format!("invalid RFC3339 timestamp: {e}"))?;
+    if parsed.timestamp_subsec_nanos() >= 1_000_000_000 {
+        return Err("invalid RFC3339 timestamp: leap second".into());
+    }
+    Ok(parsed.timestamp())
 }
 
 pub(crate) fn expect_string(v: Option<&Value>) -> Result<&str, Box<dyn Error>> {
