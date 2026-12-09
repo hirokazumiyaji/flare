@@ -4,7 +4,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use super::Io;
+use super::{file_io_budget_error, Io};
 
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryIo {
@@ -42,7 +42,7 @@ impl Io for InMemoryIo {
         })?;
         if let Some(limit) = max_bytes {
             if content.len() > limit {
-                return Err(format!("resource limit exceeded: max file io bytes ({limit})").into());
+                return Err(file_io_budget_error(limit).into());
             }
         }
         Ok(content.clone())
@@ -56,7 +56,7 @@ impl Io for InMemoryIo {
     ) -> Result<(), Box<dyn Error>> {
         if let Some(limit) = max_bytes {
             if content.len() > limit {
-                return Err(format!("resource limit exceeded: max file io bytes ({limit})").into());
+                return Err(file_io_budget_error(limit).into());
             }
         }
         self.files
