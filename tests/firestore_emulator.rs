@@ -74,6 +74,12 @@ fn string_value(value: impl Into<String>) -> SdkValue {
     }
 }
 
+fn double_value(value: f64) -> SdkValue {
+    SdkValue {
+        value_type: Some(value::ValueType::DoubleValue(value)),
+    }
+}
+
 fn matching_row_fields(payload: &str) -> HashMap<String, SdkValue> {
     HashMap::from([
         ("x".to_string(), int_value(1)),
@@ -1748,6 +1754,48 @@ set("{collection}/r6", {{other: 1}})
             Value::Int(2),
             Value::Int(5),
         ]),
+    );
+}
+
+#[test]
+fn emulator_int_filter_does_not_count_doubles_in_count_or_limit_page() {
+    // #404: Firestore compares `Int` and `Double` as numbers, but the shared
+    // local matcher treats `Double` as `Opaque`. The emulator must evaluate
+    // `Int` filters locally for both `count()` and bounded `get()` pages so
+    // a double row seeded by a different SDK neither inflates the count nor
+    // steals a slot in the final page.
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let project = std::env::var("FIRESTORE_PROJECT_ID").unwrap_or_else(|_| "demo-flare".into());
+    let run = unique("int_double");
+    let collection = format!("users/{run}/docs");
+    seed_reference_documents(
+        &project,
+        &collection,
+        [("d1", HashMap::from([("n".to_string(), double_value(1.0))]))],
+    );
+    let script = format!(
+        r#"set("{collection}/d2", {{n: 1}})
+set("{collection}/d3", {{n: 1}})
+[
+  col("{collection}").where("n", "==", 1).count(),
+  col("{collection}").where("n", "==", 1).get().len(),
+  col("{collection}").where("n", "==", 1).order_by("__name__", "asc").limit(2).get().map {{ |r| r["__name__"] }},
+]"#
+    );
+    let out = run_script_with_firestore(&script, fs).unwrap();
+    assert_eq!(
+        out,
+        Value::Array(vec![
+            Value::Int(2),
+            Value::Int(2),
+            Value::Array(vec![
+                Value::Str(format!("{collection}/d2")),
+                Value::Str(format!("{collection}/d3")),
+            ]),
+        ])
     );
 }
 

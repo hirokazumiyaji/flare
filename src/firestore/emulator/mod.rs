@@ -747,7 +747,7 @@ fn can_push_path_page(query: &QueryRef) -> bool {
         && !has_order_requiring_filter
         && query.offset.unwrap_or(0) <= i32::MAX as usize
         && query.limit.is_none_or(|limit| limit <= i32::MAX as usize)
-        && server_prefilters(&query.filters).len() == query.filters.len()
+        && query.filters.iter().all(is_server_complete_filter)
 }
 
 fn push_path_page(
@@ -1085,10 +1085,11 @@ fn server_prefilters(filters: &[QueryFilter]) -> Vec<QueryFilter> {
 }
 
 /// True when every filter is included in the server-safe subset sent to an
-/// aggregation query. False means at least one filter must be evaluated
-/// locally, so a server `COUNT(*)` would over-count.
+/// aggregation query *and* the server's match set is identical to the shared
+/// matcher's. False means at least one filter must be re-evaluated locally,
+/// so a server `COUNT(*)` would over- or under-count.
 fn aggregation_covers_filters(filters: &[QueryFilter]) -> bool {
-    server_prefilters(filters).len() == filters.len()
+    filters.iter().all(is_server_complete_filter)
 }
 
 fn is_server_prefilter_safe(filter: &QueryFilter) -> bool {
@@ -1116,6 +1117,18 @@ fn is_server_prefilter_safe(filter: &QueryFilter) -> bool {
         | QueryOp::ArrayContains
         | QueryOp::ArrayContainsAny => false,
     }
+}
+
+/// True when the server's match set for this filter is guaranteed to equal
+/// the shared matcher's. Firestore compares `Int` and `Double` as numbers
+/// (spec §3, §7), but the local matcher treats `Double` as `Opaque`, so an
+/// `Int` filter narrows candidates but may admit rows the local matcher
+/// then drops. Only `Str` / `Bool` / `Timestamp` are strictly equivalent.
+fn is_server_complete_filter(filter: &QueryFilter) -> bool {
+    if !is_server_prefilter_safe(filter) {
+        return false;
+    }
+    !matches!(filter.value, Value::Int(_))
 }
 
 fn run_count_fallback(fs: &FirestoreEmulator, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
@@ -1544,12 +1557,39 @@ mod tests {
     }
 
     #[test]
+    fn path_page_pushdown_excludes_int_filters_from_server_coverage() {
+        // #404: an `Int` `==` filter narrows candidates but may return a
+        // `Double` row the local matcher drops, so the server's page is not
+        // the final page.
+        let mut query = query();
+        query.filters.push(QueryFilter {
+            field: "n".to_string(),
+            op: QueryOp::Eq,
+            value: Value::Int(1),
+        });
+        assert!(!can_push_path_page(&query));
+    }
+
+    #[test]
     fn aggregation_covers_filters_only_when_server_subset_is_complete() {
         assert!(aggregation_covers_filters(&[]));
-        assert!(aggregation_covers_filters(&[QueryFilter {
+        // Firestore compares `Int` and `Double` as numbers (#404), but the
+        // local matcher treats `Double` as `Opaque`. An `Int` filter still
+        // narrows candidates but cannot be counted as server-complete.
+        assert!(!aggregation_covers_filters(&[QueryFilter {
             field: "age".to_string(),
             op: QueryOp::Ge,
             value: Value::Int(20),
+        }]));
+        assert!(!aggregation_covers_filters(&[QueryFilter {
+            field: "age".to_string(),
+            op: QueryOp::Eq,
+            value: Value::Int(1),
+        }]));
+        assert!(aggregation_covers_filters(&[QueryFilter {
+            field: "name".to_string(),
+            op: QueryOp::Eq,
+            value: Value::Str("alice".to_string()),
         }]));
         assert!(!aggregation_covers_filters(&[QueryFilter {
             field: "tags".to_string(),
