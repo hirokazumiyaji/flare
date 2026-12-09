@@ -55,6 +55,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 print_usage();
                 return Ok(());
             }
+            Some("--version" | "-V") => {
+                print_version();
+                return Ok(());
+            }
             Some("--repl" | "-i") => {
                 repl = true;
                 i += 1;
@@ -659,6 +663,8 @@ fn usage_text() -> String {
     line!("    --            end option parsing; remaining script operands (- still reads stdin)");
     line!("    --repl, -i    start interactive REPL");
     line!("    (no args)     start REPL when interactive (TTY), or read from stdin when piped");
+    line!("    --help, -h    print this help message");
+    line!("    --version, -V print \"fl <version>\" (with \" (emulator)\" when built with that feature)");
     line!();
     line!("  Firestore backend:");
     line!("    in-memory   (default) use the in-memory Firestore stub");
@@ -776,6 +782,18 @@ fn print_usage() {
 
 fn print_usage_to_stderr() {
     eprint!("{}", usage_text());
+}
+
+fn version_text() -> String {
+    #[cfg(feature = "emulator")]
+    let suffix = " (emulator)";
+    #[cfg(not(feature = "emulator"))]
+    let suffix = "";
+    format!("fl {}{}", env!("CARGO_PKG_VERSION"), suffix)
+}
+
+fn print_version() {
+    println!("{}", version_text());
 }
 
 /// Read a script source under the same byte budget the lexer enforces.

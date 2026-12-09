@@ -2480,3 +2480,18 @@ fn fl_missing_script_path_included_in_error() {
         "{stderr:?}"
     );
 }
+
+#[test]
+fn fl_version_prints_cargo_pkg_version() {
+    for arg in ["--version", "-V"] {
+        let out = Command::new(FL_EXE).arg(arg).output().expect("spawn fl");
+        assert!(out.status.success(), "{arg}: {:?}", out);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let version = env!("CARGO_PKG_VERSION");
+        #[cfg(feature = "emulator")]
+        let expected = format!("fl {version} (emulator)\n");
+        #[cfg(not(feature = "emulator"))]
+        let expected = format!("fl {version}\n");
+        assert_eq!(stdout, expected, "{arg}");
+    }
+}

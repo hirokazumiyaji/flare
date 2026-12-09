@@ -51,6 +51,7 @@ Use before tagging a release or publishing binaries.
 
 4. **Smoke**
    - `./target/release/fl --help`
+   - `./target/release/fl --version` (confirms the output matches the tagged `CARGO_PKG_VERSION`)
    - `./target/release/fl examples/scripts/01_basic.fl`
    - With emulator: set `FIRESTORE_EMULATOR_HOST` and `FIRESTORE_PROJECT_ID` (plus `FIREBASE_STORAGE_EMULATOR_HOST` for storage), then run the feature-enabled binary with `./target/release/fl --backend emulator examples/scripts/01_basic.fl` (the release workflow builds with `--features emulator`).
 
@@ -72,8 +73,8 @@ Use before tagging a release or publishing binaries.
    - Extract it and run `sha256sum -c SHA256SUMS` from the extracted directory.
    - Read the attached `tool-versions.txt` for the Rust/Cargo versions, the
      `Cargo.lock` SHA-256, the runner image, and the Firebase CLI version CI uses.
-   - Confirm `./fl --help` runs, then publish the GitHub Release only after the
-     checks above pass.
+   - Confirm `./fl --help` runs and `./fl --version` prints the expected `fl <version>`
+     string, then publish the GitHub Release only after the checks above pass.
    - With Auth emulator: set `FIREBASE_AUTH_EMULATOR_HOST` and `FIREBASE_PROJECT_ID`, then `./target/release/fl --auth-backend emulator examples/scripts/11_auth_smoke.fl`
    - Confirm no token appears in output: the run must print `id_token=<redacted>` / `refresh_token=<redacted>`, never a raw token.
 
