@@ -17,6 +17,8 @@ use flare::{
     ProjectConfig, RuntimeLimits, Services, Storage, StorageEmulator,
 };
 
+type LimitOverride = Box<dyn FnOnce(&mut RuntimeLimits)>;
+
 #[cfg(not(feature = "emulator"))]
 const EMULATOR_FEATURE_ERROR: &str =
     "emulator backend requires the `emulator` Cargo feature; rebuild with --features emulator";
@@ -59,7 +61,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // flag and the base limits are chosen after the full argv is parsed, so an
     // explicit `--max-*` always wins regardless of where it appears.
     let mut unlimited = false;
-    let mut explicit_limits: Vec<Box<dyn FnOnce(&mut RuntimeLimits)>> = Vec::new();
+    let mut explicit_limits: Vec<LimitOverride> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].to_str() {
