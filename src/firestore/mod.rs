@@ -2,7 +2,7 @@
 
 #[cfg(feature = "emulator")]
 mod emulator;
-mod limits;
+pub(crate) mod limits;
 mod memory;
 mod unavailable;
 
