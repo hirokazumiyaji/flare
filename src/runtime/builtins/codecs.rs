@@ -685,6 +685,27 @@ pub fn builtin_csv_parse(
     Ok(ExecFlow::Value(val))
 }
 
+/// Converts a single value to its CSV string form.  Shared by the Map-row
+/// and Array-row branches so `Timestamp` and `DocRef` are formatted the same
+/// way JSON does, and so unsupported composite / binary values fail loudly
+/// instead of writing a Ruby-looking `inspect` representation into the
+/// output (§17.2).
+fn csv_cell(v: &Value) -> Result<String, Box<dyn Error>> {
+    match v {
+        Value::Str(s) => Ok(s.clone()),
+        Value::Nil => Ok(String::new()),
+        Value::Int(i) => Ok(i.to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Timestamp(ts) => ts
+            .to_rfc3339()
+            .map_err(|e| -> Box<dyn Error> { format!("CSV.generate error: {e}").into() }),
+        Value::DocRef(d) => Ok(d.path.clone()),
+        Value::CollectionRef(c) => Ok(c.path.clone()),
+        Value::CollectionGroupRef(cg) => Ok(cg.id.clone()),
+        other => Err(format!("cannot convert {} to CSV", other.type_name()).into()),
+    }
+}
+
 pub fn builtin_csv_generate(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
@@ -721,14 +742,10 @@ pub fn builtin_csv_generate(
             wtr.write_record(&headers).map_err(map_csv_error)?;
             for row in rows {
                 let Value::Map(map) = row else { unreachable!() };
-                let record: Vec<String> = headers
+                let record = headers
                     .iter()
-                    .map(|h| match map.get(h) {
-                        Some(Value::Str(s)) => s.clone(),
-                        Some(Value::Nil) | None => String::new(),
-                        Some(other) => other.to_string(),
-                    })
-                    .collect();
+                    .map(|h| csv_cell(map.get(h).unwrap_or(&Value::Nil)))
+                    .collect::<Result<Vec<_>, _>>()?;
                 wtr.write_record(&record).map_err(map_csv_error)?;
             }
         } else if let Value::Array(_) = &rows[0] {
@@ -738,14 +755,7 @@ pub fn builtin_csv_generate(
                         "CSV.generate with array rows requires all elements to be arrays".into(),
                     );
                 };
-                let record: Vec<String> = cols
-                    .iter()
-                    .map(|v| match v {
-                        Value::Str(s) => s.clone(),
-                        Value::Nil => String::new(),
-                        other => other.to_string(),
-                    })
-                    .collect();
+                let record = cols.iter().map(csv_cell).collect::<Result<Vec<_>, _>>()?;
                 wtr.write_record(&record).map_err(map_csv_error)?;
             }
         } else {

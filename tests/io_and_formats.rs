@@ -772,6 +772,61 @@ csv_from_arrays = CSV.generate(arrays)
     assert_eq!(arrays_csv, "x,y\n10,20\n");
 }
 
+/// CSV cells must agree with JSON: Timestamp uses RFC 3339, DocRef uses its
+/// path, and composite / binary cells raise `cannot convert <Type> to CSV`
+/// instead of writing a Ruby-looking `inspect` representation.
+#[test]
+fn csv_generate_formats_scalar_cells_and_rejects_composite_cells() {
+    // Array-row branch: Timestamp matches the JSON encoding.
+    let script = r#"CSV.generate([[timestamp(1700000000), doc("users/a")]])"#;
+    let res = run_script(script).unwrap();
+    assert_eq!(
+        res,
+        Value::Str("2023-11-14T22:13:20+00:00,users/a\n".to_string())
+    );
+
+    // Map-row branch: same rule for Timestamp / DocRef via the shared cell
+    // converter, with Nil / missing keys emitting empty strings.
+    let map_script = r#"
+CSV.generate([
+  {t: timestamp(1700000000), r: doc("users/a"), m: nil},
+  {t: timestamp(0), r: doc("users/b")},
+])
+"#;
+    let res = run_script(map_script).unwrap();
+    let Value::Str(s) = res else { panic!() };
+    assert_eq!(
+        s,
+        "m,r,t\n,users/a,2023-11-14T22:13:20+00:00\n,users/b,1970-01-01T00:00:00+00:00\n"
+    );
+
+    // Array-row branch: composite cells (Map, Array, Bytes) are rejected.
+    for (script, type_name) in [
+        (r#"CSV.generate([[{x: 1}]])"#, "Map"),
+        (r#"CSV.generate([[[1, 2]]])"#, "Array"),
+        (r#"CSV.generate([[bytes([0, 1])]])"#, "Bytes"),
+    ] {
+        let err = run_script(script).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("cannot convert {type_name} to CSV")),
+            "expected cannot-convert error for {type_name}, got: {err}"
+        );
+    }
+
+    // Map-row branch: same rejection for composite / binary cells.
+    for (script, type_name) in [
+        (r#"CSV.generate([{"a": [1,2]}])"#, "Array"),
+        (r#"CSV.generate([{"a": {"x": 1}}])"#, "Map"),
+        (r#"CSV.generate([{"a": bytes([0, 1])}])"#, "Bytes"),
+    ] {
+        let err = run_script(script).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("cannot convert {type_name} to CSV")),
+            "expected cannot-convert error for {type_name}, got: {err}"
+        );
+    }
+}
+
 #[test]
 fn yaml_parse_rejects_stringified_key_collision() {
     // Numeric 1 and string "1" are distinct YAML keys but collide after stringification.
