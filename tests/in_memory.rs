@@ -3152,8 +3152,11 @@ get("users/depth_ok")"#
 
 #[test]
 fn firestore_dotted_update_keys_cannot_bypass_the_map_depth_limit() {
-    // update / merge set の "p.q" は document の 2 段目に値を置く。19 段の値なら
-    // 最深部はちょうど 20 段目で許可される。
+    // `update`'s "p.q" places the value at depth 2 in the document; a 19-level
+    // nested value lands its deepest leaf at depth 20 (within the limit) and
+    // is not expanded. Merge `set` now expands nested plain Maps to leaf
+    // field paths (#405), so its boundary is lower under a dotted top-level
+    // key: `p.q + 18 levels` reaches 20 segments total and is accepted.
     let at_limit = nested_map_literal(19);
     let expected = Value::Map(BTreeMap::from([(
         "p".to_string(),
@@ -3168,30 +3171,44 @@ get("users/dotted_update_ok")"#
     .unwrap();
     assert_eq!(out, expected);
 
+    let merge_at_limit = nested_map_literal(18);
+    let merge_expected = Value::Map(BTreeMap::from([(
+        "p".to_string(),
+        Value::Map(BTreeMap::from([("q".to_string(), nested_map_value(18))])),
+    )]));
     let out = run_script(&format!(
-        r#"set("users/dotted_merge_ok", {{"p.q": {at_limit}}}, merge: true)
+        r#"set("users/dotted_merge_ok", {{"p.q": {merge_at_limit}}}, merge: true)
 get("users/dotted_merge_ok")"#
     ))
     .unwrap();
-    assert_eq!(out, expected);
+    assert_eq!(out, merge_expected);
 
     // 20 段の値は "p.q" の下で 21 段目になる。dotted key で深さを迂回できず、
-    // update / merge set の両方で共有 validator の positioned error になる。
+    // update の共有 validator の positioned error になる。
     let over = nested_map_literal(20);
-    for source in [
-        format!(
-            r#"set("users/dotted_update_bad", {{}})
+    let err = run_script(&format!(
+        r#"set("users/dotted_update_bad", {{}})
 update("users/dotted_update_bad", {{"p.q": {over}}})"#
-        ),
-        format!(r#"set("users/dotted_merge_bad", {{"p.q": {over}}}, merge: true)"#),
-    ] {
-        let err = run_script(&source).unwrap_err();
-        assert!(
-            format!("{err}").contains("Property p contains an invalid nested entity."),
-            "{err}"
-        );
-        assert_positioned_firestore_error(err.as_ref());
-    }
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("Property p contains an invalid nested entity."),
+        "{err}"
+    );
+    assert_positioned_firestore_error(err.as_ref());
+
+    // merge set でも dotted key で深さを迂回できない。展開後のフィールドパスが
+    // 20 セグメントを超え、共有 validator の positioned error になる。
+    let merge_over = nested_map_literal(19);
+    let err = run_script(&format!(
+        r#"set("users/dotted_merge_bad", {{"p.q": {merge_over}}}, merge: true)"#
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("field path must have at most 20 segments"),
+        "{err}"
+    );
+    assert_positioned_firestore_error(err.as_ref());
 
     // replacement set の "p.q" はリテラルなフィールド名なので、20 段の値を
     // そのまま保存できる(深さの起点が異なる)。

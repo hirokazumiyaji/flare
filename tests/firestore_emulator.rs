@@ -10,7 +10,7 @@ mod common;
 use common::{
     assert_parity_ok, assert_parity_ok_with_limits, assert_parity_result,
     assert_runtime_write_error, document_path_with_pairs, nested_map_literal, nested_map_value,
-    test_collection, test_namespace, unique,
+    parity, test_collection, test_namespace, unique,
 };
 use firestore::{FirestoreDb, FirestoreDbOptions};
 use flare::run_script_with_firestore;
@@ -752,18 +752,39 @@ fn emulator_accepts_dotted_updates_at_the_nineteen_map_boundary() {
         return;
     };
     let run = unique("dotted_boundary");
+    // `update` keeps the nested value as-is at the dotted path, so `p.q +
+    // 19` levels of `a` fit inside the document depth / field-path limits
+    // (spec §6). Merge `set` now expands nested plain Maps to leaf field
+    // paths (#405), so its boundary shifts — covered by
+    // `emulator_accepts_merge_set_at_the_eighteen_nested_map_boundary`.
     let value = nested_map_literal(19);
     let script = format!(
         r#"set("users/{run}/docs/update", {{}})
 update("users/{run}/docs/update", {{"p.q": {value}}})
-set("users/{run}/docs/merge", {{"p.q": {value}}}, merge: true)
-[get("users/{run}/docs/update")["p"]["q"], get("users/{run}/docs/merge")["p"]["q"]]"#
+get("users/{run}/docs/update")["p"]["q"]"#
     );
     let out = run_script_with_firestore_and_limits(&script, fs, firestore_limit_limits()).unwrap();
-    assert_eq!(
-        out,
-        Value::Array(vec![nested_map_value(19), nested_map_value(19)])
+    assert_eq!(out, nested_map_value(19));
+}
+
+#[test]
+fn emulator_accepts_merge_set_at_the_eighteen_nested_map_boundary() {
+    // #405: merge `set` with a nested plain Map value expands to leaf field
+    // paths. The per-path 20-segment limit caps how deep the nest can go
+    // under a dotted top-level key. `p.q` plus 18 nested `a` segments
+    // reaches 20 segments total and is accepted.
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let run = unique("merge_boundary");
+    let value = nested_map_literal(18);
+    let script = format!(
+        r#"set("users/{run}/docs/merge", {{"p.q": {value}}}, merge: true)
+get("users/{run}/docs/merge")["p"]["q"]"#
     );
+    let out = run_script_with_firestore_and_limits(&script, fs, firestore_limit_limits()).unwrap();
+    assert_eq!(out, nested_map_value(18));
 }
 
 #[test]
@@ -1274,6 +1295,18 @@ set("{collection}/missing", {{other: 1}})"#,
     let script = format!("{setup}\n[\n{}\n]", queries.join(",\n"));
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(out, Value::Array(expected));
+}
+
+#[test]
+fn emulator_merge_set_expands_nested_map_to_leaf_paths() {
+    // #405: pinned by the shared parity case
+    // `merge_set_expands_nested_map_to_leaf_paths`.
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let (script, expected) = parity::merge_set_expands_nested_map_to_leaf_paths();
+    assert_parity_ok(&script, fs, expected);
 }
 
 #[test]

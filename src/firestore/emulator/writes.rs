@@ -243,7 +243,10 @@ fn build_write(
     match op {
         WriteOp::Set { path, data, merge } => {
             if *merge {
-                build_masked_write(project_id, path, data, false, max_value_depth)
+                // Firebase SDK 互換の merge: 入れ子の Map を葉のフィールドパスへ
+                // 展開してから mask を組み立てる(#405)。
+                let expanded = super::super::expand_merge_set_leaves(data.clone())?;
+                build_masked_write(project_id, path, &expanded, false, max_value_depth)
             } else {
                 let split = split_write_values(data);
                 if !split.deletes.is_empty() {
