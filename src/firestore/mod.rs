@@ -258,8 +258,9 @@ pub(crate) fn validate_firestore_writable_value(value: &Value) -> Result<(), Box
         | Value::Nil
         | Value::Timestamp(_)
         | Value::Bytes(_)
-        // in-memory は参照を直接保持する。emulator の write codec が
-        // 書き込みを拒否する(`unsupported value in emulator write`)。
+        // Both backends store references as native values: in-memory keeps
+        // the `DocRef` directly, the emulator codec writes it as a
+        // `ReferenceValue` using the enclosing project's default database.
         | Value::DocRef(_)
         | Value::ServerTimestamp
         | Value::Increment(_)

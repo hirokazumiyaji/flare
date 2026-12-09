@@ -123,7 +123,7 @@ proptest! {
     fn prop_emulator_codec_round_trip(val in arb_value()) {
         use flare::firestore::{decode_field_value_bounded, encode_field_value_bounded};
 
-        let encoded = encode_field_value_bounded(&val, 0, 100)
+        let encoded = encode_field_value_bounded("test", &val, 0, 100)
             .expect("encoding valid Value within depth should succeed");
         let decoded = decode_field_value_bounded(&encoded, "projects/test/databases/(default)", 0, 100)
             .expect("decoding should succeed");
