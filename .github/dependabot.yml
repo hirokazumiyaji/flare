@@ -16,3 +16,12 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+
+  # `fuzz/` is a separate Cargo workspace with its own Cargo.lock. Without
+  # this entry, advisory and version updates there would drift from the
+  # root workspace.
+  - package-ecosystem: "cargo"
+    directory: "/fuzz"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10

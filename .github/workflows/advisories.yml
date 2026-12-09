@@ -1,0 +1,30 @@
+name: Advisories
+
+on:
+  schedule:
+    # Every Monday at 03:00 UTC. The main `cargo-deny` job only runs on
+    # push/PR, so without this schedule a new RUSTSEC would only be
+    # discovered when an unrelated PR next blocked on it.
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: cargo-deny advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check advisories with cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          # Empty overrides the action default `--all-features`. Feature set
+          # lives in deny.toml `[graph].features`.
+          arguments: ""
+          command-arguments: "advisories"
