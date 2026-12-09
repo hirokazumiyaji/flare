@@ -17,7 +17,9 @@ use crate::error::BudgetError;
 /// `max_file_io_bytes`. Centralising it keeps the diagnostic text (and the
 /// typed error) identical across every backend.
 pub(crate) fn file_io_budget_error(limit: usize) -> BudgetError {
-    BudgetError::new(format!("resource limit exceeded: max file io bytes ({limit})"))
+    BudgetError::new(format!(
+        "resource limit exceeded: max file io bytes ({limit})"
+    ))
 }
 
 pub trait Io {
