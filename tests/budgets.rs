@@ -191,6 +191,51 @@ try { raise([c]) } rescue |e| { e }"#;
 }
 
 #[test]
+fn indexing_a_large_array_in_a_loop_scales_linearly() {
+    // Issue #410: `xs[i]` inside a loop used to deep-clone the whole `xs`
+    // on every read and re-walk the clone, making the loop quadratic. The
+    // 10,000-row scan is the documented query-result ceiling and must now
+    // finish under the default limits.
+    let mut rt = runtime_with(RuntimeLimits::default());
+    let out = rt
+        .run("x = range(10000)\nrange(10000).map { |i| x[i] }.len()")
+        .unwrap();
+    assert_eq!(out, Value::Int(10_000));
+
+    // Doubling the input must not blow up super-linearly. Compare total
+    // evaluator steps for N and 2N instead of wall-clock to keep the test
+    // deterministic.
+    let mut rt = runtime_with(RuntimeLimits::default());
+    rt.run("x = range(500)\nrange(500).each { |i| x[i] }")
+        .unwrap();
+    let steps_n = rt.usage().steps;
+    let mut rt = runtime_with(RuntimeLimits::default());
+    rt.run("x = range(1000)\nrange(1000).each { |i| x[i] }")
+        .unwrap();
+    let steps_2n = rt.usage().steps;
+    assert!(
+        steps_2n < steps_n * 3,
+        "steps grew super-linearly: N={steps_n}, 2N={steps_2n}"
+    );
+}
+
+#[test]
+fn field_access_on_a_variable_clones_only_the_field() {
+    // Companion to #410: `xs[i].id` inside a loop must not deep-clone the
+    // whole array of maps before reading one field. The 2000-row map scan
+    // used to take 4 seconds; with the Var-borrow fast path it finishes
+    // under the default budgets.
+    let mut rt = runtime_with(RuntimeLimits::default());
+    let out = rt
+        .run(
+            "xs = range(0, 2000).map { |i| {id: i, name: \"user\"} }\n\
+             range(0, 2000).map { |i| xs[i].id }.len()",
+        )
+        .unwrap();
+    assert_eq!(out, Value::Int(2000));
+}
+
+#[test]
 fn normal_recursion_and_loops_still_work() {
     // Default limits must not break the existing language contract.
     let mut rt = runtime_with(RuntimeLimits::default());

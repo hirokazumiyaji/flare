@@ -498,9 +498,17 @@ pub(crate) fn reject_non_document_value(field: &str, value: &Value) -> Result<()
 }
 
 pub(crate) fn eval_index(base: Value, index: Value) -> Result<Value, Box<dyn Error>> {
+    eval_index_ref(&base, index)
+}
+
+/// Index a value by reference, cloning only the selected element.
+///
+/// `xs[i]` inside a loop is the hot path. Owning the whole base forced a
+/// deep clone of the container on every read; this version lifts the hit.
+pub(crate) fn eval_index_ref(base: &Value, index: Value) -> Result<Value, Box<dyn Error>> {
     match (base, index) {
         (Value::Map(map), Value::Str(key)) => Ok(map.get(&key).cloned().unwrap_or(Value::Nil)),
-        (Value::AuthSession(session), Value::Str(key)) => Ok(auth_session_field(&session, &key)),
+        (Value::AuthSession(session), Value::Str(key)) => Ok(auth_session_field(session, &key)),
         (Value::Array(items), Value::Int(i)) => {
             let index = match checked_array_index::<usize>(i) {
                 Some(index) => index,
