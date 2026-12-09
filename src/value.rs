@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::Stmt;
@@ -179,14 +179,14 @@ pub struct QueryFilter {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserFunc {
-    pub params: Rc<[crate::ast::FuncParam]>,
-    pub body: Rc<[Stmt]>,
+    pub params: Arc<[crate::ast::FuncParam]>,
+    pub body: Arc<[Stmt]>,
 }
 
 impl UserFunc {
     pub fn new(
-        params: impl Into<Rc<[crate::ast::FuncParam]>>,
-        body: impl Into<Rc<[Stmt]>>,
+        params: impl Into<Arc<[crate::ast::FuncParam]>>,
+        body: impl Into<Arc<[Stmt]>>,
     ) -> Self {
         Self {
             params: params.into(),

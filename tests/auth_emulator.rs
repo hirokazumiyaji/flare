@@ -99,7 +99,7 @@ fn emulator_maps_user_not_found() {
     let err = run_script_with_auth(&format!("auth_sign_in(\"{email}\", \"password\")"), auth)
         .unwrap_err();
     let ferr = err.downcast_ref::<FlareError>().unwrap();
-    assert_eq!(ferr.auth_kind, Some(AuthErrorKind::UserNotFound), "{err}");
+    assert_eq!(ferr.auth_kind(), Some(AuthErrorKind::UserNotFound), "{err}");
     assert_eq!(ferr.span, Some(flare::Span::new(1, 1)), "{err}");
 }
 
@@ -120,7 +120,7 @@ fn emulator_maps_invalid_credentials_and_duplicate_sign_up() {
         .run(&format!("auth_sign_in(\"{email}\", \"wrong-password\")"))
         .unwrap_err();
     assert_eq!(
-        err.downcast_ref::<FlareError>().unwrap().auth_kind,
+        err.downcast_ref::<FlareError>().unwrap().auth_kind(),
         Some(AuthErrorKind::InvalidCredentials),
         "{err}"
     );
@@ -129,7 +129,7 @@ fn emulator_maps_invalid_credentials_and_duplicate_sign_up() {
         .run(&format!("auth_sign_up(\"{email}\", \"password\")"))
         .unwrap_err();
     assert_eq!(
-        err.downcast_ref::<FlareError>().unwrap().auth_kind,
+        err.downcast_ref::<FlareError>().unwrap().auth_kind(),
         Some(AuthErrorKind::UserAlreadyExists),
         "{err}"
     );
@@ -155,7 +155,7 @@ fn emulator_validation_matches_in_memory_validation() {
     ] {
         let err = runtime.run(script).unwrap_err();
         assert_eq!(
-            err.downcast_ref::<FlareError>().unwrap().auth_kind,
+            err.downcast_ref::<FlareError>().unwrap().auth_kind(),
             Some(kind),
             "{script}: {err}"
         );
