@@ -16,7 +16,9 @@ pub use emulator::{
 };
 
 /// Short aliases for callers that name the transport after its role.
+#[deprecated(since = "0.1.0", note = "use `HttpStorageTransport`")]
 pub type HttpTransport = HttpStorageTransport;
+#[deprecated(since = "0.1.0", note = "use `HttpStorageTransport`")]
 pub type StorageHttpTransport = HttpStorageTransport;
 pub use memory::InMemoryStorage;
 pub use unavailable::UnavailableStorage;

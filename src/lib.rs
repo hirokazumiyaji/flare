@@ -36,7 +36,9 @@ pub use firestore::{
     FirestoreEmulatorOptions, DEFAULT_OPERATION_TIMEOUT, OPERATION_TIMEOUT_ENV,
 };
 pub use firestore::{Firestore, InMemoryFirestore, RequestClock, UnavailableFirestore};
-pub use io::{InMemoryIo, Io, StdIo, UnavailableIO, UnavailableIo};
+#[allow(deprecated)]
+pub use io::UnavailableIo;
+pub use io::{InMemoryIo, Io, StdIo, UnavailableIO};
 pub use limits::{
     ParserLimits, RuntimeLimits, RuntimeUsage, DEFAULT_BACKEND_TIMEOUT_MS, DEFAULT_MAX_BYTES_SIZE,
     DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_EVAL_DEPTH, DEFAULT_MAX_FILE_IO_BYTES,
@@ -48,12 +50,14 @@ pub use limits::{
 #[cfg(feature = "cli")]
 pub use repl::ReplOptions;
 pub use storage::{
-    parse_http_response, parse_http_response_with_limit, HttpStorageTransport, HttpTransport,
-    InMemoryStorage, Storage, StorageEmulator, StorageError, StorageErrorKind,
-    StorageHttpTransport, StorageMetadata, StorageRequest, StorageResponse, StorageTransport,
-    UnavailableStorage, DEFAULT_MAX_STORAGE_BODY_BYTES, DEFAULT_MAX_STORAGE_METADATA_BYTES,
-    DEFAULT_MAX_STORAGE_RESPONSE_BYTES, STORAGE_HEADER_ALLOWANCE_BYTES,
+    parse_http_response, parse_http_response_with_limit, HttpStorageTransport, InMemoryStorage,
+    Storage, StorageEmulator, StorageError, StorageErrorKind, StorageMetadata, StorageRequest,
+    StorageResponse, StorageTransport, UnavailableStorage, DEFAULT_MAX_STORAGE_BODY_BYTES,
+    DEFAULT_MAX_STORAGE_METADATA_BYTES, DEFAULT_MAX_STORAGE_RESPONSE_BYTES,
+    STORAGE_HEADER_ALLOWANCE_BYTES,
 };
+#[allow(deprecated)]
+pub use storage::{HttpTransport, StorageHttpTransport};
 pub use value::{
     drop_value_iteratively, validate_value_depth, validate_value_limits,
     validate_value_limits_with_bytes, validate_value_limits_with_sizes, value_bytes, BuiltinModule,
@@ -81,6 +85,10 @@ pub fn run_script_with_auth<A: Auth + 'static>(
 }
 
 /// Descriptive alias for callers that prefer the backend-oriented name.
+#[deprecated(
+    since = "0.1.0",
+    note = "build a `Services` and call `run_script_with_services`"
+)]
 pub fn run_script_with_firestore_and_auth<F: Firestore, A: Auth + 'static>(
     source: &str,
     firestore: F,
@@ -104,6 +112,10 @@ pub fn run_script_with_storage<S: Storage>(
 }
 
 /// Run a script with independently selected Firestore and Storage backends.
+#[deprecated(
+    since = "0.1.0",
+    note = "build a `Services` and call `run_script_with_services`"
+)]
 pub fn run_script_with_backends<F: Firestore, S: Storage>(
     source: &str,
     firestore: F,
@@ -119,6 +131,10 @@ pub fn run_script_with_backends<F: Firestore, S: Storage>(
 
 /// Explicitly named alias for callers that prefer the backend order in the
 /// function name.
+#[deprecated(
+    since = "0.1.0",
+    note = "build a `Services` and call `run_script_with_services`"
+)]
 pub fn run_script_with_firestore_and_storage<F: Firestore, S: Storage>(
     source: &str,
     firestore: F,
@@ -134,6 +150,10 @@ pub fn run_script_with_firestore_and_storage<F: Firestore, S: Storage>(
 
 /// Run a script with independently selected Firestore, Storage, and Auth
 /// backends.
+#[deprecated(
+    since = "0.1.0",
+    note = "build a `Services` and call `run_script_with_services`"
+)]
 pub fn run_script_with_all_backends<F: Firestore, S: Storage, A: Auth + 'static>(
     source: &str,
     firestore: F,
@@ -153,6 +173,10 @@ pub fn run_script_with_all_backends<F: Firestore, S: Storage, A: Auth + 'static>
 ///
 /// The CLI uses this so `--max-*` flags and embedders both apply the same
 /// finite defaults that protect untrusted scripts.
+#[deprecated(
+    since = "0.1.0",
+    note = "build a `Services` and call `run_script_with_services_and_limits`"
+)]
 pub fn run_script_with_all_backends_and_limits<F: Firestore, S: Storage, A: Auth + 'static>(
     source: &str,
     firestore: F,

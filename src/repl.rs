@@ -34,56 +34,6 @@ pub const MODULES: &[&str] = &[
 
 pub const REPL_COMMANDS: &[&str] = &["exit", "quit"];
 
-/// Global builtin function names, kept in sync with the runtime's builtin
-/// specification table by `repl_builtins_match_builtin_table`.
-pub const BUILTINS: &[&str] = &[
-    "puts",
-    "raise",
-    "to_s",
-    "inspect",
-    "type_of",
-    "to_i",
-    "doc",
-    "col",
-    "col_group",
-    "array",
-    "range",
-    "len",
-    "now",
-    "timestamp",
-    "bytes",
-    "server_timestamp",
-    "array_union",
-    "array_remove",
-    "delete_field",
-    "increment",
-    "get",
-    "set",
-    "update",
-    "delete",
-    "batch",
-    "transaction",
-    "storage_upload",
-    "storage_download",
-    "storage_metadata",
-    "storage_delete",
-    "auth_sign_up",
-    "auth_sign_in",
-    "auth_current_user",
-    "auth_sign_out",
-    "io_file",
-    "io_read",
-    "io_write",
-    "file_read",
-    "file_write",
-    "json_parse",
-    "json_generate",
-    "csv_parse",
-    "csv_generate",
-    "yaml_parse",
-    "yaml_generate",
-];
-
 /// Default completion candidates: keywords, module names, runtime builtins,
 /// and REPL commands.
 pub fn default_candidates() -> Vec<String> {
