@@ -7,7 +7,11 @@
 #[macro_use]
 mod common;
 
-use common::{test_collection, test_namespace, unique};
+use common::{
+    assert_parity_ok, assert_parity_ok_with_limits, assert_parity_result,
+    assert_runtime_write_error, document_path_with_pairs, nested_map_literal, nested_map_value,
+    test_collection, test_namespace, unique,
+};
 use firestore::{FirestoreDb, FirestoreDbOptions};
 use flare::run_script_with_firestore;
 use flare::run_script_with_firestore_and_limits;
@@ -19,7 +23,7 @@ use gcloud_sdk::google::firestore::v1::{
     value, write, ArrayValue, CommitRequest, Document, MapValue, Value as SdkValue, Write,
 };
 use gcloud_sdk::tonic::Request;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 fn emulator() -> Option<FirestoreEmulator> {
     match FirestoreEmulator::try_from_env() {
@@ -29,19 +33,6 @@ fn emulator() -> Option<FirestoreEmulator> {
             panic!("FIRESTORE_EMULATOR_HOST is configured, but emulator setup failed: {error}")
         }
     }
-}
-
-fn assert_runtime_write_error(err: Box<dyn std::error::Error>) {
-    use flare::{ErrorKind, FlareError};
-
-    let ferr = err
-        .downcast_ref::<FlareError>()
-        .expect("write validation should produce a FlareError");
-    assert_eq!(ferr.kind, ErrorKind::Runtime, "{ferr}");
-    assert!(
-        ferr.message.contains("unsupported value in write"),
-        "{ferr}"
-    );
 }
 
 fn reference_value(project: &str, database: &str, path: &str) -> SdkValue {
@@ -304,11 +295,11 @@ set("{two}", {{"a-b": 9, "a.b": 8, profile: {{age: 1}}}})
   col("users/{run}/rows").order_by("a-b", "asc").get()[0]["__name__"]
 ]"#,
     );
-    let out = run_script_with_firestore(&script, fs).unwrap();
     // `order_by("a-b", "asc")` は `one`(a-b: 1)が `two`(a-b: 9)より前。
     // in-memory の parity テストと同じ並びを期待する。
-    assert_eq!(
-        out,
+    assert_parity_ok(
+        &script,
+        fs,
         Value::Array(vec![
             Value::Str(one.clone()),
             Value::Str(one.clone()),
@@ -316,7 +307,7 @@ set("{two}", {{"a-b": 9, "a.b": 8, profile: {{age: 1}}}})
             Value::Int(1),
             Value::Int(1),
             Value::Str(one),
-        ])
+        ]),
     );
 }
 
@@ -460,13 +451,12 @@ set("{collection}/b", {{n: 2}})
 col("{collection}").order_by("n", "desc").offset(1).limit(0).get()"#
     );
     for max in [0, 1] {
-        let out = run_script_with_firestore_and_limits(
+        assert_parity_ok_with_limits(
             &script,
-            emulator().unwrap(),
+            || emulator().unwrap(),
             RuntimeLimits::default().with_max_query_results(max),
-        )
-        .unwrap();
-        assert_eq!(out, Value::Array(vec![]), "max_query_results = {max}");
+            Value::Array(vec![]),
+        );
     }
 
     // `count()` ignores `limit`, so the budget still applies on both backends.
@@ -637,31 +627,6 @@ fn firestore_limit_limits() -> RuntimeLimits {
     RuntimeLimits::default().with_max_source_bytes(4 * 1024 * 1024)
 }
 
-fn nested_map_source(levels: usize) -> String {
-    let mut literal = "1".to_string();
-    for _ in 0..levels {
-        literal = format!("{{a: {literal}}}");
-    }
-    literal
-}
-
-fn nested_map_value(levels: usize) -> Value {
-    let mut value = Value::Int(1);
-    for _ in 0..levels {
-        value = Value::Map(BTreeMap::from([("a".to_string(), value)]));
-    }
-    value
-}
-
-fn document_path_with_pairs(first_document_id: &str, pairs: usize) -> String {
-    let mut segments = vec!["_flare_tests".to_string(), first_document_id.to_string()];
-    for index in 1..pairs {
-        segments.push(format!("c{index}"));
-        segments.push(format!("d{index}"));
-    }
-    segments.join("/")
-}
-
 /// issue #330 の表の全ケースで、in-memory と emulator が同じ位置の同じ文言を
 /// 返すことを確認する。制限は共有 validator が RPC 前に判定するため、
 /// emulator 側は server に到達しない。
@@ -675,7 +640,7 @@ fn emulator_size_depth_path_and_timestamp_limits_match_in_memory() {
     let over_value = "x".repeat(1_048_500);
     let over_entity_a = "x".repeat(600_000);
     let over_entity_b = "y".repeat(448_575);
-    let deep = nested_map_source(21);
+    let deep = nested_map_literal(21);
     let long_field = "x".repeat(1501);
 
     let cases = [
@@ -689,12 +654,12 @@ fn emulator_size_depth_path_and_timestamp_limits_match_in_memory() {
         format!(
             r#"set("users/{run}/dotted_update", {{}})
 update("users/{run}/dotted_update", {{"p.q": {}}})"#,
-            nested_map_source(20)
+            nested_map_literal(20)
         ),
         // dotted merge set も同じ
         format!(
             r#"set("users/{run}/dotted_merge", {{"p.q": {}}}, merge: true)"#,
-            nested_map_source(20)
+            nested_map_literal(20)
         ),
         // 102 ペア(204 セグメント)の document path
         format!(
@@ -746,7 +711,7 @@ fn emulator_accepts_maps_at_the_twenty_level_boundary() {
     let script = format!(
         r#"set("{path}", {{v: {}}})
 get("{path}")"#,
-        nested_map_source(20)
+        nested_map_literal(20)
     );
     let out = run_script_with_firestore_and_limits(&script, fs, firestore_limit_limits()).unwrap();
     assert_eq!(out, map! {"v" => nested_map_value(20)});
@@ -775,7 +740,7 @@ fn emulator_accepts_dotted_updates_at_the_nineteen_map_boundary() {
         return;
     };
     let run = unique("dotted_boundary");
-    let value = nested_map_source(19);
+    let value = nested_map_literal(19);
     let script = format!(
         r#"set("users/{run}/docs/update", {{}})
 update("users/{run}/docs/update", {{"p.q": {value}}})
@@ -831,8 +796,9 @@ fn emulator_value_validation_matches_in_memory() {
             eprintln!("skip: no emulator");
             return;
         };
-        let err = run_script_with_firestore(&source, fs).unwrap_err();
-        assert!(format!("{err}").contains(expected), "{source}: {err}");
+        let result = assert_parity_result(&source, fs);
+        let err = result.expect_err("expected the preflight validator to reject this write");
+        assert!(err.contains(expected), "{source}: {err}");
     }
 
     let Some(fs) = emulator() else {
@@ -843,10 +809,15 @@ fn emulator_value_validation_matches_in_memory() {
         r#"set("{path}", {{rows: [{{values: [1, 2]}}, {{values: [3]}}]}})
 get("{path}")"#
     );
-    let out = run_script_with_firestore(&source, fs).unwrap();
-    assert_eq!(
-        out.inspect(),
-        "{\"rows\" => [{\"values\" => [1, 2]}, {\"values\" => [3]}]}"
+    assert_parity_ok(
+        &source,
+        fs,
+        map! {
+            "rows" => Value::Array(vec![
+                map! {"values" => Value::Array(vec![Value::Int(1), Value::Int(2)])},
+                map! {"values" => Value::Array(vec![Value::Int(3)])},
+            ])
+        },
     );
 }
 
@@ -1141,10 +1112,10 @@ set("{collection}/2", {{name: "bob", created: timestamp(200), active: false}})
   col("{collection}").where("active", ">", false).get().len(),
 ]"#
     );
-    let out = run_script_with_firestore(&script, fs).unwrap();
-    assert_eq!(
-        out,
-        Value::Array(vec![Value::Int(2), Value::Int(1), Value::Int(1)])
+    assert_parity_ok(
+        &script,
+        fs,
+        Value::Array(vec![Value::Int(2), Value::Int(1), Value::Int(1)]),
     );
 }
 
@@ -1244,16 +1215,16 @@ update("{path}", {{"profile.name": "b"}})
 set("{path}", {{"profile.age": 2}}, merge: true)
 get("{path}")"#
     );
-    let out = run_script_with_firestore(&script, fs).unwrap();
-    assert_eq!(
-        out,
+    assert_parity_ok(
+        &script,
+        fs,
         map! {
             "profile" => map! {
                 "name" => Value::Str("b".to_string()),
                 "age" => Value::Int(2)
             },
             "n" => Value::Int(5)
-        }
+        },
     );
 }
 
@@ -1436,9 +1407,10 @@ set("users/{run}/docs/merge", {{a: 1, "a.b": 2}}, merge: true)"#
             eprintln!("skip: no emulator");
             return;
         };
-        let err = run_script_with_firestore(&script, fs).unwrap_err();
+        let result = assert_parity_result(&script, fs);
+        let err = result.expect_err("expected overlapping field paths to be rejected");
         assert!(
-            format!("{err}").contains("overlapping field paths: a and a.b"),
+            err.contains("overlapping field paths: a and a.b"),
             "{script}: {err}"
         );
     }
@@ -1470,9 +1442,9 @@ set("{collection}/remove", {{"x.y": array_remove(["a"])}})
   get("{collection}/remove")["x.y"],
 ]"#
     );
-    let out = run_script_with_firestore(&script, fs).unwrap();
-    assert_eq!(
-        out,
+    assert_parity_ok(
+        &script,
+        fs,
         Value::Array(vec![
             Value::Int(1),
             Value::Int(2),
@@ -1480,7 +1452,7 @@ set("{collection}/remove", {{"x.y": array_remove(["a"])}})
             Value::Int(4),
             Value::Array(vec![Value::Int(2)]),
             Value::Array(vec![]),
-        ])
+        ]),
     );
 }
 
@@ -1581,11 +1553,9 @@ fn emulator_update_field_paths_match_in_memory_validation() {
             eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
             return;
         };
-        let err = run_script_with_firestore(&script, fs).unwrap_err();
-        assert!(
-            format!("{err}").contains("invalid field path"),
-            "{script}: {err}"
-        );
+        let result = assert_parity_result(&script, fs);
+        let err = result.expect_err("invalid field paths must be rejected");
+        assert!(err.contains("invalid field path"), "{script}: {err}");
     }
 }
 
@@ -1657,19 +1627,16 @@ fn emulator_delete_field_and_increment_match_in_memory() {
     let script = format!(
         "set(\"{path}\", {{name: \"a\", age: 1, visits: 10}})\nupdate(\"{path}\", {{age: delete_field(), visits: increment(5)}})\nget(\"{path}\")"
     );
-    let out = run_script_with_firestore(&script, fs).unwrap();
     // `age` だけが削除されるため `name` は残る(in-memory と同じ結果)。期待値に
     // `name` が無かった版は、このテストが実際に emulator を通ったことが
     // なかったためだけ緑に見えていた。
-    // `age` だけが削除されるため `name` は残る(in-memory と同じ結果)。期待値に
-    // `name` が無かった版は、このテストが実際に emulator を通ったことが
-    // なかったためだけ緑に見えていた。
-    assert_eq!(
-        out,
+    assert_parity_ok(
+        &script,
+        fs,
         map! {
             "name" => Value::Str("a".to_string()),
             "visits" => Value::Int(15)
-        }
+        },
     );
 }
 
@@ -1700,9 +1667,9 @@ set("{collection}/r6", {{other: 1}})
   col("{collection}").where("age", ">=", 20).count(),
 ]"#
     );
-    let out = run_script_with_firestore(&script, fs).unwrap();
-    assert_eq!(
-        out,
+    assert_parity_ok(
+        &script,
+        fs,
         Value::Array(vec![
             Value::Array(vec![Value::Int(5), Value::Int(4)]),
             Value::Int(3),
@@ -1711,7 +1678,7 @@ set("{collection}/r6", {{other: 1}})
             Value::Int(3),
             Value::Int(2),
             Value::Int(5),
-        ])
+        ]),
     );
 }
 
@@ -1814,9 +1781,9 @@ set("users/{run}/rows/n5", {{v: 2, tags: [1, 2]}})
   col("users/{run}/rows").where("tags", "array_contains_any", [1]).where("tags", "array_contains_any", [2]).get().len(),
 ]"#
     );
-    let out = run_script_with_firestore(&script, fs).unwrap();
-    assert_eq!(
-        out,
+    assert_parity_ok(
+        &script,
+        fs,
         Value::Array(vec![
             Value::Int(3),
             Value::Int(3),
@@ -1831,7 +1798,7 @@ set("users/{run}/rows/n5", {{v: 2, tags: [1, 2]}})
             Value::Int(2),
             Value::Int(1),
             Value::Int(1),
-        ])
+        ]),
     );
 }
 

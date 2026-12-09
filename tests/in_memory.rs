@@ -6,6 +6,7 @@ use std::time::Duration;
 #[macro_use]
 mod common;
 
+use common::{assert_runtime_write_error, document_path, nested_map_literal, nested_map_value};
 use flare::run_script;
 use flare::run_script_with_limits;
 use flare::runtime::Runtime;
@@ -18,19 +19,6 @@ fn run_in(
     source: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     runtime.run(source)
-}
-
-fn assert_runtime_write_error(err: Box<dyn std::error::Error>) {
-    use flare::{ErrorKind, FlareError};
-
-    let ferr = err
-        .downcast_ref::<FlareError>()
-        .expect("write validation should produce a FlareError");
-    assert_eq!(ferr.kind, ErrorKind::Runtime, "{ferr}");
-    assert!(
-        ferr.message.contains("unsupported value in write"),
-        "{ferr}"
-    );
 }
 
 #[test]
@@ -2723,29 +2711,6 @@ fn assert_positioned_firestore_error(err: &(dyn std::error::Error + 'static)) {
         ferr.span.is_some(),
         "Firestore limit errors must carry a source position: {ferr}"
     );
-}
-
-fn nested_map_literal(levels: usize) -> String {
-    let mut literal = "1".to_string();
-    for _ in 0..levels {
-        literal = format!("{{a: {literal}}}");
-    }
-    literal
-}
-
-fn nested_map_value(levels: usize) -> Value {
-    let mut value = Value::Int(1);
-    for _ in 0..levels {
-        value = Value::Map(BTreeMap::from([("a".to_string(), value)]));
-    }
-    value
-}
-
-fn document_path(pairs: usize) -> String {
-    (0..pairs)
-        .map(|index| format!("c{index}/d{index}"))
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 #[test]
