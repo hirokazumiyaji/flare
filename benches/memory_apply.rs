@@ -13,9 +13,6 @@ const SMALL_PAYLOAD_BYTES: usize = 64;
 const LARGE_PAYLOAD_BYTES: usize = 4 * 1024;
 const WARMUP: usize = 2;
 const SAMPLES: usize = 5;
-/// Deep-cloning 500 × 4 KiB maps is far above a single `make_mut` of a
-/// tiny target doc. Keep a loose bound for CI noise.
-const MAX_LARGE_OVER_SMALL: f64 = 3.0;
 
 fn seed_unrelated(
     firestore: &mut InMemoryFirestore,
@@ -67,10 +64,10 @@ fn time_target_updates(firestore: &mut InMemoryFirestore) -> Duration {
 }
 
 fn main() {
-    // Claim: mean single-doc update of a tiny target must not track unrelated
-    // payload size. A full deep clone of the store would pay ~64x more bytes
-    // for LARGE vs SMALL here. Limiter after the fix is HashMap entry clone
-    // plus one small make_mut.
+    // Report only. A deep-cloning regression is dominated by per-document
+    // allocation, not payload bytes, so a large/small ratio cannot detect it
+    // (about 1.4 before #299) while CI load alone pushes it past 3. The
+    // sharing invariant is enforced by unit tests in src/firestore/memory.rs.
     let mut small_store = InMemoryFirestore::default();
     seed_unrelated(&mut small_store, SMALL_PAYLOAD_BYTES).unwrap();
     let small_mean = time_target_updates(&mut small_store);
@@ -91,10 +88,4 @@ fn main() {
     println!("single update, large unrelated payload: {large_mean:?} mean");
     println!("time ratio (large/small): {ratio:.2}");
     println!("unrelated payload byte ratio: {payload_ratio:.1}");
-
-    assert!(
-        ratio < MAX_LARGE_OVER_SMALL,
-        "single-doc update tracked unrelated payload size \
-         (time ratio {ratio:.2}, payload byte ratio {payload_ratio:.1})"
-    );
 }
