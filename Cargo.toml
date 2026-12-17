@@ -40,7 +40,7 @@ csv = "1"
 # (`auth-default-crypto` / `jwt-aws-lc-rs`). `tls-webpki-roots` keeps TLS
 # available on the `reqwest` and `tonic` clients the SDKs build, but routes it
 # through `rustls` with bundled webpki roots instead of the system OpenSSL.
-firestore = { version = "0.67", default-features = false, features = ["tls-webpki-roots"], optional = true }
+firestore = { version = "0.69", default-features = false, features = ["tls-webpki-roots"], optional = true }
 # `google-firestore-v1` must be requested here, not inherited from `firestore`.
 # Both crates have to resolve to the same gcloud-sdk version for the generated
 # Firestore types to unify, and the feature is what generates the
