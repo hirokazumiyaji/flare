@@ -1246,11 +1246,33 @@ fn body_framing_from_headers(
     headers: &[(String, String)],
     max_body_bytes: Option<usize>,
 ) -> Result<BodyFraming, StorageError> {
-    let chunked = headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("transfer-encoding") && value.contains("chunked")
-    });
-    if chunked {
-        return Ok(BodyFraming::Chunked);
+    // Transfer-coding names are case-insensitive RFC 9110 tokens. Only a
+    // single `chunked` coding is supported by this dependency-free client;
+    // other or stacked codings must fail explicitly rather than letting
+    // framing bytes leak into the downloaded body.
+    let mut codings = Vec::new();
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("transfer-encoding") {
+            continue;
+        }
+        for coding in value.split(',') {
+            let coding = coding.trim();
+            if coding.is_empty() {
+                return Err(StorageError::backend(
+                    "invalid storage emulator Transfer-Encoding header: empty coding",
+                ));
+            }
+            codings.push(coding);
+        }
+    }
+    if !codings.is_empty() {
+        if codings.len() == 1 && codings[0].eq_ignore_ascii_case("chunked") {
+            return Ok(BodyFraming::Chunked);
+        }
+        return Err(StorageError::backend(format!(
+            "unsupported storage emulator Transfer-Encoding: {}",
+            codings.join(", ")
+        )));
     }
     let content_length = headers
         .iter()
@@ -1631,6 +1653,60 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("response body size exceeds limit"), "{err}");
+    }
+
+    #[test]
+    fn parse_http_response_handles_chunked_transfer_coding_case_insensitively() {
+        for value in ["chunked", "Chunked", "CHUNKED", " chunked "] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: {value}\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+            );
+            let (response, complete) =
+                parse_http_response_with_limit(raw.as_bytes(), 1024).unwrap();
+            assert!(complete, "Transfer-Encoding: {value} must be complete");
+            assert_eq!(
+                response.body,
+                b"abc".to_vec(),
+                "Transfer-Encoding: {value} must decode chunk framing"
+            );
+        }
+
+        for value in ["gzip", "notchunked", "gzip, chunked", "chunked, gzip", ""] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: {value}\r\nConnection: close\r\n\r\nabc"
+            );
+            let err = parse_http_response_with_limit(raw.as_bytes(), 1024)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Transfer-Encoding"),
+                "unsupported/invalid coding {value:?} must not return raw framing as body: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_transport_decodes_mixed_case_chunked_transfer_encoding() {
+        let Some(listener) = bind_local_listener() else {
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
+        let response = transport
+            .send(&StorageRequest::new("GET", "/object", vec![]))
+            .unwrap();
+        assert_eq!(response.body, b"abc");
+        server.join().unwrap();
     }
 
     #[test]
