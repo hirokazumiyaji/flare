@@ -292,6 +292,105 @@ fn fl_dash_reads_script_from_stdin() {
 }
 
 #[test]
+fn fl_strips_one_leading_bom_for_inline_file_stdin_and_stream_repl() {
+    let source = "\u{feff}1 + 2";
+
+    let out = Command::new(FL_EXE)
+        .args(["-e", source])
+        .output()
+        .expect("spawn fl -e");
+    assert!(
+        out.status.success(),
+        "inline stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 3\n");
+
+    let out = run_fl_with_piped_stdin(&["-"], &format!("{source}\n"));
+    assert!(
+        out.status.success(),
+        "stdin stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 3\n");
+
+    let out = run_fl_script("bom-file", source);
+    assert!(
+        out.status.success(),
+        "file stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 3\n");
+
+    let out = run_fl_with_piped_stdin(&["--repl"], &format!("{source}\nexit\n"));
+    assert!(
+        out.status.success(),
+        "stream REPL stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 3\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+
+    let twice = "\u{feff}\u{feff}1 + 2";
+    for out in [
+        Command::new(FL_EXE)
+            .args(["-e", twice])
+            .output()
+            .expect("spawn fl -e"),
+        run_fl_script("double-bom-file", twice),
+    ] {
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("unexpected char"), "{stderr:?}");
+    }
+}
+
+#[test]
+fn fl_bom_counts_toward_source_byte_budget_before_stripping() {
+    let source = "\u{feff}1 + 2";
+    let raw_limit = source.len() - 1;
+
+    let out = Command::new(FL_EXE)
+        .args(["--max-source-bytes", &raw_limit.to_string(), "-e", source])
+        .output()
+        .expect("spawn fl -e");
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("error: 1:1: source exceeds maximum size of {raw_limit} bytes\n")
+    );
+
+    let path = create_temp_script("bom-budget", source.as_bytes());
+    let out = Command::new(FL_EXE)
+        .args(["--max-source-bytes", &raw_limit.to_string()])
+        .arg(&path)
+        .output()
+        .expect("spawn fl with BOM file");
+    let _ = std::fs::remove_file(&path);
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("error: 1:1: source exceeds maximum size of {raw_limit} bytes\n")
+    );
+
+    let out = Command::new(FL_EXE)
+        .args([
+            "--max-source-bytes",
+            &source.len().to_string(),
+            "-e",
+            source,
+        ])
+        .output()
+        .expect("spawn fl -e");
+    assert!(
+        out.status.success(),
+        "exact raw budget stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 3\n");
+}
+
+#[test]
 fn fl_option_terminator_allows_dash_prefixed_script_path() {
     let dir = tempfile::tempdir().expect("create temp dir");
     std::fs::write(dir.path().join("-dash.fl"), "40 + 2").expect("write dash script");

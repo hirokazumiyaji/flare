@@ -137,6 +137,24 @@ fn repl_stream_runs_statements_preserves_state_and_handles_errors() {
 }
 
 #[test]
+fn repl_stream_and_completeness_strip_exactly_one_leading_bom() {
+    assert!(is_complete_input("\u{feff}1 + 2"));
+
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    let input = "\u{feff}1 + 2\n\u{feff}\u{feff}3\n";
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    run_stream(&mut rt, input.as_bytes(), &mut stdout, &mut stderr).unwrap();
+
+    assert_eq!(String::from_utf8(stdout).unwrap(), "=> 3\n");
+    let errors = String::from_utf8(stderr).unwrap();
+    assert!(
+        errors.contains("error: 1:1: unexpected char"),
+        "second BOM should be rejected, stderr was: {errors}"
+    );
+}
+
+#[test]
 fn repl_stream_and_interactive_agree_on_stdout_stderr_separation() {
     use flare::repl::run_repl_loop;
     use rustyline::error::ReadlineError;

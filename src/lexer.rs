@@ -153,6 +153,10 @@ impl<'a> Lexer<'a> {
                 return Err(source_size_error(max).into());
             }
         }
+        // A leading UTF-8 BOM is not source text (§2). Check the raw byte
+        // length above first so the BOM still counts toward max_source_bytes,
+        // and strip exactly one occurrence so a second BOM is rejected below.
+        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         Ok(Self {
             chars: input.chars().peekable(),
             line: 1,
