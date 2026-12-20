@@ -281,7 +281,7 @@ pub fn value_bytes(value: &Value) -> usize {
 /// Total number of nodes in a value tree.
 ///
 /// Counts the same nodes as the `max_value_nodes` budget: the root counts as
-/// one and every child reached through [`Value::children`] adds one. Scalars
+/// one and every composite child adds one. Scalars
 /// and other leaves are a single node. The walk is iterative and only keeps
 /// composite values on its heap stack, so it is safe for wide arrays and
 /// deeply nested values produced by a backend.
