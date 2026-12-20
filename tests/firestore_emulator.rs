@@ -1499,6 +1499,82 @@ fn emulator_non_map_intermediate_batch_and_transaction_match_in_memory() {
 }
 
 #[test]
+fn emulator_merge_set_nested_map_scalar_intermediates_match_in_memory() {
+    // #526: nested Maps in merge set expand to dotted leaf paths (#405).
+    // The emulator's pre-write validation must inspect those expanded paths,
+    // otherwise Firestore replaces a scalar parent while in-memory rejects it.
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let run = unique("nested_merge_scalar");
+    let mut memory = Runtime::new(InMemoryFirestore::default());
+    let mut emulated = Runtime::new(fs);
+    let cases: &[(&str, &str, &str, &str, Value)] = &[
+        (
+            "top_scalar",
+            "set(\"{path}\", {p: 5})",
+            "set(\"{path}\", {p: {x: 1}}, merge: true)",
+            "p",
+            map! {"p" => Value::Int(5)},
+        ),
+        (
+            "nested_scalar_child",
+            "set(\"{path}\", {p: {q: 5}})",
+            "set(\"{path}\", {p: {q: {x: 1}}}, merge: true)",
+            "q",
+            map! {"p" => map! {"q" => Value::Int(5)}},
+        ),
+        (
+            "scalar_with_sibling_dotted_key",
+            "set(\"{path}\", {p: 5})",
+            "set(\"{path}\", {p: {x: 1}, \"z.w\": 2}, merge: true)",
+            "p",
+            map! {"p" => Value::Int(5)},
+        ),
+        (
+            "batch_scalar",
+            "",
+            "batch {\nset(\"{path}\", {p: 5})\nset(\"{path}\", {p: {x: 1}}, merge: true)\n}",
+            "p",
+            Value::Nil,
+        ),
+        (
+            "transaction_scalar",
+            "",
+            "transaction {\nset(\"{path}\", {p: 5})\nset(\"{path}\", {p: {x: 1}}, merge: true)\n}",
+            "p",
+            Value::Nil,
+        ),
+    ];
+    for (name, setup, op, field, expected_initial) in cases {
+        let path = format!("users/{run}/docs/{name}");
+        if !setup.is_empty() {
+            let setup = setup.replace("{path}", &path);
+            memory.run(&setup).unwrap();
+            emulated.run(&setup).unwrap();
+        }
+        let op = op.replace("{path}", &path);
+        let memory_error = format!("{}", memory.run(&op).unwrap_err());
+        let emulator_error = format!("{}", emulated.run(&op).unwrap_err());
+        assert_eq!(
+            emulator_error, memory_error,
+            "{name}: both backends must report the same positioned error"
+        );
+        let needle = format!("cannot update field path: field \"{field}\" is not a map");
+        assert!(memory_error.contains(&needle), "{name}: {memory_error}");
+        let get = format!("get(\"{path}\")");
+        let memory_document = memory.run(&get).unwrap();
+        let emulator_document = emulated.run(&get).unwrap();
+        assert_eq!(emulator_document, memory_document, "{name}");
+        assert_eq!(
+            emulator_document, *expected_initial,
+            "{name}: rejected merge must not modify the stored document"
+        );
+    }
+}
+
+#[test]
 fn emulator_overlapping_update_and_merge_set_paths_match_in_memory() {
     let run = unique("ov");
     for script in [

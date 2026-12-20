@@ -232,6 +232,34 @@ pub(super) fn write_ops_to_sdk_writes(
         .collect()
 }
 
+/// Apply the #405 nested-Map merge-set expansion to the `WriteOp`s used for
+/// pre-write validation.
+///
+/// The runtime stages the caller's original map; both backends expand it at
+/// the write boundary. Validation must see those expanded leaf paths too,
+/// otherwise a nested merge such as `{p: {x: 1}}` hides its `p.x` path from
+/// `validate_write_operations` and the emulator lets Firestore replace a
+/// scalar parent that in-memory rejects.
+pub(super) fn expand_merge_set_writes(
+    writes: Vec<WriteOp>,
+) -> Result<Vec<WriteOp>, Box<dyn Error>> {
+    writes
+        .into_iter()
+        .map(|op| match op {
+            WriteOp::Set {
+                path,
+                data,
+                merge: true,
+            } => Ok(WriteOp::Set {
+                path,
+                data: crate::firestore::expand_merge_set_leaves(data)?,
+                merge: true,
+            }),
+            other => Ok(other),
+        })
+        .collect()
+}
+
 fn build_write(
     project_id: &str,
     op: &WriteOp,
@@ -1011,6 +1039,56 @@ mod tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "cannot update field path: field \"a\" is not a map"
+        );
+    }
+
+    #[test]
+    fn expanded_merge_set_nested_maps_validate_scalar_intermediates() {
+        let nested_map = BTreeMap::from([(
+            "a".to_string(),
+            Value::Map(BTreeMap::from([("b".to_string(), Value::Int(2))])),
+        )]);
+        let expanded = expand_merge_set_writes(vec![WriteOp::Set {
+            path: "users/dot".to_string(),
+            data: nested_map,
+            merge: true,
+        }])
+        .unwrap();
+        let WriteOp::Set { data, .. } = &expanded[0] else {
+            panic!("expected merge set");
+        };
+        assert_eq!(data, &BTreeMap::from([("a.b".to_string(), Value::Int(2))]));
+        let (result, reads) = validate(&expanded, Some(document([("a", Value::Int(1))])));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "cannot update field path: field \"a\" is not a map"
+        );
+        assert_eq!(reads.get(), 1);
+
+        // Existing parent is a Map, but its child is scalar.
+        let nested_child = BTreeMap::from([(
+            "a".to_string(),
+            Value::Map(BTreeMap::from([(
+                "b".to_string(),
+                Value::Map(BTreeMap::from([("c".to_string(), Value::Int(2))])),
+            )])),
+        )]);
+        let expanded = expand_merge_set_writes(vec![WriteOp::Set {
+            path: "users/dot".to_string(),
+            data: nested_child,
+            merge: true,
+        }])
+        .unwrap();
+        let (result, _) = validate(
+            &expanded,
+            Some(document([(
+                "a",
+                Value::Map(BTreeMap::from([("b".to_string(), Value::Int(5))])),
+            )])),
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "cannot update field path: field \"b\" is not a map"
         );
     }
 
