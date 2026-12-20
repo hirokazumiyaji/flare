@@ -158,6 +158,7 @@ The defaults apply both to library embedding and the `fl` CLI.
 | Bytes size | 50 MiB | Maximum byte size of one `Bytes` value |
 | Value bytes | 64 MiB | Total `Str` / `Bytes` content and `Map` key bytes in one value tree (`value byte limit exceeded`) |
 | Live binding bytes | 256 MiB | Aggregate `Str` / `Bytes` content and `Map` key bytes across every live variable binding; charged on `set_var` and released when the scope is dropped (`live binding byte limit exceeded`) |
+| Live binding nodes | 1,000,000 | Aggregate `Value` nodes across every live variable and parameter binding (the root counts as one, like `max_value_nodes`); charged on `set_var`, REPL reassignment releases the previous value's nodes, and dropping the scope releases its bindings (`live binding node limit exceeded`) |
 | File I/O | 10 MiB | Maximum byte size of one `IO.read` / `IO.write` payload |
 | Query results | 10,000 | Matching candidates scanned by one query (`limit` / `offset` apply afterward) |
 | In-memory backend bytes | 256 MiB | Aggregate payload of the in-memory Firestore documents plus the in-memory Storage objects. Rejected writes report `in-memory backend byte limit exceeded (max N)` and roll back; emulator backends are unaffected. |

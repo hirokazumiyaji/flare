@@ -1685,6 +1685,82 @@ d = c + c + c + c + c + c + c + c
 }
 
 #[test]
+fn many_integer_array_bindings_hit_the_live_binding_node_budget() {
+    // #522: range(0, 99999) is exactly 100,000 nodes and costs zero content
+    // bytes, so the byte budget alone would allow any number of bindings.
+    let limits = RuntimeLimits::default().with_max_live_binding_nodes(250_000);
+    let mut rt = runtime_with(limits);
+    let err = rt
+        .run("a = range(0, 99999)\nb = range(0, 99999)\nc = range(0, 99999)")
+        .unwrap_err();
+    assert_budget_error(err, "live binding node limit exceeded (max 250000)");
+    // The first two bindings remain usable and a later scalar run still works.
+    assert_eq!(rt.run("len(b)").unwrap(), Value::Int(99_999));
+    assert_eq!(rt.run("1 + 1").unwrap(), Value::Int(2));
+    // A third binding still cannot fit without freeing the earlier ones.
+    let err = rt.run("c = range(0, 99999)").unwrap_err();
+    assert_budget_error(err, "live binding node limit exceeded (max 250000)");
+}
+
+#[test]
+fn live_binding_nodes_cover_default_parameters_and_release_on_scope_drop() {
+    // The global `many` function binding itself is one node; each default is
+    // a 10,000-node integer array. Both parameters fit exactly at 20,000
+    // plus that one-node global.
+    let limits = RuntimeLimits::default().with_max_live_binding_nodes(20_001);
+    let mut rt = runtime_with(limits);
+    // Each default evaluates to a 10,000-node integer array. Both parameters
+    // fit exactly at 20,000; the temporary function scope must release them
+    // so repeated calls succeed.
+    let src = "fn many(a = range(0, 9999), b = range(0, 9999)) { 1 }\nmany()\nmany()\nmany()";
+    assert_eq!(rt.run(src).unwrap(), Value::Int(1));
+
+    // A block local holding a 15,000-node array is released each iteration.
+    let src = "3.times { |_| xs = range(0, 14999) }\n\"ok\"";
+    assert_eq!(rt.run(src).unwrap(), Value::Str("ok".to_string()));
+}
+
+#[test]
+fn staged_block_scopes_release_live_binding_bytes_and_nodes() {
+    // #522 regression: StagedBlockGuard::drop used to truncate scopes without
+    // returning their live-binding charges. Each 40-byte local must fit the
+    // 80-byte budget independently.
+    let limits = RuntimeLimits::default().with_max_live_binding_bytes(80);
+    let mut rt = runtime_with(limits);
+    let literal = "y".repeat(40);
+    for block in ["batch", "transaction"] {
+        let src = format!("5.times {{ |_| {block} {{ b = \"{literal}\" }} }}\n\"{block} ok\"");
+        assert_eq!(rt.run(&src).unwrap(), Value::Str(format!("{block} ok")));
+    }
+
+    // Node charges are also released for batch and transaction success/error
+    // paths, including across separate run() calls on one Runtime.
+    let node_limits = RuntimeLimits::default().with_max_live_binding_nodes(75_000);
+    let mut rt = runtime_with(node_limits);
+    for block in ["batch", "transaction"] {
+        let src = format!("{block} {{ xs = range(0, 49999) }}");
+        rt.run(&src).unwrap();
+    }
+    // If either staged block leaked its 50,000 nodes, this second run's
+    // 50,000-node binding would exceed the 75,000-node budget.
+    assert_eq!(
+        rt.run("ys = range(0, 49999)\nlen(ys)").unwrap(),
+        Value::Int(49_999)
+    );
+
+    // Error paths unwind and release their staged bindings too.
+    let mut error_rt = runtime_with(RuntimeLimits::default().with_max_live_binding_nodes(75_000));
+    let err = error_rt
+        .run("batch { xs = range(0, 49999); raise(\"abort\") }")
+        .unwrap_err();
+    assert!(format!("{err}").contains("abort"), "{err}");
+    assert_eq!(
+        error_rt.run("xs = range(0, 49999)\nlen(xs)").unwrap(),
+        Value::Int(49_999)
+    );
+}
+
+#[test]
 fn in_memory_firestore_rejects_writes_past_the_shared_byte_ceiling() {
     // #416: the in-memory backend tolerated unbounded growth within the
     // wall-clock budget. A finite `max_in_memory_backend_bytes` must

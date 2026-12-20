@@ -114,6 +114,16 @@ pub const DEFAULT_MAX_BYTES_SIZE: usize = 50 * 1024 * 1024;
 /// per-tree limit (one line of source can bind an 8 MiB value), so 256 MiB
 /// caps the sum across every scope.
 pub const DEFAULT_MAX_LIVE_BINDING_BYTES: usize = 256 * 1024 * 1024;
+/// Default aggregate ceiling for every live variable and parameter binding's
+/// node count.
+///
+/// [`DEFAULT_MAX_LIVE_BINDING_BYTES`] counts only content bytes, so values
+/// without string or byte payloads, such as `range(99999)` (a 100,000-node
+/// integer array), cost zero bytes each. Without a separate node ceiling a
+/// tiny script can bind any number of such arrays. One million nodes caps
+/// the sum across every live scope while still allowing ten maximum-size
+/// (`max_value_nodes`) values.
+pub const DEFAULT_MAX_LIVE_BINDING_NODES: usize = 1_000_000;
 pub const DEFAULT_BACKEND_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_MAX_FILE_IO_BYTES: usize = 10 * 1024 * 1024;
 /// Default aggregate byte ceiling for the in-memory Firestore and Storage
@@ -200,6 +210,16 @@ pub struct RuntimeLimits {
     /// Exceeding it is a positioned, uncatchable `BudgetError`:
     /// `live binding byte limit exceeded (max N)`.
     pub max_live_binding_bytes: Option<usize>,
+    /// Maximum aggregate node count across every live variable and parameter
+    /// binding.
+    ///
+    /// Counts the same nodes as [`Self::max_value_nodes`]: the root of each
+    /// bound value is one node and every child adds one. Charged at `set_var`
+    /// (REPL reassignment subtracts the previous value's nodes first) and
+    /// released when the enclosing function, block, `batch`, or `transaction`
+    /// scope is dropped. Exceeding it is a positioned, uncatchable
+    /// `BudgetError`: `live binding node limit exceeded (max N)`.
+    pub max_live_binding_nodes: Option<usize>,
     /// Per-call timeout propagated to Auth, Storage, and (unless overridden by
     /// [`Self::firestore_timeout`]) Firestore.
     ///
@@ -251,6 +271,7 @@ impl Default for RuntimeLimits {
             max_string_bytes: Some(DEFAULT_MAX_STRING_BYTES),
             max_bytes_size: Some(DEFAULT_MAX_BYTES_SIZE),
             max_live_binding_bytes: Some(DEFAULT_MAX_LIVE_BINDING_BYTES),
+            max_live_binding_nodes: Some(DEFAULT_MAX_LIVE_BINDING_NODES),
             backend_timeout: Some(Duration::from_millis(DEFAULT_BACKEND_TIMEOUT_MS)),
             firestore_timeout: None,
             max_file_io_bytes: Some(DEFAULT_MAX_FILE_IO_BYTES),
@@ -282,6 +303,7 @@ impl RuntimeLimits {
             max_string_bytes: None,
             max_bytes_size: None,
             max_live_binding_bytes: None,
+            max_live_binding_nodes: None,
             backend_timeout: None,
             firestore_timeout: None,
             max_file_io_bytes: None,
@@ -377,6 +399,11 @@ impl RuntimeLimits {
 
     pub fn with_max_live_binding_bytes(mut self, limit: usize) -> Self {
         self.max_live_binding_bytes = Some(limit);
+        self
+    }
+
+    pub fn with_max_live_binding_nodes(mut self, limit: usize) -> Self {
+        self.max_live_binding_nodes = Some(limit);
         self
     }
 

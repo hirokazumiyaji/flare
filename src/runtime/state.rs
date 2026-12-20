@@ -24,6 +24,11 @@ pub(crate) struct RuntimeState {
     /// top-level `v = big_string` is unmetered after the value itself passes
     /// the per-tree budget.
     pub(super) live_binding_bytes: usize,
+    /// Aggregate node count of every live variable and parameter binding,
+    /// charged on `set_var` and released when the enclosing scope is dropped.
+    /// Companion to [`Self::live_binding_bytes`] for values whose content
+    /// bytes are zero, such as arrays of integers.
+    pub(super) live_binding_nodes: usize,
     /// Set to `true` whenever a sensitive auth builtin (`auth_sign_in`,
     /// `auth_sign_up`, or their `Auth.*` method dispatch) is invoked during
     /// `run`. The REPL resets it at the start of every run and reads it after
@@ -47,6 +52,7 @@ impl RuntimeState {
             repl_mode: false,
             sensitive_auth_called: false,
             live_binding_bytes: 0,
+            live_binding_nodes: 0,
         }
     }
 }
