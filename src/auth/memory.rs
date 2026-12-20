@@ -12,10 +12,19 @@ use super::{
 /// they can advance past `expires_at` without `sleep`.
 pub type AuthClock = Arc<dyn Fn() -> i64 + Send + Sync + 'static>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct StoredUser {
     user: AuthUser,
     password: String,
+}
+
+impl std::fmt::Debug for StoredUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredUser")
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Deterministic, in-process Auth backend used by `run_script` and tests.
@@ -250,5 +259,24 @@ mod tests {
         assert!(!session.user.disabled);
         assert_eq!(auth.current_user().unwrap().unwrap().uid, session.user.uid);
         assert!(auth.session().is_some());
+    }
+
+    #[test]
+    fn debug_output_redacts_passwords_from_sign_up_and_seed_user() {
+        let mut auth = InMemoryAuth::default();
+        auth.sign_up("redact@example.com", "V3ry-S3cret-Passw0rd!")
+            .unwrap();
+        let debug = format!("{auth:?}");
+        assert!(!debug.contains("V3ry-S3cret-Passw0rd!"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+
+        let mut seeded = InMemoryAuth::default();
+        seeded.seed_user(
+            seeded_user("seeded-redact@example.com", false),
+            "Seeded-S3cret-Passw0rd!",
+        );
+        let debug = format!("{seeded:?}");
+        assert!(!debug.contains("Seeded-S3cret-Passw0rd!"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 }
