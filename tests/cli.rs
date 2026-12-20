@@ -2697,6 +2697,66 @@ fn fl_quiet_leaves_errors_and_exit_codes_alone() {
 }
 
 #[test]
+fn fl_final_result_respects_max_string_bytes_and_quiet_skips_formatting() {
+    // Eight U+0001 bytes are 8 bytes as a Str but expand to 64 bytes when
+    // inspected. An array of two such strings exceeds a 32-byte output limit
+    // even though the runtime value itself is well within the value budgets.
+    let control = "\u{0001}".repeat(8);
+    let script = format!("s = \"{control}\"\nv = [s, s]\nv");
+    let escaped = "\\u{0001}".repeat(8);
+    let expected = format!("=> [\"{escaped}\", \"{escaped}\"]\n");
+
+    let out = Command::new(FL_EXE)
+        .args(["--max-string-bytes", "32", "-e", &script])
+        .output()
+        .expect("spawn fl");
+    assert!(!out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: 1:1: string size limit exceeded (max 32)\n"
+    );
+
+    // --quiet never formats or prints the final result, so the same script
+    // succeeds without a budget error.
+    let out = Command::new(FL_EXE)
+        .args(["--quiet", "--max-string-bytes", "32", "-e", &script])
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+
+    // Values whose rendered representation fits keep the normal inspect form.
+    let out = Command::new(FL_EXE)
+        .args(["--max-string-bytes", "256", "-e", &script])
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+
+    // --unlimited disables the formatting limit along with the runtime bounds.
+    let out = Command::new(FL_EXE)
+        .args(["--unlimited", "-e", &script])
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
 fn fl_broken_stdout_pipe_exits_cleanly() {
     use std::io::{Read as _, Write as _};
     // Child writes many lines of output; we close stdin on our side after

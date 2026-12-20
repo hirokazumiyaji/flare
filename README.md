@@ -154,7 +154,7 @@ The defaults apply both to library embedding and the `fl` CLI.
 | Interpolation depth | 32 | Nested `"#{...}"` expressions |
 | Value nesting depth | 64 | Nesting of runtime `Value`s (root depth is 0; the limit is inclusive) |
 | Value nodes | 100,000 | Total runtime `Value` nodes (the root counts as one node) |
-| String size | 10 MiB | Maximum byte size of one `Str` |
+| String size | 10 MiB | Maximum byte size of one `Str`; also bounds `inspect` output and each `=>` result line (`--quiet` skips final-result formatting) |
 | Bytes size | 50 MiB | Maximum byte size of one `Bytes` value |
 | Value bytes | 64 MiB | Total `Str` / `Bytes` content and `Map` key bytes in one value tree (`value byte limit exceeded`) |
 | Live binding bytes | 256 MiB | Aggregate `Str` / `Bytes` content and `Map` key bytes across every live variable binding; charged on `set_var` and released when the scope is dropped (`live binding byte limit exceeded`) |
