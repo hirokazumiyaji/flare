@@ -1833,6 +1833,57 @@ set("{collection}/d3", {{n: 1}})
 }
 
 #[test]
+fn emulator_multi_filter_count_and_pages_match_in_memory_for_default_and_unlimited_budgets() {
+    // #525: candidate narrowing sends only one server filter. Aggregation and
+    // page pushdown must therefore not treat the remaining complete filters
+    // as already evaluated; otherwise count() over-counts and a pushed page
+    // is sliced before local filtering. Timestamp equality is included because
+    // build_where expands it into range bounds, which cannot be combined with
+    // the __name__ ORDER BY added by path-page pushdown.
+    if emulator().is_none() {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    }
+    let collection = test_collection("multi_complete_filters");
+    let script = format!(
+        r#"set("{collection}/a", {{kind: "match", active: false, ts: timestamp(100)}})
+set("{collection}/b", {{kind: "match", active: true, ts: timestamp(100)}})
+set("{collection}/c", {{kind: "other", active: true, ts: timestamp(100)}})
+set("{collection}/d", {{kind: "match", active: true, ts: timestamp(200)}})
+q = col("{collection}").where("kind", "==", "match").where("active", "==", true)
+tq = col("{collection}").where("kind", "==", "match").where("ts", "==", timestamp(100))
+r = col("{collection}").where("kind", "==", "match").where("active", ">", false)
+[
+  q.get().len(),
+  q.count(),
+  q.limit(1).get().map {{ |row| row["__name__"] }},
+  q.offset(1).limit(1).get().map {{ |row| row["__name__"] }},
+  tq.get().len(),
+  tq.count(),
+  tq.limit(1).get().map {{ |row| row["__name__"] }},
+  tq.offset(1).limit(1).get().map {{ |row| row["__name__"] }},
+  r.get().len(),
+  r.count(),
+]"#
+    );
+    let expected = Value::Array(vec![
+        Value::Int(2),
+        Value::Int(2),
+        Value::Array(vec![Value::Str(format!("{collection}/b"))]),
+        Value::Array(vec![Value::Str(format!("{collection}/d"))]),
+        Value::Int(2),
+        Value::Int(2),
+        Value::Array(vec![Value::Str(format!("{collection}/a"))]),
+        Value::Array(vec![Value::Str(format!("{collection}/b"))]),
+        Value::Int(2),
+        Value::Int(2),
+    ]);
+    for limits in [RuntimeLimits::default(), RuntimeLimits::unlimited()] {
+        assert_parity_ok_with_limits(&script, || emulator().unwrap(), limits, expected.clone());
+    }
+}
+
+#[test]
 fn emulator_unpaged_count_matches_get_len_for_local_filters() {
     // Same contract as `unpaged_count_matches_get_len_for_local_and_multi_and_filters`.
     // Reproduces the array_contains case from issue #253: get().len() must equal
