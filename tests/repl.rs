@@ -1080,3 +1080,87 @@ fn repl_result_display_respects_max_string_bytes_in_stream_and_interactive() {
         expected_stderr
     );
 }
+/// #517: the runtime layer must trip as soon as a credential-bearing auth
+/// builtin is selected, not only after email/password validation succeeds.
+#[test]
+fn repl_skips_history_for_wrapper_auth_calls_rejected_by_validation() {
+    use flare::repl::run_repl_loop;
+    use rustyline::error::ReadlineError;
+    use std::cell::RefCell;
+
+    let inputs = [
+        "fn login(e, p) { Auth.sign_in(e, p) }",
+        "fn signup(e, p) { auth_sign_up(e, p) }",
+        r#"login("victim@example.com", "short")"#,
+        r#"login("not-an-email", "correct-horse-battery-staple")"#,
+        r#"signup("victim2@example.com", "12345")"#,
+        r#"signup("victim3@example.com", 12345)"#,
+        r#"pw = "hunter22""#,
+    ];
+    let mut iter = inputs
+        .iter()
+        .map(|line| Ok((*line).to_string()))
+        .chain(std::iter::once(Err(ReadlineError::Eof)));
+
+    let history: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    run_repl_loop(
+        &mut rt,
+        |_rt, _prompt| iter.next().unwrap_or(Err(ReadlineError::Eof)),
+        |entry| history.borrow_mut().push(entry.to_string()),
+        &mut stdout,
+        &mut stderr,
+    )
+    .unwrap();
+
+    let stderr = String::from_utf8(stderr).unwrap();
+    for expected in [
+        "auth password must be at least 6 characters",
+        "invalid auth email",
+        "expected string argument",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "missing {expected:?} in {stderr}"
+        );
+    }
+    let recorded = history.into_inner();
+    for call in [
+        r#"login("victim@example.com""#,
+        r#"login("not-an-email""#,
+        r#"signup("victim2@example.com""#,
+        r#"signup("victim3@example.com""#,
+    ] {
+        assert!(
+            !recorded.iter().any(|entry| entry.contains(call)),
+            "credential-bearing wrapper call {call:?} was persisted: {recorded:?}"
+        );
+    }
+    assert!(
+        recorded.iter().any(|e| e == r#"pw = "hunter22""#),
+        "an unrelated variable assignment must remain recorded: {recorded:?}"
+    );
+}
+
+#[test]
+fn validation_failures_still_mark_the_runtime_call_sensitive() {
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    let cases = [
+        r#"auth_sign_in("victim@example.com", "short")"#,
+        r#"Auth.sign_in("not-an-email", "correct-horse-battery-staple")"#,
+        r#"auth_sign_up("victim@example.com", 12345)"#,
+        r#"Auth.sign_up("victim@example.com")"#,
+    ];
+    for script in cases {
+        assert!(rt.run(script).is_err(), "{script} must fail validation");
+        assert!(
+            rt.took_sensitive_auth_call(),
+            "{script} must mark the run sensitive before validation"
+        );
+        // The next run resets the flag as before.
+        rt.run("1 + 1").unwrap();
+        assert!(!rt.took_sensitive_auth_call());
+    }
+}

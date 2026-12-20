@@ -1256,6 +1256,14 @@ impl Evaluator<'_> {
         call_span: Span,
     ) -> Result<ExecFlow, Box<dyn Error>> {
         {
+            // The runtime history filter must observe every attempt to dispatch
+            // a credential-bearing auth builtin, before keyword/contract,
+            // type, validation, or service checks can fail.
+            if receiver.is_none()
+                && lookup_global_builtin(name).is_some_and(is_sensitive_auth_builtin)
+            {
+                self.sensitive_auth_called = true;
+            }
             // Validate the call shape before evaluating argument
             // expressions.  Invalid calls must not be able to perform
             // writes (or other side effects) before their contract error
@@ -1286,6 +1294,9 @@ impl Evaluator<'_> {
             let spec = if let Some(rec @ Value::Module(module)) = receiver_value.as_ref() {
                 match lookup_module_builtin(*module, name) {
                     Some(spec) => {
+                        if is_sensitive_auth_builtin(spec) {
+                            self.sensitive_auth_called = true;
+                        }
                         let label = format!("{}.{name}", module.name());
                         validate_call_contract(
                             &label,
@@ -1311,6 +1322,9 @@ impl Evaluator<'_> {
                 validate_method_call(rec, name, positional_arg_count(args), &keyword_names, block)?;
                 None
             } else if let Some(spec) = lookup_global_builtin(name) {
+                if is_sensitive_auth_builtin(spec) {
+                    self.sensitive_auth_called = true;
+                }
                 validate_call_contract(
                     name,
                     positional_arg_count(args),
@@ -1645,6 +1659,10 @@ impl Evaluator<'_> {
             Err(CapabilityError::new(service).into())
         }
     }
+}
+
+fn is_sensitive_auth_builtin(spec: BuiltinSpec) -> bool {
+    spec.module == Some(BuiltinModule::Auth) && matches!(spec.method, "sign_in" | "sign_up")
 }
 
 /// Map a typed backend sub-category to the `rescue` code string. Script
