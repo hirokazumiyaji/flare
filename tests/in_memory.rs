@@ -180,9 +180,11 @@ fn document_name_array_contains_filters_are_rejected() {
 
 #[test]
 fn where_supports_doc_ref_values_for_reference_operators() {
-    // The in-memory backend can hold DocRef values directly; the emulator
-    // fixture for the same query is seeded through the SDK because its
-    // language-facing write codec intentionally rejects reference writes.
+    // The in-memory backend holds DocRef values directly, and the emulator
+    // write codec also encodes references as native ReferenceValues. The
+    // emulator test's external-reference fixture is still seeded through the
+    // SDK because scripts cannot create references to another project or
+    // database (§3).
     let out = run_script(
         r#"owner = doc("users/owner")
 set("users/ref_eq", {owner: owner, members: [owner], meta: {owner: owner}})
@@ -4092,9 +4094,8 @@ get("users/fixed_clock")
 
 #[test]
 fn set_rejects_unsupported_values_recursively() {
-    // `doc()` は意図的にここに入らない。in-memory は参照を直接保持し、
-    // emulator の write codec だけが `unsupported value in emulator write`
-    // で拒否する(spec §7)。同じ値を両バックエンドで違う結論にしない。
+    // `doc()` はここに入らない。DocRef は両バックエンドで書き込み可能で、
+    // emulator の write codec も ReferenceValue として保存する (§6, §7)。
     let cases = [
         "fn f() { 1 }\nset(\"users/write_set_func\", {value: f})",
         "set(\"users/write_set_collection\", {value: col(\"users\")})",

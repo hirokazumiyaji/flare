@@ -464,6 +464,23 @@ mod tests {
     }
 
     #[test]
+    fn storage_paths_are_limited_to_1024_utf8_bytes() {
+        validate_storage_path(&"a".repeat(1024)).unwrap();
+        let err = validate_storage_path(&"a".repeat(1025)).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("invalid storage object path"), "{message}");
+        assert!(message.contains("path exceeds 1024 bytes"), "{message}");
+
+        // The limit counts UTF-8 bytes, not characters.
+        validate_storage_path(&"あ".repeat(341)).unwrap();
+        let err = validate_storage_path(&"あ".repeat(342)).unwrap_err();
+        assert!(
+            format!("{err}").contains("path exceeds 1024 bytes"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn content_type_validation_is_clear() {
         validate_content_type("image/png").unwrap();
         validate_content_type("text/plain; charset=utf-8").unwrap();
