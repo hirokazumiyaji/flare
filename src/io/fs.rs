@@ -74,7 +74,10 @@ impl Io for StdIo {
         let mut buf = Vec::new();
         match max_bytes {
             Some(limit) => {
-                let mut take = file.take(limit as u64 + 1);
+                // `usize::MAX` is a valid explicit budget (notably on 64-bit
+                // hosts). Adding one must not overflow in debug builds or
+                // wrap to `take(0)` (silently reading nothing) in release.
+                let mut take = file.take((limit as u64).saturating_add(1));
                 take.read_to_end(&mut buf)
                     .map_err(|e| error_with_path(path, e))?;
                 if buf.len() > limit {
@@ -265,4 +268,22 @@ fn create_temp_file(path: &Path, mode: u32) -> std::io::Result<(PathBuf, std::fs
         std::io::ErrorKind::AlreadyExists,
         "could not create a unique temporary file",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_accepts_usize_max_as_an_unbounded_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.txt");
+        std::fs::write(&path, b"abc").unwrap();
+        let io = StdIo;
+        assert_eq!(io.read(&path, Some(usize::MAX)).unwrap(), b"abc");
+        assert_eq!(io.read(&path, Some(usize::MAX - 1)).unwrap(), b"abc");
+        assert_eq!(io.read(&path, Some(3)).unwrap(), b"abc");
+        let err = io.read(&path, Some(2)).unwrap_err().to_string();
+        assert!(err.contains("max file io bytes (2)"), "{err}");
+    }
 }

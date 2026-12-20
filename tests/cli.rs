@@ -2791,3 +2791,26 @@ fn fl_broken_stdout_pipe_exits_cleanly() {
     // Keep the clippy import happy on platforms where neither branch above is reached.
     let _ = std::io::stdout().flush();
 }
+
+#[test]
+fn fl_max_file_io_bytes_usize_max_reads_the_whole_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.txt");
+    std::fs::write(&path, "abc").unwrap();
+    let script = format!(r#"File.read("{}")"#, path.display());
+    let out = Command::new(FL_EXE)
+        .args([
+            "--max-file-io-bytes",
+            &usize::MAX.to_string(),
+            "-e",
+            &script,
+        ])
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> \"abc\"\n");
+}
