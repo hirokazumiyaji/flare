@@ -83,6 +83,65 @@ impl ParseBudget {
     }
 }
 
+/// Incremental limits for `CSV.parse`: the root array exists from the start,
+/// and every cloned header key / cell string is charged before it is built so
+/// repeated headers cannot amplify a small input past `max_value_bytes`.
+struct CsvParseBudget {
+    nodes: usize,
+    bytes: usize,
+    max_nodes: Option<usize>,
+    max_string_bytes: Option<usize>,
+    max_value_bytes: Option<usize>,
+}
+
+impl CsvParseBudget {
+    fn new(rt: &Evaluator<'_>) -> Self {
+        Self {
+            nodes: 1,
+            bytes: 0,
+            max_nodes: rt.state.limits.max_value_nodes,
+            max_string_bytes: rt.state.limits.max_string_bytes,
+            max_value_bytes: rt.state.limits.max_value_bytes,
+        }
+    }
+
+    fn charge_node(&mut self) -> Result<(), Box<dyn Error>> {
+        self.nodes = self.nodes.saturating_add(1);
+        if let Some(limit) = self.max_nodes {
+            if self.nodes > limit {
+                return Err(BudgetError::new(format!(
+                    "resource limit exceeded: max value nodes ({limit})"
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_string(&self, len: usize) -> Result<(), Box<dyn Error>> {
+        if let Some(limit) = self.max_string_bytes {
+            if len > limit {
+                return Err(
+                    BudgetError::new(format!("string size limit exceeded (max {limit})")).into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, added: usize) -> Result<(), Box<dyn Error>> {
+        self.bytes = self.bytes.saturating_add(added);
+        if let Some(limit) = self.max_value_bytes {
+            if self.bytes > limit {
+                return Err(
+                    BudgetError::new(format!("value byte limit exceeded (max {limit})")).into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum CodecKind {
     Json,
@@ -592,8 +651,7 @@ pub fn builtin_csv_parse(
         .has_headers(headers_enabled)
         .from_reader(text.as_bytes());
 
-    let max_nodes = rt.state.limits.max_value_nodes;
-    let mut total_nodes: usize = 1;
+    let mut budget = CsvParseBudget::new(rt);
 
     let val = if headers_enabled {
         let raw_headers = reader
@@ -602,15 +660,8 @@ pub fn builtin_csv_parse(
         let mut headers = Vec::new();
         let mut seen_headers = BTreeMap::new();
         for (col, h) in raw_headers.iter().enumerate() {
-            total_nodes = total_nodes.saturating_add(1);
-            if let Some(limit) = max_nodes {
-                if total_nodes > limit {
-                    return Err(BudgetError::new(format!(
-                        "resource limit exceeded: max value nodes ({limit})"
-                    ))
-                    .into());
-                }
-            }
+            budget.charge_node()?;
+            budget.check_string(h.len())?;
             let header = h.to_string();
             if let Some(first_col) = seen_headers.get(&header) {
                 return Err(format!(
@@ -624,28 +675,14 @@ pub fn builtin_csv_parse(
         let mut rows = Vec::new();
         for record_res in reader.records() {
             let record = record_res.map_err(|e| format!("CSV.parse record error: {e}"))?;
-            total_nodes = total_nodes.saturating_add(1);
+            budget.charge_node()?;
             let mut map = BTreeMap::new();
             for (i, header) in headers.iter().enumerate() {
                 let field_str = record.get(i).unwrap_or("");
-                total_nodes = total_nodes.saturating_add(1);
-                if let Some(limit) = max_nodes {
-                    if total_nodes > limit {
-                        return Err(BudgetError::new(format!(
-                            "resource limit exceeded: max value nodes ({limit})"
-                        ))
-                        .into());
-                    }
-                }
+                budget.charge_node()?;
+                budget.check_string(field_str.len())?;
+                budget.charge_bytes(header.len().saturating_add(field_str.len()))?;
                 map.insert(header.clone(), Value::Str(field_str.to_string()));
-            }
-            if let Some(limit) = max_nodes {
-                if total_nodes > limit {
-                    return Err(BudgetError::new(format!(
-                        "resource limit exceeded: max value nodes ({limit})"
-                    ))
-                    .into());
-                }
             }
             rows.push(Value::Map(map));
         }
@@ -654,27 +691,13 @@ pub fn builtin_csv_parse(
         let mut rows = Vec::new();
         for record_res in reader.records() {
             let record = record_res.map_err(|e| format!("CSV.parse record error: {e}"))?;
-            total_nodes = total_nodes.saturating_add(1);
+            budget.charge_node()?;
             let mut row = Vec::new();
             for f in record.iter() {
-                total_nodes = total_nodes.saturating_add(1);
-                if let Some(limit) = max_nodes {
-                    if total_nodes > limit {
-                        return Err(BudgetError::new(format!(
-                            "resource limit exceeded: max value nodes ({limit})"
-                        ))
-                        .into());
-                    }
-                }
+                budget.charge_node()?;
+                budget.check_string(f.len())?;
+                budget.charge_bytes(f.len())?;
                 row.push(Value::Str(f.to_string()));
-            }
-            if let Some(limit) = max_nodes {
-                if total_nodes > limit {
-                    return Err(BudgetError::new(format!(
-                        "resource limit exceeded: max value nodes ({limit})"
-                    ))
-                    .into());
-                }
             }
             rows.push(Value::Array(row));
         }
