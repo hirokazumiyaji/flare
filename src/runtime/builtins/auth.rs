@@ -14,6 +14,7 @@ pub fn builtin_auth_sign_up(
     kwargs: BTreeMap<String, Value>,
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
+    rt.state.sensitive_auth_called = true;
     reject_auth_call_args("auth_sign_up", &args, &kwargs, block)?;
     let email = expect_string(args.first())?.to_string();
     let password = expect_string(args.get(1))?.to_string();
@@ -23,7 +24,6 @@ pub fn builtin_auth_sign_up(
     // category is preserved for `try/rescue` code branching.
     validate_email(&email).map_err(auth_validation_err)?;
     validate_password(&password).map_err(auth_validation_err)?;
-    rt.state.sensitive_auth_called = true;
     let session = rt
         .services
         .auth
@@ -38,12 +38,12 @@ pub fn builtin_auth_sign_in(
     kwargs: BTreeMap<String, Value>,
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
+    rt.state.sensitive_auth_called = true;
     reject_auth_call_args("auth_sign_in", &args, &kwargs, block)?;
     let email = expect_string(args.first())?.to_string();
     let password = expect_string(args.get(1))?.to_string();
     validate_email(&email).map_err(auth_validation_err)?;
     validate_password(&password).map_err(auth_validation_err)?;
-    rt.state.sensitive_auth_called = true;
     let session = rt
         .services
         .auth
