@@ -1,9 +1,10 @@
 use std::error::Error;
 
 use crate::auth::AuthSession;
+use crate::error::BudgetError;
 use crate::runtime::contract::CallContract;
 use crate::runtime::error::RuntimeError;
-use crate::runtime::evaluator::ExecFlow;
+use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::{check_timestamp_range, expect_int};
 use crate::value::{Timestamp, Value};
 
@@ -51,6 +52,7 @@ pub fn eval_timestamp_method(
 }
 
 pub fn eval_bytes_method(
+    rt: &mut Evaluator<'_>,
     bytes: Vec<u8>,
     name: &str,
     _args: Vec<Value>,
@@ -62,9 +64,19 @@ pub fn eval_bytes_method(
                 .map_err(|e| format!("invalid UTF-8 at byte {}", e.utf8_error().valid_up_to()))?;
             Ok(ExecFlow::Value(Value::Str(s)))
         }
-        "to_array" => Ok(ExecFlow::Value(Value::Array(
-            bytes.into_iter().map(|b| Value::Int(b as i64)).collect(),
-        ))),
+        "to_array" => {
+            if let Some(max) = rt.limits.max_value_nodes {
+                let total_nodes = bytes.len().saturating_add(1);
+                if total_nodes > max {
+                    return Err(
+                        BudgetError::new(format!("value node limit exceeded (max {max})")).into(),
+                    );
+                }
+            }
+            Ok(ExecFlow::Value(Value::Array(
+                bytes.into_iter().map(|b| Value::Int(b as i64)).collect(),
+            )))
+        }
         _ => Err(RuntimeError::UnknownMethod {
             receiver: "bytes".to_string(),
             name: name.to_string(),

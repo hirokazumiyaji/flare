@@ -153,7 +153,7 @@ The defaults apply both to library embedding and the `fl` CLI.
 | Parser depth | 32 | Nesting of parentheses, literals, method/index chains, binary operators, `else if` chains, and similar constructs |
 | Interpolation depth | 32 | Nested `"#{...}"` expressions |
 | Value nesting depth | 64 | Nesting of runtime `Value`s (root depth is 0; the limit is inclusive) |
-| Value nodes | 100,000 | Total runtime `Value` nodes (the root counts as one node) |
+| Value nodes | 100,000 | Total runtime `Value` nodes (the root counts as one node); charged incrementally for array/map literals, `array`/argument tuples, `map`/`map_with_index` results, `sort_by` temporary keys, and checked before `bytes.to_array()` allocates |
 | String size | 10 MiB | Maximum byte size of one `Str`; also bounds `inspect` output and each `=>` result line (`--quiet` skips final-result formatting) |
 | Bytes size | 50 MiB | Maximum byte size of one `Bytes` value |
 | Value bytes | 64 MiB | Total `Str` / `Bytes` content and `Map` key bytes in one value tree (`value byte limit exceeded`) |

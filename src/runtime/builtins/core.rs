@@ -118,6 +118,10 @@ pub fn builtin_array(
     for value in &args {
         rt.charge_value_tree(&mut bytes, value)?;
     }
+    let mut nodes = 1usize;
+    for value in &args {
+        rt.charge_value_subtree_nodes(&mut nodes, value)?;
+    }
     Ok(ExecFlow::Value(Value::Array(args)))
 }
 
