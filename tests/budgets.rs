@@ -1737,3 +1737,112 @@ fn in_memory_storage_rejects_uploads_past_the_shared_byte_ceiling() {
         .unwrap_err();
     assert_budget_error(err, "in-memory backend byte limit exceeded (max 50)");
 }
+
+#[test]
+fn in_memory_firestore_and_storage_share_one_byte_ceiling() {
+    // #520: the documented aggregate covers both in-memory stores together.
+    // Firestore entity_bytes = 1-byte key + 60-byte value = 61; Storage = 60.
+    // Each is under 100, but together they are 121.
+    let forty = "x".repeat(60);
+    let firestore_first = format!(
+        r#"set("c/a", {{v: "{forty}"}})
+storage_upload("p/a", bytes("{forty}"))"#
+    );
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(100));
+    let err = rt.run(&firestore_first).unwrap_err();
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 100)");
+    assert!(
+        rt.run(r#"storage_metadata("p/a")"#).is_err(),
+        "the rejected Storage upload must leave no object behind"
+    );
+    assert!(matches!(rt.run(r#"get("c/a")"#).unwrap(), Value::Map(_)));
+
+    let thirty = "y".repeat(30);
+    let storage_first = format!(
+        r#"storage_upload("p/a", bytes("{thirty}"))
+set("c/a", {{v: "{forty}"}})"#
+    );
+    // 30 + 61 = 91 > 80, while each store alone is under 80.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(80));
+    let err = rt.run(&storage_first).unwrap_err();
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 80)");
+    assert_eq!(rt.run(r#"get("c/a")"#).unwrap(), Value::Nil);
+    assert_eq!(
+        rt.run(r#"len(storage_download("p/a"))"#).unwrap(),
+        Value::Int(30)
+    );
+}
+
+#[test]
+fn shared_byte_ceiling_releases_on_replace_delete_and_rollback() {
+    let sixty = "x".repeat(60);
+    let thirty = "y".repeat(30);
+    let twenty = "z".repeat(20);
+    let script = format!(
+        r#"set("c/a", {{v: "{sixty}"}})
+storage_upload("p/a", bytes("{thirty}"))
+storage_upload("p/a", bytes("{twenty}"))
+storage_delete("p/a")
+"#
+    );
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(100));
+    rt.run(&script).unwrap();
+    // Firestore holds 61 bytes, so at most 39 Storage bytes remain.
+    let exact = "q".repeat(39);
+    rt.run(&format!(r#"storage_upload("p/b", bytes("{exact}"))"#))
+        .unwrap();
+    let over = "q".repeat(40);
+    let err = rt
+        .run(&format!(r#"storage_upload("p/c", bytes("{over}"))"#))
+        .unwrap_err();
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 100)");
+    assert!(
+        rt.run(r#"storage_metadata("p/c")"#).is_err(),
+        "the rejected Storage upload must leave no object behind"
+    );
+
+    // A rejected Firestore batch must give its ledger reservation back.
+    let thirty = "s".repeat(30);
+    let plain_batch = format!(
+        r#"batch {{
+  set("c/rollback", {{v: "{sixty}"}})
+  set("c/overflow", {{v: "{twenty}"}})
+}}"#
+    );
+    let err = rt.run(&plain_batch).unwrap_err();
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 100)");
+    assert_eq!(rt.run(r#"get("c/rollback")"#).unwrap(), Value::Nil);
+    assert_eq!(rt.run(r#"get("c/overflow")"#).unwrap(), Value::Nil);
+    // Shared usage is back to Firestore 61; the previously stored 39-byte
+    // object can be replaced with another 39-byte object but not 40.
+    rt.run(&format!(r#"storage_upload("p/b", bytes("{thirty}"))"#))
+        .unwrap();
+    rt.run(&format!(r#"storage_upload("p/b", bytes("{exact}"))"#))
+        .unwrap();
+    let err = rt
+        .run(&format!(r#"storage_upload("p/b", bytes("{over}"))"#))
+        .unwrap_err();
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 100)");
+}
+
+#[test]
+fn shared_byte_ceiling_can_be_changed_with_set_limits() {
+    let sixty = "x".repeat(60);
+    let thirty = "y".repeat(30);
+    let script = format!(
+        r#"set("c/a", {{v: "{sixty}"}})
+storage_upload("p/a", bytes("{thirty}"))"#
+    );
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(500));
+    rt.run(&script).unwrap();
+    // Lowering the limit below current usage must not double-count or lose
+    // the current 61 + 30 = 91 byte contribution.
+    rt.set_limits(RuntimeLimits::default().with_max_in_memory_backend_bytes(91));
+    rt.run(r#"storage_upload("p/b", bytes([1]))"#).unwrap_err();
+    rt.set_limits(RuntimeLimits::default().with_max_in_memory_backend_bytes(92));
+    rt.run(r#"storage_upload("p/b", bytes([1]))"#).unwrap();
+    assert_eq!(
+        rt.run(r#"len(storage_download("p/b"))"#).unwrap(),
+        Value::Int(1)
+    );
+}

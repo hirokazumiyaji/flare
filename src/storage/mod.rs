@@ -242,6 +242,13 @@ pub trait Storage {
     /// and keep the compatibility no-op.
     fn set_max_total_bytes(&mut self, _max_total_bytes: Option<usize>) {}
 
+    /// Attach the shared in-memory Firestore + Storage byte ledger.
+    ///
+    /// The runtime calls this so the documented aggregate ceiling covers both
+    /// in-memory stores together. Remote and third-party backends keep the
+    /// compatibility no-op.
+    fn set_shared_memory_budget(&mut self, _budget: Option<crate::limits::SharedByteBudget>) {}
+
     fn supports_backend_timeout(&self) -> bool {
         false
     }
@@ -276,6 +283,9 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
     }
     fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
         (**self).set_max_total_bytes(max_total_bytes)
+    }
+    fn set_shared_memory_budget(&mut self, budget: Option<crate::limits::SharedByteBudget>) {
+        (**self).set_shared_memory_budget(budget)
     }
     fn supports_backend_timeout(&self) -> bool {
         (**self).supports_backend_timeout()
@@ -316,6 +326,9 @@ impl<T: Storage + ?Sized> Storage for &mut T {
     }
     fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
         (**self).set_max_total_bytes(max_total_bytes)
+    }
+    fn set_shared_memory_budget(&mut self, budget: Option<crate::limits::SharedByteBudget>) {
+        (**self).set_shared_memory_budget(budget)
     }
     fn supports_backend_timeout(&self) -> bool {
         (**self).supports_backend_timeout()

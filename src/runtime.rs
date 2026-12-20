@@ -10,7 +10,7 @@ use crate::error::{BudgetError, CapabilityError, FlareError, ServiceId, Span, Us
 use crate::firestore::{
     validate_document_path_elements, validate_firestore_id, Firestore, WriteOp,
 };
-use crate::limits::{RuntimeLimits, RuntimeUsage};
+use crate::limits::{RuntimeLimits, RuntimeUsage, SharedByteBudget};
 use crate::parser::Parser;
 use crate::services::ServiceAccess;
 use crate::services::Services;
@@ -65,6 +65,7 @@ fn apply_backend_limits<F: Firestore>(fs: &mut F, limits: &RuntimeLimits) {
 pub struct Runtime<F: Firestore, S: Storage = InMemoryStorage> {
     services: Services<F, S>,
     state: RuntimeState,
+    shared_budget: SharedByteBudget,
 }
 
 impl<F: Firestore> Runtime<F, InMemoryStorage> {
@@ -137,9 +138,17 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         services
             .storage
             .set_max_total_bytes(limits.max_in_memory_backend_bytes);
+        let shared_budget = SharedByteBudget::new(limits.max_in_memory_backend_bytes);
+        services
+            .firestore
+            .set_shared_memory_budget(Some(shared_budget.clone()));
+        services
+            .storage
+            .set_shared_memory_budget(Some(shared_budget.clone()));
         Self {
             services,
             state: RuntimeState::new(limits),
+            shared_budget,
         }
     }
 
@@ -204,6 +213,14 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         self.services
             .storage
             .set_max_total_bytes(limits.max_in_memory_backend_bytes);
+        self.shared_budget
+            .set_max(limits.max_in_memory_backend_bytes);
+        self.services
+            .firestore
+            .set_shared_memory_budget(Some(self.shared_budget.clone()));
+        self.services
+            .storage
+            .set_shared_memory_budget(Some(self.shared_budget.clone()));
     }
 
     /// Return a snapshot of the counters consumed by the most recent run.
