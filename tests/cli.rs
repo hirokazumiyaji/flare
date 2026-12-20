@@ -589,6 +589,64 @@ fn fl_open_ended_stdin_without_eof_stops_at_the_source_budget() {
 }
 
 #[test]
+fn fl_stream_repl_reports_oversized_unterminated_line_without_eof() {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let mut child = Command::new(FL_EXE)
+        .args(["--repl", "--max-source-bytes", "1024"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fl");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+
+    let (tx, rx) = mpsc::channel();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        let result = reader.read_line(&mut line);
+        let _ = tx.send((result, line));
+    });
+
+    // More than the source budget, with no newline and with stdin kept open.
+    stdin.write_all(&vec![b'a'; 2048]).expect("write stdin");
+    stdin.flush().expect("flush stdin");
+    let (read_result, diagnostic) = match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => result,
+        Err(error) => {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_reader.join();
+            panic!("stream REPL did not report the budget breach before EOF: {error}");
+        }
+    };
+    read_result.expect("read stderr");
+    assert_eq!(
+        diagnostic.trim_end(),
+        "error: source size limit exceeded (max 1024)"
+    );
+
+    // Finish the over-budget physical line and send a valid next line. The
+    // remainder is discarded and the REPL evaluates the next line normally.
+    stdin
+        .write_all(b"\n1 + 1\n")
+        .expect("write continuation and next line");
+    drop(stdin);
+    let status = child.wait().expect("wait fl");
+    assert!(status.success(), "stream REPL should exit cleanly");
+    let mut output = String::new();
+    stdout.read_to_string(&mut output).expect("read stdout");
+    assert_eq!(output, "=> 2\n");
+    stderr_reader.join().expect("join stderr reader");
+}
+
+#[test]
 fn fl_unlimited_disables_the_source_read_budget() {
     let mut source = vec![b' '; 2 * DEFAULT_MAX_SOURCE_BYTES];
     source.extend_from_slice(b"1 + 1");

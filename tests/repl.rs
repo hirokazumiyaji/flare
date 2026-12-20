@@ -949,3 +949,85 @@ fn repl_skips_history_for_wrapper_sign_in_and_records_variable_assignments() {
         "a password assigned on its own line must still be recorded: {recorded:?}"
     );
 }
+
+/// A logical multi-megabyte physical line produced without allocating it in
+/// the test, followed by a complete script line. This exercises the bounded
+/// stream reader's discard path and proves the REPL continues afterward.
+struct HugeLineThenTail {
+    remaining: usize,
+    tail: std::io::Cursor<&'static [u8]>,
+}
+
+impl std::io::Read for HugeLineThenTail {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining > 0 {
+            let count = self.remaining.min(buf.len());
+            buf[..count].fill(b'a');
+            self.remaining -= count;
+            return Ok(count);
+        }
+        std::io::Read::read(&mut self.tail, buf)
+    }
+}
+
+#[test]
+fn repl_stream_oversized_physical_line_is_bounded_and_recovers() {
+    let limits = flare::RuntimeLimits::default().with_max_source_bytes(1024);
+    let mut rt = Runtime::with_limits(InMemoryFirestore::default(), limits);
+    let input = std::io::BufReader::new(HugeLineThenTail {
+        remaining: 8 * 1024 * 1024,
+        tail: std::io::Cursor::new(b"\n1 + 1\n"),
+    });
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+
+    run_stream(&mut rt, input, &mut stdout, &mut stderr).unwrap();
+
+    assert_eq!(String::from_utf8(stdout).unwrap(), "=> 2\n");
+    assert_eq!(
+        String::from_utf8(stderr).unwrap(),
+        "error: source size limit exceeded (max 1024)\n"
+    );
+}
+
+#[test]
+fn repl_stream_source_budget_preserves_exact_limit_multiline_and_unlimited() {
+    // A line exactly at the budget succeeds even without a trailing newline.
+    let mut rt = Runtime::with_limits(
+        InMemoryFirestore::default(),
+        flare::RuntimeLimits::default().with_max_source_bytes(5),
+    );
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    run_stream(&mut rt, &b"1 + 1"[..], &mut stdout, &mut stderr).unwrap();
+    assert_eq!(String::from_utf8(stdout).unwrap(), "=> 2\n");
+    assert!(stderr.is_empty());
+
+    // CRLF input, multiline continuation, and a later line all fit the same
+    // per-line and cumulative budget.
+    let mut rt = Runtime::with_limits(
+        InMemoryFirestore::default(),
+        flare::RuntimeLimits::default().with_max_source_bytes(64),
+    );
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let input = b"fn add(a, b) {\r\n  a + b\r\n}\r\nadd(20, 22)\r\n";
+    run_stream(&mut rt, &input[..], &mut stdout, &mut stderr).unwrap();
+    assert_eq!(String::from_utf8(stdout).unwrap(), "=> nil\n=> 42\n");
+    assert!(stderr.is_empty());
+
+    // With max_source_bytes disabled, a line longer than the default CLI
+    // source budget is still read and evaluated as before.
+    let mut limits = flare::RuntimeLimits::default();
+    limits.max_source_bytes = None;
+    let mut rt = Runtime::with_limits(InMemoryFirestore::default(), limits);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let input = format!(
+        "#{}\r\n1 + 1\n",
+        "a".repeat(flare::DEFAULT_MAX_SOURCE_BYTES + 32)
+    );
+    run_stream(&mut rt, input.as_bytes(), &mut stdout, &mut stderr).unwrap();
+    assert_eq!(String::from_utf8(stdout).unwrap(), "=> nil\n=> 2\n");
+    assert!(stderr.is_empty());
+}
