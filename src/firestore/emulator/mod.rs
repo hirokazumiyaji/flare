@@ -386,6 +386,7 @@ impl Firestore for FirestoreEmulator {
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
+        let writes = writes::expand_merge_set_writes(writes)?;
         let sdk_writes = writes::write_ops_to_sdk_writes(
             &self.client.project_id,
             &writes,
@@ -654,6 +655,7 @@ impl Firestore for FirestoreEmulator {
         // pending-rollback path) instead of dropping the id and risking a
         // non-idempotent retry.
         let tid = self.transaction_id.clone().ok_or("not in transaction")?;
+        let writes = writes::expand_merge_set_writes(writes)?;
         let sdk_writes = writes::write_ops_to_sdk_writes(
             &self.client.project_id,
             &writes,
