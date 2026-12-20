@@ -733,13 +733,17 @@ impl Firestore for FirestoreEmulator {
 /// `server_prefilters` が全 filter を載せていないときは push しない。
 /// サーバ側の limit / offset は候補生成に効くので、ローカル matcher が
 /// 落とす行があると最終一致集合より前にページが切れてしまう。
+/// `server_prefilters` は候補を絞るために最大 1 個しか送らないため、複数
+/// フィルタのクエリは各フィルタが server-complete でも push しない。
+/// Timestamp の等値は `build_where` が範囲条件へ展開するので、下で付ける
+/// `__name__` の ORDER BY と両立しない。
 fn can_push_path_page(query: &QueryRef) -> bool {
     let has_page = query.offset.is_some() || query.limit.is_some();
     let has_order_requiring_filter = query.filters.iter().any(|filter| {
         matches!(
             filter.op,
             QueryOp::Gt | QueryOp::Ge | QueryOp::Lt | QueryOp::Le | QueryOp::Ne | QueryOp::NotIn
-        )
+        ) || filter_expands_to_range(filter)
     });
     has_page
         && matches!(query.source, QuerySource::Collection(_))
@@ -747,7 +751,15 @@ fn can_push_path_page(query: &QueryRef) -> bool {
         && !has_order_requiring_filter
         && query.offset.unwrap_or(0) <= i32::MAX as usize
         && query.limit.is_none_or(|limit| limit <= i32::MAX as usize)
+        && query.filters.len() <= 1
         && query.filters.iter().all(is_server_complete_filter)
+}
+
+/// `build_where` rewrites a Timestamp equality into `>=`/`<=` bounds for the
+/// whole Flare second, so the wire query has an inequality filter even though
+/// the original operator is `==`.
+fn filter_expands_to_range(filter: &QueryFilter) -> bool {
+    filter.op == QueryOp::Eq && matches!(filter.value, Value::Timestamp(_))
 }
 
 fn push_path_page(
@@ -1084,12 +1096,14 @@ fn server_prefilters(filters: &[QueryFilter]) -> Vec<QueryFilter> {
         .collect()
 }
 
-/// True when every filter is included in the server-safe subset sent to an
-/// aggregation query *and* the server's match set is identical to the shared
-/// matcher's. False means at least one filter must be re-evaluated locally,
-/// so a server `COUNT(*)` would over- or under-count.
+/// True only when the single candidate prefilter returned by
+/// `server_prefilters` is the entire query and the server's match set for it
+/// is identical to the shared matcher's. `server_prefilters` deliberately
+/// keeps at most one filter for candidate narrowing, so two or more filters
+/// (even when each is individually server-complete) must use the local
+/// fallback; a server `COUNT(*)` over only the first one would over-count.
 fn aggregation_covers_filters(filters: &[QueryFilter]) -> bool {
-    filters.iter().all(is_server_complete_filter)
+    filters.len() <= 1 && filters.iter().all(is_server_complete_filter)
 }
 
 fn is_server_prefilter_safe(filter: &QueryFilter) -> bool {
@@ -1540,6 +1554,16 @@ mod tests {
         });
         assert!(can_push_path_page(&query));
 
+        // Both filters are server-complete, but candidate narrowing sends
+        // only one, so a server-side page would be sliced before the other
+        // filter is evaluated locally (#525).
+        query.filters.push(QueryFilter {
+            field: "active".to_string(),
+            op: QueryOp::Eq,
+            value: Value::Bool(true),
+        });
+        assert!(!can_push_path_page(&query));
+
         query.filters.clear();
         query.filters.push(QueryFilter {
             field: "tags".to_string(),
@@ -1553,6 +1577,21 @@ mod tests {
             op: QueryOp::Eq,
             value: Value::Str("match".to_string()),
         });
+        assert!(!can_push_path_page(&query));
+    }
+
+    #[test]
+    fn path_page_pushdown_excludes_timestamp_equality_expanded_to_ranges() {
+        // #525: `build_where` rewrites Timestamp `==` into `>=`/`<=` bounds.
+        // Adding the `__name__` ORDER BY used by path-page pushdown then
+        // produces a query Firestore rejects.
+        let mut query = query();
+        query.filters.push(QueryFilter {
+            field: "ts".to_string(),
+            op: QueryOp::Eq,
+            value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
+        });
+        assert!(filter_expands_to_range(&query.filters[0]));
         assert!(!can_push_path_page(&query));
     }
 
@@ -1571,7 +1610,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregation_covers_filters_only_when_server_subset_is_complete() {
+    fn aggregation_covers_filters_only_when_every_filter_is_transmitted() {
         assert!(aggregation_covers_filters(&[]));
         // Firestore compares `Int` and `Double` as numbers (#404), but the
         // local matcher treats `Double` as `Opaque`. An `Int` filter still
@@ -1591,6 +1630,25 @@ mod tests {
             op: QueryOp::Eq,
             value: Value::Str("alice".to_string()),
         }]));
+        assert!(aggregation_covers_filters(&[QueryFilter {
+            field: "ts".to_string(),
+            op: QueryOp::Eq,
+            value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
+        }]));
+        // Candidate narrowing transmits only the first of these complete
+        // filters; aggregation must fall back instead of over-counting (#525).
+        assert!(!aggregation_covers_filters(&[
+            QueryFilter {
+                field: "kind".to_string(),
+                op: QueryOp::Eq,
+                value: Value::Str("match".to_string()),
+            },
+            QueryFilter {
+                field: "active".to_string(),
+                op: QueryOp::Eq,
+                value: Value::Bool(true),
+            },
+        ]));
         assert!(!aggregation_covers_filters(&[QueryFilter {
             field: "tags".to_string(),
             op: QueryOp::ArrayContains,
