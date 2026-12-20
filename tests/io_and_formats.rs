@@ -1392,6 +1392,61 @@ fn yaml_parse_rejects_alias_amplification_before_building_dom() {
     );
 }
 
+/// #523: CSV.parse charges cloned header keys and cell strings incrementally.
+/// A wide header copied into many row maps must not allocate the full DOM
+/// before the aggregate byte budget rejects it.
+#[test]
+fn csv_parse_charges_headers_and_cells_against_value_budgets() {
+    let header = "h".repeat(50);
+    let csv = format!("{header}\nvalue\nsecond\n");
+    let literal = serde_json::to_string(&csv).unwrap();
+    // The input literal itself is 64 bytes, so the budget must let it through;
+    // the two output rows copy the 50-byte header twice (110 bytes total).
+    let limits = RuntimeLimits::default()
+        .with_max_value_bytes(80)
+        .with_max_string_bytes(64);
+    let script = format!("CSV.parse({literal}, headers: true)");
+    let err =
+        run_script_with_services_and_limits(&script, Services::in_memory(), limits).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("value byte limit exceeded (max 80)"),
+        "two rows would clone the 50-byte header twice; got {err}"
+    );
+
+    // One row's key (50 bytes) + value (5 bytes) fits at 55; the input literal
+    // is 57 bytes, so a 60-byte budget leaves the result accepted.
+    let csv = format!("{header}\nvalue\n");
+    let literal = serde_json::to_string(&csv).unwrap();
+    let exact = RuntimeLimits::default()
+        .with_max_value_bytes(60)
+        .with_max_string_bytes(64);
+    let script = format!("CSV.parse({literal}, headers: true)");
+    let value = run_script_with_services_and_limits(&script, Services::in_memory(), exact).unwrap();
+    let Value::Array(rows) = value else {
+        panic!("expected rows array");
+    };
+    assert_eq!(rows.len(), 1);
+
+    // Headerless parsing still works under the same incremental budget.
+    let headerless = r#"CSV.parse("ab,cd")"#;
+    let headerless_limits = RuntimeLimits::default().with_max_value_bytes(5);
+    let value =
+        run_script_with_services_and_limits(headerless, Services::in_memory(), headerless_limits)
+            .unwrap();
+    assert_eq!(value.inspect(), r#"[["ab", "cd"]]"#);
+
+    // The aggregate-byte failure remains an uncatchable typed budget error.
+    let csv = format!("{header}\nvalue\nsecond\n");
+    let literal = serde_json::to_string(&csv).unwrap();
+    let rescued = format!("try {{ CSV.parse({literal}, headers: true) }} rescue {{ \"caught\" }}");
+    let err =
+        run_script_with_services_and_limits(&rescued, Services::in_memory(), limits).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("value byte limit exceeded (max 80)"));
+}
+
 #[cfg(unix)]
 #[test]
 fn file_write_to_dev_null_is_a_direct_write() {
