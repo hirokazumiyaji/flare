@@ -137,29 +137,39 @@ impl Drop for ScopeGuard<'_, '_> {
             // Keep the caller frames and discard every frame created while the
             // function was running before restoring the caller frame base.
             let base = self.runtime.current_frame_base;
-            let mut released: usize = 0;
-            for scope in self.runtime.scopes.drain(base..) {
-                for value in scope.values() {
-                    released = released.saturating_add(value::value_bytes(value));
-                }
-            }
-            self.runtime.live_binding_bytes =
-                self.runtime.live_binding_bytes.saturating_sub(released);
+            let removed: Vec<_> = self.runtime.scopes.drain(base..).collect();
+            release_live_bindings(self.runtime, removed);
             self.runtime.current_frame_base = saved_base;
         } else if let Some(scope) = self.runtime.scopes.pop() {
-            let mut released: usize = 0;
-            for value in scope.values() {
-                released = released.saturating_add(value::value_bytes(value));
-            }
-            self.runtime.live_binding_bytes =
-                self.runtime.live_binding_bytes.saturating_sub(released);
+            release_live_bindings(self.runtime, std::iter::once(scope));
         }
     }
 }
 
+/// Release the live-binding accounting for every binding in `scopes`.
+///
+/// [`ScopeGuard`] (function and block frames) and [`StagedBlockGuard`]
+/// (`batch` / `transaction` frames) both discard bindings through this helper
+/// so the byte and node counters stay in sync on success, error, and panic.
+fn release_live_bindings(
+    runtime: &mut RuntimeState,
+    scopes: impl IntoIterator<Item = HashMap<String, Value>>,
+) {
+    let mut released_bytes: usize = 0;
+    let mut released_nodes: usize = 0;
+    for scope in scopes {
+        for value in scope.values() {
+            released_bytes = released_bytes.saturating_add(value::value_bytes(value));
+            released_nodes = released_nodes.saturating_add(value::value_nodes(value));
+        }
+    }
+    runtime.live_binding_bytes = runtime.live_binding_bytes.saturating_sub(released_bytes);
+    runtime.live_binding_nodes = runtime.live_binding_nodes.saturating_sub(released_nodes);
+}
+
 /// Restores the caller's `exec` and scope depth when a staged batch/transaction
 /// block exits, including panic unwind. On the success path `take_writes`
-/// extracts the staged writes and leaves Drop to truncate scopes only.
+/// extracts the staged writes and leaves Drop to discard the staged scopes.
 struct StagedBlockGuard<'guard, 'runtime> {
     runtime: &'guard mut Evaluator<'runtime>,
     prev: Option<ExecCtx>,
@@ -195,7 +205,19 @@ impl<'guard, 'runtime> StagedBlockGuard<'guard, 'runtime> {
 
 impl Drop for StagedBlockGuard<'_, '_> {
     fn drop(&mut self) {
-        self.runtime.scopes.truncate(self.caller_scope_depth);
+        // Release every frame the staged block created, not only its own
+        // scope: on an unwind a leaked or caller-visible frame must still be
+        // accounted for exactly once. `truncate` used to drop these bindings
+        // without returning their live-binding bytes or nodes.
+        let removed: Vec<_> = if self.caller_scope_depth < self.runtime.scopes.len() {
+            self.runtime
+                .scopes
+                .drain(self.caller_scope_depth..)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        release_live_bindings(self.runtime, removed);
         if let Some(prev) = self.prev.take() {
             let staged = std::mem::replace(&mut self.runtime.exec, prev);
             // A panic skipped the caller's abort path. Clear the backend txn
@@ -1614,30 +1636,44 @@ impl Evaluator<'_> {
         if is_reassign && !self.at_repl_top_level() {
             return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
         }
-        let added = value::value_bytes(&value);
-        let released = if is_reassign {
+        let added_bytes = value::value_bytes(&value);
+        let added_nodes = value::value_nodes(&value);
+        let (released_bytes, released_nodes) = if is_reassign {
             self.scopes
                 .last()
                 .expect("scope")
                 .get(name)
-                .map(value::value_bytes)
-                .unwrap_or(0)
+                .map(|previous| (value::value_bytes(previous), value::value_nodes(previous)))
+                .unwrap_or((0, 0))
         } else {
-            0
+            (0, 0)
         };
-        let new_total = self
+        let new_bytes = self
             .live_binding_bytes
-            .saturating_sub(released)
-            .saturating_add(added);
+            .saturating_sub(released_bytes)
+            .saturating_add(added_bytes);
         if let Some(max) = self.limits.max_live_binding_bytes {
-            if new_total > max {
+            if new_bytes > max {
                 return Err(BudgetError::new(format!(
                     "live binding byte limit exceeded (max {max})"
                 ))
                 .into());
             }
         }
-        self.live_binding_bytes = new_total;
+        let new_nodes = self
+            .live_binding_nodes
+            .saturating_sub(released_nodes)
+            .saturating_add(added_nodes);
+        if let Some(max) = self.limits.max_live_binding_nodes {
+            if new_nodes > max {
+                return Err(BudgetError::new(format!(
+                    "live binding node limit exceeded (max {max})"
+                ))
+                .into());
+            }
+        }
+        self.live_binding_bytes = new_bytes;
+        self.live_binding_nodes = new_nodes;
         self.scopes
             .last_mut()
             .expect("scope")

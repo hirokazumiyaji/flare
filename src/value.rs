@@ -278,6 +278,34 @@ pub fn value_bytes(value: &Value) -> usize {
     total
 }
 
+/// Total number of nodes in a value tree.
+///
+/// Counts the same nodes as the `max_value_nodes` budget: the root counts as
+/// one and every child reached through [`Value::children`] adds one. Scalars
+/// and other leaves are a single node. The walk is iterative and only keeps
+/// composite values on its heap stack, so it is safe for wide arrays and
+/// deeply nested values produced by a backend.
+pub fn value_nodes(value: &Value) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        total = total.saturating_add(1);
+        // `children` is the single source of truth for the container
+        // variants. Leaves need not be pushed: they contribute one node each
+        // and have no children of their own.
+        if let Some(children) = value.children() {
+            for child in children {
+                if child.is_composite() {
+                    stack.push(child);
+                } else {
+                    total = total.saturating_add(1);
+                }
+            }
+        }
+    }
+    total
+}
+
 /// Count `added` content bytes against the aggregate value-byte budget.
 ///
 /// The budget is inclusive: a value at exactly `max_value_bytes` is valid.

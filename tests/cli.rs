@@ -2814,3 +2814,50 @@ fn fl_max_file_io_bytes_usize_max_reads_the_whole_file() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "=> \"abc\"\n");
 }
+
+#[test]
+fn fl_max_live_binding_nodes_flag_is_documented_and_enforced() {
+    let out = Command::new(FL_EXE)
+        .arg("--help")
+        .output()
+        .expect("spawn fl");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("--max-live-binding-nodes"),
+        "expected --help to mention --max-live-binding-nodes"
+    );
+    assert!(stdout.contains("(default 1000000)"), "{stdout}");
+
+    let out = Command::new(FL_EXE)
+        .args([
+            "--max-live-binding-nodes",
+            "150000",
+            "-e",
+            "a = range(0, 99999)\nb = range(0, 99999)\n1",
+        ])
+        .output()
+        .expect("spawn fl");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("live binding node limit exceeded (max 150000)"),
+        "{stderr:?}"
+    );
+
+    let out = Command::new(FL_EXE)
+        .args([
+            "--max-live-binding-nodes",
+            "150000",
+            "-e",
+            "batch { xs = range(0, 99999) }\nb = range(0, 99999)\nlen(b)",
+        ])
+        .output()
+        .expect("spawn fl");
+    assert!(
+        out.status.success(),
+        "staged scope must release its node charge: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 99999\n");
+}
