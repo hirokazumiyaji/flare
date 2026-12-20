@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::{entity_bytes, prepare_query_filters, validate_write_op, Firestore, WriteOp};
 use crate::error::BackendByteLimitExceeded;
+use crate::limits::SharedByteBudget;
 use crate::value::{QueryRef, QuerySource, Timestamp, Value};
 
 /// in-memory backend が `server_timestamp()` の request time を取得する時計。
@@ -45,6 +46,7 @@ pub struct InMemoryFirestore {
     request_clock: RequestClock,
     total_bytes: usize,
     max_total_bytes: Option<usize>,
+    shared_budget: Option<SharedByteBudget>,
 }
 
 impl Default for InMemoryFirestore {
@@ -71,6 +73,7 @@ impl InMemoryFirestore {
             request_clock: Arc::new(clock),
             total_bytes: 0,
             max_total_bytes: None,
+            shared_budget: None,
         }
     }
 
@@ -83,6 +86,21 @@ impl InMemoryFirestore {
 impl Firestore for InMemoryFirestore {
     fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
         self.max_total_bytes = max_total_bytes;
+    }
+
+    fn set_shared_memory_budget(&mut self, budget: Option<SharedByteBudget>) {
+        if let Some(current) = self.shared_budget.as_ref() {
+            if budget.as_ref().is_some_and(|next| next.same(current)) {
+                return;
+            }
+        }
+        if let Some(previous) = self.shared_budget.take() {
+            previous.release(self.total_bytes);
+        }
+        if let Some(next) = budget {
+            next.attach_existing(self.total_bytes);
+            self.shared_budget = Some(next);
+        }
     }
 
     fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
@@ -109,6 +127,7 @@ impl Firestore for InMemoryFirestore {
             &mut request_time,
             &mut self.total_bytes,
             self.max_total_bytes,
+            self.shared_budget.as_ref(),
         )
     }
 
@@ -259,6 +278,7 @@ impl Firestore for InMemoryFirestore {
             &mut request_time,
             &mut self.total_bytes,
             self.max_total_bytes,
+            self.shared_budget.as_ref(),
         )?;
         self.in_tx = false;
         Ok(())
@@ -333,6 +353,7 @@ fn apply_writes_in_place(
     request_time: &mut RequestTime<'_>,
     total_bytes: &mut usize,
     max_total: Option<usize>,
+    shared_budget: Option<&SharedByteBudget>,
 ) -> Result<(), Box<dyn Error>> {
     let mut undo: Vec<(String, Option<Rc<DocMap>>)> = Vec::with_capacity(writes.len());
     let original_total = *total_bytes;
@@ -343,20 +364,38 @@ fn apply_writes_in_place(
         undo.push((path.clone(), prev));
         if let Err(e) = apply_write_to_docs(docs, op, request_time) {
             rollback_writes(docs, undo);
+            if let Some(budget) = shared_budget {
+                budget.restore_contribution(*total_bytes, original_total);
+            }
             *total_bytes = original_total;
             return Err(e);
         }
         let new_bytes = docs.get(&path).map(|d| entity_bytes(d)).unwrap_or(0);
-        *total_bytes = total_bytes
+        let new_total = total_bytes
             .saturating_sub(prev_bytes)
             .saturating_add(new_bytes);
-        if let Some(max) = max_total {
-            if *total_bytes > max {
-                rollback_writes(docs, undo);
-                *total_bytes = original_total;
-                return Err(Box::new(BackendByteLimitExceeded { max }));
+        let limit_error = if let Some(max) = max_total {
+            (new_total > max)
+                .then_some(Box::new(BackendByteLimitExceeded { max }) as Box<dyn Error>)
+        } else {
+            None
+        };
+        let budget_error = if limit_error.is_none() {
+            shared_budget
+                .and_then(|budget| budget.try_resize(prev_bytes, new_bytes).err())
+                .map(|error| Box::new(error) as Box<dyn Error>)
+        } else {
+            None
+        };
+        if let Some(error) = limit_error.or(budget_error) {
+            rollback_writes(docs, undo);
+            if let Some(budget) = shared_budget {
+                budget.restore_contribution(*total_bytes, original_total);
             }
+            *total_bytes = original_total;
+            return Err(error);
         }
+        *total_bytes = new_total;
     }
     Ok(())
 }
