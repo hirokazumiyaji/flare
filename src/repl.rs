@@ -11,11 +11,13 @@ use rustyline::history::FileHistory;
 use rustyline::validate::Validator;
 use rustyline::{Config, Context, Editor, Helper};
 
+use crate::error::{BudgetError, Span};
 use crate::firestore::Firestore;
 use crate::lexer::{lex_spanned_with_limits, Token};
 use crate::limits::ParserLimits;
 use crate::runtime::Runtime;
 use crate::storage::Storage;
+use crate::value::Value;
 
 pub const KEYWORDS: &[&str] = &[
     "fn", "return", "if", "else", "while", "try", "rescue", "nil", "true", "false",
@@ -534,6 +536,22 @@ pub fn prepare_history_file<W: Write>(options: &ReplOptions, mut warn: W) -> Opt
     }
 }
 
+/// Format a REPL result with the same `inspect` string-size limit as the
+/// builtin, before any part of the `=> ...` line is written.
+fn format_result<F: Firestore, S: Storage>(
+    rt: &Runtime<F, S>,
+    value: &Value,
+) -> Result<String, Box<dyn Error>> {
+    let max_bytes = rt.limits().max_string_bytes.unwrap_or(usize::MAX);
+    value
+        .inspect_bounded(usize::MAX, max_bytes)
+        .map_err(|limit| {
+            BudgetError::new(format!("string size limit exceeded (max {limit})"))
+                .with_span(Span::new(1, 1))
+                .into()
+        })
+}
+
 /// Core REPL loop parameterized by input provider, history recorder, and output streams.
 /// This allows comprehensive unit testing of continuation prompts, syntax errors during continuation,
 /// Ctrl-C (Interrupted), and Ctrl-D (Eof) behavior.
@@ -605,9 +623,10 @@ where
                     add_history(trimmed_input);
                 }
                 match result {
-                    Ok(val) => {
-                        writeln!(stdout, "=> {}", val.inspect())?;
-                    }
+                    Ok(val) => match format_result(rt, &val) {
+                        Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
+                        Err(err) => writeln!(stderr, "error: {err}")?,
+                    },
                     Err(err) => {
                         writeln!(stderr, "error: {err}")?;
                     }
@@ -980,9 +999,10 @@ pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write, E: Write>(
         }
 
         match rt.run(&input) {
-            Ok(val) => {
-                writeln!(stdout, "=> {}", val.inspect())?;
-            }
+            Ok(val) => match format_result(rt, &val) {
+                Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
+                Err(err) => writeln!(stderr, "error: {err}")?,
+            },
             Err(err) => {
                 writeln!(stderr, "error: {err}")?;
             }

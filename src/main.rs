@@ -546,8 +546,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     let out = rt.run(&src)?;
 
     if !quiet {
+        let max_bytes = rt.limits().max_string_bytes.unwrap_or(usize::MAX);
+        let rendered = out
+            .inspect_bounded(usize::MAX, max_bytes)
+            .map_err(|limit| {
+                flare::BudgetError::new(format!("string size limit exceeded (max {limit})"))
+                    .with_span(flare::Span::new(1, 1))
+            })?;
         let stdout = std::io::stdout();
-        writeln!(stdout.lock(), "=> {}", out.inspect())?;
+        writeln!(stdout.lock(), "=> {rendered}")?;
     }
     Ok(())
 }

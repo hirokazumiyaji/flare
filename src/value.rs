@@ -758,9 +758,10 @@ impl Value {
 
     /// `inspect` that stops as soon as the output exceeds `max_bytes`.
     ///
-    /// Callers in `to_s` / `inspect` / `"#{}"` / `raise` / `Array#join` use
-    /// this to turn a `string size limit exceeded` into a budget error before
-    /// the full inflated representation is materialized.
+    /// Callers in the CLI/REPL result display and in `to_s` / `inspect` /
+    /// `"#{}"` / `raise` / `Array#join` use this to turn a
+    /// `string size limit exceeded` into a budget error before the full
+    /// inflated representation is materialized.
     pub fn inspect_bounded(&self, max_depth: usize, max_bytes: usize) -> Result<String, usize> {
         let mut out = String::new();
         let mut stack = vec![InspectAction::Value(self, 0)];

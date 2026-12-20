@@ -1031,3 +1031,52 @@ fn repl_stream_source_budget_preserves_exact_limit_multiline_and_unlimited() {
     assert_eq!(String::from_utf8(stdout).unwrap(), "=> nil\n=> 2\n");
     assert!(stderr.is_empty());
 }
+#[test]
+fn repl_result_display_respects_max_string_bytes_in_stream_and_interactive() {
+    use flare::repl::run_repl_loop;
+    use rustyline::error::ReadlineError;
+
+    let limits = flare::RuntimeLimits::default().with_max_string_bytes(32);
+    let control = "\u{0001}".repeat(8);
+    let script = format!("s = \"{control}\"; v = [s, s]; v");
+    let input = format!("{script}\n\"hi\"\n1 + 1\n");
+    let expected_stdout = "=> \"hi\"\n=> 2\n";
+    let expected_stderr = "error: 1:1: string size limit exceeded (max 32)\n";
+
+    let mut stream_rt = Runtime::with_limits(InMemoryFirestore::default(), limits);
+    let mut stream_stdout = Vec::new();
+    let mut stream_stderr = Vec::new();
+    run_stream(
+        &mut stream_rt,
+        input.as_bytes(),
+        &mut stream_stdout,
+        &mut stream_stderr,
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(stream_stdout).unwrap(), expected_stdout);
+    assert_eq!(String::from_utf8(stream_stderr).unwrap(), expected_stderr);
+
+    let mut interactive_rt = Runtime::with_limits(InMemoryFirestore::default(), limits);
+    let mut lines = [script.as_str(), "\"hi\"", "1 + 1", "exit"]
+        .into_iter()
+        .map(|line| Ok(line.to_string()))
+        .chain(std::iter::once(Err(ReadlineError::Eof)));
+    let mut interactive_stdout = Vec::new();
+    let mut interactive_stderr = Vec::new();
+    run_repl_loop(
+        &mut interactive_rt,
+        |_rt, _prompt| lines.next().unwrap_or(Err(ReadlineError::Eof)),
+        |_entry| {},
+        &mut interactive_stdout,
+        &mut interactive_stderr,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(interactive_stdout).unwrap(),
+        expected_stdout
+    );
+    assert_eq!(
+        String::from_utf8(interactive_stderr).unwrap(),
+        expected_stderr
+    );
+}
