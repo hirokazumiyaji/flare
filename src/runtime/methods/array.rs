@@ -166,11 +166,13 @@ pub fn eval_array_method(
             // iteration cannot accumulate an unbounded array before the final
             // validation.
             let mut bytes = 0usize;
+            let mut nodes = 1usize;
             for item in items {
                 rt.consume_loop_iteration()?;
                 match rt.call_block(block, vec![item])? {
                     ExecFlow::Value(v) => {
                         rt.charge_value_tree(&mut bytes, &v)?;
+                        rt.charge_value_subtree_nodes(&mut nodes, &v)?;
                         out.push(v);
                     }
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
@@ -237,11 +239,13 @@ pub fn eval_array_method(
             check_block_arity(block, 2)?;
             let mut out = Vec::with_capacity(items.len());
             let mut bytes = 0usize;
+            let mut nodes = 1usize;
             for (i, item) in items.into_iter().enumerate() {
                 rt.consume_loop_iteration()?;
                 match rt.call_block(block, vec![item, Value::Int(i as i64)])? {
                     ExecFlow::Value(v) => {
                         rt.charge_value_tree(&mut bytes, &v)?;
+                        rt.charge_value_subtree_nodes(&mut nodes, &v)?;
                         out.push(v);
                     }
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
@@ -359,12 +363,14 @@ pub fn eval_array_method(
             // script can make the block return; charge them against the same
             // budget so `sort_by { b }` cannot hold one clone per element.
             let mut key_bytes = 0usize;
+            let mut key_nodes = 0usize;
             for item in items {
                 key_evaluations = key_evaluations.saturating_add(1);
                 check_sort_wall_clock(rt, key_evaluations)?;
                 match rt.call_block(block, vec![item.clone()])? {
                     ExecFlow::Value(k) => {
                         rt.charge_value_tree(&mut key_bytes, &k)?;
+                        rt.charge_value_subtree_nodes(&mut key_nodes, &k)?;
                         keyed.push((k, item));
                     }
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),

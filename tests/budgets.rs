@@ -1565,6 +1565,117 @@ fn normal_arrays_and_maps_still_fit_the_value_byte_budget() {
 }
 
 #[test]
+fn value_nodes_counts_a_tree_iteratively() {
+    use flare::value_nodes;
+    assert_eq!(value_nodes(&Value::Int(1)), 1);
+    assert_eq!(value_nodes(&Value::Array(vec![])), 1);
+    let tree = Value::Array(vec![
+        Value::Int(1),
+        Value::Map(std::collections::BTreeMap::from([(
+            "k".to_string(),
+            Value::Array(vec![Value::Int(2), Value::Int(3)]),
+        )])),
+    ]);
+    // array root + Int + Map + nested Array + two Ints = 6.
+    assert_eq!(value_nodes(&tree), 6);
+}
+
+#[test]
+fn repeated_call_arguments_charge_value_nodes_before_cloning_all() {
+    // #521: `first(a, a)` used to clone both 10-node arrays and return the
+    // first, bypassing the node budget because the return value is small.
+    let limits = RuntimeLimits::default().with_max_value_nodes(15);
+    let mut rt = runtime_with(limits);
+    let err = rt
+        .run("fn first(x, y) { x }\na = range(0, 9)\nfirst(a, a)")
+        .unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 15)");
+
+    // One argument is within budget; the default-budget array amplifier must
+    // stop after the second clone instead of materializing all arguments.
+    let mut rt = runtime_with(RuntimeLimits::default());
+    let err = rt.run("a = range(0, 99999)\narray(a, a)").unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 100000)");
+}
+
+#[test]
+fn array_and_map_literals_charge_nodes_per_element() {
+    let limits = RuntimeLimits::default().with_max_value_nodes(10);
+    // range(0, 4) is 5 nodes; root + one element = 6 fits.
+    let mut ok_rt = runtime_with(limits);
+    assert_eq!(
+        ok_rt.run("a = range(0, 4)\n[a]").unwrap(),
+        Value::Array(vec![Value::Array(vec![
+            Value::Int(0),
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(3)
+        ])])
+    );
+    let mut array_rt = runtime_with(limits);
+    let err = array_rt.run("a = range(0, 4)\n[a, a]").unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 10)");
+    let mut map_rt = runtime_with(limits);
+    let err = map_rt.run("a = range(0, 4)\n{x: a, y: a}").unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 10)");
+}
+
+#[test]
+fn map_and_map_with_index_charge_accumulated_result_nodes() {
+    let limits = RuntimeLimits::default().with_max_value_nodes(20);
+    // a is 5 nodes. map returns root + one 5-node subtree per item:
+    // after 3 items = 16 nodes, the 4th would be 21 > 20.
+    let mut map_rt = runtime_with(limits);
+    let err = map_rt.run("a = range(0, 4)\na.map { |x| a }").unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 20)");
+    let mut map_index_rt = runtime_with(limits);
+    let err = map_index_rt
+        .run("a = range(0, 4)\na.map_with_index { |x, i| a }")
+        .unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 20)");
+
+    // A within-budget result still works.
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_value_nodes(100));
+    let out = rt
+        .run("a = range(0, 4)\na.map { |x| range(0, x) }")
+        .unwrap();
+    assert_eq!(out.inspect(), "[[], [0], [0, 1], [0, 1, 2]]");
+}
+
+#[test]
+fn sort_by_charges_temporary_key_nodes_before_sorting() {
+    let limits = RuntimeLimits::default().with_max_value_nodes(25);
+    let mut rt = runtime_with(limits);
+    // big is 10 nodes; three temporary keys would hold 30 nodes even though
+    // the returned 3-element array itself needs only 4.
+    let err = rt
+        .run("big = range(0, 9)\nitems = [0, 1, 2]\nitems.sort_by { |i| big }")
+        .unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 25)");
+
+    // Default-budget reproduction that previously returned => 100 after
+    // allocating over five million temporary nodes.
+    let mut rt = runtime_with(RuntimeLimits::default());
+    let err = rt
+        .run("big = range(0, 50000)\nr = range(0, 100).sort_by { |i| big }\nlen(r)")
+        .unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 100000)");
+}
+
+#[test]
+fn bytes_to_array_rejects_over_budget_result_before_allocating() {
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_value_nodes(4));
+    // 3 bytes -> root + 3 Int leaves = 4 nodes, exactly at the limit.
+    assert_eq!(
+        rt.run("bytes(\"abc\").to_array()").unwrap(),
+        Value::Array(vec![Value::Int(97), Value::Int(98), Value::Int(99)])
+    );
+    // 4 bytes -> 5 nodes; reject before collecting the Vec.
+    let err = rt.run("bytes(\"abcd\").to_array()").unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 4)");
+}
+
+#[test]
 fn try_rescue_cannot_catch_the_aggregate_value_byte_budget() {
     let args = ["b"; 8].join(",");
     let src = format!(

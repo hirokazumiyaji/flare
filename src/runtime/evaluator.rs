@@ -563,6 +563,36 @@ impl Evaluator<'_> {
         self.charge_value_bytes(total, value::value_bytes(value))
     }
 
+    /// Charge `added` nodes against `max_value_nodes` for a multi-value
+    /// aggregate (argument tuple, literal container, accumulated method
+    /// result, or temporary sort keys).
+    pub(super) fn charge_value_node_count(
+        &self,
+        total: &mut usize,
+        added: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some(max) = self.limits.max_value_nodes else {
+            return Ok(());
+        };
+        *total = total.saturating_add(added);
+        if *total > max {
+            return Err(BudgetError::new(format!("value node limit exceeded (max {max})")).into());
+        }
+        Ok(())
+    }
+
+    /// Charge the nodes of one value being appended to an aggregate.
+    pub(super) fn charge_value_subtree_nodes(
+        &self,
+        total: &mut usize,
+        value: &Value,
+    ) -> Result<(), Box<dyn Error>> {
+        if self.limits.max_value_nodes.is_none() {
+            return Ok(());
+        }
+        self.charge_value_node_count(total, value::value_nodes(value))
+    }
+
     pub(super) fn eval_stmt(&mut self, stmt: &Stmt) -> Result<ExecFlow, Box<dyn Error>> {
         self.consume_step()?;
         match stmt {
@@ -988,6 +1018,7 @@ impl Evaluator<'_> {
         // are part of the runtime `Value` tree), so a map cannot be used to
         // clone a large value past the budget.
         let mut bytes = 0usize;
+        let mut nodes = 1usize;
         for (index, (k, expr)) in entries.iter().enumerate() {
             if index & 1023 == 0 {
                 self.check_wall_clock()?;
@@ -996,6 +1027,7 @@ impl Evaluator<'_> {
             match self.eval_expr(expr)? {
                 ExecFlow::Value(v) => {
                     self.charge_value_tree(&mut bytes, &v)?;
+                    self.charge_value_subtree_nodes(&mut nodes, &v)?;
                     out.insert(k.clone(), v);
                 }
                 flow @ ExecFlow::Return(_) => return Ok(flow),
@@ -1013,6 +1045,7 @@ impl Evaluator<'_> {
         // the element that crosses the budget, before the rest of the clones
         // are allocated.
         let mut bytes = 0usize;
+        let mut nodes = 1usize;
         for (index, item) in items.iter().enumerate() {
             if index & 1023 == 0 {
                 self.check_wall_clock()?;
@@ -1020,6 +1053,7 @@ impl Evaluator<'_> {
             match self.eval_expr(item)? {
                 ExecFlow::Value(v) => {
                     self.charge_value_tree(&mut bytes, &v)?;
+                    self.charge_value_subtree_nodes(&mut nodes, &v)?;
                     out.push(v);
                 }
                 flow @ ExecFlow::Return(_) => return Ok(flow),
@@ -1446,6 +1480,7 @@ impl Evaluator<'_> {
         // them have been materialized. A flat argument list can also span a
         // long evaluation interval, so the wall clock is re-checked here.
         let mut arg_bytes = 0usize;
+        let mut arg_nodes = 0usize;
         for (index, arg) in args.iter().enumerate() {
             if index & 1023 == 0 {
                 self.check_wall_clock()?;
@@ -1454,6 +1489,7 @@ impl Evaluator<'_> {
                 CallArg::Positional(expr) => match self.eval_expr(expr)? {
                     ExecFlow::Value(v) => {
                         self.charge_value_tree(&mut arg_bytes, &v)?;
+                        self.charge_value_subtree_nodes(&mut arg_nodes, &v)?;
                         argv.push(v);
                     }
                     flow @ ExecFlow::Return(_) => return Ok(ControlFlow::Break(flow)),
@@ -1461,6 +1497,7 @@ impl Evaluator<'_> {
                 CallArg::Keyword { name, value } => match self.eval_expr(value)? {
                     ExecFlow::Value(v) => {
                         self.charge_value_tree(&mut arg_bytes, &v)?;
+                        self.charge_value_subtree_nodes(&mut arg_nodes, &v)?;
                         kw.insert(name.clone(), v);
                     }
                     flow @ ExecFlow::Return(_) => return Ok(ControlFlow::Break(flow)),
