@@ -560,6 +560,57 @@ receiver().add_seconds(undefined_argument)
 }
 
 #[test]
+fn index_evaluation_visits_base_before_index_expression() {
+    let mut runtime = Runtime::new(InMemoryFirestore::default());
+    let source = r#"
+fn append_log(entry) {
+  v = get("effects/index_order")
+  if v == nil {
+    set("effects/index_order", {log: entry})
+  } else {
+    set("effects/index_order", {log: v["log"] + "," + entry})
+  }
+}
+fn base() {
+  append_log("base")
+  [10, 20]
+}
+fn index() {
+  append_log("index")
+  1
+}
+result = base()[index()]
+[result, get("effects/index_order")["log"]]
+"#;
+    let out = run_in(&mut runtime, source).unwrap();
+    assert_eq!(
+        out,
+        Value::Array(vec![Value::Int(20), Value::Str("base,index".to_string())])
+    );
+}
+
+#[test]
+fn undefined_index_base_error_precedes_index_side_effects() {
+    let mut runtime = Runtime::new(InMemoryFirestore::default());
+    let source = r#"
+fn index() {
+  set("effects/index_side_effect", {ran: true})
+  0
+}
+missing[index()]
+"#;
+    let err = run_in(&mut runtime, source).unwrap_err();
+    assert!(
+        format!("{err}").contains("undefined variable: missing"),
+        "{err}"
+    );
+    assert_eq!(
+        run_in(&mut runtime, "get(\"effects/index_side_effect\")").unwrap(),
+        Value::Nil
+    );
+}
+
+#[test]
 fn supports_transaction_and_batch_brace_blocks() {
     let out = run_script(
         "transaction { set(\"users/t1\", {n: 1}) }\nbatch { set(\"users/t2\", {n: 2}) }\nget(\"users/t2\")",
