@@ -55,6 +55,63 @@ fn unterminated_string_literal_errors() {
 }
 
 #[test]
+fn leading_utf8_bom_is_stripped_once_by_lexer_and_runtime() {
+    use flare::lexer::{lex, lex_spanned, lex_spanned_with_limits, lex_with_limits, Token};
+    use flare::limits::ParserLimits;
+
+    let source = "\u{feff}1 + 2";
+    let expected = vec![Token::Int(1), Token::Plus, Token::Int(2), Token::Eof];
+    assert_eq!(lex(source).unwrap(), expected);
+    assert_eq!(
+        lex_with_limits(source, ParserLimits::default()).unwrap(),
+        expected
+    );
+    let spanned = lex_spanned(source).unwrap();
+    assert_eq!(spanned[0].token, Token::Int(1));
+    assert_eq!((spanned[0].span.line, spanned[0].span.col), (1, 1));
+
+    assert_eq!(run_script(source).unwrap(), Value::Int(3));
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    assert_eq!(rt.run(source).unwrap(), Value::Int(3));
+
+    // Only one leading BOM is ignored; the second remains an unexpected char.
+    for err in [
+        lex("\u{feff}\u{feff}1").unwrap_err(),
+        lex_spanned("\u{feff}\u{feff}1").unwrap_err(),
+        run_script("\u{feff}\u{feff}1").unwrap_err(),
+    ] {
+        let message = err.to_string();
+        assert!(message.contains("unexpected char"), "{message}");
+    }
+
+    // Raw source bytes, including the BOM, are checked before stripping.
+    let raw_limit = source.len() - 1;
+    let err = lex_spanned_with_limits(
+        source,
+        ParserLimits::default().with_max_source_bytes(raw_limit),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("1:1: source exceeds maximum size of {raw_limit} bytes")
+    );
+    let limits = ParserLimits::default().with_max_source_bytes(source.len());
+    assert_eq!(
+        lex_spanned_with_limits(source, limits).unwrap()[0].token,
+        Token::Int(1)
+    );
+    let err = run_script_with_limits(
+        source,
+        RuntimeLimits::default().with_max_source_bytes(raw_limit),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("1:1: source exceeds maximum size of {raw_limit} bytes")
+    );
+}
+
+#[test]
 fn evals_def_and_call() {
     let out = run_script("fn add(a,b) { return a + b }\nadd(2,3)").unwrap();
     assert_eq!(out, Value::Int(5));
