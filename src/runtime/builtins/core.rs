@@ -11,15 +11,14 @@ use crate::runtime::{
 use crate::value::{Timestamp, Value};
 
 pub fn builtin_puts(
-    _rt: &mut Evaluator<'_>,
+    rt: &mut Evaluator<'_>,
     args: Vec<Value>,
     _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    for v in args {
-        writeln!(out, "{v}")?;
+    let mut out = std::io::stdout().lock();
+    for value in &args {
+        writeln!(out, "{}", rt.display(value)?)?;
     }
     Ok(ExecFlow::Value(Value::Nil))
 }
@@ -31,11 +30,7 @@ pub fn builtin_raise(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = args.first().ok_or("expected 1 argument")?;
-    let max = rt.limits.max_string_bytes.unwrap_or(usize::MAX);
-    let msg = val
-        .display_bounded(max)
-        .map_err(|limit| BudgetError::new(format!("string size limit exceeded (max {limit})")))?;
-    Err(UserRaisedError::new(msg).into())
+    Err(UserRaisedError::new(rt.display(val)?).into())
 }
 
 pub fn builtin_to_s(
@@ -45,11 +40,7 @@ pub fn builtin_to_s(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = args.first().ok_or("expected 1 argument")?;
-    let max = rt.limits.max_string_bytes.unwrap_or(usize::MAX);
-    let s = val
-        .display_bounded(max)
-        .map_err(|limit| BudgetError::new(format!("string size limit exceeded (max {limit})")))?;
-    let res = Value::Str(s);
+    let res = Value::Str(rt.display(val)?);
     rt.check_value(&res)?;
     Ok(ExecFlow::Value(res))
 }

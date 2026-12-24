@@ -2859,6 +2859,29 @@ fn fl_quiet_leaves_errors_and_exit_codes_alone() {
 }
 
 #[test]
+fn fl_puts_limits_each_value_like_to_s() {
+    // `inspect` spells U+0001 with 8 bytes, so the array needs 68.
+    let expanding = format!("[\"{}\"]", "\u{0001}".repeat(8));
+    for (script, stdout, refused_at) in [
+        (r#"puts("hello", [1, nil])"#, "hello\n[1, nil]\n", None),
+        ("puts(range(30))", "", Some("1:1")),
+        ("x = to_s(range(30))", "", Some("1:5")),
+        (&format!("puts(1, {expanding}, 2)"), "1\n", Some("1:1")),
+    ] {
+        let out = Command::new(FL_EXE)
+            .args(["--quiet", "--max-string-bytes", "67", "-e", script])
+            .output()
+            .expect("spawn fl");
+        let stderr = refused_at.map_or(String::new(), |position| {
+            format!("error: {position}: string size limit exceeded (max 67)\n")
+        });
+        assert_eq!(String::from_utf8_lossy(&out.stdout), stdout, "{script}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), stderr, "{script}");
+        assert_eq!(out.status.success(), refused_at.is_none(), "{script}");
+    }
+}
+
+#[test]
 fn fl_final_result_respects_max_string_bytes_and_quiet_skips_formatting() {
     // Eight U+0001 bytes are 8 bytes as a Str but expand to 64 bytes when
     // inspected. An array of two such strings exceeds a 32-byte output limit

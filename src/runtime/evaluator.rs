@@ -612,6 +612,14 @@ impl Evaluator<'_> {
         }
     }
 
+    /// `to_s` of `value`, within the string limit.
+    pub(super) fn display(&self, value: &Value) -> Result<String, BudgetError> {
+        let max = self.limits.max_string_bytes.unwrap_or(usize::MAX);
+        value
+            .display_bounded(max)
+            .map_err(|limit| BudgetError::new(format!("string size limit exceeded (max {limit})")))
+    }
+
     /// Validate that a staged write carries only document-representable
     /// values, then hand it to the active execution context.
     ///
