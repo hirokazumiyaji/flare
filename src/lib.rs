@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod auth;
+mod domain;
 pub mod error;
 pub mod firestore;
 pub mod io;

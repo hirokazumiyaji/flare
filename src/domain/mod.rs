@@ -1,0 +1,4 @@
+//! Functional core: pure rules with no I/O, shared by the evaluator, the
+//! builtins, and the in-memory backends.
+
+pub(crate) mod accounting;
