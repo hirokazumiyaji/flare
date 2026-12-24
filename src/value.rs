@@ -219,7 +219,7 @@ fn check_value_depth_budget(depth: usize, max_depth: Option<usize>) -> Result<()
     }
 }
 
-/// Count one node against the node budget.
+/// Count `added` nodes against the node budget.
 ///
 /// Counting happens on the way *in*: the traversal pushes children onto its
 /// stack as it goes, so a backend-supplied value that is far wider than the
@@ -227,9 +227,10 @@ fn check_value_depth_budget(depth: usize, max_depth: Option<usize>) -> Result<()
 /// whole value before the limit fires.
 fn check_value_node_budget(
     nodes: &mut usize,
+    added: usize,
     max_nodes: Option<usize>,
 ) -> Result<(), Box<dyn Error>> {
-    *nodes = nodes.saturating_add(1);
+    *nodes = nodes.saturating_add(added);
     match max_nodes {
         Some(max) if *nodes > max => Err(crate::error::BudgetError::new(format!(
             "value node limit exceeded (max {max})"
@@ -241,10 +242,12 @@ fn check_value_node_budget(
 
 /// Total content bytes of a value tree.
 ///
-/// Counts the byte length of every `Str` and `Bytes` value plus every `Map`
-/// key, at any nesting level. Container overhead (`Vec` / `BTreeMap`
-/// bookkeeping and enum tags), `Int`s, `Bool`s, timestamps, document
-/// references, and function bodies count zero.
+/// Counts every string and byte sequence the tree holds, at any nesting
+/// level: `Str`, `Bytes`, and `Opaque` content, `Map` keys, the paths and IDs
+/// inside document, collection, and collection-group references, a query's
+/// source and field names, and the user fields and tokens of an `AuthSession`.
+/// Container overhead (`Vec` / `BTreeMap` bookkeeping and enum tags),
+/// numbers, booleans, timestamps, and function bodies count zero.
 pub fn value_bytes(value: &Value) -> usize {
     cost_of(value).bytes
 }
@@ -252,8 +255,8 @@ pub fn value_bytes(value: &Value) -> usize {
 /// Total number of nodes in a value tree.
 ///
 /// Counts the same nodes as the `max_value_nodes` budget: the root counts as
-/// one and every composite child adds one. Scalars and other leaves are a
-/// single node.
+/// one and every array element, map value, and query filter value adds its own
+/// subtree. Each `order_by` entry of a query adds one more.
 pub fn value_nodes(value: &Value) -> usize {
     cost_of(value).nodes
 }
@@ -324,7 +327,7 @@ pub(crate) fn check_leaf_value_limits(
     max_value_bytes: Option<usize>,
 ) -> Result<(), Box<dyn Error>> {
     let node = NodeCost::of(value);
-    check_value_node_budget(&mut 0, max_nodes)?;
+    check_value_node_budget(&mut 0, node.nodes, max_nodes)?;
     check_node_sizes(&node, max_string_bytes, max_bytes_size)?;
     check_value_byte_budget(&mut 0, node.bytes, max_value_bytes)
 }
@@ -356,9 +359,10 @@ pub fn validate_value_limits_with_sizes(
 /// aggregate content-byte budget of a runtime value in a single bounded pass.
 ///
 /// `max_value_nodes` and `max_value_bytes` count what [`value_nodes`] and
-/// [`value_bytes`] count. Costs accumulate as nodes are visited, so a value
-/// far over the budget is rejected before the walk completes. The budgets are
-/// inclusive: exactly the limit is valid.
+/// [`value_bytes`] count, and `max_string_bytes` applies to every string
+/// [`value_bytes`] counts except session tokens. Costs accumulate as nodes
+/// are visited, so a value far over the budget is rejected before the walk
+/// completes. The budgets are inclusive: exactly the limit is valid.
 pub fn validate_value_limits_with_bytes(
     value: &Value,
     max_depth: Option<usize>,
@@ -382,12 +386,14 @@ pub fn validate_value_limits_with_bytes(
     let mut nodes = 0usize;
     let mut observed_depth = 0usize;
     let mut bytes = 0usize;
-    check_value_node_budget(&mut nodes, max_nodes)?;
+    check_value_node_budget(&mut nodes, 1, max_nodes)?;
 
     while let Some((value, depth)) = stack.pop() {
         check_value_depth_budget(depth, max_depth)?;
         observed_depth = observed_depth.max(depth);
         let node = NodeCost::of(value);
+        // The value itself was counted when it was enqueued.
+        check_value_node_budget(&mut nodes, node.nodes - 1, max_nodes)?;
         check_node_sizes(&node, max_string_bytes, max_bytes_size)?;
         check_value_byte_budget(&mut bytes, node.bytes, max_value_bytes)?;
         let Some(children) = value.children() else {
@@ -399,7 +405,7 @@ pub fn validate_value_limits_with_bytes(
             // the limit is valid, so the depth check must not run for children
             // that do not exist.
             check_value_depth_budget(child_depth, max_depth)?;
-            check_value_node_budget(&mut nodes, max_nodes)?;
+            check_value_node_budget(&mut nodes, 1, max_nodes)?;
             stack.push((item, child_depth));
         }
     }
@@ -429,6 +435,7 @@ impl Timestamp {
 pub(crate) enum ValueChildren<'a> {
     Array(std::slice::Iter<'a, Value>),
     Map(std::collections::btree_map::Values<'a, String, Value>),
+    Filters(std::slice::Iter<'a, QueryFilter>),
 }
 
 impl<'a> Iterator for ValueChildren<'a> {
@@ -438,6 +445,7 @@ impl<'a> Iterator for ValueChildren<'a> {
         match self {
             Self::Array(iter) => iter.next(),
             Self::Map(iter) => iter.next(),
+            Self::Filters(iter) => iter.next().map(|filter| &filter.value),
         }
     }
 }
@@ -452,14 +460,31 @@ impl Value {
     /// This is the single source of truth for the variants that hold other
     /// values: the budget validator and every budget walk descend through
     /// this iterator. What a node holds besides its children is counted by
-    /// [`NodeCost::of`].
+    /// [`NodeCost::of`]. A function body is an AST the parser already bounded.
     pub(crate) fn children(&self) -> Option<ValueChildren<'_>> {
         match self {
             Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
                 Some(ValueChildren::Array(items.iter()))
             }
             Value::Map(map) => Some(ValueChildren::Map(map.values())),
-            _ => None,
+            Value::QueryRef(query) => Some(ValueChildren::Filters(query.filters.iter())),
+            Value::Int(_)
+            | Value::Str(_)
+            | Value::Bytes(_)
+            | Value::Bool(_)
+            | Value::Nil
+            | Value::Timestamp(_)
+            | Value::ServerTimestamp
+            | Value::DeleteField
+            | Value::Increment(_)
+            | Value::Opaque(_)
+            | Value::AuthSession(_)
+            | Value::RedactedToken(_)
+            | Value::Module(_)
+            | Value::DocRef(_)
+            | Value::CollectionRef(_)
+            | Value::CollectionGroupRef(_)
+            | Value::Func(_) => None,
         }
     }
 

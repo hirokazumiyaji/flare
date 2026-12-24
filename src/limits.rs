@@ -191,16 +191,18 @@ pub struct RuntimeLimits {
     pub max_tokens: Option<usize>,
     /// Maximum nested string-interpolation depth.
     pub max_interpolation_depth: Option<usize>,
-    /// Maximum number of nodes in a runtime `Value`.
+    /// Maximum number of nodes in a runtime `Value`, counted as
+    /// [`crate::value::value_nodes`] does.
     pub max_value_nodes: Option<usize>,
     /// Maximum aggregate content bytes of one runtime `Value` tree.
     ///
-    /// Counts the byte length of every `Str` and `Bytes` value plus every
-    /// `Map` key; container overhead is not counted. See
-    /// [`crate::value::value_bytes`]. Exceeding it is a positioned,
-    /// uncatchable `BudgetError`: `value byte limit exceeded (max N)`.
+    /// Counts what [`crate::value::value_bytes`] counts: every string and
+    /// byte sequence in the tree, but no container overhead. Exceeding it is
+    /// a positioned, uncatchable `BudgetError`:
+    /// `value byte limit exceeded (max N)`.
     pub max_value_bytes: Option<usize>,
-    /// Maximum byte size of a single `Value::Str`.
+    /// Maximum byte size of any single string counted by
+    /// [`crate::value::value_bytes`], except the tokens of an `AuthSession`.
     pub max_string_bytes: Option<usize>,
     /// Maximum byte size of a single `Value::Bytes`.
     pub max_bytes_size: Option<usize>,

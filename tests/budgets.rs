@@ -2109,3 +2109,120 @@ fn a_seeded_backend_over_the_ceiling_can_shrink() {
     rt.run(r#"delete("a/2")"#).unwrap();
     rt.run(r#"set("a/3", {x: "b"})"#).unwrap();
 }
+
+#[test]
+fn references_and_queries_count_what_they_hold() {
+    // #548: these variants used to be free leaves, so copying one into an
+    // array held any amount of memory for one node and zero bytes apiece.
+    let nodes = |max| RuntimeLimits::default().with_max_value_nodes(max);
+    let bytes = |max| RuntimeLimits::default().with_max_value_bytes(max);
+    for (setup, exact, one_less, message) in [
+        // Array root + 2 x (query + filter array + 2 items).
+        (
+            r#"col("c").where("f", "==", [1, 2])"#,
+            nodes(9),
+            nodes(8),
+            "value node limit exceeded (max 8)",
+        ),
+        // Array root + 2 x (query + 2 order_by entries).
+        (
+            r#"col("c").order_by("a").order_by("b")"#,
+            nodes(7),
+            nodes(6),
+            "value node limit exceeded (max 6)",
+        ),
+        (
+            r#"doc("users/a")"#,
+            bytes(14),
+            bytes(13),
+            "value byte limit exceeded (max 13)",
+        ),
+        (
+            r#"col("users")"#,
+            bytes(10),
+            bytes(9),
+            "value byte limit exceeded (max 9)",
+        ),
+        (
+            r#"col_group("users")"#,
+            bytes(10),
+            bytes(9),
+            "value byte limit exceeded (max 9)",
+        ),
+        // 2 x ("users" + "age" + "name" + "x").
+        (
+            r#"col("users").order_by("age").where("name", "==", "x")"#,
+            bytes(26),
+            bytes(25),
+            "value byte limit exceeded (max 25)",
+        ),
+    ] {
+        let src = format!("r = {setup}\n[r, r].len()");
+        let out = runtime_with(exact).run(&src);
+        assert_eq!(out.unwrap(), Value::Int(2), "{setup}");
+        let err = runtime_with(one_less).run(&src).unwrap_err();
+        assert_budget_error(err, message);
+        let rescued = format!("r = {setup}\ntry {{ [r, r] }} rescue {{ 0 }}");
+        let err = runtime_with(one_less).run(&rescued).unwrap_err();
+        assert_budget_error(err, message);
+    }
+}
+
+#[test]
+fn queries_cannot_smuggle_operands_past_the_node_budget() {
+    let limits = RuntimeLimits::default()
+        .with_max_value_nodes(2000)
+        .with_max_live_binding_nodes(5000);
+    let err = runtime_with(limits)
+        .run("big = range(1500)\nrange(50).map { |i| col(\"c\").where(\"f\", \"==\", big) }")
+        .unwrap_err();
+    assert_budget_error(err, "value node limit exceeded (max 2000)");
+}
+
+#[test]
+fn live_bindings_count_reference_paths() {
+    let src = "a = doc(\"users/a\")\nb = doc(\"users/b\")\n0";
+    let limits = |max| RuntimeLimits::default().with_max_live_binding_bytes(max);
+    assert_eq!(runtime_with(limits(14)).run(src).unwrap(), Value::Int(0));
+    let err = runtime_with(limits(13)).run(src).unwrap_err();
+    assert_budget_error(err, "live binding byte limit exceeded (max 13)");
+}
+
+#[test]
+fn auth_sessions_count_their_user_fields_and_tokens() {
+    let email = format!("{}@b.com", "a".repeat(900));
+    let src =
+        format!("s = auth_sign_up(\"{email}\", \"password\")\nrange(1000).map {{ |x| s }}.len()");
+    let limits = RuntimeLimits::default()
+        .with_max_string_bytes(1000)
+        .with_max_value_bytes(1000);
+    let err = runtime_with(limits).run(&src).unwrap_err();
+    assert_budget_error(err, "value byte limit exceeded (max 1000)");
+
+    // A backend may return profile fields the script never supplied, so the
+    // per-string limit has to cover them as well.
+    let sign_in_with_string_limit = |max| {
+        let mut auth = flare::InMemoryAuth::default();
+        auth.seed_user(
+            flare::AuthUser {
+                uid: "u".into(),
+                email: "a@b.com".into(),
+                email_verified: true,
+                display_name: Some("n".repeat(100)),
+                photo_url: None,
+                disabled: false,
+                created_at: None,
+                last_login_at: None,
+                provider_id: None,
+            },
+            "password",
+        );
+        let services = flare::Services::in_memory().with_auth(auth);
+        let limits = RuntimeLimits::default().with_max_string_bytes(max);
+        Runtime::from_services_with_limits(services, limits)
+            .run("auth_sign_in(\"a@b.com\", \"password\")\n0")
+    };
+    assert_eq!(sign_in_with_string_limit(100).unwrap(), Value::Int(0));
+    let err = sign_in_with_string_limit(99).unwrap_err();
+    assert_budget_error(err, "string size limit exceeded (max 99)");
+}

@@ -719,9 +719,8 @@ pub(crate) fn validate_query_filters(filters: &[QueryFilter]) -> Result<(), Box<
     Ok(())
 }
 
-/// Validate one `where` operand before the caller clones it. `where()` runs
-/// this at construction so a `QueryRef` cannot smuggle a multi-megabyte filter
-/// value past the value-byte budget (the leaf itself is zero-byte).
+/// Validate one `where` operand. `where()` runs this at construction so an
+/// operand no query could use fails there instead of when the query runs.
 pub(crate) fn validate_query_filter(
     field: &str,
     op: QueryOp,

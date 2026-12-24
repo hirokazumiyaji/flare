@@ -24,22 +24,18 @@ pub fn eval_query_method(
     rt: &mut Evaluator<'_>,
     mut query: QueryRef,
     name: &str,
-    args: Vec<Value>,
+    mut args: Vec<Value>,
 ) -> Result<Value, Box<dyn Error>> {
     match name {
         "where" => {
+            let value = args.pop().ok_or("where requires value")?;
             // Field path は正規化してから保存する。in-memory の lookup と
             // emulator の wire 表現が同じ spelling を共有する。
             let field = normalize_query_field_path(expect_string(args.first())?)?;
             let op = QueryOp::parse(expect_string(args.get(1))?)?;
-            let value = args.get(2).ok_or("where requires value")?;
-            reject_non_document_value(&field, value)?;
-            validate_query_filter(&field, op, value)?;
-            query.filters.push(QueryFilter {
-                field,
-                op,
-                value: value.clone(),
-            });
+            reject_non_document_value(&field, &value)?;
+            validate_query_filter(&field, op, &value)?;
+            query.filters.push(QueryFilter { field, op, value });
             Ok(Value::QueryRef(query))
         }
         "limit" => {
