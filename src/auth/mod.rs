@@ -121,6 +121,33 @@ pub struct AuthUser {
 }
 
 impl AuthUser {
+    /// Every string the record holds, for the memory budgets.
+    pub(crate) fn strings(&self) -> impl Iterator<Item = &str> {
+        let Self {
+            uid,
+            email,
+            email_verified: _,
+            display_name,
+            photo_url,
+            disabled: _,
+            created_at,
+            last_login_at,
+            provider_id,
+        } = self;
+        [
+            Some(uid),
+            Some(email),
+            display_name.as_ref(),
+            photo_url.as_ref(),
+            created_at.as_ref(),
+            last_login_at.as_ref(),
+            provider_id.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+    }
+
     pub fn to_value(&self) -> Value {
         let mut map = std::collections::BTreeMap::new();
         map.insert("uid".to_string(), Value::Str(self.uid.clone()));
