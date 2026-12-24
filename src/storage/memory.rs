@@ -2,8 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use super::{validate_content_type, validate_storage_path, Storage, StorageError, StorageMetadata};
-use crate::error::BackendByteLimitExceeded;
-use crate::limits::SharedByteBudget;
+use crate::limits::{resized_total, SharedByteBudget};
 
 /// Deterministic in-memory Storage backend used by the default runtime and
 /// by unit tests. It stores bytes as `Vec<u8>`; no UTF-8 conversion occurs.
@@ -74,15 +73,12 @@ impl Storage for InMemoryStorage {
             .get(path)
             .map(|object| object.data.len())
             .unwrap_or(0);
-        let new_total = self
-            .total_bytes
-            .saturating_sub(prev_bytes)
-            .saturating_add(data.len());
-        if let Some(max) = self.max_total_bytes {
-            if new_total > max {
-                return Err(Box::new(BackendByteLimitExceeded { max }));
-            }
-        }
+        let new_total = resized_total(
+            self.total_bytes,
+            prev_bytes,
+            data.len(),
+            self.max_total_bytes,
+        )?;
         if let Some(budget) = &self.shared_budget {
             budget.try_resize(prev_bytes, data.len())?;
         }

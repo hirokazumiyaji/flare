@@ -2033,3 +2033,79 @@ storage_upload("p/a", bytes("{thirty}"))"#
         Value::Int(1)
     );
 }
+
+#[test]
+fn a_lowered_byte_ceiling_refuses_growth_but_lets_the_stores_shrink() {
+    // #562: a store that is already over a lowered ceiling must be able to
+    // delete and shrink its way back under it.
+    let mut rt = runtime_with(RuntimeLimits::default());
+    rt.run(
+        r#"set("a/delete", {x: "aaaaaaaaaa"})
+set("a/set", {x: "aaaaaaaaaa"})
+set("a/update", {x: "aaaaaaaaaa"})
+set("a/merge", {x: "aaaaaaaaaa"})
+storage_upload("o/delete", bytes("aaaaaaaaaa"))
+storage_upload("o/replace", bytes("aaaaaaaaaa"))"#,
+    )
+    .unwrap();
+    let usage = rt.usage();
+    rt.set_limits(RuntimeLimits::default().with_max_in_memory_backend_bytes(10));
+    assert_eq!(rt.usage(), usage, "set_limits must not touch the counters");
+
+    for growth in [
+        r#"set("a/new", {x: 1})"#,
+        r#"set("a/set", {x: "aaaaaaaaaaa"})"#,
+        r#"update("a/update", {y: 1})"#,
+        r#"set("a/merge", {y: 1}, merge: true)"#,
+        r#"storage_upload("o/new", bytes("a"))"#,
+        r#"storage_upload("o/replace", bytes("aaaaaaaaaaa"))"#,
+        "batch {\n  delete(\"a/delete\")\n  set(\"a/new\", {x: 1})\n}",
+    ] {
+        let err = rt.run(growth).unwrap_err();
+        assert_budget_error(err, "in-memory backend byte limit exceeded (max 10)");
+    }
+    assert!(
+        matches!(rt.run(r#"get("a/delete")"#).unwrap(), Value::Map(_)),
+        "a refused batch must also undo its shrinking writes"
+    );
+
+    for same_size_or_smaller in [
+        r#"set("a/set", {x: "bbbbbbbbbb"})"#,
+        r#"set("a/set", {x: "b"})"#,
+        r#"update("a/update", {x: "b"})"#,
+        r#"set("a/merge", {x: "b"}, merge: true)"#,
+        r#"storage_upload("o/replace", bytes("b"))"#,
+        r#"delete("a/delete")"#,
+        r#"storage_delete("o/delete")"#,
+    ] {
+        rt.run(same_size_or_smaller).unwrap();
+    }
+
+    // Three 2-byte documents and one 1-byte object remain, so exactly three
+    // bytes are free again.
+    rt.run(r#"storage_upload("o/new", bytes("abc"))"#).unwrap();
+    let err = rt
+        .run(r#"storage_upload("o/more", bytes("a"))"#)
+        .unwrap_err();
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 10)");
+}
+
+#[test]
+fn a_seeded_backend_over_the_ceiling_can_shrink() {
+    let mut fs = InMemoryFirestore::default();
+    for path in ["a/1", "a/2"] {
+        fs.apply(vec![WriteOp::Set {
+            path: path.into(),
+            data: [("x".to_string(), Value::Str("a".repeat(20)))].into(),
+            merge: false,
+        }])
+        .unwrap();
+    }
+    let limits = RuntimeLimits::default().with_max_in_memory_backend_bytes(10);
+    let mut rt = Runtime::with_limits(fs, limits);
+    let err = rt.run(r#"set("a/3", {x: "b"})"#).unwrap_err();
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 10)");
+    rt.run(r#"delete("a/1")"#).unwrap();
+    rt.run(r#"delete("a/2")"#).unwrap();
+    rt.run(r#"set("a/3", {x: "b"})"#).unwrap();
+}

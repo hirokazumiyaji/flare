@@ -4,8 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::{entity_bytes, prepare_query_filters, validate_write_op, Firestore, WriteOp};
-use crate::error::BackendByteLimitExceeded;
-use crate::limits::SharedByteBudget;
+use crate::limits::{resized_total, SharedByteBudget};
 use crate::value::{QueryRef, QuerySource, Timestamp, Value};
 
 /// in-memory backend が `server_timestamp()` の request time を取得する時計。
@@ -344,9 +343,9 @@ fn path_in_group(id: &str, doc_path: &str) -> bool {
 /// touched, and failed batches leave the store unchanged.
 ///
 /// `total_bytes` tracks the aggregate `entity_bytes` of every stored
-/// document and is reconciled per write; `max_total` turns a push past
-/// the ceiling into a [`BackendByteLimitExceeded`] and rolls back so
-/// the store never exposes the rejected state (#416).
+/// document and is reconciled per write; growth past `max_total` or the
+/// shared ledger is refused and rolled back so the store never exposes the
+/// rejected state (#416).
 fn apply_writes_in_place(
     docs: &mut DocStore,
     writes: Vec<WriteOp>,
@@ -362,40 +361,25 @@ fn apply_writes_in_place(
         let prev = docs.get(&path).cloned();
         let prev_bytes = prev.as_deref().map(entity_bytes).unwrap_or(0);
         undo.push((path.clone(), prev));
-        if let Err(e) = apply_write_to_docs(docs, op, request_time) {
-            rollback_writes(docs, undo);
+        let applied = apply_write_to_docs(docs, op, request_time).and_then(|()| {
+            let new_bytes = docs.get(&path).map(|d| entity_bytes(d)).unwrap_or(0);
+            let new_total = resized_total(*total_bytes, prev_bytes, new_bytes, max_total)?;
             if let Some(budget) = shared_budget {
-                budget.restore_contribution(*total_bytes, original_total);
+                budget.try_resize(prev_bytes, new_bytes)?;
             }
-            *total_bytes = original_total;
-            return Err(e);
-        }
-        let new_bytes = docs.get(&path).map(|d| entity_bytes(d)).unwrap_or(0);
-        let new_total = total_bytes
-            .saturating_sub(prev_bytes)
-            .saturating_add(new_bytes);
-        let limit_error = if let Some(max) = max_total {
-            (new_total > max)
-                .then_some(Box::new(BackendByteLimitExceeded { max }) as Box<dyn Error>)
-        } else {
-            None
-        };
-        let budget_error = if limit_error.is_none() {
-            shared_budget
-                .and_then(|budget| budget.try_resize(prev_bytes, new_bytes).err())
-                .map(|error| Box::new(error) as Box<dyn Error>)
-        } else {
-            None
-        };
-        if let Some(error) = limit_error.or(budget_error) {
-            rollback_writes(docs, undo);
-            if let Some(budget) = shared_budget {
-                budget.restore_contribution(*total_bytes, original_total);
+            Ok(new_total)
+        });
+        match applied {
+            Ok(new_total) => *total_bytes = new_total,
+            Err(error) => {
+                rollback_writes(docs, undo);
+                if let Some(budget) = shared_budget {
+                    budget.restore_contribution(*total_bytes, original_total);
+                }
+                *total_bytes = original_total;
+                return Err(error);
             }
-            *total_bytes = original_total;
-            return Err(error);
         }
-        *total_bytes = new_total;
     }
     Ok(())
 }
