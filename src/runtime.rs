@@ -342,24 +342,28 @@ pub(crate) fn check_timestamp_range(seconds: i64) -> Result<(), Box<dyn Error>> 
 }
 
 pub(crate) fn parse_rfc3339_to_unix(s: &str) -> Result<i64, Box<dyn Error>> {
-    let time = s
+    let time_portion = s
         .split_once(['T', 't'])
-        .map(|(_, time)| time)
+        .map(|(_, t)| t)
         .ok_or("invalid RFC3339 timestamp")?;
-    let time_without_zone = time
+    let time_without_zone = time_portion
         .trim_end_matches(['Z', 'z'])
         .split(['+', '-'])
         .next()
-        .unwrap_or(time);
+        .unwrap_or(time_portion);
     if time_without_zone.contains('.') {
         return Err("fractional seconds are not supported".into());
     }
-    let parsed = chrono::DateTime::parse_from_rfc3339(s)
-        .map_err(|e| format!("invalid RFC3339 timestamp: {e}"))?;
-    if parsed.timestamp_subsec_nanos() >= 1_000_000_000 {
+    // The parser would fold a leap second into the second before it.
+    if time_without_zone.ends_with(":60") {
         return Err("invalid RFC3339 timestamp: leap second".into());
     }
-    Ok(parsed.timestamp())
+    let parsed = time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        .map_err(|e| format!("invalid RFC3339 timestamp: {e}"))?;
+    let seconds = parsed.unix_timestamp();
+    // An offset can move a valid local time outside the supported UTC years.
+    check_timestamp_range(seconds)?;
+    Ok(seconds)
 }
 
 pub(crate) fn expect_string(v: Option<&Value>) -> Result<&str, Box<dyn Error>> {

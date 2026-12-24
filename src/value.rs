@@ -382,12 +382,19 @@ impl Timestamp {
 
     /// Unix 秒を RFC3339 (UTC, `+00:00`) に整形する。範囲外はエラー。
     pub fn to_rfc3339(&self) -> Result<String, Box<dyn Error>> {
-        use chrono::{Datelike, TimeZone};
-        chrono::Utc
-            .timestamp_opt(self.seconds, 0)
-            .single()
-            .and_then(|dt| (0..=9999).contains(&dt.year()).then(|| dt.to_rfc3339()))
-            .ok_or_else(|| "timestamp out of range".into())
+        let dt = time::OffsetDateTime::from_unix_timestamp(self.seconds)
+            .ok()
+            .filter(|dt| (1..=9999).contains(&dt.year()))
+            .ok_or("timestamp out of range")?;
+        Ok(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
+            dt.year(),
+            u8::from(dt.month()),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second(),
+        ))
     }
 }
 

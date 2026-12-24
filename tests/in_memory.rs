@@ -3609,7 +3609,61 @@ fn timestamp_comparison_diff_and_rfc3339() {
     assert_eq!(out, Value::Int(1));
 }
 
-/// Contract for a chrono replacement (jiff/time). Keep these RFC3339 edges.
+/// #564: `timestamp("...")` must apply the same year-0001..=9999 range check
+/// as `timestamp(int)`; otherwise an RFC3339 string with an offset could
+/// round-trip through a `Timestamp` that `to_rfc3339` and Firestore writes
+/// refuse to accept.
+#[test]
+fn rfc3339_string_path_applies_year_range_like_int_path() {
+    for value in [
+        // Year 0000 is below the invariant even via a UTC string.
+        "0000-01-01T00:00:00Z",
+        // Offset -01:00 pushes this past the 9999 bound in UTC.
+        "9999-12-31T23:59:59-01:00",
+        // Same slot via another offset.
+        "9999-12-31T22:00:00-10:00",
+        // Offset +01:00 pulls year 0001-01-01T00:30:00+01:00 to year 0000.
+        "0001-01-01T00:30:00+01:00",
+    ] {
+        let err = run_script(&format!("timestamp(\"{value}\")")).unwrap_err();
+        assert!(
+            format!("{err}").contains("timestamp out of range (year 0001..=9999)"),
+            "expected the Int-path message for {value}, got: {err}",
+        );
+    }
+
+    // Boundaries exactly at the bound succeed on both the string and the
+    // Int path so their RFC3339 formatters agree.
+    for pair in [
+        (
+            "timestamp(\"0001-01-01T00:00:00Z\").to_unix()",
+            -62135596800i64,
+        ),
+        (
+            "timestamp(\"9999-12-31T23:59:59Z\").to_unix()",
+            253402300799i64,
+        ),
+        // Offset at the boundary (UTC equivalent is exactly at max).
+        (
+            "timestamp(\"9999-12-31T22:59:59-01:00\").to_unix()",
+            253402300799i64,
+        ),
+    ] {
+        let out = run_script(pair.0).unwrap();
+        assert_eq!(out, Value::Int(pair.1), "for {}", pair.0);
+    }
+
+    // Round-trip the string-path values through to_rfc3339 so values that
+    // `timestamp(s)` accepts are always formattable.
+    for expr in [
+        r#"timestamp("0001-01-01T00:00:00Z").to_rfc3339()"#,
+        r#"timestamp("9999-12-31T23:59:59Z").to_rfc3339()"#,
+        r#"timestamp("9999-12-31T22:59:59-01:00").to_rfc3339()"#,
+    ] {
+        run_script(expr).unwrap_or_else(|e| panic!("{expr}: {e}"));
+    }
+}
+
 #[test]
 fn rfc3339_year_bounds_contract() {
     // Year 0001 and 9999 inclusive bounds via parse → to_rfc3339 (UTC).

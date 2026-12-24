@@ -504,7 +504,7 @@ transaction {
 |----|------|
 | `now()` | Current Timestamp (Unix seconds) |
 | `timestamp(1700000000)` | Creates a Timestamp from Unix seconds. Values outside the year 0001..=9999 range error with `timestamp out of range`. |
-| `timestamp("2026-02-01T00:00:00+09:00")` | Creates a Timestamp from an RFC3339 string. Offsets may be `Z` or `±HH:MM`; fractional seconds are unsupported. The second field `60` (leap seconds) is rejected with `invalid RFC3339 timestamp`; Timestamp has no representation for leap seconds. |
+| `timestamp("2026-02-01T00:00:00+09:00")` | Creates a Timestamp from an RFC3339 string. Offsets may be `Z` or `±HH:MM`; fractional seconds are unsupported. The second field `60` (leap seconds) is rejected with `invalid RFC3339 timestamp`; Timestamp has no representation for leap seconds. An instant outside year 0001..=9999 in UTC errors with `timestamp out of range`, like the Int form. |
 | `ts.to_unix()` | Returns an Int (Unix seconds) |
 | `ts.to_rfc3339()` | Returns an RFC3339 string in UTC (`+00:00`) |
 | `ts.add_seconds(n)` | Returns a **new** Timestamp `n` seconds later. The i64 addition errors with `integer overflow`; a result outside year 0001..=9999 errors with `timestamp out of range`. |
