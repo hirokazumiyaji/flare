@@ -22,7 +22,7 @@ pub fn query_method_contract(name: &str) -> Option<CallContract> {
 
 pub fn eval_query_method(
     rt: &mut Evaluator<'_>,
-    mut query: QueryRef,
+    mut query: Box<QueryRef>,
     name: &str,
     mut args: Vec<Value>,
 ) -> Result<Value, Box<dyn Error>> {

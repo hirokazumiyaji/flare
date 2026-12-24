@@ -11,11 +11,9 @@ use crate::error::BackendByteLimitExceeded;
 ///
 /// Default nesting depth for calls.
 ///
-/// A shallow user-function call costs roughly 24 KiB of native stack in a
-/// debug build after the evaluator's expression arms were split into small
-/// frames. The default of 32 therefore uses about 0.8 MiB on a 2 MiB thread,
-/// which keeps it safe for hosts with a small stack (libtest threads, wasm,
-/// embedded threads). The stack used *inside* a call body is covered
+/// A shallow user-function call costs roughly 12 KiB of native stack in a
+/// debug build, so the default of 32 uses about 0.4 MiB. That keeps it safe for
+/// hosts with a small stack (libtest threads, wasm, embedded threads). The stack used *inside* a call body is covered
 /// separately by [`DEFAULT_MAX_EVAL_DEPTH`]. Embedders with a larger stack can
 /// raise this via `RuntimeLimits::with_max_call_depth`; if they raise it much
 /// beyond the default they may also need to raise the evaluation budget.
@@ -34,13 +32,11 @@ pub const DEFAULT_MAX_CALL_DEPTH: usize = 32;
 /// deterministic fallback when that query is unavailable (`stacker` returns
 /// `None`).
 ///
-/// Measured on a 2 MiB thread with a debug build, the smallest stack the
-/// runtime documents: the issue #317 repro (four nested arrays around every
-/// recursive call) reaches this limit at about 1.5 MiB of native stack, and
-/// the most expensive construct measured (nested `try`/`rescue` inside
-/// recursive calls) at about 1.6 MiB. Both leave headroom before a stack
-/// overflow, which the check interval between expression levels needs. The
-/// limit is also comfortably above the parser's default nesting depth of 32,
+/// In a debug build the issue #317 repro (four nested arrays around every
+/// recursive call) reaches this limit at about 0.5 MiB of native stack, and the
+/// most expensive constructs measured (block builtins or interpolation around
+/// every recursive call) stop below 1 MiB. Both fit the smallest stack the
+/// runtime documents, 2 MiB. The limit is also comfortably above the parser's default nesting depth of 32,
 /// so every
 /// non-recursive expression the parser accepts can still be evaluated.
 /// Release builds use much smaller

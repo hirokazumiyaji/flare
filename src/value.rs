@@ -30,7 +30,7 @@ pub enum Value {
     /// A local Firebase Auth session.  This is intentionally a distinct value
     /// from a Map so token fields cannot be accidentally interpolated by the
     /// ordinary `inspect`/`to_s` paths.
-    AuthSession(crate::auth::AuthSession),
+    AuthSession(Box<crate::auth::AuthSession>),
     /// A token projected out of an AuthSession for script field access.  The
     /// raw token is never represented as a script Value.
     RedactedToken(&'static str),
@@ -38,9 +38,13 @@ pub enum Value {
     DocRef(DocRef),
     CollectionRef(CollectionRef),
     CollectionGroupRef(CollectionGroupRef),
-    QueryRef(QueryRef),
-    Func(UserFunc),
+    QueryRef(Box<QueryRef>),
+    Func(Arc<UserFunc>),
 }
+
+// Every array element and map entry is a whole `Value`, so one large variant
+// would multiply the memory of all of them. Box such a variant instead.
+const _: () = assert!(std::mem::size_of::<Value>() <= 32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuiltinModule {
@@ -1128,7 +1132,7 @@ mod tests {
         for _ in 0..10_000 {
             deep_in_query = Value::Array(vec![deep_in_query]);
         }
-        let query_val = Value::QueryRef(QueryRef {
+        let query_val = Value::QueryRef(Box::new(QueryRef {
             source: QuerySource::Collection("users".into()),
             filters: vec![QueryFilter {
                 field: "tags".into(),
@@ -1138,7 +1142,7 @@ mod tests {
             order_by: vec![],
             offset: None,
             limit: None,
-        });
+        }));
         assert_eq!(query_val.inspect(), "#<QueryRef>");
         drop_value_iteratively(query_val);
     }
