@@ -133,7 +133,7 @@ name = "fire"
 {name: "alice", "with space": 1, nested: {a: [1]}}
 ```
 
-Map keys must be identifiers or string literals. Values may be any expression.
+Map keys must be identifiers or string literals. Values may be any expression. A repeated key is a parse error (`duplicate map key: <name>`), also when it is written once as an identifier and once as a string literal: `{a: 1, "a": 2}`.
 
 ### Byte Sequences
 
