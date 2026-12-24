@@ -203,7 +203,7 @@ impl Firestore for InMemoryFirestore {
     /// implicit existence filter of `order_by`; the returned count is the
     /// subset that also has every `order_by` field, so unpaged
     /// `get().len() == count()` holds whenever both finish within budget
-    /// (spec §7 / §13, option A of #560).
+    /// (spec §7 / §13).
     fn count_query_bounded(
         &self,
         query: &QueryRef,
@@ -369,7 +369,7 @@ fn validate_query(query: &QueryRef) -> Result<PreparedQuery, Box<dyn Error>> {
 /// The budget is consumed by every filter-matching candidate (before the
 /// `order_by` existence filter), and the returned count is the subset that
 /// also has every `order_by` field — so unpaged `get().len() == count()`
-/// holds whenever both finish within budget (#560, option A).
+/// holds whenever both finish within budget (#560).
 fn count_candidates_bounded<'a>(
     candidates: impl Iterator<Item = (&'a String, &'a DocMap)>,
     order_by: &[(super::QueryFieldPath, super::Direction)],
@@ -1214,7 +1214,7 @@ mod tests {
 
     #[test]
     fn bounded_count_and_bounded_get_agree_on_the_order_by_existence_filter() {
-        // #560 option A: `max_query_results` counts every filter-matching
+        // #560: `max_query_results` counts every filter-matching
         // candidate before the `order_by` existence filter.  `count()` and
         // `get()` therefore pass or fail together at the same budget, and
         // both return 0 / `[]` once the budget is large enough to cover the

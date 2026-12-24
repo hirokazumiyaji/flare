@@ -844,7 +844,7 @@ fn runtime_query_result_budget_is_checked_by_the_bounded_backend_path() {
 
 #[test]
 fn order_by_existence_filter_and_max_query_results_boundary_table() {
-    // #560 option A: `max_query_results` bills every candidate matched by the
+    // #560: `max_query_results` bills every candidate matched by the
     // `where` filter (before the implicit existence filter of `order_by`),
     // and `count()` consumes the budget exactly like `get()`.  Five documents
     // all lack `x`, so `order_by("x")` drops every row at retrieval time, but

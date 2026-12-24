@@ -448,7 +448,7 @@ fn emulator_count_fallback_stops_at_the_query_result_budget() {
 
 #[test]
 fn emulator_order_by_existence_filter_and_max_query_results_boundary_table() {
-    // #560 option A, emulator half of the in-memory boundary table test.
+    // #560: emulator half of the in-memory boundary table test.
     // All five documents lack the `x` field; the budget is charged on every
     // filter-matching candidate (all 5), while the returned count and get
     // results drop everything to 0 / `[]` through the `order_by("x")`

@@ -1469,7 +1469,7 @@ pub trait Firestore {
     /// The budget is consumed by every filter-matching candidate (before the
     /// `order_by` existence filter), and the returned count is the subset that
     /// also has every `order_by` field. Unpaged `get().len() == count()`
-    /// therefore holds whenever both finish within budget (#560, option A).
+    /// therefore holds whenever both finish within budget (#560).
     ///
     /// The count itself never reaches the script, so the budget bounds the
     /// candidates the backend walks, not the returned value. The default is a
@@ -2366,8 +2366,8 @@ mod tests {
     }
 
     #[test]
-    fn default_count_and_bounded_count_agree_with_built_in_backends_on_option_a() {
-        // #560 option A: a custom backend that relies on the trait defaults
+    fn default_counts_bill_and_filter_like_the_built_in_backends() {
+        // #560: a custom backend that relies on the trait defaults
         // must bill the budget on filter matches (before the `order_by`
         // existence filter) and return the post-order count, matching both
         // built-in backends.  Here three documents match the (empty) filters

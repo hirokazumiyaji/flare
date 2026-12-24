@@ -1279,11 +1279,8 @@ fn run_count_candidates_bounded(
                 ) {
                     continue;
                 }
-                // Option A (#560): every filter-matching candidate consumes
-                // the budget, before the `order_by` existence filter.  The
-                // returned count only includes documents that also carry
-                // every `order_by` field, so unpaged `get().len() == count()`
-                // holds whenever both finish within budget.
+                // `get()` bills every filter match before it drops documents
+                // without an `order_by` field, so the count must too (#560).
                 scanned += 1;
                 if scanned > max_results {
                     exceeded = true;
