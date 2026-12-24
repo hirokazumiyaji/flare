@@ -1061,11 +1061,12 @@ fn fl_emulator_timeout_environment_observably_sets_the_rpc_deadline() {
 
 #[cfg(feature = "emulator")]
 #[test]
-fn fl_unlimited_keeps_the_emulator_per_rpc_timeout_disabled() {
+fn fl_unlimited_clears_the_env_timeout_default() {
     use std::time::{Duration, Instant};
 
-    // A finite deadline of 750 ms would cancel this request before the fake
-    // emulator answers after 1,500 ms.
+    // Without any explicit flag, `--unlimited` must also discard the env
+    // fallback: the request has to wait out the 1,500 ms slow response even
+    // though FIRESTORE_EMULATOR_TIMEOUT_MS would have cancelled it at 750 ms.
     let emulator = fake_emulator::FakeEmulator::start(Some(Duration::from_millis(1_500)));
     let started = Instant::now();
     let out = Command::new(FL_EXE)
@@ -1073,26 +1074,68 @@ fn fl_unlimited_keeps_the_emulator_per_rpc_timeout_disabled() {
             "--backend",
             "emulator",
             "--unlimited",
-            "--emulator-timeout-ms",
-            "750",
             "-e",
             "get(\"users/1\")",
         ])
         .env("FIRESTORE_EMULATOR_HOST", emulator.host())
-        .env_remove("FIRESTORE_EMULATOR_TIMEOUT_MS")
+        .env("FIRESTORE_EMULATOR_TIMEOUT_MS", "750")
         .output()
         .expect("spawn fl");
     let elapsed = started.elapsed();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "--unlimited must not apply the finite timeout; stderr: {stderr:?}"
+        "--unlimited must clear the env timeout; stderr: {stderr:?}"
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "=> nil\n");
     assert!(
         elapsed >= Duration::from_millis(1_500),
         "the request should have waited for the delayed response, took {elapsed:?}"
     );
+}
+
+#[cfg(feature = "emulator")]
+#[test]
+fn fl_explicit_emulator_timeout_wins_over_unlimited() {
+    use std::time::{Duration, Instant};
+
+    for args in [
+        ["--unlimited", "--emulator-timeout-ms", "250"],
+        ["--emulator-timeout-ms", "250", "--unlimited"],
+    ] {
+        let emulator = fake_emulator::FakeEmulator::start(Some(Duration::from_millis(1_500)));
+        let started = Instant::now();
+        let out = Command::new(FL_EXE)
+            .args([
+                "--backend",
+                "emulator",
+                args[0],
+                args[1],
+                args[2],
+                "-e",
+                "get(\"users/1\")",
+            ])
+            .env("FIRESTORE_EMULATOR_HOST", emulator.host())
+            .env_remove("FIRESTORE_EMULATOR_TIMEOUT_MS")
+            .output()
+            .expect("spawn fl");
+        let elapsed = started.elapsed();
+        assert!(
+            !out.status.success(),
+            "explicit --emulator-timeout-ms must still cancel under --unlimited (args {args:?})"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.to_lowercase().contains("timeout")
+                || stderr.contains("deadline")
+                || stderr.contains("cancelled"),
+            "expected a timeout error, got: {stderr:?} (args {args:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "the explicit deadline must fire before the slow response, took {elapsed:?} (args {args:?})"
+        );
+    }
 }
 
 #[cfg(feature = "emulator")]

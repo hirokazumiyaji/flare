@@ -354,15 +354,17 @@ fn run() -> Result<(), Box<dyn Error>> {
     // timeout so the requested deadline is the one the emulator client
     // enforces: changing the shared `backend_timeout` here would also retime
     // the Auth and Storage backends, whose timeouts this flag does not govern.
-    // `--unlimited` leaves the timeout `None`, and must not be turned back
-    // into a finite deadline here.
+    // `--unlimited` normally leaves the timeout `None`; an explicit
+    // `--emulator-timeout-ms` is more specific and wins regardless of flag
+    // order, so the explicit value is always propagated to the Firestore
+    // client. The env fallback honours `--unlimited`.
     #[cfg(feature = "emulator")]
     let emulator_operation_timeout = backend_config
         .as_ref()
         .map(|config| config.operation_timeout);
     #[cfg(feature = "emulator")]
     if let Some(timeout) = emulator_operation_timeout {
-        if limits.backend_timeout.is_some() {
+        if emulator_timeout.is_some() || limits.backend_timeout.is_some() {
             limits.firestore_timeout = Some(timeout);
         }
     }
@@ -837,6 +839,10 @@ fn usage_text() -> String {
     line!("                                Order-independent: an explicit --max-* always wins,");
     line!(
         "                                regardless of whether it precedes or follows --unlimited."
+    );
+    #[cfg(feature = "emulator")]
+    line!(
+        "                                An explicit --emulator-timeout-ms also wins over --unlimited\n                                in either order; the FIRESTORE_EMULATOR_TIMEOUT_MS env fallback does not."
     );
     line!();
     line!("  Storage backends:");
