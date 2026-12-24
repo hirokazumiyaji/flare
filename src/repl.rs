@@ -57,7 +57,11 @@ pub fn default_candidates() -> Vec<String> {
     candidates
 }
 
-#[derive(Default)]
+/// Completion helper used by the REPL.
+///
+/// Both [`FlareHelper::new`] and [`FlareHelper::default`] pre-populate the
+/// candidate list with [`default_candidates`] (keywords, module names,
+/// runtime builtins, and REPL commands).
 pub struct FlareHelper {
     candidates: RefCell<Vec<String>>,
 }
@@ -71,6 +75,12 @@ impl FlareHelper {
 
     pub fn set_candidates(&self, candidates: Vec<String>) {
         *self.candidates.borrow_mut() = candidates;
+    }
+}
+
+impl Default for FlareHelper {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

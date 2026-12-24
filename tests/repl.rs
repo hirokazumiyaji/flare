@@ -725,6 +725,39 @@ fn repl_completions_include_all_builtins_and_no_methods() {
     }
 }
 
+#[test]
+fn repl_helper_default_matches_new() {
+    use flare::repl::FlareHelper;
+    use rustyline::completion::Completer;
+    use rustyline::history::DefaultHistory;
+    use rustyline::Context;
+
+    let default_helper = FlareHelper::default();
+    let new_helper = FlareHelper::new();
+    let history = DefaultHistory::new();
+    let ctx = Context::new(&history);
+
+    let (_, default_matches) = default_helper.complete("pu", 2, &ctx).unwrap();
+    let (_, new_matches) = new_helper.complete("pu", 2, &ctx).unwrap();
+
+    let default_displays: Vec<String> = default_matches.iter().map(|m| m.display.clone()).collect();
+    let new_displays: Vec<String> = new_matches.iter().map(|m| m.display.clone()).collect();
+
+    assert_eq!(default_displays, new_displays);
+    assert!(
+        default_displays.iter().any(|d| d == "puts"),
+        "FlareHelper::default() missing 'puts' completion: {default_displays:?}"
+    );
+
+    for prefix in &["no", "le", "Fi"] {
+        let (_, d_matches) = default_helper.complete(prefix, prefix.len(), &ctx).unwrap();
+        let (_, n_matches) = new_helper.complete(prefix, prefix.len(), &ctx).unwrap();
+        let d: Vec<String> = d_matches.iter().map(|m| m.display.clone()).collect();
+        let n: Vec<String> = n_matches.iter().map(|m| m.display.clone()).collect();
+        assert_eq!(d, n, "default/new differ for prefix {prefix:?}");
+    }
+}
+
 /// `rustyline`'s `save_history` briefly lowers the process-wide umask while
 /// another test in this binary may be creating fixtures, so set the intended
 /// mode explicitly after each `mkdir` instead of relying on the inherited
