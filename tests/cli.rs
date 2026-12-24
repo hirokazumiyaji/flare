@@ -1545,8 +1545,10 @@ fn fl_validates_auth_backend_before_reading_stdin() {
     );
 
     // Leave the child stdin pipe open so EOF cannot mask a hang on read.
-    // `--auth-backend emulator` without FIREBASE_AUTH_EMULATOR_HOST must exit
-    // on the config error without any input being written.
+    // `--auth-backend emulator` must exit on the config error without any
+    // input being written. On the default build (no emulator feature) the
+    // missing feature is reported before the host env var is inspected; on an
+    // emulator build the missing env var is reported instead.
     let mut child = Command::new(FL_EXE)
         .args(["--auth-backend", "emulator", "-"])
         .env_remove("FIREBASE_AUTH_EMULATOR_HOST")
@@ -1567,7 +1569,7 @@ fn fl_validates_auth_backend_before_reading_stdin() {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("fl hung on stdin instead of reporting missing FIREBASE_AUTH_EMULATOR_HOST");
+                panic!("fl hung on stdin instead of reporting a config error");
             }
             Err(error) => panic!("wait fl: {error}"),
         }
@@ -1575,10 +1577,82 @@ fn fl_validates_auth_backend_before_reading_stdin() {
     let out = child.wait_with_output().expect("collect fl output");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("FIREBASE_AUTH_EMULATOR_HOST must be set"),
-        "{stderr:?}"
-    );
+    if cfg!(feature = "emulator") {
+        assert!(
+            stderr.contains("FIREBASE_AUTH_EMULATOR_HOST must be set"),
+            "{stderr:?}"
+        );
+    } else {
+        assert!(
+            stderr.contains("emulator")
+                && stderr.contains("requires")
+                && stderr.contains("Cargo feature"),
+            "{stderr:?}"
+        );
+        assert!(
+            !stderr.contains("FIREBASE_AUTH_EMULATOR_HOST must be set"),
+            "feature-less build should not demand the host before reporting the feature gap: {stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn fl_auth_emulator_reports_feature_gap_regardless_of_host_env() {
+    // The default (feature-less) build must report the feature gap even when
+    // FIREBASE_AUTH_EMULATOR_HOST is set, mirroring the Firestore path.
+    // The emulator build continues to accept the host value here.
+    let out = Command::new(FL_EXE)
+        .args(["--auth-backend", "emulator", "-e", "1"])
+        .env("FIREBASE_AUTH_EMULATOR_HOST", "127.0.0.1:9099")
+        .output()
+        .expect("spawn fl");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if cfg!(feature = "emulator") {
+        // With the feature on the CLI either succeeds or fails on a real
+        // emulator problem, not on the feature gap. Only assert the latter
+        // does not fire.
+        assert!(
+            !stderr.contains("requires the `emulator` Cargo feature"),
+            "{stderr:?}"
+        );
+    } else {
+        assert!(!out.status.success(), "{stderr:?}");
+        assert!(
+            stderr.contains("emulator")
+                && stderr.contains("requires")
+                && stderr.contains("Cargo feature"),
+            "{stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn fl_help_marks_auth_emulator_availability_matching_build() {
+    let out = Command::new(FL_EXE)
+        .arg("--help")
+        .output()
+        .expect("spawn fl");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let auth_section_start = stdout
+        .find("Auth backend:")
+        .expect("Auth backend: section in --help");
+    let auth_section = &stdout[auth_section_start..];
+    let auth_emulator_line = auth_section
+        .lines()
+        .find(|line| line.trim().starts_with("emulator"))
+        .expect("Auth emulator line in --help");
+    if cfg!(feature = "emulator") {
+        assert!(
+            !auth_emulator_line.contains("requires the `emulator` Cargo feature"),
+            "Auth help wrongly marks emulator unavailable on an emulator build: {auth_emulator_line:?}"
+        );
+    } else {
+        assert!(
+            auth_emulator_line.contains("requires the `emulator` Cargo feature"),
+            "Auth help does not mention the missing feature on the default build: {auth_emulator_line:?}"
+        );
+    }
 }
 
 #[test]
