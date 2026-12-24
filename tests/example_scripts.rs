@@ -65,6 +65,39 @@ fn runs_example_scripts_successfully() {
     }
 }
 
+/// Auth-emulator samples must be re-runnable against the same persistent
+/// Auth backend. Use one `Runtime` across two runs so the Auth and
+/// Firestore / Storage state from the first execution carries into the
+/// second — matching what a developer sees when they rerun the script
+/// against a running `firebase emulators:start`. `set_repl_mode` is on so
+/// the script's top-level `email` / `password` bindings can be rebound on
+/// the second run, the same way the REPL stream mode handles stateful
+/// rebinding.
+#[test]
+fn auth_samples_are_rerunnable_against_persistent_services() {
+    use flare::{InMemoryFirestore, Runtime};
+
+    for path in [
+        "examples/scripts/11_auth_smoke.fl",
+        "examples/scripts/12_all_services.fl",
+    ] {
+        let src = std::fs::read_to_string(path).unwrap();
+        let mut rt = Runtime::new(InMemoryFirestore::default());
+        rt.set_repl_mode(true);
+
+        let first = rt.run(&src).unwrap_or_else(|err| {
+            panic!("first run failed for {path}: {err}");
+        });
+        let second = rt.run(&src).unwrap_or_else(|err| {
+            panic!("second run failed for {path}: {err} (the sample must handle 'already exists')");
+        });
+        assert_eq!(
+            first, second,
+            "rerun of {path} must produce the same self-check value"
+        );
+    }
+}
+
 #[test]
 fn runs_query_example_with_expected_shape() {
     let src = std::fs::read_to_string("examples/scripts/05_query.fl").unwrap();

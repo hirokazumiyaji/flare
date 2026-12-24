@@ -3,11 +3,23 @@
 #   FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:9099 FIREBASE_PROJECT_ID=demo-flare \
 #     fl --auth-backend emulator examples/scripts/11_auth_smoke.fl
 #
+# Re-runnable: rerun it against the same persistent Auth emulator and the
+# existing user is signed back in instead of failing with "already exists".
 # Without an emulator this still runs against the in-memory Auth backend.
 email = "flare-example@example.com"
 password = "password123"
 
-session = auth_sign_up(email, password)
+session = try {
+  auth_sign_up(email, password)
+} rescue |err| {
+  # The Auth emulator persists users, so a rerun hits UserAlreadyExists.
+  # Fall back to sign-in for the exact pair, and re-raise anything else.
+  if err["message"] == "auth user already exists" {
+    auth_sign_in(email, password)
+  } else {
+    raise(err["message"])
+  }
+}
 # Tokens are owned by the session but never printed:
 #   AuthSession(user={...}, id_token=<redacted>, refresh_token=<redacted>, expires_at=...)
 puts(session.user["email"])
