@@ -238,8 +238,11 @@ pub struct RuntimeLimits {
     pub firestore_timeout: Option<Duration>,
     /// Maximum number of bytes allowed for one file read or write.
     pub max_file_io_bytes: Option<usize>,
-    /// Maximum aggregate byte total shared by the in-memory Firestore
-    /// documents and in-memory Storage objects.
+    /// Maximum estimated memory of the in-memory Firestore documents and
+    /// in-memory Storage objects together.
+    ///
+    /// Content counts its length, and every value, name, and string adds 64
+    /// bytes; every document, Map, and object adds 512.
     ///
     /// Protects CLI users who run untrusted scripts on the default
     /// in-memory backends: the wall-clock budget alone lets a script

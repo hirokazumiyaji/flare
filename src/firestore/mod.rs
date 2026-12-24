@@ -183,7 +183,7 @@ pub(crate) fn validate_firestore_entity_size(
     Ok(())
 }
 
-pub(crate) fn entity_bytes(fields: &BTreeMap<String, Value>) -> usize {
+fn entity_bytes(fields: &BTreeMap<String, Value>) -> usize {
     fields.iter().fold(0usize, |total, (name, value)| {
         total
             .saturating_add(name.len())

@@ -1852,11 +1852,11 @@ fn in_memory_firestore_rejects_writes_past_the_shared_byte_ceiling() {
     // #416: the in-memory backend tolerated unbounded growth within the
     // wall-clock budget. A finite `max_in_memory_backend_bytes` must
     // surface a positioned, uncatchable BudgetError.
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(500));
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(5000));
     let err = rt
         .run("range(100).each { |i| set(doc(\"c/d#{i}\"), {v: \"pad padding padding padding padding padding\"}) }")
         .unwrap_err();
-    assert_budget_error(err, "in-memory backend byte limit exceeded (max 500)");
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 5000)");
 }
 
 #[test]
@@ -1864,150 +1864,190 @@ fn in_memory_firestore_byte_ceiling_is_uncatchable() {
     // A BudgetError must bypass try / rescue (same contract as the other
     // budget errors).
     let script = "try { range(100).each { |i| set(doc(\"c/d#{i}\"), {v: \"pad padding padding padding padding padding\"}) } } rescue { 0 }";
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(500));
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(5000));
     let err = rt.run(script).unwrap_err();
-    assert_budget_error(err, "in-memory backend byte limit exceeded (max 500)");
+    assert_budget_error(err, "in-memory backend byte limit exceeded (max 5000)");
+}
+
+fn with_memory_ceiling(limit: usize) -> RuntimeLimits {
+    RuntimeLimits::default().with_max_in_memory_backend_bytes(limit)
+}
+
+/// What the stores hold after `script`, as the smallest ceiling it runs under.
+/// Only meaningful for a script that never holds more than it ends with.
+fn memory_needed(script: &str) -> usize {
+    let runs = |limit| runtime_with(with_memory_ceiling(limit)).run(script).is_ok();
+    let (mut refused, mut enough) = (0, 1 << 24);
+    assert!(runs(enough), "{script}");
+    while enough - refused > 1 {
+        let middle = (refused + enough) / 2;
+        if runs(middle) {
+            enough = middle;
+        } else {
+            refused = middle;
+        }
+    }
+    enough
+}
+
+fn assert_ceiling_refuses(rt: &mut Runtime<InMemoryFirestore>, script: &str, limit: usize) {
+    let message = format!("in-memory backend byte limit exceeded (max {limit})");
+    assert_budget_error(rt.run(script).unwrap_err(), &message);
+}
+
+#[test]
+fn stored_memory_is_content_plus_a_fixed_share_per_value() {
+    const SLOT: usize = 64;
+    const RECORD: usize = 512;
+    const EMPTY_DOCUMENT: usize = RECORD + SLOT + 3;
+    for (script, expected) in [
+        (r#"set("c/a", {})"#, EMPTY_DOCUMENT),
+        // A field is a name and a value.
+        (r#"set("c/a", {v: nil})"#, EMPTY_DOCUMENT + 2 * SLOT + 1),
+        (r#"set("c/a", {v: "abc"})"#, EMPTY_DOCUMENT + 2 * SLOT + 4),
+        (
+            r#"set("c/a", {v: [nil, 1]})"#,
+            EMPTY_DOCUMENT + 4 * SLOT + 1,
+        ),
+        (
+            r#"set("c/a", {v: {k: 1}})"#,
+            EMPTY_DOCUMENT + 2 * SLOT + 1 + RECORD + 2 * SLOT + 1,
+        ),
+        // Data, path, name, bucket, content type, generation, metageneration.
+        (
+            r#"storage_upload("p/a", bytes("abcd"), "a/b")"#,
+            RECORD + 7 * SLOT + 4 + 3 + 3 + "flare-memory".len() + 3 + 1 + 1,
+        ),
+    ] {
+        assert_eq!(memory_needed(script), expected, "{script}");
+    }
+}
+
+#[test]
+fn values_without_content_cannot_slip_past_the_memory_ceiling() {
+    // An array of `nil` has no content bytes at all, yet takes 32 bytes of
+    // memory per element.
+    let mut rt = runtime_with(with_memory_ceiling(1 << 20));
+    let script = "xs = range(90000).map { |i| nil }\nset(\"c/a\", {v: xs})";
+    assert_ceiling_refuses(&mut rt, script, 1 << 20);
+}
+
+#[test]
+fn storage_metadata_counts_towards_the_memory_ceiling() {
+    // #550: only the data used to count, so an empty object could hold any
+    // amount of memory in its content type.
+    let content_type = format!("a/{}", "x".repeat(100_000));
+    let upload = |path: &str| format!(r#"storage_upload("{path}", bytes([]), "{content_type}")"#);
+    runtime_with(RuntimeLimits::default())
+        .run(&upload("p/a"))
+        .unwrap();
+
+    let one = memory_needed(&upload("p/a"));
+    assert!(one > 100_000, "{one}");
+    let mut rt = runtime_with(with_memory_ceiling(2 * one - 1));
+    rt.run(&upload("p/a")).unwrap();
+    assert_ceiling_refuses(&mut rt, &upload("p/b"), 2 * one - 1);
+
+    // Replacing the object gives back the long content type, and deleting it
+    // gives back the rest.
+    rt.run(r#"storage_upload("p/a", bytes([]), "a/b")"#)
+        .unwrap();
+    rt.run(&upload("p/b")).unwrap();
+    rt.run(r#"storage_delete("p/a")"#).unwrap();
+    rt.run(r#"storage_delete("p/b")"#).unwrap();
+    rt.set_limits(with_memory_ceiling(one));
+    rt.run(&upload("p/a")).unwrap();
 }
 
 #[test]
 fn in_memory_firestore_byte_ceiling_leaves_store_unchanged_on_rejection() {
-    // The rejected batch must roll back cleanly so the store never shows
+    // The rejected write must roll back cleanly so the store never shows
     // the over-budget state (atomicity contract shared with #400).
-    // Entity bytes count field names + value byte lengths.
-    // {v: "small"} = 1 + 5 = 6 bytes.
-    // {v: <40-char Str>} = 1 + 40 = 41 bytes. 6 + 41 = 47 > 40, so the
-    // second write crosses a 40-byte ceiling.
-    let big = "x".repeat(40);
-    let script =
-        format!("set(doc(\"c/a\"), {{v: \"small\"}})\nset(doc(\"c/b\"), {{v: \"{big}\"}})");
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(40));
-    let err = rt.run(&script).unwrap_err();
-    assert_budget_error(err, "in-memory backend byte limit exceeded (max 40)");
-    // `c/a` was accepted (under the ceiling at the time); `c/b` was rejected.
-    let out = rt.run("get(doc(\"c/a\"))").unwrap();
-    assert!(matches!(out, Value::Map(_)));
-    let missing = rt.run("get(doc(\"c/b\"))").unwrap();
-    assert_eq!(missing, Value::Nil);
+    let first = r#"set("c/a", {v: "small"})"#;
+    let limit = memory_needed(first);
+    let mut rt = runtime_with(with_memory_ceiling(limit));
+    assert_ceiling_refuses(&mut rt, &format!("{first}\nset(\"c/b\", {{}})"), limit);
+    assert!(matches!(rt.run(r#"get("c/a")"#).unwrap(), Value::Map(_)));
+    assert_eq!(rt.run(r#"get("c/b")"#).unwrap(), Value::Nil);
 }
 
 #[test]
 fn in_memory_storage_rejects_uploads_past_the_shared_byte_ceiling() {
     // Same ceiling applies to Storage so a repeated upload cannot
     // exhaust host memory (#416).
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(50));
-    let err = rt
-        .run("storage_upload(\"p/a\", bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1]))")
-        .unwrap_err();
-    assert_budget_error(err, "in-memory backend byte limit exceeded (max 50)");
+    let upload = r#"storage_upload("p/a", bytes([1, 2, 3]))"#;
+    let limit = memory_needed(upload) - 1;
+    let mut rt = runtime_with(with_memory_ceiling(limit));
+    assert_ceiling_refuses(&mut rt, upload, limit);
+    assert!(
+        rt.run(r#"storage_metadata("p/a")"#).is_err(),
+        "the rejected upload must leave no object behind"
+    );
 }
 
 #[test]
 fn in_memory_firestore_and_storage_share_one_byte_ceiling() {
     // #520: the documented aggregate covers both in-memory stores together.
-    // Firestore entity_bytes = 1-byte key + 60-byte value = 61; Storage = 60.
-    // Each is under 100, but together they are 121.
-    let forty = "x".repeat(60);
-    let firestore_first = format!(
-        r#"set("c/a", {{v: "{forty}"}})
-storage_upload("p/a", bytes("{forty}"))"#
-    );
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(100));
-    let err = rt.run(&firestore_first).unwrap_err();
-    assert_budget_error(err, "in-memory backend byte limit exceeded (max 100)");
-    assert!(
-        rt.run(r#"storage_metadata("p/a")"#).is_err(),
-        "the rejected Storage upload must leave no object behind"
-    );
-    assert!(matches!(rt.run(r#"get("c/a")"#).unwrap(), Value::Map(_)));
+    let set = r#"set("c/a", {v: "document"})"#;
+    let upload = r#"storage_upload("p/a", bytes("object"))"#;
+    let both = memory_needed(set) + memory_needed(upload);
+    for (first, second) in [(set, upload), (upload, set)] {
+        let script = format!("{first}\n{second}");
+        assert_eq!(memory_needed(&script), both, "{script}");
 
-    let thirty = "y".repeat(30);
-    let storage_first = format!(
-        r#"storage_upload("p/a", bytes("{thirty}"))
-set("c/a", {{v: "{forty}"}})"#
-    );
-    // 30 + 61 = 91 > 80, while each store alone is under 80.
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(80));
-    let err = rt.run(&storage_first).unwrap_err();
-    assert_budget_error(err, "in-memory backend byte limit exceeded (max 80)");
-    assert_eq!(rt.run(r#"get("c/a")"#).unwrap(), Value::Nil);
-    assert_eq!(
-        rt.run(r#"len(storage_download("p/a"))"#).unwrap(),
-        Value::Int(30)
-    );
+        let mut rt = runtime_with(with_memory_ceiling(both - 1));
+        rt.run(first).unwrap();
+        assert_ceiling_refuses(&mut rt, second, both - 1);
+    }
 }
 
 #[test]
 fn shared_byte_ceiling_releases_on_replace_delete_and_rollback() {
-    let sixty = "x".repeat(60);
-    let thirty = "y".repeat(30);
-    let twenty = "z".repeat(20);
-    let script = format!(
-        r#"set("c/a", {{v: "{sixty}"}})
-storage_upload("p/a", bytes("{thirty}"))
-storage_upload("p/a", bytes("{twenty}"))
-storage_delete("p/a")
-"#
-    );
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(100));
-    rt.run(&script).unwrap();
-    // Firestore holds 61 bytes, so at most 39 Storage bytes remain.
-    let exact = "q".repeat(39);
-    rt.run(&format!(r#"storage_upload("p/b", bytes("{exact}"))"#))
-        .unwrap();
-    let over = "q".repeat(40);
-    let err = rt
-        .run(&format!(r#"storage_upload("p/c", bytes("{over}"))"#))
-        .unwrap_err();
-    assert_budget_error(err, "in-memory backend byte limit exceeded (max 100)");
-    assert!(
-        rt.run(r#"storage_metadata("p/c")"#).is_err(),
-        "the rejected Storage upload must leave no object behind"
-    );
+    let document = r#"set("c/a", {v: "document"})"#;
+    let object = r#"storage_upload("p/a", bytes("object"))"#;
+    let limit = memory_needed(document) + memory_needed(object);
+    let mut rt = runtime_with(with_memory_ceiling(limit));
+    rt.run(document).unwrap();
+    // The ceiling is exactly full after `object`, so it only fits again if
+    // everything in between was given back.
+    for script in [
+        r#"storage_upload("p/a", bytes("abc"))"#,
+        r#"storage_upload("p/a", bytes("a"))"#,
+        r#"storage_delete("p/a")"#,
+    ] {
+        rt.run(script).unwrap();
+    }
+    rt.run(object).unwrap();
+    assert_ceiling_refuses(&mut rt, r#"storage_upload("p/a", bytes("objects"))"#, limit);
 
-    // A rejected Firestore batch must give its ledger reservation back.
-    let thirty = "s".repeat(30);
-    let plain_batch = format!(
-        r#"batch {{
-  set("c/rollback", {{v: "{sixty}"}})
-  set("c/overflow", {{v: "{twenty}"}})
-}}"#
+    // A rejected batch must give its reservation back.
+    rt.run(r#"storage_delete("p/a")"#).unwrap();
+    assert_ceiling_refuses(
+        &mut rt,
+        "batch {\n  set(\"c/rollback\", {})\n  set(\"c/overflow\", {})\n}",
+        limit,
     );
-    let err = rt.run(&plain_batch).unwrap_err();
-    assert_budget_error(err, "in-memory backend byte limit exceeded (max 100)");
     assert_eq!(rt.run(r#"get("c/rollback")"#).unwrap(), Value::Nil);
     assert_eq!(rt.run(r#"get("c/overflow")"#).unwrap(), Value::Nil);
-    // Shared usage is back to Firestore 61; the previously stored 39-byte
-    // object can be replaced with another 39-byte object but not 40.
-    rt.run(&format!(r#"storage_upload("p/b", bytes("{thirty}"))"#))
-        .unwrap();
-    rt.run(&format!(r#"storage_upload("p/b", bytes("{exact}"))"#))
-        .unwrap();
-    let err = rt
-        .run(&format!(r#"storage_upload("p/b", bytes("{over}"))"#))
-        .unwrap_err();
-    assert_budget_error(err, "in-memory backend byte limit exceeded (max 100)");
+    rt.run(object).unwrap();
 }
 
 #[test]
 fn shared_byte_ceiling_can_be_changed_with_set_limits() {
-    let sixty = "x".repeat(60);
-    let thirty = "y".repeat(30);
-    let script = format!(
-        r#"set("c/a", {{v: "{sixty}"}})
-storage_upload("p/a", bytes("{thirty}"))"#
-    );
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_in_memory_backend_bytes(500));
-    rt.run(&script).unwrap();
-    // Lowering the limit below current usage must not double-count or lose
-    // the current 61 + 30 = 91 byte contribution.
-    rt.set_limits(RuntimeLimits::default().with_max_in_memory_backend_bytes(91));
-    rt.run(r#"storage_upload("p/b", bytes([1]))"#).unwrap_err();
-    rt.set_limits(RuntimeLimits::default().with_max_in_memory_backend_bytes(92));
-    rt.run(r#"storage_upload("p/b", bytes([1]))"#).unwrap();
-    assert_eq!(
-        rt.run(r#"len(storage_download("p/b"))"#).unwrap(),
-        Value::Int(1)
-    );
+    let script = r#"set("c/a", {v: "document"})
+storage_upload("p/a", bytes("object"))"#;
+    let upload = r#"storage_upload("p/b", bytes([1]))"#;
+    let held = memory_needed(script);
+    let needed = held + memory_needed(upload);
+    let mut rt = runtime_with(RuntimeLimits::default());
+    rt.run(script).unwrap();
+    // Changing the limit must neither double-count nor lose what is held.
+    for limit in [held, needed - 1] {
+        rt.set_limits(with_memory_ceiling(limit));
+        assert_ceiling_refuses(&mut rt, upload, limit);
+    }
+    rt.set_limits(with_memory_ceiling(needed));
+    rt.run(upload).unwrap();
 }
 
 #[test]
@@ -2025,7 +2065,7 @@ storage_upload("o/replace", bytes("aaaaaaaaaa"))"#,
     )
     .unwrap();
     let usage = rt.usage();
-    rt.set_limits(RuntimeLimits::default().with_max_in_memory_backend_bytes(10));
+    rt.set_limits(with_memory_ceiling(10));
     assert_eq!(rt.usage(), usage, "set_limits must not touch the counters");
 
     for growth in [
@@ -2037,8 +2077,7 @@ storage_upload("o/replace", bytes("aaaaaaaaaa"))"#,
         r#"storage_upload("o/replace", bytes("aaaaaaaaaaa"))"#,
         "batch {\n  delete(\"a/delete\")\n  set(\"a/new\", {x: 1})\n}",
     ] {
-        let err = rt.run(growth).unwrap_err();
-        assert_budget_error(err, "in-memory backend byte limit exceeded (max 10)");
+        assert_ceiling_refuses(&mut rt, growth, 10);
     }
     assert!(
         matches!(rt.run(r#"get("a/delete")"#).unwrap(), Value::Map(_)),
@@ -2057,13 +2096,17 @@ storage_upload("o/replace", bytes("aaaaaaaaaa"))"#,
         rt.run(same_size_or_smaller).unwrap();
     }
 
-    // Three 2-byte documents and one 1-byte object remain, so exactly three
-    // bytes are free again.
-    rt.run(r#"storage_upload("o/new", bytes("abc"))"#).unwrap();
-    let err = rt
-        .run(r#"storage_upload("o/more", bytes("a"))"#)
-        .unwrap_err();
-    assert_budget_error(err, "in-memory backend byte limit exceeded (max 10)");
+    let left = memory_needed(
+        r#"set("a/set", {x: "b"})
+set("a/update", {x: "b"})
+set("a/merge", {x: "b"})
+storage_upload("o/replace", bytes("b"))"#,
+    );
+    let upload = r#"storage_upload("o/new", bytes("abc"))"#;
+    let limit = left + memory_needed(upload);
+    rt.set_limits(with_memory_ceiling(limit));
+    rt.run(upload).unwrap();
+    assert_ceiling_refuses(&mut rt, r#"storage_upload("o/new", bytes("abcd"))"#, limit);
 }
 
 #[test]
@@ -2077,13 +2120,13 @@ fn a_seeded_backend_over_the_ceiling_can_shrink() {
         }])
         .unwrap();
     }
-    let limits = RuntimeLimits::default().with_max_in_memory_backend_bytes(10);
-    let mut rt = Runtime::with_limits(fs, limits);
-    let err = rt.run(r#"set("a/3", {x: "b"})"#).unwrap_err();
-    assert_budget_error(err, "in-memory backend byte limit exceeded (max 10)");
+    let set = r#"set("a/3", {x: "b"})"#;
+    let limit = memory_needed(set);
+    let mut rt = Runtime::with_limits(fs, with_memory_ceiling(limit));
+    assert_ceiling_refuses(&mut rt, set, limit);
     rt.run(r#"delete("a/1")"#).unwrap();
     rt.run(r#"delete("a/2")"#).unwrap();
-    rt.run(r#"set("a/3", {x: "b"})"#).unwrap();
+    rt.run(set).unwrap();
 }
 
 #[test]

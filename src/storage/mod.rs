@@ -54,6 +54,40 @@ pub struct StorageMetadata {
 }
 
 impl StorageMetadata {
+    /// Every string the record holds, for the memory budgets.
+    pub(crate) fn strings(&self) -> impl Iterator<Item = &str> {
+        let Self {
+            name,
+            bucket,
+            content_type,
+            size: _,
+            generation,
+            metageneration,
+            time_created,
+            updated,
+            md5_hash,
+            crc32c,
+            etag,
+            cache_control,
+            content_disposition,
+            metadata,
+        } = self;
+        let optional = [
+            time_created,
+            updated,
+            md5_hash,
+            crc32c,
+            etag,
+            cache_control,
+            content_disposition,
+        ];
+        [name, bucket, content_type, generation, metageneration]
+            .into_iter()
+            .chain(optional.into_iter().flatten())
+            .chain(metadata.iter().flat_map(|(key, value)| [key, value]))
+            .map(String::as_str)
+    }
+
     /// Convert backend metadata into the Map shape returned by scripts.
     pub fn to_value(&self) -> Value {
         let mut out = BTreeMap::new();

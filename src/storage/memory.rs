@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use super::{validate_content_type, validate_storage_path, Storage, StorageError, StorageMetadata};
-use crate::domain::memory::{MemoryShare, SharedByteBudget};
+use crate::domain::memory::{record_bytes, MemoryShare, SharedByteBudget};
 
 /// Deterministic in-memory Storage backend used by the default runtime and
 /// by unit tests. It stores bytes as `Vec<u8>`; no UTF-8 conversion occurs.
@@ -10,7 +10,7 @@ use crate::domain::memory::{MemoryShare, SharedByteBudget};
 pub struct InMemoryStorage {
     objects: BTreeMap<String, StoredObject>,
     next_generation: u64,
-    /// The aggregate length of every object's data.
+    /// The aggregate `object_bytes` of `objects`.
     memory: MemoryShare,
 }
 
@@ -18,6 +18,12 @@ pub struct InMemoryStorage {
 struct StoredObject {
     data: Vec<u8>,
     metadata: StorageMetadata,
+}
+
+/// Estimated heap bytes of an object with `size` bytes of data. Its path is
+/// held twice, as the key and as the name in `metadata`.
+fn object_bytes(path: &str, metadata: &StorageMetadata, size: usize) -> usize {
+    record_bytes(metadata.strings().map(str::len).chain([path.len(), size]))
 }
 
 impl Storage for InMemoryStorage {
@@ -35,26 +41,24 @@ impl Storage for InMemoryStorage {
         validate_content_type(content_type)?;
         let size = u64::try_from(data.len())
             .map_err(|_| StorageError::invalid_data("storage object is too large"))?;
-        // Reject an upload that would push the aggregate footprint past
-        // the configured ceiling before any bytes are copied in, so the
-        // store never holds the rejected object (#416).
-        let prev_bytes = self
-            .objects
-            .get(path)
-            .map(|object| object.data.len())
-            .unwrap_or(0);
-        self.memory.resize(prev_bytes, data.len())?;
-        self.next_generation = self.next_generation.saturating_add(1);
-        let generation = self.next_generation.max(1).to_string();
+        let generation = self.next_generation.saturating_add(1);
         let metadata = StorageMetadata {
             name: path.to_string(),
             bucket: "flare-memory".to_string(),
             content_type: content_type.to_string(),
             size,
-            generation,
+            generation: generation.to_string(),
             metageneration: "1".to_string(),
             ..StorageMetadata::default()
         };
+        let previous = self.objects.get(path).map_or(0, |object| {
+            object_bytes(path, &object.metadata, object.data.len())
+        });
+        // Refuse before the data is copied in, so the store never holds a
+        // rejected object (#416).
+        self.memory
+            .resize(previous, object_bytes(path, &metadata, data.len()))?;
+        self.next_generation = generation;
         self.objects.insert(
             path.to_string(),
             StoredObject {
@@ -86,7 +90,8 @@ impl Storage for InMemoryStorage {
         let Some(removed) = self.objects.remove(path) else {
             return Err(StorageError::not_found(path).into());
         };
-        self.memory.resize(removed.data.len(), 0)?;
+        let released = object_bytes(path, &removed.metadata, removed.data.len());
+        self.memory.resize(released, 0)?;
         Ok(())
     }
 }

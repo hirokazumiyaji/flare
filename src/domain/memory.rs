@@ -1,9 +1,48 @@
 //! How much the in-memory stores hold together.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::accounting::resized_total;
+use super::accounting::{for_each_value, resized_total, NodeCost};
 use crate::error::BackendByteLimitExceeded;
+use crate::value::Value;
+
+/// Charged for every value, name, and string on top of its content.
+///
+/// Content alone says little about memory: an array of `nil` has none, and
+/// neither does an empty Storage object. With this and [`RECORD_BYTES`] the
+/// estimate is 1.0 to 2.0 times the heap a counting allocator saw for arrays,
+/// Maps, documents, and objects of various sizes. Only empty Maps are
+/// overstated further.
+const SLOT_BYTES: usize = 64;
+
+/// Charged for every Map, document, and Storage object: even with one entry, a
+/// `BTreeMap` allocates room for eleven.
+const RECORD_BYTES: usize = 512;
+
+/// Estimated heap bytes of a record that holds strings and byte sequences of
+/// these lengths.
+pub(crate) fn record_bytes(lengths: impl IntoIterator<Item = usize>) -> usize {
+    lengths.into_iter().fold(RECORD_BYTES, |total, length| {
+        total.saturating_add(SLOT_BYTES).saturating_add(length)
+    })
+}
+
+/// Estimated heap bytes of the document `fields` stored at `path`.
+pub(crate) fn document_bytes(path: &str, fields: &BTreeMap<String, Value>) -> usize {
+    let names = fields.keys().map(String::len);
+    let mut total = record_bytes(names.chain([path.len()]));
+    for field in fields.values() {
+        for_each_value(field, |value| {
+            let content = match value {
+                Value::Map(map) => record_bytes(map.keys().map(String::len)),
+                other => NodeCost::of(other).own.bytes,
+            };
+            total = total.saturating_add(SLOT_BYTES).saturating_add(content);
+        });
+    }
+    total
+}
 
 /// Shared aggregate byte ledger for the in-memory Firestore and Storage
 /// backends.

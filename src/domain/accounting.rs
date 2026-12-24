@@ -91,30 +91,34 @@ impl NodeCost {
     }
 }
 
-/// Measure a value tree.
+/// Visit a value and everything below it.
 ///
 /// The walk is iterative and keeps only composite values on its heap stack,
 /// so it is safe for wide or deeply nested values produced by a backend.
-pub(crate) fn cost_of(value: &Value) -> ValueCost {
-    let mut total = ValueCost::default();
-    let mut add = |value: &Value| {
-        let ValueCost { nodes, bytes } = NodeCost::of(value).own;
-        total.nodes = total.nodes.saturating_add(nodes);
-        total.bytes = total.bytes.saturating_add(bytes);
-    };
+pub(super) fn for_each_value(root: &Value, mut visit: impl FnMut(&Value)) {
     let mut stack = Vec::new();
-    let mut next = Some(value);
+    let mut next = Some(root);
     while let Some(value) = next {
-        add(value);
+        visit(value);
         for child in value.children().into_iter().flatten() {
             if child.is_composite() {
                 stack.push(child);
             } else {
-                add(child);
+                visit(child);
             }
         }
         next = stack.pop();
     }
+}
+
+/// Measure a value tree.
+pub(crate) fn cost_of(value: &Value) -> ValueCost {
+    let mut total = ValueCost::default();
+    for_each_value(value, |value| {
+        let ValueCost { nodes, bytes } = NodeCost::of(value).own;
+        total.nodes = total.nodes.saturating_add(nodes);
+        total.bytes = total.bytes.saturating_add(bytes);
+    });
     total
 }
 
