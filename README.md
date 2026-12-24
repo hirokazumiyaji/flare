@@ -164,7 +164,7 @@ The defaults apply both to library embedding and the `fl` CLI.
 | In-memory backend bytes | 256 MiB | Aggregate payload of the in-memory Firestore documents plus the in-memory Storage objects. Rejected writes report `in-memory backend byte limit exceeded (max N)` and roll back; emulator backends are unaffected. |
 | Source length | 1 MiB | Number of UTF-8 bytes |
 | Tokens | 100,000 | Number of tokens, including those inside interpolation |
-| Backend timeout | 5,000 ms | Per backend operation (`RuntimeLimits::backend_timeout`); Auth covers its HTTP request, Firestore covers emulator RPCs, Storage applies socket timeouts but reports full-operation support as unavailable because synchronous DNS is not bounded. The `fl` CLI overrides this default **for the Firestore emulator only**, raising it to 30,000 ms via `--emulator-timeout-ms` / `FIRESTORE_EMULATOR_TIMEOUT_MS`; Auth and Storage keep the 5,000 ms default on the CLI too. |
+| Backend timeout | 5,000 ms | Per backend operation (`RuntimeLimits::backend_timeout`); Auth covers its HTTP request, Firestore covers emulator RPCs, Storage applies socket timeouts but reports full-operation support as unavailable because synchronous DNS is not bounded. The `fl` CLI defaults to 30,000 ms **for the Firestore emulator only**; `--emulator-timeout-ms` / `FIRESTORE_EMULATOR_TIMEOUT_MS` change it. Auth and Storage keep 5,000 ms on the CLI too. |
 
 Set budgets through the embedding API:
 

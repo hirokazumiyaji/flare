@@ -354,10 +354,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     // timeout so the requested deadline is the one the emulator client
     // enforces: changing the shared `backend_timeout` here would also retime
     // the Auth and Storage backends, whose timeouts this flag does not govern.
-    // `--unlimited` normally leaves the timeout `None`; an explicit
-    // `--emulator-timeout-ms` is more specific and wins regardless of flag
-    // order, so the explicit value is always propagated to the Firestore
-    // client. The env fallback honours `--unlimited`.
+    // `--unlimited` leaves the timeout `None` unless `--emulator-timeout-ms`
+    // asks for one explicitly, like every other explicit limit.
     #[cfg(feature = "emulator")]
     let emulator_operation_timeout = backend_config
         .as_ref()
