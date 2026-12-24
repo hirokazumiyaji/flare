@@ -843,6 +843,72 @@ fn runtime_query_result_budget_is_checked_by_the_bounded_backend_path() {
 }
 
 #[test]
+fn order_by_existence_filter_and_max_query_results_boundary_table() {
+    // #560: `max_query_results` bills every candidate matched by the
+    // `where` filter (before the implicit existence filter of `order_by`),
+    // and `count()` consumes the budget exactly like `get()`.  Five documents
+    // all lack `x`, so `order_by("x")` drops every row at retrieval time, but
+    // all five are counted against the budget.  The boundary table below
+    // covers 0, N-1, N, N+1 for both `get` and `count`.
+    //
+    // `limit(0)` is the documented exception (spec §7 / §13): it short-
+    // circuits before any scan and is therefore never a budget violation,
+    // even with a zero budget.
+    let setup = (0..5)
+        .map(|i| format!("set(\"c/{i}\", {{v: {i}}})\n"))
+        .collect::<String>();
+    let get_script = format!("{setup}col(\"c\").order_by(\"x\").get()");
+    let count_script = format!("{setup}col(\"c\").order_by(\"x\").count()");
+    let limit_zero_script = format!("{setup}col(\"c\").order_by(\"x\").limit(0).get()");
+    let offset_zero_get = format!("{setup}col(\"c\").order_by(\"x\").offset(0).get()");
+
+    for budget in [0_usize, 4] {
+        for script in [&get_script, &count_script] {
+            let err = run_script_with_limits(
+                script,
+                RuntimeLimits::default().with_max_query_results(budget),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err}").contains(&format!("query result limit exceeded (max {budget})")),
+                "budget={budget}, script={script}: {err}",
+            );
+        }
+        // `limit(0)` is exempt from the budget on both backends.
+        let out = run_script_with_limits(
+            &limit_zero_script,
+            RuntimeLimits::default().with_max_query_results(budget),
+        )
+        .unwrap();
+        assert_eq!(out, Value::Array(vec![]), "limit(0) budget={budget}");
+    }
+
+    for budget in [5_usize, 6] {
+        let out = run_script_with_limits(
+            &get_script,
+            RuntimeLimits::default().with_max_query_results(budget),
+        )
+        .unwrap();
+        assert_eq!(out, Value::Array(vec![]), "get budget={budget}");
+        let out = run_script_with_limits(
+            &count_script,
+            RuntimeLimits::default().with_max_query_results(budget),
+        )
+        .unwrap();
+        assert_eq!(out, Value::Int(0), "count budget={budget}");
+        // `offset(0).get()` goes through the same bounded path as `get()`:
+        // the result is empty even though the budget admits every filter
+        // match, because every row fails the `order_by` existence filter.
+        let out = run_script_with_limits(
+            &offset_zero_get,
+            RuntimeLimits::default().with_max_query_results(budget),
+        )
+        .unwrap();
+        assert_eq!(out, Value::Array(vec![]), "offset budget={budget}");
+    }
+}
+
+#[test]
 fn limit_zero_is_an_empty_page_and_is_not_a_budget_violation() {
     // Both backends short-circuit `limit(0)` before scanning, so neither a
     // zero budget nor a collection bigger than the budget can turn it into an

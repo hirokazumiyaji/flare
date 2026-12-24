@@ -447,6 +447,73 @@ fn emulator_count_fallback_stops_at_the_query_result_budget() {
 }
 
 #[test]
+fn emulator_order_by_existence_filter_and_max_query_results_boundary_table() {
+    // #560: emulator half of the in-memory boundary table test.
+    // All five documents lack the `x` field; the budget is charged on every
+    // filter-matching candidate (all 5), while the returned count and get
+    // results drop everything to 0 / `[]` through the `order_by("x")`
+    // implicit existence filter.
+    let Some(_) = emulator() else {
+        eprintln!("skip: no emulator");
+        return;
+    };
+    let collection = test_collection("order_by_existence_budget");
+    let setup = (0..5)
+        .map(|i| format!("set(\"{collection}/{i}\", {{v: {i}}})\n"))
+        .collect::<String>();
+    let get_script = format!("{setup}col(\"{collection}\").order_by(\"x\").get()");
+    let count_script = format!("{setup}col(\"{collection}\").order_by(\"x\").count()");
+    let limit_zero_script = format!("{setup}col(\"{collection}\").order_by(\"x\").limit(0).get()");
+
+    for budget in [0_usize, 4] {
+        let err = run_script_with_firestore_and_limits(
+            &get_script,
+            emulator().unwrap(),
+            RuntimeLimits::default().with_max_query_results(budget),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err}").contains(&format!("query result limit exceeded (max {budget})")),
+            "get budget={budget}: {err}",
+        );
+        let err = run_script_with_firestore_and_limits(
+            &count_script,
+            emulator().unwrap(),
+            RuntimeLimits::default().with_max_query_results(budget),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err}").contains(&format!("query result limit exceeded (max {budget})")),
+            "count budget={budget}: {err}",
+        );
+        let out = run_script_with_firestore_and_limits(
+            &limit_zero_script,
+            emulator().unwrap(),
+            RuntimeLimits::default().with_max_query_results(budget),
+        )
+        .unwrap();
+        assert_eq!(out, Value::Array(vec![]), "limit(0) budget={budget}");
+    }
+
+    for budget in [5_usize, 6] {
+        let out = run_script_with_firestore_and_limits(
+            &get_script,
+            emulator().unwrap(),
+            RuntimeLimits::default().with_max_query_results(budget),
+        )
+        .unwrap();
+        assert_eq!(out, Value::Array(vec![]), "get budget={budget}");
+        let out = run_script_with_firestore_and_limits(
+            &count_script,
+            emulator().unwrap(),
+            RuntimeLimits::default().with_max_query_results(budget),
+        )
+        .unwrap();
+        assert_eq!(out, Value::Int(0), "count budget={budget}");
+    }
+}
+
+#[test]
 fn emulator_limit_zero_validates_filter_and_order_by_paths() {
     // #559 parity: both backends reject malformed filter/order_by paths even
     // when `limit(0)` short-circuits the scan.  The in-memory half lives in
