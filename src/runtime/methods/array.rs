@@ -11,6 +11,8 @@ use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::Value;
 
+use super::MethodTable;
+
 /// `sort` / `sort_by` work is CPU-bound but it is not a loop iteration: a
 /// comparison (`sort`) or a key evaluation (`sort_by`) is not a pass through a
 /// `while` / `each` / `map` body, so it must not consume the loop-iteration
@@ -115,22 +117,31 @@ fn value_hash(value: &Value) -> u64 {
     hasher.finish()
 }
 
-pub fn array_method_contract(name: &str) -> Option<CallContract> {
-    match name {
-        "each" | "map" | "filter" | "select" | "reject" | "find" | "each_with_index"
-        | "map_with_index" | "sort_by" | "any" | "all" => {
-            Some(CallContract::exact(0).requiring_block())
-        }
-        "reduce" | "inject" => Some(CallContract::range(0, 1).requiring_block()),
-        "len" | "sort" | "reverse" | "first" | "last" | "uniq" | "flatten" => {
-            Some(CallContract::exact(0))
-        }
-        "contains" => Some(CallContract::exact(1)),
-        "slice" => Some(CallContract::exact(2)),
-        "join" => Some(CallContract::range(0, 1)),
-        _ => None,
-    }
-}
+pub const ARRAY_METHODS: &MethodTable = &[
+    ("each", CallContract::exact(0).requiring_block()),
+    ("map", CallContract::exact(0).requiring_block()),
+    ("filter", CallContract::exact(0).requiring_block()),
+    ("select", CallContract::exact(0).requiring_block()),
+    ("reject", CallContract::exact(0).requiring_block()),
+    ("find", CallContract::exact(0).requiring_block()),
+    ("each_with_index", CallContract::exact(0).requiring_block()),
+    ("map_with_index", CallContract::exact(0).requiring_block()),
+    ("sort_by", CallContract::exact(0).requiring_block()),
+    ("any", CallContract::exact(0).requiring_block()),
+    ("all", CallContract::exact(0).requiring_block()),
+    ("reduce", CallContract::range(0, 1).requiring_block()),
+    ("inject", CallContract::range(0, 1).requiring_block()),
+    ("len", CallContract::exact(0)),
+    ("sort", CallContract::exact(0)),
+    ("reverse", CallContract::exact(0)),
+    ("first", CallContract::exact(0)),
+    ("last", CallContract::exact(0)),
+    ("uniq", CallContract::exact(0)),
+    ("flatten", CallContract::exact(0)),
+    ("contains", CallContract::exact(1)),
+    ("slice", CallContract::exact(2)),
+    ("join", CallContract::range(0, 1)),
+];
 
 pub fn eval_array_method(
     rt: &mut Evaluator<'_>,

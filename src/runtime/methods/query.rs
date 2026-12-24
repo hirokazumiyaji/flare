@@ -10,15 +10,16 @@ use crate::runtime::evaluator::Evaluator;
 use crate::runtime::{backend_err, expect_int, expect_string, reject_non_document_value, wrap_doc};
 use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, Value};
 
-pub fn query_method_contract(name: &str) -> Option<CallContract> {
-    match name {
-        "where" => Some(CallContract::exact(3)),
-        "order_by" => Some(CallContract::range(1, 2)),
-        "limit" | "offset" => Some(CallContract::exact(1)),
-        "count" | "get" => Some(CallContract::exact(0)),
-        _ => None,
-    }
-}
+use super::MethodTable;
+
+pub const QUERY_METHODS: &MethodTable = &[
+    ("where", CallContract::exact(3)),
+    ("order_by", CallContract::range(1, 2)),
+    ("limit", CallContract::exact(1)),
+    ("offset", CallContract::exact(1)),
+    ("count", CallContract::exact(0)),
+    ("get", CallContract::exact(0)),
+];
 
 pub fn eval_query_method(
     rt: &mut Evaluator<'_>,

@@ -33,6 +33,7 @@ use builtins::is_builtin_name;
 use evaluator::Evaluator;
 #[cfg(test)]
 use evaluator::ScopeGuard;
+pub use methods::value_method_names;
 use state::RuntimeState;
 
 pub(crate) enum ExecCtx {
@@ -284,6 +285,14 @@ pub fn builtin_names() -> Vec<&'static str> {
     builtin_specs()
         .iter()
         .map(|spec| spec.global_name)
+        .collect()
+}
+
+/// Return the module and method name of every builtin that has one.
+pub fn builtin_module_methods() -> Vec<(crate::value::BuiltinModule, &'static str)> {
+    builtin_specs()
+        .iter()
+        .filter_map(|spec| spec.module.map(|m| (m, spec.method)))
         .collect()
 }
 
