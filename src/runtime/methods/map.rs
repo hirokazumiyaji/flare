@@ -6,13 +6,17 @@ use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::ExecFlow;
 use crate::value::Value;
 
-pub fn map_method_contract(name: &str) -> Option<CallContract> {
-    match name {
-        "keys" | "values" | "len" | "entries" => Some(CallContract::exact(0)),
-        "has_key" | "delete" | "merge" => Some(CallContract::exact(1)),
-        _ => None,
-    }
-}
+use super::MethodTable;
+
+pub const MAP_METHODS: &MethodTable = &[
+    ("keys", CallContract::exact(0)),
+    ("values", CallContract::exact(0)),
+    ("len", CallContract::exact(0)),
+    ("entries", CallContract::exact(0)),
+    ("has_key", CallContract::exact(1)),
+    ("delete", CallContract::exact(1)),
+    ("merge", CallContract::exact(1)),
+];
 
 pub fn eval_map_method(
     map: BTreeMap<String, Value>,

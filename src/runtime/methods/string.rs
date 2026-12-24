@@ -6,14 +6,21 @@ use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::Value;
 
-pub fn str_method_contract(name: &str) -> Option<CallContract> {
-    match name {
-        "len" | "trim" | "to_i" | "upcase" | "downcase" => Some(CallContract::exact(0)),
-        "split" | "starts_with" | "ends_with" | "contains" => Some(CallContract::exact(1)),
-        "replace" | "slice" => Some(CallContract::exact(2)),
-        _ => None,
-    }
-}
+use super::MethodTable;
+
+pub const STR_METHODS: &MethodTable = &[
+    ("len", CallContract::exact(0)),
+    ("trim", CallContract::exact(0)),
+    ("to_i", CallContract::exact(0)),
+    ("upcase", CallContract::exact(0)),
+    ("downcase", CallContract::exact(0)),
+    ("split", CallContract::exact(1)),
+    ("starts_with", CallContract::exact(1)),
+    ("ends_with", CallContract::exact(1)),
+    ("contains", CallContract::exact(1)),
+    ("replace", CallContract::exact(2)),
+    ("slice", CallContract::exact(2)),
+];
 
 pub fn eval_string_method(
     rt: &mut Evaluator<'_>,

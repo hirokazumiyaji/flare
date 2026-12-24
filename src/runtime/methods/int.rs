@@ -5,13 +5,12 @@ use crate::runtime::contract::CallContract;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::Value;
 
-pub fn int_method_contract(name: &str) -> Option<CallContract> {
-    match name {
-        "times" => Some(CallContract::exact(0).requiring_block()),
-        "to_i" => Some(CallContract::exact(0)),
-        _ => None,
-    }
-}
+use super::MethodTable;
+
+pub const INT_METHODS: &MethodTable = &[
+    ("times", CallContract::exact(0).requiring_block()),
+    ("to_i", CallContract::exact(0)),
+];
 
 pub fn eval_int_method(
     rt: &mut Evaluator<'_>,

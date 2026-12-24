@@ -71,25 +71,53 @@ pub fn method_call_label(receiver: &Value, name: &str) -> String {
     }
 }
 
+/// Method names with what a call to each must look like.
+pub type MethodTable = [(&'static str, CallContract)];
+
+const UNIVERSAL_METHODS: &MethodTable = &[
+    ("to_s", CallContract::exact(0)),
+    ("inspect", CallContract::exact(0)),
+    ("type_of", CallContract::exact(0)),
+];
+
+const COLLECTION_METHODS: &MethodTable = &[("doc", CallContract::exact(1))];
+
 pub fn method_contract(receiver: &Value, name: &str) -> Option<CallContract> {
-    if matches!(name, "to_s" | "inspect" | "type_of") {
-        return Some(CallContract::exact(0));
-    }
-    match receiver {
-        Value::CollectionRef(_) if name == "doc" => Some(CallContract::exact(1)),
-        Value::CollectionRef(_) | Value::CollectionGroupRef(_) | Value::QueryRef(_) => {
-            query::query_method_contract(name)
-        }
-        Value::Array(_) => array::array_method_contract(name),
-        Value::Str(_) => string::str_method_contract(name),
-        Value::Timestamp(_) => misc::timestamp_method_contract(name),
-        Value::Bytes(_) => misc::bytes_method_contract(name),
-        Value::AuthSession(_) => misc::auth_session_method_contract(name),
-        Value::Map(_) => map::map_method_contract(name),
-        Value::Int(_) => int::int_method_contract(name),
-        Value::Module(_) => None,
-        _ => None,
-    }
+    let tables: &[&MethodTable] = match receiver {
+        Value::CollectionRef(_) => &[COLLECTION_METHODS, query::QUERY_METHODS],
+        Value::CollectionGroupRef(_) | Value::QueryRef(_) => &[query::QUERY_METHODS],
+        Value::Array(_) => &[array::ARRAY_METHODS],
+        Value::Str(_) => &[string::STR_METHODS],
+        Value::Timestamp(_) => &[misc::TIMESTAMP_METHODS],
+        Value::Bytes(_) => &[misc::BYTES_METHODS],
+        Value::Map(_) => &[map::MAP_METHODS],
+        Value::Int(_) => &[int::INT_METHODS],
+        _ => &[],
+    };
+    tables
+        .iter()
+        .chain([&UNIVERSAL_METHODS])
+        .flat_map(|table| table.iter())
+        .find_map(|(method, contract)| (*method == name).then_some(*contract))
+}
+
+/// Every method name that some value accepts after `.`, sorted.
+pub fn value_method_names() -> Vec<&'static str> {
+    let tables = [
+        UNIVERSAL_METHODS,
+        COLLECTION_METHODS,
+        query::QUERY_METHODS,
+        array::ARRAY_METHODS,
+        string::STR_METHODS,
+        misc::TIMESTAMP_METHODS,
+        misc::BYTES_METHODS,
+        map::MAP_METHODS,
+        int::INT_METHODS,
+    ];
+    let mut names: Vec<_> = tables.concat().into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 pub fn validate_method_call(
@@ -247,4 +275,43 @@ pub fn module_builtin_spec(
         }
         .into()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run_script;
+    use crate::runtime::contract::{BlockPolicy, PositionalArity};
+
+    #[test]
+    fn every_listed_method_is_implemented() {
+        for (receiver, table) in [
+            ("nil", UNIVERSAL_METHODS),
+            ("col(\"c\")", COLLECTION_METHODS),
+            ("col(\"c\")", query::QUERY_METHODS),
+            ("[1, 2]", array::ARRAY_METHODS),
+            ("\"abc\"", string::STR_METHODS),
+            ("timestamp(0)", misc::TIMESTAMP_METHODS),
+            ("bytes(\"a\")", misc::BYTES_METHODS),
+            ("{a: 1}", map::MAP_METHODS),
+            ("1", int::INT_METHODS),
+        ] {
+            for (name, contract) in table {
+                let arity = match contract.positional {
+                    PositionalArity::Exact(count) | PositionalArity::Range(count, _) => count,
+                    PositionalArity::Any => 0,
+                };
+                let args = vec!["0"; arity].join(", ");
+                let block = match contract.block {
+                    BlockPolicy::Required => " { 0 }",
+                    BlockPolicy::Forbidden => "",
+                };
+                let script = format!("({receiver}).{name}({args}){block}");
+                if let Err(error) = run_script(&script) {
+                    let error = error.to_string();
+                    assert!(!error.contains("unknown"), "{script}: {error}");
+                }
+            }
+        }
+    }
 }

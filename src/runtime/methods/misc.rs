@@ -8,24 +8,19 @@ use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::{check_timestamp_range, expect_int};
 use crate::value::{Timestamp, Value};
 
-pub fn timestamp_method_contract(name: &str) -> Option<CallContract> {
-    match name {
-        "to_unix" | "to_rfc3339" => Some(CallContract::exact(0)),
-        "add_seconds" => Some(CallContract::exact(1)),
-        _ => None,
-    }
-}
+use super::MethodTable;
 
-pub fn bytes_method_contract(name: &str) -> Option<CallContract> {
-    match name {
-        "len" | "to_str" | "to_array" => Some(CallContract::exact(0)),
-        _ => None,
-    }
-}
+pub const TIMESTAMP_METHODS: &MethodTable = &[
+    ("to_unix", CallContract::exact(0)),
+    ("to_rfc3339", CallContract::exact(0)),
+    ("add_seconds", CallContract::exact(1)),
+];
 
-pub fn auth_session_method_contract(_name: &str) -> Option<CallContract> {
-    None
-}
+pub const BYTES_METHODS: &MethodTable = &[
+    ("len", CallContract::exact(0)),
+    ("to_str", CallContract::exact(0)),
+    ("to_array", CallContract::exact(0)),
+];
 
 pub fn eval_timestamp_method(
     ts: Timestamp,
