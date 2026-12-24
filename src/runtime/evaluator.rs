@@ -49,7 +49,7 @@ fn attach_stmt_span(err: Box<dyn Error>, span: Span) -> Box<dyn Error> {
     }
 }
 use crate::domain::accounting::{TreeBudget, ValueCost};
-use crate::domain::bindings::ScopeMark;
+use crate::domain::bindings::{Bindings, ScopeMark};
 use crate::firestore::QueryResultLimitExceeded;
 use crate::runtime::builtins::auth::auth_session_field;
 use crate::runtime::builtins::storage::forbid_storage_in_batch_or_transaction;
@@ -287,6 +287,11 @@ impl Evaluator<'_> {
         self.started_at = Some(Instant::now());
         self.execution_active = true;
         self.sensitive_auth_called = false;
+        if !self.repl_mode {
+            // Not at the end of a run: the host may still ask for the names it
+            // left behind.
+            self.bindings = Bindings::new();
+        }
         Ok(())
     }
 

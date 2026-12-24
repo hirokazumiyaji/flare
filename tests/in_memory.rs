@@ -699,6 +699,7 @@ fn staged_blocks_restore_scopes_after_nested_binding_error() {
 #[test]
 fn staged_blocks_cannot_assign_outer_names() {
     let mut runtime = Runtime::new(InMemoryFirestore::default());
+    runtime.set_repl_mode(true);
     let err = run_in(&mut runtime, "outer = 1\nbatch { outer = 2 }").unwrap_err();
     assert!(
         format!("{err}").contains("reassignment is not allowed: outer"),
@@ -2136,6 +2137,7 @@ fn statement_level_errors_in_block_bodies_point_at_the_failing_statement() {
 #[test]
 fn failed_function_call_restores_scope_for_runtime_reuse() {
     let mut runtime = Runtime::new(InMemoryFirestore::default());
+    runtime.set_repl_mode(true);
     let err = run_in(
         &mut runtime,
         "outer = 10\nfn f(param) { undefined_inside }\nf(1)",
@@ -2155,6 +2157,7 @@ fn failed_function_call_restores_scope_for_runtime_reuse() {
 #[test]
 fn failed_block_call_restores_scope_for_runtime_reuse() {
     let mut runtime = Runtime::new(InMemoryFirestore::default());
+    runtime.set_repl_mode(true);
     let err = run_in(
         &mut runtime,
         "outer = 10\n[1].map { |item| undefined_inside }",
@@ -6348,6 +6351,7 @@ fn side_effect() {
 fn f(a, b = side_effect()) { a + b }
 "#;
     let mut runtime = Runtime::new(InMemoryFirestore::default());
+    runtime.set_repl_mode(true);
     run_in(&mut runtime, setup).unwrap();
     let err = run_in(&mut runtime, "f()").unwrap_err();
     assert!(format!("{err}").contains("missing argument: a"), "{err}");
@@ -6528,4 +6532,22 @@ fn uniq_handles_forty_thousand_elements_within_budget() {
 
     let out = run_script("range(0, 40000).map { |i| i % 7777 }.uniq().len()").unwrap();
     assert_eq!(out, Value::Int(7777));
+}
+
+#[test]
+fn a_run_sees_the_services_but_not_the_names_of_earlier_runs() {
+    let mut runtime = Runtime::new(InMemoryFirestore::default());
+    let failing = "x = 1\nfn f() { x }\nset(\"c/a\", {v: x})\nraise(\"stop\")";
+    runtime.run(failing).unwrap_err();
+    assert!(runtime.global_variable_names().contains(&"x".to_string()));
+
+    for (script, expected) in [
+        ("x", "undefined variable: x"),
+        ("f()", "undefined function: f"),
+    ] {
+        let err = runtime.run(script).unwrap_err().to_string();
+        assert!(err.contains(expected), "{err}");
+    }
+    let out = runtime.run("x = 2\nx + get(\"c/a\")[\"v\"]").unwrap();
+    assert_eq!(out, Value::Int(3));
 }

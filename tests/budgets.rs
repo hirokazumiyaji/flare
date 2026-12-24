@@ -1772,11 +1772,21 @@ d = c + c + c + c + c + c + c + c
 }
 
 #[test]
+fn bindings_of_earlier_runs_do_not_count_against_the_live_binding_budget() {
+    let limits = RuntimeLimits::default().with_max_live_binding_nodes(150_000);
+    let mut rt = runtime_with(limits);
+    for _ in 0..3 {
+        rt.run("a = range(0, 99999)").unwrap();
+    }
+}
+
+#[test]
 fn many_integer_array_bindings_hit_the_live_binding_node_budget() {
     // #522: range(0, 99999) is exactly 100,000 nodes and costs zero content
     // bytes, so the byte budget alone would allow any number of bindings.
     let limits = RuntimeLimits::default().with_max_live_binding_nodes(250_000);
     let mut rt = runtime_with(limits);
+    rt.set_repl_mode(true);
     let err = rt
         .run("a = range(0, 99999)\nb = range(0, 99999)\nc = range(0, 99999)")
         .unwrap_err();

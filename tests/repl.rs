@@ -47,8 +47,7 @@ fn runtime_repl_mode_allows_top_level_reassignment_and_redefinition() {
     let mut rt = Runtime::new(InMemoryFirestore::default());
 
     // Without REPL mode, reassignment is rejected
-    rt.run("a = 1").unwrap();
-    let err = rt.run("a = 2").unwrap_err();
+    let err = rt.run("a = 1\na = 2").unwrap_err();
     assert!(err.to_string().contains("reassignment is not allowed: a"));
 
     // Enable REPL mode
