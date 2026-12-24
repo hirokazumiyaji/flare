@@ -1538,17 +1538,12 @@ pub trait Firestore {
     /// is a no-op for source compatibility.
     fn set_max_value_depth(&mut self, _max_depth: usize) {}
 
-    /// Set the aggregate byte ceiling for the in-memory store. Remote
-    /// backends (the emulator) already answer to the real server's quota
-    /// and keep the compatibility no-op.
-    fn set_max_total_bytes(&mut self, _max_total_bytes: Option<usize>) {}
-
-    /// Attach the shared in-memory Firestore + Storage byte ledger.
+    /// Count what this backend keeps in memory in `_budget` from now on.
     ///
-    /// The runtime calls this so the documented aggregate ceiling covers both
-    /// in-memory stores together. Remote and third-party backends keep the
-    /// compatibility no-op.
-    fn set_shared_memory_budget(&mut self, _budget: Option<crate::limits::SharedByteBudget>) {}
+    /// The runtime attaches one budget to both in-memory stores, so the
+    /// documented ceiling covers them together. Remote backends answer to the
+    /// server's quota instead and keep this no-op.
+    fn set_shared_memory_budget(&mut self, _budget: crate::limits::SharedByteBudget) {}
 
     /// Whether this backend actually enforces the configured timeout.
     ///
@@ -1622,10 +1617,7 @@ impl<T: Firestore + ?Sized> Firestore for Box<T> {
     fn set_max_value_depth(&mut self, max_depth: usize) {
         (**self).set_max_value_depth(max_depth)
     }
-    fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
-        (**self).set_max_total_bytes(max_total_bytes)
-    }
-    fn set_shared_memory_budget(&mut self, budget: Option<crate::limits::SharedByteBudget>) {
+    fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
         (**self).set_shared_memory_budget(budget)
     }
     fn supports_backend_timeout(&self) -> bool {
@@ -1684,10 +1676,7 @@ impl<T: Firestore + ?Sized> Firestore for &mut T {
     fn set_max_value_depth(&mut self, max_depth: usize) {
         (**self).set_max_value_depth(max_depth)
     }
-    fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
-        (**self).set_max_total_bytes(max_total_bytes)
-    }
-    fn set_shared_memory_budget(&mut self, budget: Option<crate::limits::SharedByteBudget>) {
+    fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
         (**self).set_shared_memory_budget(budget)
     }
     fn supports_backend_timeout(&self) -> bool {

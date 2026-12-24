@@ -41,27 +41,6 @@ pub(crate) enum ExecCtx {
     Transaction { writes: Vec<WriteOp> },
 }
 
-/// Propagate the parts of the budget that constrain the *backend*.
-///
-/// A backend that recurses while converting values (the emulator codec) must
-/// know the depth ceiling, otherwise it overflows the native stack before the
-/// runtime can validate the result. A disabled value-depth budget still needs a
-/// finite number for that recursion guard, so the shipped default is used as
-/// the backstop.
-fn apply_backend_limits<F: Firestore>(fs: &mut F, limits: &RuntimeLimits) {
-    // Firestore may carry its own deadline (the CLI resolves it from
-    // `--emulator-timeout-ms` / `FIRESTORE_EMULATOR_TIMEOUT_MS`). Auth and
-    // Storage deliberately keep using the shared `backend_timeout`, so a
-    // Firestore-specific timeout must not retime them.
-    fs.set_timeout(limits.firestore_timeout.or(limits.backend_timeout));
-    fs.set_max_value_depth(
-        limits
-            .max_value_depth
-            .unwrap_or(crate::limits::DEFAULT_MAX_VALUE_DEPTH),
-    );
-    fs.set_max_total_bytes(limits.max_in_memory_backend_bytes);
-}
-
 pub struct Runtime<F: Firestore, S: Storage = InMemoryStorage> {
     services: Services<F, S>,
     state: RuntimeState,
@@ -139,26 +118,14 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         Self::from_services_with_limits(services, RuntimeLimits::default())
     }
 
-    pub fn from_services_with_limits(mut services: Services<F, S>, limits: RuntimeLimits) -> Self {
-        apply_backend_limits(&mut services.firestore, &limits);
-        services.auth.set_timeout(limits.backend_timeout);
-        services.storage.set_timeout(limits.backend_timeout);
-        services.storage.set_max_bytes_size(limits.max_bytes_size);
-        services
-            .storage
-            .set_max_total_bytes(limits.max_in_memory_backend_bytes);
-        let shared_budget = SharedByteBudget::new(limits.max_in_memory_backend_bytes);
-        services
-            .firestore
-            .set_shared_memory_budget(Some(shared_budget.clone()));
-        services
-            .storage
-            .set_shared_memory_budget(Some(shared_budget.clone()));
-        Self {
+    pub fn from_services_with_limits(services: Services<F, S>, limits: RuntimeLimits) -> Self {
+        let mut runtime = Self {
             services,
             state: RuntimeState::new(limits),
-            shared_budget,
-        }
+            shared_budget: SharedByteBudget::new(None),
+        };
+        runtime.set_limits(limits);
+        runtime
     }
 
     /// Construct a runtime with explicit Storage and Auth backends.
@@ -213,23 +180,29 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
 
     pub fn set_limits(&mut self, limits: RuntimeLimits) {
         self.state.limits = limits;
-        apply_backend_limits(&mut self.services.firestore, &self.state.limits);
-        self.services.auth.set_timeout(limits.backend_timeout);
-        self.services.storage.set_timeout(limits.backend_timeout);
-        self.services
-            .storage
-            .set_max_bytes_size(limits.max_bytes_size);
-        self.services
-            .storage
-            .set_max_total_bytes(limits.max_in_memory_backend_bytes);
         self.shared_budget
             .set_max(limits.max_in_memory_backend_bytes);
-        self.services
-            .firestore
-            .set_shared_memory_budget(Some(self.shared_budget.clone()));
-        self.services
-            .storage
-            .set_shared_memory_budget(Some(self.shared_budget.clone()));
+
+        let firestore = &mut self.services.firestore;
+        // Firestore may carry its own deadline (the CLI resolves it from
+        // `--emulator-timeout-ms` / `FIRESTORE_EMULATOR_TIMEOUT_MS`), which
+        // must not retime Auth and Storage.
+        firestore.set_timeout(limits.firestore_timeout.or(limits.backend_timeout));
+        // The emulator codec recurses while it converts values, so it needs a
+        // finite depth even when the value-depth budget is disabled.
+        firestore.set_max_value_depth(
+            limits
+                .max_value_depth
+                .unwrap_or(crate::limits::DEFAULT_MAX_VALUE_DEPTH),
+        );
+        firestore.set_shared_memory_budget(self.shared_budget.clone());
+
+        self.services.auth.set_timeout(limits.backend_timeout);
+
+        let storage = &mut self.services.storage;
+        storage.set_timeout(limits.backend_timeout);
+        storage.set_max_bytes_size(limits.max_bytes_size);
+        storage.set_shared_memory_budget(self.shared_budget.clone());
     }
 
     /// Return a snapshot of the counters consumed by the most recent run.

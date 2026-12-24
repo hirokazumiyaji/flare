@@ -4,9 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::{entity_bytes, prepare_query_filters, validate_write_op, Firestore, WriteOp};
-use crate::domain::accounting::resized_total;
-use crate::error::BackendByteLimitExceeded;
-use crate::limits::SharedByteBudget;
+use crate::domain::memory::{MemoryShare, SharedByteBudget};
 use crate::value::{QueryRef, QuerySource, Timestamp, Value};
 
 /// in-memory backend が `server_timestamp()` の request time を取得する時計。
@@ -45,9 +43,8 @@ pub struct InMemoryFirestore {
     docs: DocStore,
     in_tx: bool,
     request_clock: RequestClock,
-    total_bytes: usize,
-    max_total_bytes: Option<usize>,
-    shared_budget: Option<SharedByteBudget>,
+    /// The aggregate `entity_bytes` of `docs`.
+    memory: MemoryShare,
 }
 
 impl Default for InMemoryFirestore {
@@ -72,9 +69,7 @@ impl InMemoryFirestore {
             docs: HashMap::new(),
             in_tx: false,
             request_clock: Arc::new(clock),
-            total_bytes: 0,
-            max_total_bytes: None,
-            shared_budget: None,
+            memory: MemoryShare::default(),
         }
     }
 
@@ -85,23 +80,8 @@ impl InMemoryFirestore {
 }
 
 impl Firestore for InMemoryFirestore {
-    fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
-        self.max_total_bytes = max_total_bytes;
-    }
-
-    fn set_shared_memory_budget(&mut self, budget: Option<SharedByteBudget>) {
-        if let Some(current) = self.shared_budget.as_ref() {
-            if budget.as_ref().is_some_and(|next| next.same(current)) {
-                return;
-            }
-        }
-        if let Some(previous) = self.shared_budget.take() {
-            previous.release(self.total_bytes);
-        }
-        if let Some(next) = budget {
-            next.attach_existing(self.total_bytes);
-            self.shared_budget = Some(next);
-        }
+    fn set_shared_memory_budget(&mut self, budget: SharedByteBudget) {
+        self.memory.move_to(budget);
     }
 
     fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
@@ -122,14 +102,7 @@ impl Firestore for InMemoryFirestore {
         // prior `Rc<DocMap>` entries so a failed batch rolls back without
         // ever cloning the whole store. Shared payloads stay shared until a
         // write `make_mut`s that entry, as before.
-        apply_writes_in_place(
-            &mut self.docs,
-            writes,
-            &mut request_time,
-            &mut self.total_bytes,
-            self.max_total_bytes,
-            self.shared_budget.as_ref(),
-        )
+        apply_writes_in_place(&mut self.docs, writes, &mut request_time, &mut self.memory)
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<super::QueryCandidates, Box<dyn Error>> {
@@ -302,14 +275,7 @@ impl Firestore for InMemoryFirestore {
             clock: &self.request_clock,
             value: None,
         };
-        apply_writes_in_place(
-            &mut self.docs,
-            writes,
-            &mut request_time,
-            &mut self.total_bytes,
-            self.max_total_bytes,
-            self.shared_budget.as_ref(),
-        )?;
+        apply_writes_in_place(&mut self.docs, writes, &mut request_time, &mut self.memory)?;
         self.in_tx = false;
         Ok(())
     }
@@ -406,20 +372,16 @@ fn path_in_group(id: &str, doc_path: &str) -> bool {
 /// restores those entries in reverse order. Unrelated documents are never
 /// touched, and failed batches leave the store unchanged.
 ///
-/// `total_bytes` tracks the aggregate `entity_bytes` of every stored
-/// document and is reconciled per write; growth past `max_total` or the
-/// shared ledger is refused and rolled back so the store never exposes the
-/// rejected state (#416).
+/// `memory` follows every write, and a write it refuses is rolled back like
+/// any other failure, so the store never exposes the rejected state (#416).
 fn apply_writes_in_place(
     docs: &mut DocStore,
     writes: Vec<WriteOp>,
     request_time: &mut RequestTime<'_>,
-    total_bytes: &mut usize,
-    max_total: Option<usize>,
-    shared_budget: Option<&SharedByteBudget>,
+    memory: &mut MemoryShare,
 ) -> Result<(), Box<dyn Error>> {
     let mut undo: Vec<(String, Option<Rc<DocMap>>)> = Vec::with_capacity(writes.len());
-    let original_total = *total_bytes;
+    let held_before = memory.held();
     for op in writes {
         let path = write_op_path(&op).to_string();
         let prev = docs.get(&path).cloned();
@@ -427,23 +389,12 @@ fn apply_writes_in_place(
         undo.push((path.clone(), prev));
         let applied = apply_write_to_docs(docs, op, request_time).and_then(|()| {
             let new_bytes = docs.get(&path).map(|d| entity_bytes(d)).unwrap_or(0);
-            let new_total = resized_total(*total_bytes, prev_bytes, new_bytes, max_total)
-                .map_err(BackendByteLimitExceeded::from)?;
-            if let Some(budget) = shared_budget {
-                budget.try_resize(prev_bytes, new_bytes)?;
-            }
-            Ok(new_total)
+            Ok(memory.resize(prev_bytes, new_bytes)?)
         });
-        match applied {
-            Ok(new_total) => *total_bytes = new_total,
-            Err(error) => {
-                rollback_writes(docs, undo);
-                if let Some(budget) = shared_budget {
-                    budget.restore_contribution(*total_bytes, original_total);
-                }
-                *total_bytes = original_total;
-                return Err(error);
-            }
+        if let Err(error) = applied {
+            rollback_writes(docs, undo);
+            memory.roll_back_to(held_before);
+            return Err(error);
         }
     }
     Ok(())
@@ -1051,13 +1002,13 @@ mod tests {
         let mut fs = InMemoryFirestore::default();
         // payload 検証を迂回して store に入った深すぎる document を模す。
         // (通常の write では payload 検証が先に拒否する。)
-        fs.docs.insert(
-            "users/deep".to_string(),
-            Rc::new(BTreeMap::from([(
-                "p".to_string(),
-                nested_map(MAX_MAP_NESTING_LEVELS + 1),
-            )])),
-        );
+        let mut store = |path: &str, depth| {
+            let doc = BTreeMap::from([("p".to_string(), nested_map(depth))]);
+            fs.memory.resize(0, entity_bytes(&doc)).unwrap();
+            fs.docs.insert(path.to_string(), Rc::new(doc));
+        };
+        store("users/deep", MAX_MAP_NESTING_LEVELS + 1);
+        store("users/ok", MAX_MAP_NESTING_LEVELS);
         let err = fs
             .apply(vec![WriteOp::Update {
                 path: "users/deep".to_string(),
@@ -1075,13 +1026,6 @@ mod tests {
         assert!(!fields.contains_key("x"), "{fields:?}");
 
         // 上限ちょうどの document は更新できる。
-        fs.docs.insert(
-            "users/ok".to_string(),
-            Rc::new(BTreeMap::from([(
-                "p".to_string(),
-                nested_map(MAX_MAP_NESTING_LEVELS),
-            )])),
-        );
         fs.apply(vec![WriteOp::Update {
             path: "users/ok".to_string(),
             data: BTreeMap::from([("x".to_string(), Value::Int(1))]),

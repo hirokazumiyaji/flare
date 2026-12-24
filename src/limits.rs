@@ -1,8 +1,8 @@
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::domain::accounting::{resized_total, CostLimits};
-use crate::error::BackendByteLimitExceeded;
+use crate::domain::accounting::CostLimits;
+#[doc(hidden)]
+pub use crate::domain::memory::SharedByteBudget;
 
 /// Conservative defaults used by the library and the `fl` command line.
 ///
@@ -513,87 +513,6 @@ impl ParserLimits {
     pub fn with_max_interpolation_depth(mut self, limit: usize) -> Self {
         self.max_interpolation_depth = Some(limit);
         self
-    }
-}
-
-/// Shared aggregate byte ledger for the in-memory Firestore and Storage
-/// backends.
-///
-/// `RuntimeLimits::max_in_memory_backend_bytes` is documented as one ceiling
-/// covering both stores together. The runtime creates one ledger and attaches
-/// it to both backends; each backend accounts for its own documents or
-/// objects in that ledger before committing a mutation. It is public only
-/// because the [`crate::firestore::Firestore`] and [`crate::storage::Storage`]
-/// trait hooks use it in their signatures; embedders normally configure the
-/// limit through `RuntimeLimits`.
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct SharedByteBudget {
-    inner: Arc<Mutex<SharedByteBudgetState>>,
-}
-
-#[derive(Debug)]
-struct SharedByteBudgetState {
-    used: usize,
-    max: Option<usize>,
-}
-
-impl SharedByteBudget {
-    pub fn new(max: Option<usize>) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(SharedByteBudgetState { used: 0, max })),
-        }
-    }
-
-    fn state(&self) -> std::sync::MutexGuard<'_, SharedByteBudgetState> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub(crate) fn set_max(&self, max: Option<usize>) {
-        self.state().max = max;
-    }
-
-    pub(crate) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
-    /// Register bytes that were already stored before this ledger was attached.
-    pub(crate) fn attach_existing(&self, bytes: usize) {
-        let mut state = self.state();
-        state.used = state.used.saturating_add(bytes);
-    }
-
-    /// Replace `previous` bytes contributed by one backend with `next` bytes.
-    ///
-    /// Returns `Err` without changing the ledger when `resized_total` refuses
-    /// the replacement.
-    pub(crate) fn try_resize(
-        &self,
-        previous: usize,
-        next: usize,
-    ) -> Result<(), BackendByteLimitExceeded> {
-        let mut state = self.state();
-        state.used = resized_total(state.used, previous, next, state.max)?;
-        Ok(())
-    }
-
-    /// Undo a previous resize, or release bytes from a deletion/rollback.
-    pub(crate) fn release(&self, bytes: usize) {
-        let mut state = self.state();
-        state.used = state.used.saturating_sub(bytes);
-    }
-
-    /// Restore one backend's contribution during rollback without enforcing
-    /// the ceiling (a rollback always moves back to a previously valid state).
-    pub(crate) fn restore_contribution(&self, from: usize, to: usize) {
-        let mut state = self.state();
-        if to >= from {
-            state.used = state.used.saturating_add(to - from);
-        } else {
-            state.used = state.used.saturating_sub(from - to);
-        }
     }
 }
 
