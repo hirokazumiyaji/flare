@@ -32,7 +32,7 @@ emulator = [
 ]
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+time = { version = "0.3", default-features = false, features = ["parsing", "formatting"] }
 csv = "1"
 # The emulator client talks to `http://127.0.0.1:...` only: no TLS, no Google
 # authentication. `default-features = false` drops both SDKs' defaults so the

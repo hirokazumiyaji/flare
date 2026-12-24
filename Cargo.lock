@@ -622,7 +622,6 @@ dependencies = [
 name = "flare"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "csv",
  "firestore",
  "gcloud-sdk",
@@ -637,6 +636,7 @@ dependencies = [
  "serde_yaml",
  "stacker",
  "tempfile",
+ "time",
  "tokio",
 ]
 
