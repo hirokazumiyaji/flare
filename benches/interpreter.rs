@@ -6,6 +6,8 @@ use flare::Runtime;
 
 fn main() {
     let mut runtime = Runtime::new(InMemoryFirestore::default());
+    // The benchmarks define a function in one run and time it in the next.
+    runtime.set_repl_mode(true);
 
     // 1. Recursion benchmark: fib(20)
     runtime
@@ -70,6 +72,7 @@ fn fib(n) {
     // 5. Large-array index scan: `xs[i]` inside a loop. This was quadratic
     // before issue #410 and is the documented 10,000-row query ceiling.
     let mut rt = Runtime::new(InMemoryFirestore::default());
+    rt.set_repl_mode(true);
     rt.run("big = range(0, 10000)").unwrap();
     let start = Instant::now();
     let val = black_box(rt.run("range(0, 10000).map { |i| big[i] }.len()").unwrap());

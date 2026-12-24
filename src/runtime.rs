@@ -246,6 +246,8 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         self.evaluator().eval_program_with_spans(stmts, spans)
     }
 
+    /// Keep top-level variables and functions from one run to the next, and
+    /// allow assigning them again.
     pub fn set_repl_mode(&mut self, enabled: bool) {
         self.state.repl_mode = enabled;
     }
@@ -266,6 +268,11 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         self.state.bindings.global_names().cloned().collect()
     }
 
+    /// Lex, parse, and evaluate one script.
+    ///
+    /// It starts without the variables and functions of earlier runs, unless
+    /// [`Runtime::set_repl_mode`] is on. What earlier scripts did to the
+    /// services stays: documents, objects, and the signed-in user.
     pub fn run(&mut self, source: &str) -> Result<Value, Box<dyn Error>> {
         self.evaluator().run(source)
     }

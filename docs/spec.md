@@ -252,6 +252,12 @@ g()      # Error: undefined variable: x
   - `batch { ... }` and `transaction { ... }` open a block scope for the body.
   - `if` / `else` do **not** open a new scope: `if true { q = 1 }; q` sees `q`. This is the one exception; use it to compute a value in a conditional and read it afterward.
 
+### State Between Runs
+
+A `Runtime` can run several scripts, one after the other. Each `run` / `eval_program` starts with an empty top-level scope: it sees no variable or function of an earlier script, whether that one succeeded or failed. What the scripts did to the services stays: documents, objects, and the signed-in user. A host that runs scripts for different users needs separate services for them.
+
+`Runtime::set_repl_mode(true)` keeps the top-level scope from run to run, as the REPL does (§10). The live-binding budget (§13) then covers everything still bound.
+
 ### Function Definitions, Anonymous Functions, and Calls
 
 ```ruby
