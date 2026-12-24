@@ -5,6 +5,7 @@ use super::{
     validate_email, validate_password, Auth, AuthError, AuthSession, AuthToken, AuthUser,
     DEFAULT_ID_TOKEN_TTL_SECONDS,
 };
+use crate::domain::memory::{record_bytes, MemoryShare, SharedByteBudget};
 
 /// Clock for Auth session TTL. Returns Unix time in seconds.
 ///
@@ -27,7 +28,16 @@ impl std::fmt::Debug for StoredUser {
     }
 }
 
+/// Estimated heap bytes of `stored`, whose `email` is the key.
+fn user_bytes(email: &str, stored: &StoredUser) -> usize {
+    let strings = stored.user.strings().chain([email, &stored.password]);
+    record_bytes(strings.map(str::len))
+}
+
 /// Deterministic, in-process Auth backend used by `run_script` and tests.
+///
+/// It is a test fake: passwords are kept in plain text for as long as the
+/// backend lives, also after `sign_out`. Do not give it real ones.
 ///
 /// It intentionally implements the same observable contract as the emulator
 /// adapter, including a local session, token expiry, and typed errors.  The
@@ -38,6 +48,8 @@ pub struct InMemoryAuth {
     next_id: u64,
     next_token: u64,
     clock: AuthClock,
+    /// The aggregate `user_bytes` of `users`.
+    memory: MemoryShare,
 }
 
 impl std::fmt::Debug for InMemoryAuth {
@@ -75,21 +87,27 @@ impl InMemoryAuth {
             next_id: 0,
             next_token: 0,
             clock: Arc::new(clock),
+            memory: MemoryShare::default(),
         }
     }
 
-    /// Seed a user for tests without going through password validation.
-    /// This is useful for testing `current_user` and session expiry while
-    /// keeping the normal script API focused on email/password auth.
+    /// Seed a user for tests without going through password validation or the
+    /// memory limit. This is useful for testing `current_user` and session
+    /// expiry while keeping the normal script API focused on email/password
+    /// auth.
     pub fn seed_user(&mut self, user: AuthUser, password: impl Into<String>) {
         let email = user.email.to_ascii_lowercase();
-        self.users.insert(
-            email,
-            StoredUser {
-                user,
-                password: password.into(),
-            },
-        );
+        let stored = StoredUser {
+            user,
+            password: password.into(),
+        };
+        let replaced = self
+            .users
+            .get(&email)
+            .map_or(0, |previous| user_bytes(&email, previous));
+        let held = self.memory.held() - replaced + user_bytes(&email, &stored);
+        self.memory.hold_unchecked(held);
+        self.users.insert(email, stored);
     }
 
     pub fn session(&self) -> Option<&AuthSession> {
@@ -114,6 +132,10 @@ impl InMemoryAuth {
 }
 
 impl Auth for InMemoryAuth {
+    fn set_shared_memory_budget(&mut self, budget: SharedByteBudget) {
+        self.memory.move_to(budget);
+    }
+
     fn sign_up(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
         let email = validate_email(email)?;
         validate_password(password)?;
@@ -133,14 +155,15 @@ impl Auth for InMemoryAuth {
             last_login_at: None,
             provider_id: None,
         };
-        self.users.insert(
-            email,
-            StoredUser {
-                user: user.clone(),
-                password: password.to_string(),
-            },
-        );
         let session = self.make_session(&user)?;
+        let stored = StoredUser {
+            user,
+            password: password.to_string(),
+        };
+        self.memory
+            .resize(0, user_bytes(&email, &stored))
+            .map_err(AuthError::MemoryLimit)?;
+        self.users.insert(email, stored);
         self.session = Some(session.clone());
         Ok(session)
     }
@@ -219,6 +242,43 @@ mod tests {
             AuthError::WeakPassword
         );
         assert!(auth.current_user().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_sign_up_that_fails_leaves_no_user_behind() {
+        let mut auth = InMemoryAuth::with_clock(|| i64::MAX);
+        assert!(matches!(
+            auth.sign_up("person@example.com", "password").unwrap_err(),
+            AuthError::InvalidResponse(_)
+        ));
+        assert_eq!(
+            auth.sign_in("person@example.com", "password").unwrap_err(),
+            AuthError::UserNotFound
+        );
+
+        let mut auth = InMemoryAuth::default();
+        auth.set_shared_memory_budget(SharedByteBudget::new(Some(100)));
+        assert!(matches!(
+            auth.sign_up("person@example.com", "password").unwrap_err(),
+            AuthError::MemoryLimit(_)
+        ));
+        assert!(auth.session().is_none());
+        assert_eq!(
+            auth.sign_in("person@example.com", "password").unwrap_err(),
+            AuthError::UserNotFound
+        );
+    }
+
+    #[test]
+    fn the_memory_share_is_the_sum_over_all_users() {
+        let mut auth = InMemoryAuth::default();
+        auth.sign_up("person@example.com", "password").unwrap();
+        for password in ["password", "a longer password", "short"] {
+            auth.seed_user(seeded_user("seeded@example.com", false), password);
+            let users = auth.users.iter();
+            let expected: usize = users.map(|(email, user)| user_bytes(email, user)).sum();
+            assert_eq!(auth.memory.held(), expected);
+        }
     }
 
     fn seeded_user(email: &str, disabled: bool) -> AuthUser {

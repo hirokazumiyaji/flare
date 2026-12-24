@@ -1529,6 +1529,8 @@ fn backend_code(backend: Option<BackendCategory>) -> Option<String> {
             AuthErrorKind::InvalidCredentials => "auth/invalid-credentials",
             AuthErrorKind::InvalidEmail => "auth/invalid-email",
             AuthErrorKind::WeakPassword => "auth/weak-password",
+            AuthErrorKind::PasswordTooLong => "auth/password-too-long",
+            AuthErrorKind::MemoryLimit => "auth/memory-limit",
             AuthErrorKind::Network => "auth/network",
             AuthErrorKind::InvalidResponse => "auth/invalid-response",
             AuthErrorKind::NotSignedIn => "auth/not-signed-in",

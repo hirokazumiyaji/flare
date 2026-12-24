@@ -16,8 +16,8 @@ use crate::value::Value;
 /// overstated further.
 const SLOT_BYTES: usize = 64;
 
-/// Charged for every Map, document, and Storage object: even with one entry, a
-/// `BTreeMap` allocates room for eleven.
+/// Charged for every Map, document, Storage object, and Auth user: even with
+/// one entry, a `BTreeMap` allocates room for eleven.
 const RECORD_BYTES: usize = 512;
 
 /// Estimated heap bytes of a record that holds strings and byte sequences of
@@ -44,13 +44,11 @@ pub(crate) fn document_bytes(path: &str, fields: &BTreeMap<String, Value>) -> us
     total
 }
 
-/// Shared aggregate byte ledger for the in-memory Firestore and Storage
-/// backends.
+/// Shared aggregate byte ledger for the in-memory backends.
 ///
-/// The runtime attaches one ledger to both, so that
+/// The runtime attaches one ledger to all of them, so that
 /// `RuntimeLimits::max_in_memory_backend_bytes` bounds them together. It is
-/// public only because the [`crate::firestore::Firestore`] and
-/// [`crate::storage::Storage`] trait hooks use it in their signatures;
+/// public only because the backend traits use it in their signatures;
 /// embedders normally configure the limit through `RuntimeLimits`.
 #[derive(Debug, Clone)]
 pub struct SharedByteBudget {
@@ -127,8 +125,9 @@ impl MemoryShare {
         self.held
     }
 
-    /// Go back to an amount this share has held before.
-    pub(crate) fn roll_back_to(&mut self, held: usize) {
+    /// Hold `held` bytes even if the limit does not allow it, because they
+    /// are in use already: a write is undone, or a host adds test data.
+    pub(crate) fn hold_unchecked(&mut self, held: usize) {
         self.ledger.resize_unchecked(self.held, held);
         self.held = held;
     }
@@ -239,7 +238,7 @@ mod tests {
                     }
                     Step::RollBack => {
                         holder.items = holder.checkpoint;
-                        holder.share.roll_back_to(holder.held());
+                        holder.share.hold_unchecked(holder.held());
                     }
                     Step::MoveToOtherLedger => {
                         holder.ledger = 1 - holder.ledger;

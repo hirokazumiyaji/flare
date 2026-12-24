@@ -3,7 +3,7 @@ use std::error::Error;
 
 use crate::ast::Block;
 use crate::auth::{validate_email, validate_password, AuthError, AuthSession};
-use crate::error::{BackendCategory, FlareError};
+use crate::error::{BackendCategory, BudgetError, FlareError};
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::expect_string;
 use crate::value::Value;
@@ -16,18 +16,18 @@ pub fn builtin_auth_sign_up(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     rt.state.sensitive_auth_called = true;
     reject_auth_call_args("auth_sign_up", &args, &kwargs, block)?;
-    let email = expect_string(args.first())?.to_string();
-    let password = expect_string(args.get(1))?.to_string();
+    let email = expect_string(args.first())?;
+    let password = expect_string(args.get(1))?;
     // Argument validation happens before the backend runs, matching the
     // Storage path-validation pattern (`validate_storage_path`). These are
     // `Runtime` failures because no backend was reached; the typed Auth
     // category is preserved for `try/rescue` code branching.
-    validate_email(&email).map_err(auth_validation_err)?;
-    validate_password(&password).map_err(auth_validation_err)?;
+    validate_email(email).map_err(auth_validation_err)?;
+    validate_password(password).map_err(auth_validation_err)?;
     let session = rt
         .services
         .auth
-        .sign_up(&email, &password)
+        .sign_up(email, password)
         .map_err(auth_backend_err)?;
     Ok(ExecFlow::Value(Value::AuthSession(Box::new(session))))
 }
@@ -40,14 +40,14 @@ pub fn builtin_auth_sign_in(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     rt.state.sensitive_auth_called = true;
     reject_auth_call_args("auth_sign_in", &args, &kwargs, block)?;
-    let email = expect_string(args.first())?.to_string();
-    let password = expect_string(args.get(1))?.to_string();
-    validate_email(&email).map_err(auth_validation_err)?;
-    validate_password(&password).map_err(auth_validation_err)?;
+    let email = expect_string(args.first())?;
+    let password = expect_string(args.get(1))?;
+    validate_email(email).map_err(auth_validation_err)?;
+    validate_password(password).map_err(auth_validation_err)?;
     let session = rt
         .services
         .auth
-        .sign_in(&email, &password)
+        .sign_in(email, password)
         .map_err(auth_backend_err)?;
     Ok(ExecFlow::Value(Value::AuthSession(Box::new(session))))
 }
@@ -108,7 +108,10 @@ fn reject_auth_call_args(
 }
 
 fn auth_backend_err(error: AuthError) -> Box<dyn Error> {
-    FlareError::auth(error.kind(), error.to_string()).into()
+    match error {
+        AuthError::MemoryLimit(limit) => BudgetError::from(limit).into(),
+        error => FlareError::auth(error.kind(), error.to_string()).into(),
+    }
 }
 
 pub fn auth_session_field(session: &AuthSession, name: &str) -> Value {

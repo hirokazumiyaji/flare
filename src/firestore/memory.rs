@@ -393,7 +393,7 @@ fn apply_writes_in_place(
         });
         if let Err(error) = applied {
             rollback_writes(docs, undo);
-            memory.roll_back_to(held_before);
+            memory.hold_unchecked(held_before);
             return Err(error);
         }
     }

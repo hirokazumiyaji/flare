@@ -1918,6 +1918,11 @@ fn stored_memory_is_content_plus_a_fixed_share_per_value() {
             r#"storage_upload("p/a", bytes("abcd"), "a/b")"#,
             RECORD + 7 * SLOT + 4 + 3 + 3 + "flare-memory".len() + 3 + 1 + 1,
         ),
+        // Email as key and in the record, uid, password.
+        (
+            r#"auth_sign_up("a@b.c", "secret")"#,
+            RECORD + 4 * SLOT + 5 + 5 + "in-memory-user-1".len() + 6,
+        ),
     ] {
         assert_eq!(memory_needed(script), expected, "{script}");
     }
@@ -1986,19 +1991,39 @@ fn in_memory_storage_rejects_uploads_past_the_shared_byte_ceiling() {
 }
 
 #[test]
-fn in_memory_firestore_and_storage_share_one_byte_ceiling() {
-    // #520: the documented aggregate covers both in-memory stores together.
-    let set = r#"set("c/a", {v: "document"})"#;
-    let upload = r#"storage_upload("p/a", bytes("object"))"#;
-    let both = memory_needed(set) + memory_needed(upload);
-    for (first, second) in [(set, upload), (upload, set)] {
-        let script = format!("{first}\n{second}");
-        assert_eq!(memory_needed(&script), both, "{script}");
+fn all_in_memory_backends_share_one_byte_ceiling() {
+    // #520, #549: the documented aggregate covers every in-memory backend.
+    let writes = [
+        r#"set("c/a", {v: "document"})"#,
+        r#"storage_upload("p/a", bytes("object"))"#,
+        r#"auth_sign_up("a@example.com", "password")"#,
+    ];
+    let all: usize = writes.iter().map(|write| memory_needed(write)).sum();
+    for last in 0..writes.len() {
+        let mut order = writes;
+        order.swap(last, 2);
+        assert_eq!(memory_needed(&order.join("\n")), all, "{order:?}");
 
-        let mut rt = runtime_with(with_memory_ceiling(both - 1));
-        rt.run(first).unwrap();
-        assert_ceiling_refuses(&mut rt, second, both - 1);
+        let mut rt = runtime_with(with_memory_ceiling(all - 1));
+        rt.run(&order[..2].join("\n")).unwrap();
+        assert_ceiling_refuses(&mut rt, order[2], all - 1);
     }
+}
+
+#[test]
+fn users_count_towards_the_memory_ceiling_even_after_sign_out() {
+    let sign_up = |name| format!(r#"auth_sign_up("{name}@example.com", "password")"#);
+    let limit = memory_needed(&sign_up("a"));
+    let mut rt = runtime_with(with_memory_ceiling(limit));
+    rt.run(&sign_up("a")).unwrap();
+    rt.run("auth_sign_out()").unwrap();
+
+    let script = format!("try {{ {} }} rescue {{ nil }}", sign_up("b"));
+    assert_ceiling_refuses(&mut rt, &script, limit);
+    assert_eq!(rt.run("auth_current_user()").unwrap(), Value::Nil);
+    assert!(rt
+        .run(r#"auth_sign_in("b@example.com", "password")"#)
+        .is_err());
 }
 
 #[test]
@@ -2209,7 +2234,7 @@ fn live_bindings_count_reference_paths() {
 
 #[test]
 fn auth_sessions_count_their_user_fields_and_tokens() {
-    let email = format!("{}@b.com", "a".repeat(900));
+    let email = format!("{}@b.com", "a".repeat(200));
     let src =
         format!("s = auth_sign_up(\"{email}\", \"password\")\nrange(1000).map {{ |x| s }}.len()");
     let limits = RuntimeLimits::default()
