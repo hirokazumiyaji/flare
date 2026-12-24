@@ -133,33 +133,45 @@ impl Firestore for InMemoryFirestore {
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<super::QueryCandidates, Box<dyn Error>> {
-        super::validate_query_filters(&query.filters)?;
-        let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
+        let prepared = validate_query(query)?;
         Ok(self
             .candidates(&query.source)
             .filter(|(path, doc)| {
-                super::matches_filters(path, doc, &query.filters, &field_paths, &normalized_values)
+                super::matches_filters(
+                    path,
+                    doc,
+                    &query.filters,
+                    &prepared.field_paths,
+                    &prepared.normalized_values,
+                )
             })
             .map(|(path, doc)| (path.clone(), doc.clone()))
             .collect())
     }
 
     fn run_query_page(&self, query: &QueryRef) -> Result<super::QueryCandidates, Box<dyn Error>> {
-        super::validate_query_filters(&query.filters)?;
+        // Validate filter values, filter paths and order_by paths before the
+        // `limit(0)` short-circuit so every query method rejects the same
+        // malformed queries (#559).
+        let prepared = validate_query(query)?;
         // `limit(0)` is an empty page on both backends: it returns before any
         // candidate is scanned and is therefore exempt from the query-result
         // budget (spec §7 / §13).
         if query.limit == Some(0) {
             return Ok(vec![]);
         }
-        let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
-        let order_by = super::parse_order_by(query)?;
         let rows = super::page_borrowed_candidates(
             self.candidates(&query.source).filter(|(path, doc)| {
-                super::matches_filters(path, doc, &query.filters, &field_paths, &normalized_values)
+                super::matches_filters(
+                    path,
+                    doc,
+                    &query.filters,
+                    &prepared.field_paths,
+                    &prepared.normalized_values,
+                )
             }),
             query,
-            &order_by,
+            &prepared.order_by,
         );
         Ok(rows
             .into_iter()
@@ -168,14 +180,17 @@ impl Firestore for InMemoryFirestore {
     }
 
     fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
-        super::validate_query_filters(&query.filters)?;
-        let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
-        let order_by = super::parse_order_by(query)?;
+        let prepared = validate_query(query)?;
         Ok(self
             .candidates(&query.source)
             .filter(|(path, doc)| {
-                super::matches_filters(path, doc, &query.filters, &field_paths, &normalized_values)
-                    && super::candidate_has_order_fields(doc, &order_by)
+                super::matches_filters(
+                    path,
+                    doc,
+                    &query.filters,
+                    &prepared.field_paths,
+                    &prepared.normalized_values,
+                ) && super::candidate_has_order_fields(doc, &prepared.order_by)
             })
             .count() as i64)
     }
@@ -188,13 +203,16 @@ impl Firestore for InMemoryFirestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        super::validate_query_filters(&query.filters)?;
-        let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
-        let order_by = super::parse_order_by(query)?;
+        let prepared = validate_query(query)?;
         count_candidates_bounded(
             self.candidates(&query.source).filter(|(path, doc)| {
-                super::matches_filters(path, doc, &query.filters, &field_paths, &normalized_values)
-                    && super::candidate_has_order_fields(doc, &order_by)
+                super::matches_filters(
+                    path,
+                    doc,
+                    &query.filters,
+                    &prepared.field_paths,
+                    &prepared.normalized_values,
+                ) && super::candidate_has_order_fields(doc, &prepared.order_by)
             }),
             max_results,
         )
@@ -211,17 +229,21 @@ impl Firestore for InMemoryFirestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<super::QueryCandidates, Box<dyn Error>> {
-        super::validate_query_filters(&query.filters)?;
+        let prepared = validate_query(query)?;
         // Same short-circuit as `run_query_page` (and the emulator): a zero
         // limit is an empty page, not a scan that happens to return nothing.
         if query.limit == Some(0) {
             return Ok(vec![]);
         }
-        let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
-        let order_by = super::parse_order_by(query)?;
         let mut matched = Vec::new();
         for (path, doc) in self.candidates(&query.source).filter(|(path, doc)| {
-            super::matches_filters(path, doc, &query.filters, &field_paths, &normalized_values)
+            super::matches_filters(
+                path,
+                doc,
+                &query.filters,
+                &prepared.field_paths,
+                &prepared.normalized_values,
+            )
         }) {
             matched.push((path, doc));
             if matched.len() > max_results {
@@ -229,7 +251,7 @@ impl Firestore for InMemoryFirestore {
             }
         }
         Ok(
-            super::page_borrowed_candidates(matched.into_iter(), query, &order_by)
+            super::page_borrowed_candidates(matched.into_iter(), query, &prepared.order_by)
                 .into_iter()
                 .map(|(path, doc)| (path.clone(), doc.clone()))
                 .collect(),
@@ -306,6 +328,29 @@ impl InMemoryFirestore {
             })
             .map(|(path, doc)| (path, doc.as_ref()))
     }
+}
+
+/// Prepared predicates for one `QueryRef`: parsed filter paths, normalized
+/// filter values, and parsed `order_by` clauses.  All three are produced by
+/// the shared validator so every query method shares one up-front pass and
+/// rejects the same malformed inputs even when it short-circuits (for
+/// example `limit(0)`; #559).
+struct PreparedQuery {
+    field_paths: Vec<super::QueryFieldPath>,
+    normalized_values: Vec<Option<Value>>,
+    order_by: Vec<(super::QueryFieldPath, super::Direction)>,
+}
+
+/// Validate a query's filter values, filter paths, and `order_by` paths.
+fn validate_query(query: &QueryRef) -> Result<PreparedQuery, Box<dyn Error>> {
+    super::validate_query_filters(&query.filters)?;
+    let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
+    let order_by = super::parse_order_by(query)?;
+    Ok(PreparedQuery {
+        field_paths,
+        normalized_values,
+        order_by,
+    })
 }
 
 /// Count matching candidates while enforcing the query-result budget.
@@ -1025,5 +1070,111 @@ mod tests {
             data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
         }])
         .unwrap();
+    }
+
+    fn bad_filter_path_query() -> QueryRef {
+        QueryRef {
+            source: QuerySource::Collection("c".into()),
+            filters: vec![QueryFilter {
+                field: "bad`path".into(),
+                op: QueryOp::Eq,
+                value: Value::Int(1),
+            }],
+            order_by: vec![],
+            offset: None,
+            limit: Some(0),
+        }
+    }
+
+    fn bad_order_by_path_query() -> QueryRef {
+        QueryRef {
+            source: QuerySource::Collection("c".into()),
+            filters: vec![],
+            order_by: vec![("bad`path".into(), Direction::Asc)],
+            offset: None,
+            limit: Some(0),
+        }
+    }
+
+    #[test]
+    fn limit_zero_validates_filter_paths_on_every_query_method() {
+        // #559: `limit(0)` short-circuits scanning, but the backend must still
+        // reject a malformed filter field path like `run_query` /
+        // `count_query` already did.  Parity with the emulator (checked in
+        // tests/firestore_emulator.rs) keeps the contract identical.
+        let fs = InMemoryFirestore::default();
+        let q = bad_filter_path_query();
+        assert!(fs
+            .run_query(&q)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid field path"));
+        assert!(fs
+            .run_query_page(&q)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid field path"));
+        assert!(fs
+            .run_query_bounded(&q, 10)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid field path"));
+        assert!(fs
+            .count_query(&q)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid field path"));
+        assert!(fs
+            .count_query_bounded(&q, 10)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid field path"));
+    }
+
+    #[test]
+    fn limit_zero_validates_order_by_paths_on_every_query_method() {
+        // #559: an `order_by` path with the same malformed shape must also be
+        // rejected before `limit(0)` short-circuits.  The in-memory and
+        // emulator backends used to let these through; now they both run the
+        // path parse up front.
+        let fs = InMemoryFirestore::default();
+        let q = bad_order_by_path_query();
+        assert!(fs
+            .run_query(&q)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid field path"));
+        assert!(fs
+            .run_query_page(&q)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid field path"));
+        assert!(fs
+            .run_query_bounded(&q, 10)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid field path"));
+        assert!(fs
+            .count_query(&q)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid field path"));
+        assert!(fs
+            .count_query_bounded(&q, 10)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid field path"));
+    }
+
+    #[test]
+    fn limit_zero_with_valid_query_still_returns_empty_within_zero_budget() {
+        // #559 regression: with legal paths, `limit(0)` on `run_query_page` /
+        // `run_query_bounded` must keep returning an empty page without
+        // scanning candidates, even when `max_query_results = 0`.
+        let fs = seed_ordered_users();
+        let mut q = adult_query();
+        q.limit = Some(0);
+        assert!(fs.run_query_page(&q).unwrap().is_empty());
+        assert!(fs.run_query_bounded(&q, 0).unwrap().is_empty());
     }
 }

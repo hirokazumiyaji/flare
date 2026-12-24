@@ -404,10 +404,11 @@ impl Firestore for FirestoreEmulator {
 
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
-        // Parse every filter before constructing/sending the RPC.  This keeps
-        // malformed paths from reaching Firestore and gives both backends the
-        // same validation error.
+        // Parse every filter and `order_by` path before constructing/sending
+        // the RPC.  This keeps malformed paths from reaching Firestore and
+        // gives both backends the same validation error (#559).
         super::prepare_query_filters(&query.filters)?;
+        super::parse_order_by(query)?;
         // Firestore の server filter は候補を減らすためだけに使ってよい。
         // 最終的な一致判定は必ず共通の local matcher で行う(特に異型の
         // 大小比較を Firestore の型順序に委ねない)。
@@ -432,9 +433,11 @@ impl Firestore for FirestoreEmulator {
 
     fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
-        // 早期 return(limit 0)や server-safe でない filter でも、field path の
-        // parse と制限は in-memory と同じタイミングで検査する。
+        // 早期 return(limit 0)や server-safe でない filter でも、field path と
+        // order_by path の parse と制限は in-memory と同じタイミングで検査する
+        // (#559)。
         super::prepare_query_filters(&query.filters)?;
+        super::parse_order_by(query)?;
         // `limit(0)` is an empty page on both backends: it returns before any
         // candidate is scanned and is therefore exempt from the query-result
         // budget (spec §7 / §13).
@@ -486,6 +489,7 @@ impl Firestore for FirestoreEmulator {
     ) -> Result<QueryCandidates, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
         super::prepare_query_filters(&query.filters)?;
+        super::parse_order_by(query)?;
         // Same short-circuit as `run_query_page` (and the in-memory backend):
         // a zero limit is an empty page, not a scan that happens to return
         // nothing, and it cannot exceed the query-result budget.
@@ -533,9 +537,10 @@ impl Firestore for FirestoreEmulator {
 
     fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
-        // Match `run_query`: parse filters before any RPC so both backends
-        // reject the same malformed paths / oversized values.
+        // Match `run_query`: parse filter and order_by paths before any RPC
+        // so both backends reject the same malformed inputs (#559).
         super::prepare_query_filters(&query.filters)?;
+        super::parse_order_by(query)?;
         let server_filters = server_prefilters(&query.filters);
         // Aggregation only sees the server-safe subset (at most one filter).
         // When any filter still needs local evaluation, skip aggregation and
@@ -562,6 +567,7 @@ impl Firestore for FirestoreEmulator {
     ) -> Result<i64, Box<dyn Error>> {
         super::validate_query_filters(&query.filters)?;
         super::prepare_query_filters(&query.filters)?;
+        super::parse_order_by(query)?;
         let server_filters = server_prefilters(&query.filters);
         if let Some(count) = run_count_aggregation_for_query(self, query, &server_filters)? {
             return super::bounded_count_result(count, max_results);
