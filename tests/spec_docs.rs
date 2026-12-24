@@ -65,13 +65,6 @@ fn extract_module_methods(spec: &str) -> BTreeSet<(String, String)> {
     found
 }
 
-/// Module methods that don't dispatch as `Module.method(...)` but are referred
-/// to in the spec for other reasons. Keep this list empty unless there is a
-/// good prose reason to mention the identifier without it being callable.
-fn docs_allowed_without_runtime() -> BTreeSet<(&'static str, &'static str)> {
-    BTreeSet::new()
-}
-
 #[test]
 fn docs_spec_module_methods_resolve_against_runtime() {
     let spec = load_spec();
@@ -81,12 +74,8 @@ fn docs_spec_module_methods_resolve_against_runtime() {
         "spec extraction should find module methods"
     );
 
-    let allowed = docs_allowed_without_runtime();
     let mut missing = Vec::new();
     for (module, method) in referenced {
-        if allowed.contains(&(module.as_str(), method.as_str())) {
-            continue;
-        }
         let probe = format!("{module}.{method}()");
         match run_script(&probe) {
             Ok(_) => {}
