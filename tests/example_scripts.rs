@@ -65,6 +65,33 @@ fn runs_example_scripts_successfully() {
     }
 }
 
+/// One `Runtime` stands in for an emulator that keeps its users between runs.
+/// REPL mode only lets the second run rebind the script's variables.
+#[test]
+fn auth_samples_are_rerunnable_against_persistent_services() {
+    use flare::{InMemoryFirestore, Runtime};
+
+    for path in [
+        "examples/scripts/11_auth_smoke.fl",
+        "examples/scripts/12_all_services.fl",
+    ] {
+        let src = std::fs::read_to_string(path).unwrap();
+        let mut rt = Runtime::new(InMemoryFirestore::default());
+        rt.set_repl_mode(true);
+
+        let first = rt.run(&src).unwrap_or_else(|err| {
+            panic!("first run failed for {path}: {err}");
+        });
+        let second = rt.run(&src).unwrap_or_else(|err| {
+            panic!("second run failed for {path}: {err} (the sample must handle 'already exists')");
+        });
+        assert_eq!(
+            first, second,
+            "rerun of {path} must produce the same self-check value"
+        );
+    }
+}
+
 #[test]
 fn runs_query_example_with_expected_shape() {
     let src = std::fs::read_to_string("examples/scripts/05_query.fl").unwrap();
