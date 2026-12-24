@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::Stmt;
+use crate::domain::accounting::{cost_of, NodeCost};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -238,72 +239,23 @@ fn check_value_node_budget(
     }
 }
 
-/// Content bytes contributed by one node.
-///
-/// A `Map` contributes the lengths of its keys here; its values are counted
-/// when they are visited. Containers contribute no bytes of their own, so
-/// this budget measures attacker-amplifiable payload rather than allocator
-/// bookkeeping. It is separate from [`value_bytes`] so the hot leaf path can
-/// avoid allocating a traversal stack.
-fn value_self_bytes(value: &Value) -> usize {
-    match value {
-        Value::Str(s) => s.len(),
-        Value::Bytes(b) => b.len(),
-        Value::Map(map) => map.keys().map(String::len).sum(),
-        _ => 0,
-    }
-}
-
 /// Total content bytes of a value tree.
 ///
 /// Counts the byte length of every `Str` and `Bytes` value plus every `Map`
 /// key, at any nesting level. Container overhead (`Vec` / `BTreeMap`
 /// bookkeeping and enum tags), `Int`s, `Bool`s, timestamps, document
-/// references, and function bodies count zero. The walk is iterative and uses
-/// only a small heap stack, so it is safe for values produced by a backend.
+/// references, and function bodies count zero.
 pub fn value_bytes(value: &Value) -> usize {
-    if !value.is_composite() {
-        return value_self_bytes(value);
-    }
-    let mut total = 0usize;
-    let mut stack = vec![value];
-    while let Some(value) = stack.pop() {
-        total = total.saturating_add(value_self_bytes(value));
-        // `children` is the single source of truth for the container
-        // variants; `Map` keys were already counted above.
-        if let Some(children) = value.children() {
-            stack.extend(children);
-        }
-    }
-    total
+    cost_of(value).bytes
 }
 
 /// Total number of nodes in a value tree.
 ///
 /// Counts the same nodes as the `max_value_nodes` budget: the root counts as
-/// one and every composite child adds one. Scalars
-/// and other leaves are a single node. The walk is iterative and only keeps
-/// composite values on its heap stack, so it is safe for wide arrays and
-/// deeply nested values produced by a backend.
+/// one and every composite child adds one. Scalars and other leaves are a
+/// single node.
 pub fn value_nodes(value: &Value) -> usize {
-    let mut total = 0usize;
-    let mut stack = vec![value];
-    while let Some(value) = stack.pop() {
-        total = total.saturating_add(1);
-        // `children` is the single source of truth for the container
-        // variants. Leaves need not be pushed: they contribute one node each
-        // and have no children of their own.
-        if let Some(children) = value.children() {
-            for child in children {
-                if child.is_composite() {
-                    stack.push(child);
-                } else {
-                    total = total.saturating_add(1);
-                }
-            }
-        }
-    }
-    total
+    cost_of(value).nodes
 }
 
 /// Count `added` content bytes against the aggregate value-byte budget.
@@ -340,40 +292,30 @@ pub fn validate_value_limits(
     validate_value_limits_with_sizes(value, max_depth, max_nodes, None, None)
 }
 
-fn check_value_size_leaf(
-    val: &Value,
+/// Reject a node whose own string or byte sequence is too long by itself.
+fn check_node_sizes(
+    node: &NodeCost,
     max_string_bytes: Option<usize>,
     max_bytes_size: Option<usize>,
 ) -> Result<(), Box<dyn Error>> {
-    match val {
-        Value::Str(s) => {
-            if let Some(max) = max_string_bytes {
-                if s.len() > max {
-                    return Err(crate::error::BudgetError::new(format!(
-                        "string size limit exceeded (max {max})"
-                    ))
-                    .into());
-                }
-            }
-        }
-        Value::Bytes(b) => {
-            if let Some(max) = max_bytes_size {
-                if b.len() > max {
-                    return Err(crate::error::BudgetError::new(format!(
-                        "bytes size limit exceeded (max {max})"
-                    ))
-                    .into());
-                }
-            }
-        }
-        _ => {}
+    if let Some(max) = max_string_bytes.filter(|max| node.longest_string > *max) {
+        return Err(crate::error::BudgetError::new(format!(
+            "string size limit exceeded (max {max})"
+        ))
+        .into());
+    }
+    if let Some(max) = max_bytes_size.filter(|max| node.longest_bytes > *max) {
+        return Err(crate::error::BudgetError::new(format!(
+            "bytes size limit exceeded (max {max})"
+        ))
+        .into());
     }
     Ok(())
 }
 
-/// Validate a leaf value: it counts as the one root node and may carry a
-/// size-limited `Str`/`Bytes` payload that must also fit the aggregate
-/// byte budget.
+/// Validate a leaf value: it counts as the one root node and its own payload
+/// must fit both the per-value size limits and the aggregate byte budget.
+/// Kept apart from the tree walk so the hot scalar path allocates nothing.
 pub(crate) fn check_leaf_value_limits(
     value: &Value,
     max_nodes: Option<usize>,
@@ -381,11 +323,10 @@ pub(crate) fn check_leaf_value_limits(
     max_bytes_size: Option<usize>,
     max_value_bytes: Option<usize>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut nodes = 0usize;
-    check_value_node_budget(&mut nodes, max_nodes)?;
-    check_value_size_leaf(value, max_string_bytes, max_bytes_size)?;
-    let mut bytes = 0usize;
-    check_value_byte_budget(&mut bytes, value_self_bytes(value), max_value_bytes)
+    let node = NodeCost::of(value);
+    check_value_node_budget(&mut 0, max_nodes)?;
+    check_node_sizes(&node, max_string_bytes, max_bytes_size)?;
+    check_value_byte_budget(&mut 0, node.bytes, max_value_bytes)
 }
 
 /// Validate nesting, total node count, and individual string/bytes sizes of a runtime
@@ -411,13 +352,13 @@ pub fn validate_value_limits_with_sizes(
     )
 }
 
-/// Validate nesting, total node count, individual `Str`/`Bytes` sizes, and the
+/// Validate nesting, total node count, individual string/bytes sizes, and the
 /// aggregate content-byte budget of a runtime value in a single bounded pass.
 ///
-/// `max_value_bytes` counts the same bytes as [`value_bytes`]: every `Str` and
-/// `Bytes` payload plus every `Map` key. Bytes are accumulated as nodes are
-/// visited, so a value far over the budget is rejected before the walk
-/// completes. The budget is inclusive: exactly `max_value_bytes` is valid.
+/// `max_value_nodes` and `max_value_bytes` count what [`value_nodes`] and
+/// [`value_bytes`] count. Costs accumulate as nodes are visited, so a value
+/// far over the budget is rejected before the walk completes. The budgets are
+/// inclusive: exactly the limit is valid.
 pub fn validate_value_limits_with_bytes(
     value: &Value,
     max_depth: Option<usize>,
@@ -442,18 +383,13 @@ pub fn validate_value_limits_with_bytes(
     let mut observed_depth = 0usize;
     let mut bytes = 0usize;
     check_value_node_budget(&mut nodes, max_nodes)?;
-    check_value_size_leaf(value, max_string_bytes, max_bytes_size)?;
 
     while let Some((value, depth)) = stack.pop() {
         check_value_depth_budget(depth, max_depth)?;
         observed_depth = observed_depth.max(depth);
-        // Charge the node's own payload as it is visited. `Str`/`Bytes` count
-        // their content and a `Map` counts its keys; children (including map
-        // values) are charged when they are popped.
-        check_value_byte_budget(&mut bytes, value_self_bytes(value), max_value_bytes)?;
-        // Function bodies are ASTs and are checked by the parser. Other
-        // scalar/reference values are leaves from the data-value point of
-        // view, so they add no children to walk.
+        let node = NodeCost::of(value);
+        check_node_sizes(&node, max_string_bytes, max_bytes_size)?;
+        check_value_byte_budget(&mut bytes, node.bytes, max_value_bytes)?;
         let Some(children) = value.children() else {
             continue;
         };
@@ -464,7 +400,6 @@ pub fn validate_value_limits_with_bytes(
             // that do not exist.
             check_value_depth_budget(child_depth, max_depth)?;
             check_value_node_budget(&mut nodes, max_nodes)?;
-            check_value_size_leaf(item, max_string_bytes, max_bytes_size)?;
             stack.push((item, child_depth));
         }
     }
@@ -514,9 +449,10 @@ impl Value {
 
     /// Direct children of a composite value, or `None` for a leaf.
     ///
-    /// This is the single source of truth for the container variants: the
-    /// budget validator and every budget walk descend through this iterator,
-    /// so a new container variant only has to be added here.
+    /// This is the single source of truth for the variants that hold other
+    /// values: the budget validator and every budget walk descend through
+    /// this iterator. What a node holds besides its children is counted by
+    /// [`NodeCost::of`].
     pub(crate) fn children(&self) -> Option<ValueChildren<'_>> {
         match self {
             Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
