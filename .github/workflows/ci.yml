@@ -128,6 +128,12 @@ jobs:
       - name: Test
         run: cargo test --all-targets --locked
 
+      # `cargo test --all-targets` skips doctests, so the rustdoc examples
+      # need their own invocation. Without this step, broken doctests like
+      # an `Services::sandboxed()` usage example never fail CI.
+      - name: Doctest
+        run: cargo test --doc --locked
+
       - name: Check fuzz targets
         if: matrix.os == 'ubuntu-24.04'
         run: cargo check --manifest-path fuzz/Cargo.toml --locked
