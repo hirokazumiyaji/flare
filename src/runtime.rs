@@ -345,22 +345,14 @@ pub(crate) fn parse_rfc3339_to_unix(s: &str) -> Result<i64, Box<dyn Error>> {
     if time_without_zone.contains('.') {
         return Err("fractional seconds are not supported".into());
     }
-    // `time` quietly folds a leap-second second `:60` into the previous
-    // nanosecond; reject it here so the only path that reaches the parser is
-    // a canonical `HH:MM:SS` (fractional seconds are already out above).
-    if time_without_zone
-        .rsplit(':')
-        .next()
-        .is_some_and(|secs| secs == "60")
-    {
+    // The parser would fold a leap second into the second before it.
+    if time_without_zone.ends_with(":60") {
         return Err("invalid RFC3339 timestamp: leap second".into());
     }
     let parsed = time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
         .map_err(|e| format!("invalid RFC3339 timestamp: {e}"))?;
     let seconds = parsed.unix_timestamp();
-    // #564: the Int path checks the year 0001..=9999 bound; the string path
-    // must apply the same invariant or offset-aware inputs could build a
-    // `Timestamp` the formatter and Firestore writes immediately refuse.
+    // An offset can move a valid local time outside the supported UTC years.
     check_timestamp_range(seconds)?;
     Ok(seconds)
 }

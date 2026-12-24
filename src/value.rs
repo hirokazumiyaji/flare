@@ -382,12 +382,10 @@ impl Timestamp {
 
     /// Unix 秒を RFC3339 (UTC, `+00:00`) に整形する。範囲外はエラー。
     pub fn to_rfc3339(&self) -> Result<String, Box<dyn Error>> {
-        use crate::firestore::limits::{MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS};
-        if !(MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&self.seconds) {
-            return Err("timestamp out of range".into());
-        }
         let dt = time::OffsetDateTime::from_unix_timestamp(self.seconds)
-            .map_err(|_| "timestamp out of range")?;
+            .ok()
+            .filter(|dt| (1..=9999).contains(&dt.year()))
+            .ok_or("timestamp out of range")?;
         Ok(format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
             dt.year(),

@@ -3664,7 +3664,6 @@ fn rfc3339_string_path_applies_year_range_like_int_path() {
     }
 }
 
-/// Contract for a chrono replacement (jiff/time). Keep these RFC3339 edges.
 #[test]
 fn rfc3339_year_bounds_contract() {
     // Year 0001 and 9999 inclusive bounds via parse → to_rfc3339 (UTC).
