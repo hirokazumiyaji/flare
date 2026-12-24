@@ -1,6 +1,10 @@
-//! What a runtime [`Value`] costs against the execution budgets.
+//! What runtime [`Value`]s cost against the execution budgets, and the totals
+//! those costs add up to.
+
+use std::error::Error;
 
 use crate::auth::AuthSession;
+use crate::error::BudgetError;
 use crate::value::{QuerySource, Value};
 
 /// Cost of a whole value tree.
@@ -15,8 +19,7 @@ pub(crate) struct ValueCost {
 /// Cost of one value without its [`Value::children`].
 #[derive(Debug, Default)]
 pub(crate) struct NodeCost {
-    pub(crate) nodes: usize,
-    pub(crate) bytes: usize,
+    pub(crate) own: ValueCost,
     /// Longest string held directly, for the per-string limit.
     pub(crate) longest_string: usize,
     /// Longest byte sequence held directly, for the per-`Bytes` limit.
@@ -26,7 +29,7 @@ pub(crate) struct NodeCost {
 impl NodeCost {
     pub(crate) fn of(value: &Value) -> Self {
         let mut node = Self {
-            nodes: 1,
+            own: ValueCost { nodes: 1, bytes: 0 },
             ..Self::default()
         };
         // No wildcard arm here or in `Value::children`: a new variant must
@@ -34,7 +37,7 @@ impl NodeCost {
         match value {
             Value::Str(text) | Value::Opaque(text) => node.add_string(text),
             Value::Bytes(bytes) => {
-                node.bytes = bytes.len();
+                node.own.bytes = bytes.len();
                 node.longest_bytes = bytes.len();
             }
             Value::Map(map) => map.keys().for_each(|key| node.add_string(key)),
@@ -49,7 +52,7 @@ impl NodeCost {
                     node.add_string(&filter.field);
                 }
                 for (field, _) in &query.order_by {
-                    node.nodes += 1;
+                    node.own.nodes += 1;
                     node.add_string(field);
                 }
             }
@@ -62,7 +65,7 @@ impl NodeCost {
                 user.strings().for_each(|text| node.add_string(text));
                 // Scripts never see a token, so its length is counted but not
                 // held to the per-string limit.
-                node.bytes += id_token.expose().len() + refresh_token.expose().len();
+                node.own.bytes += id_token.expose().len() + refresh_token.expose().len();
             }
             Value::Int(_)
             | Value::Bool(_)
@@ -82,7 +85,7 @@ impl NodeCost {
     }
 
     fn add_string(&mut self, text: &str) {
-        self.bytes += text.len();
+        self.own.bytes += text.len();
         self.longest_string = self.longest_string.max(text.len());
     }
 }
@@ -94,9 +97,9 @@ impl NodeCost {
 pub(crate) fn cost_of(value: &Value) -> ValueCost {
     let mut total = ValueCost::default();
     let mut add = |value: &Value| {
-        let node = NodeCost::of(value);
-        total.nodes = total.nodes.saturating_add(node.nodes);
-        total.bytes = total.bytes.saturating_add(node.bytes);
+        let ValueCost { nodes, bytes } = NodeCost::of(value).own;
+        total.nodes = total.nodes.saturating_add(nodes);
+        total.bytes = total.bytes.saturating_add(bytes);
     };
     let mut stack = Vec::new();
     let mut next = Some(value);
@@ -112,6 +115,96 @@ pub(crate) fn cost_of(value: &Value) -> ValueCost {
         next = stack.pop();
     }
     total
+}
+
+/// A budget refused to grow past `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LimitExceeded {
+    pub(crate) max: usize,
+}
+
+/// The total after `previous` units of `used` become `next` units.
+///
+/// Only growth is checked against `max`: a total left above a lowered ceiling
+/// could otherwise never shrink its way back under it (#562).
+pub(crate) fn resized_total(
+    used: usize,
+    previous: usize,
+    next: usize,
+    max: Option<usize>,
+) -> Result<usize, LimitExceeded> {
+    let total = used.saturating_sub(previous).saturating_add(next);
+    match max {
+        Some(max) if next > previous && total > max => Err(LimitExceeded { max }),
+        _ => Ok(total),
+    }
+}
+
+/// Upper bounds of one cost budget; `None` is unbounded.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CostLimits {
+    /// What error messages call the budget, such as `value`.
+    pub(crate) name: &'static str,
+    pub(crate) nodes: Option<usize>,
+    pub(crate) bytes: Option<usize>,
+}
+
+impl CostLimits {
+    /// [`resized_total`] for both halves of a cost.
+    pub(crate) fn resize(
+        &self,
+        used: ValueCost,
+        previous: ValueCost,
+        next: ValueCost,
+    ) -> Result<ValueCost, Box<dyn Error>> {
+        let error = |unit: &str, LimitExceeded { max }| {
+            BudgetError::new(format!("{} {unit} limit exceeded (max {max})", self.name))
+        };
+        Ok(ValueCost {
+            bytes: resized_total(used.bytes, previous.bytes, next.bytes, self.bytes)
+                .map_err(|refused| error("byte", refused))?,
+            nodes: resized_total(used.nodes, previous.nodes, next.nodes, self.nodes)
+                .map_err(|refused| error("node", refused))?,
+        })
+    }
+}
+
+/// Running cost of the values being gathered into one aggregate.
+///
+/// Charge each value before storing it: the aggregate then stops at the value
+/// that crosses the budget instead of after all of them were built.
+#[derive(Debug)]
+pub(crate) struct TreeBudget {
+    limits: CostLimits,
+    used: ValueCost,
+}
+
+impl TreeBudget {
+    /// A budget for loose values, such as an argument list.
+    pub(crate) fn new(limits: CostLimits) -> Self {
+        Self {
+            limits,
+            used: ValueCost::default(),
+        }
+    }
+
+    /// A budget for an array or map, whose own node is already counted.
+    pub(crate) fn container(limits: CostLimits) -> Self {
+        Self {
+            limits,
+            used: ValueCost { nodes: 1, bytes: 0 },
+        }
+    }
+
+    /// Add `cost`, or leave the budget unchanged when it does not fit.
+    pub(crate) fn charge(&mut self, cost: ValueCost) -> Result<(), Box<dyn Error>> {
+        self.used = self.limits.resize(self.used, ValueCost::default(), cost)?;
+        Ok(())
+    }
+
+    pub(crate) fn charge_value(&mut self, value: &Value) -> Result<(), Box<dyn Error>> {
+        self.charge(cost_of(value))
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +373,53 @@ mod tests {
             prop_assert!(!admits(cost.nodes - 1, cost.bytes));
             if cost.bytes > 0 {
                 prop_assert!(!admits(cost.nodes, cost.bytes - 1));
+            }
+        }
+
+        /// Charging values one by one adds up to the cost of the finished
+        /// array, so a budget of exactly that cost admits all of them and
+        /// nothing more.
+        #[test]
+        fn a_budget_adds_up_and_a_refusal_changes_nothing(items in vec(arb_value(), 0..8)) {
+            let whole = cost_of(&Value::Array(items.clone()));
+            let mut budget = TreeBudget::container(CostLimits {
+                name: "value",
+                nodes: Some(whole.nodes),
+                bytes: Some(whole.bytes),
+            });
+            for item in &items {
+                budget.charge_value(item).unwrap();
+            }
+            prop_assert_eq!(budget.used, whole);
+            for (cost, unit) in [
+                (ValueCost { nodes: 1, bytes: 0 }, format!("node limit exceeded (max {})", whole.nodes)),
+                (ValueCost { nodes: 0, bytes: 1 }, format!("byte limit exceeded (max {})", whole.bytes)),
+            ] {
+                let refused = budget.charge(cost).unwrap_err();
+                prop_assert_eq!(refused.to_string(), format!("value {unit}"));
+                prop_assert_eq!(budget.used, whole);
+            }
+        }
+
+        #[test]
+        fn a_total_is_refused_only_when_it_grows_past_the_limit(
+            (used, previous) in (0..500usize).prop_flat_map(|used| (Just(used), 0..=used)),
+            next in 0..500usize,
+            max in proptest::option::of(0..1000usize),
+            slack in 0..100usize,
+        ) {
+            let total = used - previous + next;
+            let grows_past = |max: Option<usize>| next > previous && max.is_some_and(|max| total > max);
+            match resized_total(used, previous, next, max) {
+                Ok(resized) => {
+                    prop_assert_eq!(resized, total);
+                    prop_assert!(!grows_past(max));
+                    prop_assert!(!grows_past(max.map(|max| max + slack)), "raising a limit refused it");
+                }
+                Err(refused) => {
+                    prop_assert!(grows_past(max));
+                    prop_assert_eq!(Some(refused.max), max);
+                }
             }
         }
     }

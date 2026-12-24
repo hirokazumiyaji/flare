@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fmt;
 
 use crate::auth::AuthErrorKind;
+use crate::domain::accounting::LimitExceeded;
 use crate::storage::StorageErrorKind;
 
 /// Typed category for a backend-origin failure.
@@ -368,6 +369,12 @@ impl fmt::Display for BackendByteLimitExceeded {
 }
 
 impl Error for BackendByteLimitExceeded {}
+
+impl From<LimitExceeded> for BackendByteLimitExceeded {
+    fn from(LimitExceeded { max }: LimitExceeded) -> Self {
+        Self { max }
+    }
+}
 
 /// Add a call frame to an error, preserving typed FlareError, CapabilityError, and BudgetError.
 pub fn add_call_frame(e: Box<dyn Error>, name: impl Into<String>, span: Span) -> Box<dyn Error> {

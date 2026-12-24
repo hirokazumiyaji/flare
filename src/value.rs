@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::Stmt;
-use crate::domain::accounting::{cost_of, NodeCost};
+use crate::domain::accounting::{cost_of, CostLimits, NodeCost, TreeBudget, ValueCost};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -219,27 +219,6 @@ fn check_value_depth_budget(depth: usize, max_depth: Option<usize>) -> Result<()
     }
 }
 
-/// Count `added` nodes against the node budget.
-///
-/// Counting happens on the way *in*: the traversal pushes children onto its
-/// stack as it goes, so a backend-supplied value that is far wider than the
-/// budget must not be able to allocate traversal memory proportional to the
-/// whole value before the limit fires.
-fn check_value_node_budget(
-    nodes: &mut usize,
-    added: usize,
-    max_nodes: Option<usize>,
-) -> Result<(), Box<dyn Error>> {
-    *nodes = nodes.saturating_add(added);
-    match max_nodes {
-        Some(max) if *nodes > max => Err(crate::error::BudgetError::new(format!(
-            "value node limit exceeded (max {max})"
-        ))
-        .into()),
-        _ => Ok(()),
-    }
-}
-
 /// Total content bytes of a value tree.
 ///
 /// Counts every string and byte sequence the tree holds, at any nesting
@@ -259,27 +238,6 @@ pub fn value_bytes(value: &Value) -> usize {
 /// subtree. Each `order_by` entry of a query adds one more.
 pub fn value_nodes(value: &Value) -> usize {
     cost_of(value).nodes
-}
-
-/// Count `added` content bytes against the aggregate value-byte budget.
-///
-/// The budget is inclusive: a value at exactly `max_value_bytes` is valid.
-fn check_value_byte_budget(
-    bytes: &mut usize,
-    added: usize,
-    max_value_bytes: Option<usize>,
-) -> Result<(), Box<dyn Error>> {
-    let Some(max) = max_value_bytes else {
-        return Ok(());
-    };
-    *bytes = bytes.saturating_add(added);
-    if *bytes > max {
-        return Err(crate::error::BudgetError::new(format!(
-            "value byte limit exceeded (max {max})"
-        ))
-        .into());
-    }
-    Ok(())
 }
 
 /// Validate both nesting and total node count of a runtime value in a single
@@ -321,15 +279,13 @@ fn check_node_sizes(
 /// Kept apart from the tree walk so the hot scalar path allocates nothing.
 pub(crate) fn check_leaf_value_limits(
     value: &Value,
-    max_nodes: Option<usize>,
+    limits: CostLimits,
     max_string_bytes: Option<usize>,
     max_bytes_size: Option<usize>,
-    max_value_bytes: Option<usize>,
 ) -> Result<(), Box<dyn Error>> {
     let node = NodeCost::of(value);
-    check_value_node_budget(&mut 0, node.nodes, max_nodes)?;
     check_node_sizes(&node, max_string_bytes, max_bytes_size)?;
-    check_value_byte_budget(&mut 0, node.bytes, max_value_bytes)
+    TreeBudget::new(limits).charge(node.own)
 }
 
 /// Validate nesting, total node count, and individual string/bytes sizes of a runtime
@@ -371,31 +327,33 @@ pub fn validate_value_limits_with_bytes(
     max_bytes_size: Option<usize>,
     max_value_bytes: Option<usize>,
 ) -> Result<usize, Box<dyn Error>> {
+    let limits = CostLimits {
+        name: "value",
+        nodes: max_nodes,
+        bytes: max_value_bytes,
+    };
     if !value.is_composite() {
-        check_leaf_value_limits(
-            value,
-            max_nodes,
-            max_string_bytes,
-            max_bytes_size,
-            max_value_bytes,
-        )?;
+        check_leaf_value_limits(value, limits, max_string_bytes, max_bytes_size)?;
         return Ok(0);
     }
 
+    // A value is counted when it is enqueued, so one that is far wider than
+    // the budget cannot allocate traversal memory proportional to its size.
+    const ENQUEUED: ValueCost = ValueCost { nodes: 1, bytes: 0 };
+    let mut budget = TreeBudget::new(limits);
     let mut stack = vec![(value, 0usize)];
-    let mut nodes = 0usize;
     let mut observed_depth = 0usize;
-    let mut bytes = 0usize;
-    check_value_node_budget(&mut nodes, 1, max_nodes)?;
+    budget.charge(ENQUEUED)?;
 
     while let Some((value, depth)) = stack.pop() {
         check_value_depth_budget(depth, max_depth)?;
         observed_depth = observed_depth.max(depth);
         let node = NodeCost::of(value);
-        // The value itself was counted when it was enqueued.
-        check_value_node_budget(&mut nodes, node.nodes - 1, max_nodes)?;
         check_node_sizes(&node, max_string_bytes, max_bytes_size)?;
-        check_value_byte_budget(&mut bytes, node.bytes, max_value_bytes)?;
+        budget.charge(ValueCost {
+            nodes: node.own.nodes - ENQUEUED.nodes,
+            bytes: node.own.bytes,
+        })?;
         let Some(children) = value.children() else {
             continue;
         };
@@ -405,7 +363,7 @@ pub fn validate_value_limits_with_bytes(
             // the limit is valid, so the depth check must not run for children
             // that do not exist.
             check_value_depth_budget(child_depth, max_depth)?;
-            check_value_node_budget(&mut nodes, 1, max_nodes)?;
+            budget.charge(ENQUEUED)?;
             stack.push((item, child_depth));
         }
     }
