@@ -188,22 +188,15 @@ println!("steps={} loops={} max_depth={} max_eval_depth={}",
 
 `Runtime::new_unlimited` / `RuntimeLimits::unlimited()` and the CLI's `fl --unlimited` flag are **explicit opt-ins for trusted scripts**. Do not use them for user input or uploaded files. `fl --unlimited` composes order-independently with explicit `--max-*` flags: a `--max-*` value always wins over the `--unlimited` default regardless of flag order (`fl --unlimited --max-steps 1000` and `fl --max-steps 1000 --unlimited` both keep `max_steps = 1000`).
 
-> **File I/O is on by default.** `Services::in_memory()` and the shortcut `run_script` pair the in-memory Firestore / Auth / Storage backends with real host file I/O via `StdIo`, so `IO.File.read` / `IO.File.write` from a script can read and write arbitrary host paths within `max_file_io_bytes`. For untrusted scripts or embedded sandboxes, build `Services::sandboxed()` (in-memory services plus `UnavailableIO`) and pass it to `run_script_with_services` or `Runtime::from_services`:
+> **File I/O is on by default.** `run_script` and `Services::in_memory()` keep Firestore, Auth, and Storage in memory but give scripts real file I/O through `StdIo`: `File.read` and `File.write` reach any host path the process can, up to `max_file_io_bytes` per call. Run untrusted scripts with `Services::sandboxed()`, which refuses file I/O with a `CapabilityError`. `JSON`, `YAML`, and `CSV` never touch the filesystem and work either way.
 >
 > ```rust
 > use flare::{run_script_with_services, Services};
 >
-> // Reaches the host filesystem.
-> let _ = flare::run_script(r#"File.write("/tmp/x", "y")"#)?;
->
-> // Sandboxed: IO.File.* return CapabilityError(ServiceId::IO) before any I/O.
-> let err =
->     run_script_with_services(r#"File.write("/tmp/x", "y")"#, Services::sandboxed())
->         .unwrap_err();
-> assert!(err.to_string().to_lowercase().contains("unavailable"));
+> let err = run_script_with_services(r#"File.write("/tmp/x", "y")"#, Services::sandboxed())
+>     .unwrap_err();
+> assert!(err.to_string().contains("service unavailable: IO"));
 > ```
->
-> Data codecs (`JSON.*`, `YAML.*`, `CSV.*`) do not touch the filesystem and stay available either way.
 
 > **Stack safety:** Three layers protect Rust's native stack. Call depth bounds plain recursion: a shallow user-function call uses about 12 KiB of stack in a debug build, so 32 nested calls use roughly 0.4 MiB. Expression nesting bounds the stack consumed *inside* one call body. In addition, on hosts where the `stacker` crate can query the OS stack limit, every expression, call, and block entry checks the actual remaining native stack and stops with a positioned `native stack limit exceeded` error when less than 512 KiB is left; this covers block-invoking builtins, method dispatch, and contract validation, which consume native frames that a frame count cannot see. Where `stacker` cannot report the limit, the evaluation-nesting budget is the fallback. On a 2 MiB stack (such as a test or Tokio worker thread), the default depth budgets stop every construct measured in a debug build below 1 MiB, so the native-stack check is the backstop for raised limits. Raise `with_max_call_depth` / `with_max_eval_depth` only on hosts with more than 2 MiB of stack, and keep `max_eval_depth` above `max_parser_depth`. `RuntimeLimits::unlimited()` / `fl --unlimited` disable the native-stack guard together with the recursion budgets, as documented for trusted scripts; deep evaluation can then overflow the stack and abort the process. The parser's depth-entry helper runs the same red-zone check, so raising `--max-parser-depth` on a small (2 MiB) thread stack reports `native stack limit exceeded` instead of aborting. `--max-value-depth` governs `Value` nesting, but `Value`'s derived `Clone` / `PartialEq` / `Drop` still recurse: with a 2 MiB stack, raising it beyond roughly 3000 can abort before the budget fires — leave the default on untrusted scripts.
 

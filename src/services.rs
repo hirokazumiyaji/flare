@@ -45,14 +45,11 @@ impl Services<InMemoryFirestore, InMemoryStorage> {
         }
     }
 
-    /// A sandboxed `Services` for untrusted scripts: in-memory Firestore,
-    /// Storage, and Auth, and [`UnavailableIO`] in place of [`StdIo`] so
-    /// `IO.File.read`, `IO.File.write`, and `IO.File.exists?` all return a
-    /// `CapabilityError(ServiceId::IO)` before any argument side effects or
-    /// host filesystem access. Data codecs (`JSON.*`, `YAML.*`, `CSV.*`)
-    /// remain available because they never touch the filesystem.
+    /// [`Services::in_memory`] without host file I/O, for untrusted scripts.
     ///
-    /// Use this for anything that evaluates user-supplied source.
+    /// `File.read` and `File.write` return a `CapabilityError(ServiceId::IO)`
+    /// before their arguments are evaluated. `JSON`, `YAML`, and `CSV` never
+    /// touch the filesystem and stay available.
     ///
     /// ```
     /// use flare::{run_script_with_services, CapabilityError, ServiceId, Services};
