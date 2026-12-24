@@ -56,12 +56,13 @@ impl NodeCost {
                     node.add_string(field);
                 }
             }
-            Value::AuthSession(AuthSession {
-                user,
-                id_token,
-                refresh_token,
-                expires_at: _,
-            }) => {
+            Value::AuthSession(session) => {
+                let AuthSession {
+                    user,
+                    id_token,
+                    refresh_token,
+                    expires_at: _,
+                } = session.as_ref();
                 user.strings().for_each(|text| node.add_string(text));
                 // Scripts never see a token, so its length is counted but not
                 // held to the per-string limit.
@@ -243,7 +244,8 @@ mod tests {
                     last_login_at,
                     provider_id,
                 };
-                Value::AuthSession(AuthSession::new(user, id_token, refresh_token, expires_at))
+                let session = AuthSession::new(user, id_token, refresh_token, expires_at);
+                Value::AuthSession(Box::new(session))
             })
     }
 
@@ -275,7 +277,7 @@ mod tests {
                     vec(arb_text(), 0..4),
                 )
                     .prop_map(|(source, grouped, filters, order_by)| {
-                        Value::QueryRef(QueryRef {
+                        Value::QueryRef(Box::new(QueryRef {
                             source: if grouped {
                                 QuerySource::CollectionGroup(source)
                             } else {
@@ -295,7 +297,7 @@ mod tests {
                                 .collect(),
                             offset: None,
                             limit: None,
-                        })
+                        }))
                     }),
             ]
         })

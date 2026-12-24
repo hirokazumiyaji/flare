@@ -575,7 +575,10 @@ impl Evaluator<'_> {
         // other call of this `fn` definition. Cloning is an Arc bump.
         self.set_var(
             name,
-            Value::Func(UserFunc::new(Arc::clone(params), Arc::clone(body))),
+            Value::Func(Arc::new(UserFunc::new(
+                Arc::clone(params),
+                Arc::clone(body),
+            ))),
         )?;
         Ok(ExecFlow::Value(Value::Nil))
     }
@@ -797,10 +800,10 @@ impl Evaluator<'_> {
         // evaluated at runtime shares the AST with every other evaluation
         // of the same literal (issue #413): the clone is an Arc bump, not a
         // deep copy of the statement tree.
-        Ok(ExecFlow::Value(Value::Func(UserFunc::new(
+        Ok(ExecFlow::Value(Value::Func(Arc::new(UserFunc::new(
             Arc::clone(params),
             Arc::clone(body),
-        ))))
+        )))))
     }
 
     fn eval_var_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {

@@ -29,7 +29,7 @@ pub fn builtin_auth_sign_up(
         .auth
         .sign_up(&email, &password)
         .map_err(auth_backend_err)?;
-    Ok(ExecFlow::Value(Value::AuthSession(session)))
+    Ok(ExecFlow::Value(Value::AuthSession(Box::new(session))))
 }
 
 pub fn builtin_auth_sign_in(
@@ -49,7 +49,7 @@ pub fn builtin_auth_sign_in(
         .auth
         .sign_in(&email, &password)
         .map_err(auth_backend_err)?;
-    Ok(ExecFlow::Value(Value::AuthSession(session)))
+    Ok(ExecFlow::Value(Value::AuthSession(Box::new(session))))
 }
 
 fn auth_validation_err(error: AuthError) -> Box<dyn Error> {

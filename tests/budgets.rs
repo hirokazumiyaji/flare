@@ -621,61 +621,37 @@ fn expression_nesting_inside_a_call_is_a_controlled_error_on_a_small_stack() {
     );
 }
 
-/// Run `src` on a 2 MiB thread and return the formatted error. Joining the
-/// thread also proves the run did not abort the process.
-fn run_on_two_mib_stack(src: &str) -> String {
+/// Recurse on a 2 MiB thread with depth budgets that stack cannot hold, so
+/// only the direct remaining-stack check can stop the script.
+fn assert_native_stack_check_stops(src: &str) {
     let src = src.to_string();
-    let handle = std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || {
-            let mut rt = runtime_with(RuntimeLimits::default());
-            match rt.run(&src) {
-                Ok(value) => format!("unexpected success: {value:?}"),
-                Err(error) => format!("{error}"),
-            }
-        })
-        .expect("spawn");
-    handle.join().expect("budget error, not a crash")
+    on_two_mib_stack(move || {
+        let limits = RuntimeLimits::default()
+            .with_max_call_depth(1_000_000)
+            .with_max_eval_depth(1_000_000);
+        let err = runtime_with(limits).run(&src).unwrap_err();
+        assert!(
+            err.to_string().starts_with("1:"),
+            "error must carry a position: {err}"
+        );
+        assert_budget_error(err, "native stack limit exceeded");
+    });
 }
 
 #[test]
 fn block_builtin_recursion_hits_the_native_stack_budget_on_a_small_stack() {
-    // Reviewer regression: the flat evaluation-unit budget did not account
-    // for the extra native frames consumed by block-invoking builtins, method
-    // dispatch, and contract validation, so this script aborted at f(8) on a
-    // 2 MiB thread before the unit count could fire. The direct remaining-
-    // stack check must stop it with a positioned budget error.
-    let text = run_on_two_mib_stack(
-        "fn f(n) { if n <= 0 { 0 } else { [1].each { |x| [1].map { |y| [1].map { |z| try { -(-(-f(n - 1))) } rescue { 0 } } } } } }\nf(40)",
+    // Block-invoking builtins, method dispatch, and contract validation add
+    // native frames that the flat depth counters cannot see.
+    assert_native_stack_check_stops(
+        "fn f(n) { if n <= 0 { 0 } else { [1].each { |x| [1].map { |y| [1].map { |z| try { -(-(-f(n - 1))) } rescue { 0 } } } } } }\nf(100000)",
     );
-    assert!(
-        text.starts_with("1:"),
-        "error must carry a position: {text:?}"
-    );
-    if cfg!(debug_assertions) {
-        assert!(text.contains("native stack limit exceeded"), "{text:?}");
-    } else {
-        // Release frames are smaller; the flat budgets stop the script first.
-        assert!(text.contains("limit exceeded"), "{text:?}");
-    }
 }
 
 #[test]
 fn mixed_interpolation_recursion_hits_the_native_stack_budget_on_a_small_stack() {
-    // Reviewer regression: interpolation + try/rescue + nested arrays + a
-    // block map used to abort on a 2 MiB thread in debug builds.
-    let text = run_on_two_mib_stack(
-        "fn f(n) { if n <= 0 { 0 } else { [\"#{try { [1].map { |x| [1].map { |y| [1].map { |z| [f(n - 1)] } } } } rescue { 0 }}\"] } }\nf(40)",
+    assert_native_stack_check_stops(
+        "fn f(n) { if n <= 0 { 0 } else { [\"#{try { [1].map { |x| [1].map { |y| [1].map { |z| [f(n - 1)] } } } } rescue { 0 }}\"] } }\nf(100000)",
     );
-    assert!(
-        text.starts_with("1:"),
-        "error must carry a position: {text:?}"
-    );
-    if cfg!(debug_assertions) {
-        assert!(text.contains("native stack limit exceeded"), "{text:?}");
-    } else {
-        assert!(text.contains("limit exceeded"), "{text:?}");
-    }
 }
 
 #[test]

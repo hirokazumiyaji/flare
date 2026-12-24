@@ -210,10 +210,12 @@ fn eval_method_call_unchecked(
             })))
         }
         Value::CollectionRef(collection) => {
-            query::eval_query_method(rt, collection.to_query(), name, args).map(ExecFlow::Value)
+            query::eval_query_method(rt, Box::new(collection.to_query()), name, args)
+                .map(ExecFlow::Value)
         }
         Value::CollectionGroupRef(group) => {
-            query::eval_query_method(rt, group.to_query(), name, args).map(ExecFlow::Value)
+            query::eval_query_method(rt, Box::new(group.to_query()), name, args)
+                .map(ExecFlow::Value)
         }
         Value::QueryRef(query) => {
             query::eval_query_method(rt, query, name, args).map(ExecFlow::Value)
