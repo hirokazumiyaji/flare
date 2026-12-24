@@ -246,6 +246,8 @@ pub struct RuntimeLimits {
     /// Protects CLI users who run untrusted scripts on the default
     /// in-memory backends: the wall-clock budget alone lets a script
     /// allocate tens of gigabytes of document / object payloads (#416).
+    /// Only growth is refused, so lowering it below current usage still
+    /// lets scripts delete and shrink.
     /// Exceeding it is a positioned, uncatchable `BudgetError`
     /// (`in-memory backend byte limit exceeded (max N)`). Does not apply
     /// to the emulator backends, which the real server bounds.
@@ -549,21 +551,15 @@ impl SharedByteBudget {
 
     /// Replace `previous` bytes contributed by one backend with `next` bytes.
     ///
-    /// Returns `Err` without changing the ledger when the resulting aggregate
-    /// would exceed the configured ceiling.
+    /// Returns `Err` without changing the ledger when [`resized_total`]
+    /// refuses the replacement.
     pub(crate) fn try_resize(
         &self,
         previous: usize,
         next: usize,
     ) -> Result<(), BackendByteLimitExceeded> {
         let mut state = self.state();
-        let new_used = state.used.saturating_sub(previous).saturating_add(next);
-        if let Some(max) = state.max {
-            if new_used > max {
-                return Err(BackendByteLimitExceeded { max });
-            }
-        }
-        state.used = new_used;
+        state.used = resized_total(state.used, previous, next, state.max)?;
         Ok(())
     }
 
@@ -582,6 +578,23 @@ impl SharedByteBudget {
         } else {
             state.used = state.used.saturating_sub(from - to);
         }
+    }
+}
+
+/// The aggregate after `previous` of the `used` bytes become `next` bytes.
+///
+/// Only growth is checked against `max`: a store left above a lowered ceiling
+/// could otherwise never delete or shrink its way back under it (#562).
+pub(crate) fn resized_total(
+    used: usize,
+    previous: usize,
+    next: usize,
+    max: Option<usize>,
+) -> Result<usize, BackendByteLimitExceeded> {
+    let total = used.saturating_sub(previous).saturating_add(next);
+    match max {
+        Some(max) if next > previous && total > max => Err(BackendByteLimitExceeded { max }),
+        _ => Ok(total),
     }
 }
 
