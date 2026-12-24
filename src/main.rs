@@ -293,6 +293,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    let source = script_source(repl, &inline, use_stdin, &paths).unwrap_or_else(|message| {
+        eprintln!("error: {message}");
+        print_usage_to_stderr();
+        std::process::exit(1);
+    });
+
     let mut limits = if unlimited {
         RuntimeLimits::unlimited()
     } else {
@@ -447,47 +453,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     // required-host check from waiting on input.
     let selected_auth = select_auth(&auth_backend, project.project_id.as_deref().unwrap())?;
 
-    let is_repl = if repl {
-        if !inline.is_empty() || !paths.is_empty() || use_stdin {
-            eprintln!("error: --repl cannot be combined with a script file, stdin, or -e");
-            print_usage_to_stderr();
-            std::process::exit(1);
-        }
-        true
-    } else {
-        paths.is_empty() && inline.is_empty() && !use_stdin && std::io::stdin().is_terminal()
-    };
-
-    let src = if is_repl {
-        None
-    } else if !inline.is_empty() {
-        if !paths.is_empty() || use_stdin {
-            eprintln!("error: -e cannot be combined with a script file or stdin");
-            print_usage_to_stderr();
-            std::process::exit(1);
-        }
-        // 複数の -e は改行で連結する(Ruby 互換)。
-        Some(inline.join("\n"))
-    } else if use_stdin {
-        if !paths.is_empty() {
-            eprintln!("error: cannot read from both a script file and stdin");
-            print_usage_to_stderr();
-            std::process::exit(1);
-        }
-        Some(read_stdin(limits.max_source_bytes)?)
-    } else if paths.len() == 1 {
-        Some(read_script_file(&paths[0], limits.max_source_bytes)?)
-    } else if paths.is_empty() && !std::io::stdin().is_terminal() {
-        // 引数なし + パイプ時は stdin から読む。
-        Some(read_stdin(limits.max_source_bytes)?)
-    } else {
-        if paths.is_empty() {
-            print_usage_to_stderr();
-        } else {
-            eprintln!("error: expected exactly one script file");
-            print_usage_to_stderr();
-        }
-        std::process::exit(1);
+    let src = match source {
+        ScriptSource::Repl => None,
+        ScriptSource::Inline(script) => Some(script),
+        ScriptSource::Stdin => Some(read_stdin(limits.max_source_bytes)?),
+        ScriptSource::File(path) => Some(read_script_file(&path, limits.max_source_bytes)?),
     };
 
     // The script has been read, so the Storage emulator may now be probed.
@@ -528,7 +498,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let mut rt = flare::Runtime::from_services_with_limits(services, limits);
 
-    if is_repl {
+    let Some(src) = src else {
         let mut repl_options = flare::repl::ReplOptions::resolve().with_quiet(quiet);
         if no_history {
             repl_options = repl_options.with_no_history(true);
@@ -545,9 +515,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             flare::repl::run_stream(&mut rt, stdin.lock(), stdout.lock(), stderr.lock(), quiet)?;
         }
         return Ok(());
-    }
+    };
 
-    let src = src.expect("source script is present when not in repl mode");
     let out = rt.run(&src)?;
 
     if !quiet {
@@ -562,6 +531,34 @@ fn run() -> Result<(), Box<dyn Error>> {
         writeln!(stdout.lock(), "=> {rendered}")?;
     }
     Ok(())
+}
+
+enum ScriptSource {
+    Repl,
+    Inline(String),
+    Stdin,
+    File(PathBuf),
+}
+
+/// Decide what to run, or explain why the arguments contradict each other.
+fn script_source(
+    repl: bool,
+    inline: &[String],
+    use_stdin: bool,
+    paths: &[PathBuf],
+) -> Result<ScriptSource, &'static str> {
+    match (repl, inline, use_stdin, paths) {
+        (true, [], false, []) => Ok(ScriptSource::Repl),
+        (true, ..) => Err("--repl cannot be combined with a script file, stdin, or -e"),
+        (false, [], false, []) if std::io::stdin().is_terminal() => Ok(ScriptSource::Repl),
+        (false, [], _, []) => Ok(ScriptSource::Stdin),
+        (false, [], true, _) => Err("cannot read from both a script file and stdin"),
+        (false, [], false, [path]) => Ok(ScriptSource::File(path.clone())),
+        (false, [], false, _) => Err("expected exactly one script file"),
+        // Several -e are joined by newlines, as in Ruby.
+        (false, _, false, []) => Ok(ScriptSource::Inline(inline.join("\n"))),
+        (false, ..) => Err("-e cannot be combined with a script file or stdin"),
+    }
 }
 
 /// Parse a non-negative budget value for `--<name> <n>`.

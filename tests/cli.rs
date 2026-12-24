@@ -61,6 +61,37 @@ fn fl_unknown_backend_fails() {
     assert!(!status.success(), "invalid --backend should fail");
 }
 
+#[test]
+fn contradictory_arguments_are_reported_before_the_backends_are_configured() {
+    let repl = "--repl cannot be combined with a script file, stdin, or -e";
+    let inline = "-e cannot be combined with a script file or stdin";
+    for (args, message) in [
+        (&["a.fl", "b.fl"][..], "expected exactly one script file"),
+        (
+            &["a.fl", "-"],
+            "cannot read from both a script file and stdin",
+        ),
+        (&["-e", "1", "a.fl"], inline),
+        (&["-e", "1", "-"], inline),
+        (&["--repl", "a.fl"], repl),
+        (&["--repl", "-"], repl),
+        (&["--repl", "-e", "1"], repl),
+    ] {
+        // fl prints a warning about this host as soon as it looks at it.
+        let out = Command::new(FL_EXE)
+            .env("FIREBASE_STORAGE_EMULATOR_HOST", "not a valid host")
+            .args(args)
+            .output()
+            .expect("spawn fl");
+        assert!(!out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with(&format!("error: {message}\n")),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 /// Create a temp script exclusively. The name is derived from the pid plus a
 /// nanosecond stamp so concurrent runs do not collide, and `create_new` means a
 /// pre-existing entry (notably a symlink) fails the test loudly instead of
