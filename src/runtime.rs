@@ -198,7 +198,9 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         );
         firestore.set_shared_memory_budget(self.shared_budget.clone());
 
-        self.services.auth.set_timeout(limits.backend_timeout);
+        let auth = &mut self.services.auth;
+        auth.set_timeout(limits.backend_timeout);
+        auth.set_shared_memory_budget(self.shared_budget.clone());
 
         let storage = &mut self.services.storage;
         storage.set_timeout(limits.backend_timeout);
@@ -713,7 +715,7 @@ pub(crate) fn backend_err(e: Box<dyn Error>) -> Box<dyn Error> {
     // typed marker; convert it to a positioned, uncatchable BudgetError
     // now so `backend_err` does not bury it as a regular backend error.
     if let Some(limit) = e.downcast_ref::<crate::error::BackendByteLimitExceeded>() {
-        return BudgetError::new(limit.to_string()).into();
+        return BudgetError::from(*limit).into();
     }
     if e.downcast_ref::<BudgetError>().is_some() {
         return e;

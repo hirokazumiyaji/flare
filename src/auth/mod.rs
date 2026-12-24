@@ -18,6 +18,8 @@ pub use unavailable::UnavailableAuth;
 use std::error::Error;
 use std::fmt;
 
+use crate::domain::memory::SharedByteBudget;
+use crate::error::BackendByteLimitExceeded;
 use crate::value::Value;
 
 pub const DEFAULT_PROJECT_ID: &str = "flare-test";
@@ -36,6 +38,8 @@ pub enum AuthErrorKind {
     InvalidCredentials,
     InvalidEmail,
     WeakPassword,
+    PasswordTooLong,
+    MemoryLimit,
     Network,
     InvalidResponse,
     NotSignedIn,
@@ -55,6 +59,10 @@ pub enum AuthError {
     InvalidCredentials,
     InvalidEmail,
     WeakPassword,
+    PasswordTooLong,
+    /// The user would not fit into `max_in_memory_backend_bytes`. Scripts see
+    /// it as an uncatchable `BudgetError`.
+    MemoryLimit(BackendByteLimitExceeded),
     Network(String),
     InvalidResponse(String),
     NotSignedIn,
@@ -70,6 +78,8 @@ impl AuthError {
             Self::InvalidCredentials => AuthErrorKind::InvalidCredentials,
             Self::InvalidEmail => AuthErrorKind::InvalidEmail,
             Self::WeakPassword => AuthErrorKind::WeakPassword,
+            Self::PasswordTooLong => AuthErrorKind::PasswordTooLong,
+            Self::MemoryLimit(_) => AuthErrorKind::MemoryLimit,
             Self::Network(_) => AuthErrorKind::Network,
             Self::InvalidResponse(_) => AuthErrorKind::InvalidResponse,
             Self::NotSignedIn => AuthErrorKind::NotSignedIn,
@@ -90,7 +100,15 @@ impl fmt::Display for AuthError {
             Self::UserAlreadyExists => write!(f, "auth user already exists"),
             Self::InvalidCredentials => write!(f, "invalid auth credentials"),
             Self::InvalidEmail => write!(f, "invalid auth email"),
-            Self::WeakPassword => write!(f, "auth password must be at least 6 characters"),
+            Self::WeakPassword => write!(
+                f,
+                "auth password must be at least {MIN_PASSWORD_CHARS} characters"
+            ),
+            Self::PasswordTooLong => write!(
+                f,
+                "auth password must be at most {MAX_PASSWORD_CHARS} characters"
+            ),
+            Self::MemoryLimit(limit) => limit.fmt(f),
             Self::Network(message) => write!(f, "auth network error: {message}"),
             Self::InvalidResponse(message) => write!(f, "invalid auth response: {message}"),
             Self::NotSignedIn => write!(f, "auth user is not signed in"),
@@ -271,6 +289,10 @@ pub trait Auth {
         false
     }
 
+    /// Attach the ledger shared by the in-memory backends. Every other backend
+    /// ignores it.
+    fn set_shared_memory_budget(&mut self, _budget: SharedByteBudget) {}
+
     fn sign_up(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError>;
     fn sign_in(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError>;
     fn current_user(&self) -> Result<Option<AuthUser>, AuthError>;
@@ -290,6 +312,10 @@ impl<T: Auth + ?Sized> Auth for Box<T> {
 
     fn supports_backend_timeout(&self) -> bool {
         (**self).supports_backend_timeout()
+    }
+
+    fn set_shared_memory_budget(&mut self, budget: SharedByteBudget) {
+        (**self).set_shared_memory_budget(budget)
     }
 
     fn sign_up(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
@@ -316,6 +342,9 @@ impl<T: Auth + ?Sized> Auth for &mut T {
     fn supports_backend_timeout(&self) -> bool {
         (**self).supports_backend_timeout()
     }
+    fn set_shared_memory_budget(&mut self, budget: SharedByteBudget) {
+        (**self).set_shared_memory_budget(budget)
+    }
     fn sign_up(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
         (**self).sign_up(email, password)
     }
@@ -330,9 +359,14 @@ impl<T: Auth + ?Sized> Auth for &mut T {
     }
 }
 
+/// Firebase's own limits.
+const MAX_EMAIL_BYTES: usize = 254;
+const MIN_PASSWORD_CHARS: usize = 6;
+const MAX_PASSWORD_CHARS: usize = 4096;
+
 pub fn validate_email(email: &str) -> Result<String, AuthError> {
     let email = email.trim();
-    if email.is_empty() || email.chars().any(char::is_whitespace) {
+    if email.is_empty() || email.len() > MAX_EMAIL_BYTES || email.chars().any(char::is_whitespace) {
         return Err(AuthError::InvalidEmail);
     }
     let mut parts = email.split('@');
@@ -345,10 +379,11 @@ pub fn validate_email(email: &str) -> Result<String, AuthError> {
 }
 
 pub fn validate_password(password: &str) -> Result<(), AuthError> {
-    if password.chars().count() < 6 {
-        return Err(AuthError::WeakPassword);
+    match password.chars().count() {
+        ..MIN_PASSWORD_CHARS => Err(AuthError::WeakPassword),
+        MIN_PASSWORD_CHARS..=MAX_PASSWORD_CHARS => Ok(()),
+        _ => Err(AuthError::PasswordTooLong),
     }
-    Ok(())
 }
 
 pub(crate) fn now_unix() -> i64 {

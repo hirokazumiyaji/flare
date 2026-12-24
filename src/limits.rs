@@ -123,15 +123,11 @@ pub const DEFAULT_MAX_LIVE_BINDING_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_LIVE_BINDING_NODES: usize = 1_000_000;
 pub const DEFAULT_BACKEND_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_MAX_FILE_IO_BYTES: usize = 10 * 1024 * 1024;
-/// Default aggregate byte ceiling for the in-memory Firestore and Storage
-/// backends.
+/// Default ceiling for the estimated memory of the in-memory backends.
 ///
-/// `InMemoryFirestore::apply` and `InMemoryStorage::upload` store every byte
-/// unconditionally, so without a shared ceiling the default CLI backends can
-/// grow to the host's memory while the wall-clock budget still permits more
-/// writes (#416). 256 MiB is a few times the single-document / single-object
-/// limits and leaves generous room for seed scripts, while cutting the
-/// pathological reproducers short at a positioned, uncatchable budget error.
+/// Without one, a script can fill the host's memory before the wall-clock
+/// budget stops it (#416). 256 MiB is a few times the single-document /
+/// single-object limits and leaves generous room for seed scripts.
 pub const DEFAULT_MAX_IN_MEMORY_BACKEND_BYTES: usize = 256 * 1024 * 1024;
 
 /// Resource limits for one [`crate::runtime::Runtime`] execution.
@@ -238,11 +234,11 @@ pub struct RuntimeLimits {
     pub firestore_timeout: Option<Duration>,
     /// Maximum number of bytes allowed for one file read or write.
     pub max_file_io_bytes: Option<usize>,
-    /// Maximum estimated memory of the in-memory Firestore documents and
-    /// in-memory Storage objects together.
+    /// Maximum estimated memory of the in-memory Firestore documents, Storage
+    /// objects, and Auth users together.
     ///
     /// Content counts its length, and every value, name, and string adds 64
-    /// bytes; every document, Map, and object adds 512.
+    /// bytes; every document, Map, object, and user adds 512.
     ///
     /// Protects CLI users who run untrusted scripts on the default
     /// in-memory backends: the wall-clock budget alone lets a script

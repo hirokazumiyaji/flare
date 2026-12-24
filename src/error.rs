@@ -370,6 +370,12 @@ impl fmt::Display for BackendByteLimitExceeded {
 
 impl Error for BackendByteLimitExceeded {}
 
+impl From<BackendByteLimitExceeded> for BudgetError {
+    fn from(limit: BackendByteLimitExceeded) -> Self {
+        Self::new(limit.to_string())
+    }
+}
+
 impl From<LimitExceeded> for BackendByteLimitExceeded {
     fn from(LimitExceeded { max }: LimitExceeded) -> Self {
         Self { max }

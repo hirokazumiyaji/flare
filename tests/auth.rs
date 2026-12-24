@@ -167,17 +167,46 @@ fn duplicate_sign_up_is_a_typed_error() {
 }
 
 #[test]
-fn invalid_email_and_weak_password_are_typed_errors() {
-    let err = run_script("auth_sign_up(\"not-an-email\", \"password\")").unwrap_err();
-    assert_eq!(
-        err.downcast_ref::<FlareError>().unwrap().auth_kind(),
-        Some(AuthErrorKind::InvalidEmail)
-    );
-    let err = run_script("auth_sign_up(\"gina@example.com\", \"short\")").unwrap_err();
-    assert_eq!(
-        err.downcast_ref::<FlareError>().unwrap().auth_kind(),
-        Some(AuthErrorKind::WeakPassword)
-    );
+fn unusable_emails_and_passwords_are_typed_errors() {
+    let domain = "@example.com";
+    let longest_email = format!("{}{domain}", "a".repeat(254 - domain.len()));
+    let longest_password = "あ".repeat(4096);
+    for (email, password, expected) in [
+        ("not-an-email", "password", Err(AuthErrorKind::InvalidEmail)),
+        (
+            &format!("a{longest_email}"),
+            "password",
+            Err(AuthErrorKind::InvalidEmail),
+        ),
+        ("a@example.com", "short", Err(AuthErrorKind::WeakPassword)),
+        (
+            "a@example.com",
+            &format!("{longest_password}a"),
+            Err(AuthErrorKind::PasswordTooLong),
+        ),
+        (&longest_email, &longest_password, Ok(())),
+    ] {
+        for function in ["auth_sign_up", "auth_sign_in"] {
+            let mut runtime = Runtime::new(flare::InMemoryFirestore::default());
+            let result = runtime.run(&format!(r#"{function}("{email}", "{password}")"#));
+            let kind = result.map(|_| ()).map_err(|error| {
+                let error = error.downcast_ref::<FlareError>().unwrap();
+                error.auth_kind().unwrap()
+            });
+            let expected = match expected {
+                // The checks come before the user is looked up.
+                Ok(()) if function == "auth_sign_in" => Err(AuthErrorKind::UserNotFound),
+                expected => expected,
+            };
+            assert_eq!(
+                kind,
+                expected,
+                "{function} {} {}",
+                email.len(),
+                password.len()
+            );
+        }
+    }
 }
 
 #[test]

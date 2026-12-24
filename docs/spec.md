@@ -603,6 +603,7 @@ auth_current_user()      # => nil
 - A session has an ID token expiration (`expires_at`, Unix seconds), calculated from the emulator `expiresIn` response (accepted as either a string or number). Expired sessions make `auth_current_user()` return `nil`.
 - `auth_sign_out()` discards the locally held session and tokens. It does **not revoke tokens on the server** (out of MVP scope). It is idempotent and does not error when already signed out.
 - A new `auth_sign_up` / `auth_sign_in` replaces the existing session.
+- Signing out does not delete the user. The in-memory backend keeps every user, with the password in plain text, until the backend itself is dropped, and there is no function to delete one. It is a test fake: do not give it real passwords. Its users count towards the in-memory backend limit (§13).
 
 ### Auth User Record Map Representation
 
@@ -626,8 +627,9 @@ Auth backend failures have typed categories that are consistent across in-memory
 | `UserNotFound` | `auth_sign_in` with an unknown email (emulator `EMAIL_NOT_FOUND`) |
 | `InvalidCredentials` | Password mismatch (`INVALID_PASSWORD` / `INVALID_LOGIN_CREDENTIALS`) |
 | `UserAlreadyExists` | `auth_sign_up` with an existing email (`EMAIL_EXISTS`) |
-| `InvalidEmail` | Invalid email format (`INVALID_EMAIL`) |
+| `InvalidEmail` | Invalid email format, or longer than 254 bytes (`INVALID_EMAIL`) |
 | `WeakPassword` | Password shorter than six characters (`WEAK_PASSWORD`) |
+| `PasswordTooLong` | Password longer than 4,096 characters |
 | `Network` | Cannot connect to Auth emulator or timed out |
 | `InvalidResponse` | Malformed emulator response or unknown error code |
 | `Configuration` | Invalid host / project ID, or missing host |
@@ -636,7 +638,7 @@ Identity Toolkit error codes may include details after a colon (for example, `WE
 
 ### Validation
 
-- `auth_sign_up` / `auth_sign_in` validate that email and password are **strings** (email must include `@` and `.`, password must be at least six characters). Type and validation errors occur before reaching the backend.
+- `auth_sign_up` / `auth_sign_in` validate that email and password are **strings** (email must include `@` and `.` and be at most 254 bytes long, password must be 6 to 4,096 characters long). Type and validation errors occur before reaching the backend.
 - Emails are canonicalized (trimmed and lowercased) before lookup.
 - `auth_current_user` / `auth_sign_out` take no arguments, keyword arguments, or blocks.
 - Unknown keyword arguments, extra positional arguments, or a supplied block are errors.
@@ -705,7 +707,7 @@ Budgets reset for each `run` / `eval_program` call (they accumulate during that 
 | String size | 10 MiB | Maximum byte size of any single string counted by value bytes except session tokens, of `inspect` output, and each CLI/REPL `=>` result line (`--quiet` skips final-result formatting); `string size limit exceeded` |
 | Bytes size | 50 MiB | Maximum byte size of a single `Value::Bytes`; `bytes size limit exceeded` |
 | Query results | 10,000 | Matching candidates scanned by one query or count; `query result limit exceeded` |
-| In-memory backend bytes | 256 MiB | Estimated memory held by in-memory Firestore documents and Storage objects together. Every path, field name, string, and byte sequence counts its length, Storage metadata included; each of them and every other value adds 64 bytes, and each document, Map, and object adds 512. The fixed part is there because small values take far more memory than their content: an array of `nil` has none. Exceeding it is a positioned, uncatchable `BudgetError`: `in-memory backend byte limit exceeded (max N)`. Rejected writes roll back so the store never exposes the over-budget state. Only writes that grow the aggregate are checked: when a host lowers the ceiling below current usage, or passes in an already larger backend, deletes and writes that do not grow a document or object still succeed. Emulator backends are governed by the real server quotas and are unaffected. |
+| In-memory backend bytes | 256 MiB | Estimated memory held by in-memory Firestore documents, Storage objects, and Auth users together. Every path, field name, string, and byte sequence counts its length, Storage metadata, emails, and passwords included; each of them and every other value adds 64 bytes, and each document, Map, object, and user adds 512. The fixed part is there because small values take far more memory than their content: an array of `nil` has none. Exceeding it is a positioned, uncatchable `BudgetError`: `in-memory backend byte limit exceeded (max N)`. Rejected writes roll back so the store never exposes the over-budget state. Only writes that grow the aggregate are checked: when a host lowers the ceiling below current usage, or passes in an already larger backend, deletes and writes that do not grow a document or object still succeed. Emulator backends are governed by the real server quotas and are unaffected. |
 | Source length | 1 MiB | UTF-8 bytes |
 | Tokens | 100,000 | Lexical tokens, including interpolation |
 | Backend timeout | 5,000 ms | Per backend operation (`RuntimeLimits::backend_timeout`). Firestore and Auth enforce full operations; Storage applies one deadline across socket I/O but reports support as false because synchronous DNS is not bounded. The `fl` CLI defaults to 30,000 ms **for the Firestore emulator only**; `--emulator-timeout-ms` / `FIRESTORE_EMULATOR_TIMEOUT_MS` change it. Auth and Storage keep 5,000 ms on the CLI too. |
