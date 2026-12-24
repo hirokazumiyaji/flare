@@ -3,8 +3,8 @@ use std::error::Error;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::{entity_bytes, prepare_query_filters, validate_write_op, Firestore, WriteOp};
-use crate::domain::memory::{MemoryShare, SharedByteBudget};
+use super::{prepare_query_filters, validate_write_op, Firestore, WriteOp};
+use crate::domain::memory::{document_bytes, MemoryShare, SharedByteBudget};
 use crate::value::{QueryRef, QuerySource, Timestamp, Value};
 
 /// in-memory backend が `server_timestamp()` の request time を取得する時計。
@@ -43,7 +43,7 @@ pub struct InMemoryFirestore {
     docs: DocStore,
     in_tx: bool,
     request_clock: RequestClock,
-    /// The aggregate `entity_bytes` of `docs`.
+    /// The aggregate `document_bytes` of `docs`.
     memory: MemoryShare,
 }
 
@@ -385,10 +385,10 @@ fn apply_writes_in_place(
     for op in writes {
         let path = write_op_path(&op).to_string();
         let prev = docs.get(&path).cloned();
-        let prev_bytes = prev.as_deref().map(entity_bytes).unwrap_or(0);
+        let prev_bytes = prev.as_deref().map_or(0, |doc| document_bytes(&path, doc));
         undo.push((path.clone(), prev));
         let applied = apply_write_to_docs(docs, op, request_time).and_then(|()| {
-            let new_bytes = docs.get(&path).map(|d| entity_bytes(d)).unwrap_or(0);
+            let new_bytes = docs.get(&path).map_or(0, |doc| document_bytes(&path, doc));
             Ok(memory.resize(prev_bytes, new_bytes)?)
         });
         if let Err(error) = applied {
@@ -1004,7 +1004,7 @@ mod tests {
         // (通常の write では payload 検証が先に拒否する。)
         let mut store = |path: &str, depth| {
             let doc = BTreeMap::from([("p".to_string(), nested_map(depth))]);
-            fs.memory.resize(0, entity_bytes(&doc)).unwrap();
+            fs.memory.resize(0, document_bytes(path, &doc)).unwrap();
             fs.docs.insert(path.to_string(), Rc::new(doc));
         };
         store("users/deep", MAX_MAP_NESTING_LEVELS + 1);

@@ -829,7 +829,7 @@ fn usage_text() -> String {
         flare::DEFAULT_MAX_FILE_IO_BYTES
     );
     line!(
-        "    --max-in-memory-backend-bytes <n>  aggregate in-memory Firestore+Storage bytes (default {})",
+        "    --max-in-memory-backend-bytes <n>  estimated memory of the in-memory backends (default {})",
         flare::DEFAULT_MAX_IN_MEMORY_BACKEND_BYTES
     );
     line!("    --unlimited                 disable every budget (trusted scripts only;");
