@@ -11,18 +11,14 @@ use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::Value;
 
-use super::MethodTable;
+use super::{slice_bounds, MethodTable};
 
-/// `sort` / `sort_by` work is CPU-bound but it is not a loop iteration: a
-/// comparison (`sort`) or a key evaluation (`sort_by`) is not a pass through a
-/// `while` / `each` / `map` body, so it must not consume the loop-iteration
-/// budget. The wall clock is the time-based guard instead. Polling it every
-/// 1024 units keeps the check cheap while still stopping a pathological
-/// comparator at the wall-clock limit.
-const SORT_WALL_CLOCK_CHECK_INTERVAL: u64 = 1024;
+const WALL_CLOCK_POLL_INTERVAL: u64 = 1024;
 
-fn check_sort_wall_clock(rt: &Evaluator<'_>, work: u64) -> Result<(), Box<dyn Error>> {
-    if work.is_multiple_of(SORT_WALL_CLOCK_CHECK_INTERVAL) {
+/// Bounds work that runs no `while` / `each` / `map` body and therefore does
+/// not count as loop iterations (§13).
+fn poll_wall_clock(rt: &Evaluator<'_>, work: u64) -> Result<(), Box<dyn Error>> {
+    if work.is_multiple_of(WALL_CLOCK_POLL_INTERVAL) {
         rt.check_wall_clock()?;
     }
     Ok(())
@@ -345,7 +341,7 @@ pub fn eval_array_method(
                     return std::cmp::Ordering::Equal;
                 }
                 comparisons = comparisons.saturating_add(1);
-                if let Err(e) = check_sort_wall_clock(rt, comparisons) {
+                if let Err(e) = poll_wall_clock(rt, comparisons) {
                     sort_err = Some(e);
                     return std::cmp::Ordering::Equal;
                 }
@@ -369,7 +365,7 @@ pub fn eval_array_method(
             let mut key_budget = TreeBudget::new(rt.limits.value_cost());
             for item in items {
                 key_evaluations = key_evaluations.saturating_add(1);
-                check_sort_wall_clock(rt, key_evaluations)?;
+                poll_wall_clock(rt, key_evaluations)?;
                 match rt.call_block(block, vec![item.clone()])? {
                     ExecFlow::Value(k) => {
                         key_budget.charge_value(&k)?;
@@ -385,7 +381,7 @@ pub fn eval_array_method(
                     return std::cmp::Ordering::Equal;
                 }
                 comparisons = comparisons.saturating_add(1);
-                if let Err(e) = check_sort_wall_clock(rt, comparisons) {
+                if let Err(e) = poll_wall_clock(rt, comparisons) {
                     sort_err = Some(e);
                     return std::cmp::Ordering::Equal;
                 }
@@ -407,32 +403,16 @@ pub fn eval_array_method(
         )),
         "last" => Ok(ExecFlow::Value(items.last().cloned().unwrap_or(Value::Nil))),
         "slice" => {
-            let start = match args.first() {
-                Some(Value::Int(start)) => *start,
-                _ => return Err("slice start must be an int".into()),
-            };
-            let len = match args.get(1) {
-                Some(Value::Int(len)) => *len,
-                _ => return Err("slice len must be an int".into()),
-            };
-            if start < 0 {
-                return Err("slice start must be >= 0".into());
-            }
-            if len < 0 {
-                return Err("slice len must be >= 0".into());
-            }
-            let start = (start as usize).min(items.len());
-            let end = start.saturating_add(len as usize).min(items.len());
+            let (start, len) = slice_bounds(&args)?;
+            let start = start.min(items.len());
+            let end = start.saturating_add(len).min(items.len());
             Ok(ExecFlow::Value(Value::Array(items[start..end].to_vec())))
         }
         "uniq" => {
-            // Bucket by hash and compare only within a bucket. The previous
-            // `out.contains` scan was O(n^2) and hit the wall-clock budget at
-            // 40,000 elements even though every count budget allowed it.
             let mut out: Vec<Value> = Vec::new();
             let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
-            for item in items {
-                rt.consume_loop_iteration()?;
+            for (item, work) in items.into_iter().zip(1..) {
+                poll_wall_clock(rt, work)?;
                 let bucket = seen.entry(value_hash(&item)).or_default();
                 let duplicate = bucket.iter().any(|&index| out[index] == item);
                 if !duplicate {
@@ -444,8 +424,8 @@ pub fn eval_array_method(
         }
         "flatten" => {
             let mut out = Vec::new();
-            for item in items {
-                rt.consume_loop_iteration()?;
+            for (item, work) in items.into_iter().zip(1..) {
+                poll_wall_clock(rt, work)?;
                 match item {
                     Value::Array(nested) => out.extend(nested),
                     other => out.push(other),

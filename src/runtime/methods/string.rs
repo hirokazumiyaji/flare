@@ -6,7 +6,7 @@ use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::Value;
 
-use super::MethodTable;
+use super::{slice_bounds, MethodTable};
 
 pub const STR_METHODS: &MethodTable = &[
     ("len", CallContract::exact(0)),
@@ -66,22 +66,7 @@ pub fn eval_string_method(
             Ok(ExecFlow::Value(Value::Str(s.replace(from, to))))
         }
         "slice" => {
-            let start = match args.first() {
-                Some(Value::Int(start)) => *start,
-                _ => return Err("slice start must be an int".into()),
-            };
-            let len = match args.get(1) {
-                Some(Value::Int(len)) => *len,
-                _ => return Err("slice len must be an int".into()),
-            };
-            if start < 0 {
-                return Err("slice start must be >= 0".into());
-            }
-            if len < 0 {
-                return Err("slice len must be >= 0".into());
-            }
-            let start = start as usize;
-            let len = len as usize;
+            let (start, len) = slice_bounds(&args)?;
             let out: String = s.chars().skip(start).take(len).collect();
             Ok(ExecFlow::Value(Value::Str(out)))
         }

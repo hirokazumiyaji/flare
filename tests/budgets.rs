@@ -1302,19 +1302,26 @@ fn array_concatenation_respects_value_depth_budget() {
 }
 
 #[test]
-fn extended_array_methods_charge_loop_iterations() {
-    let items: Vec<String> = (0..50).rev().map(|i| i.to_string()).collect();
-    // `sort` / `sort_by` deliberately do not charge loop iterations (see the
-    // sorting tests below); the elementwise array methods still do.
-    let src = format!("[{}].uniq()", items.join(","));
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(5));
-    let err = rt.run(&src).unwrap_err();
-    assert_budget_error(err, "loop iteration limit exceeded");
+fn uniq_and_flatten_do_not_consume_loop_iterations() {
+    let items: Vec<String> = (0..200).rev().map(|i| i.to_string()).collect();
+    let array = format!("[{}]", items.join(","));
+    let expected: Vec<Value> = (0..200).rev().map(Value::Int).collect();
 
-    let src = format!("[{}].flatten()", items.join(","));
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(5));
-    let err = rt.run(&src).unwrap_err();
-    assert_budget_error(err, "loop iteration limit exceeded");
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(0));
+    let out = rt.run(&format!("{array}.uniq()")).unwrap();
+    assert_eq!(out, Value::Array(expected.clone()));
+    assert_eq!(rt.usage().loop_iterations, 0);
+
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(0));
+    let out = rt.run(&format!("{array}.flatten()")).unwrap();
+    assert_eq!(out, Value::Array(expected));
+    assert_eq!(rt.usage().loop_iterations, 0);
+
+    // Together more elements than the default budget has iterations (#563).
+    let mut rt = runtime_with(RuntimeLimits::default());
+    let out = rt.run("range(60000).uniq().flatten().len()").unwrap();
+    assert_eq!(out, Value::Int(60_000));
+    assert_eq!(rt.usage().loop_iterations, 0);
 }
 
 /// Deterministic permutation of `0..n` used to force the general sort path
