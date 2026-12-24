@@ -68,6 +68,24 @@ pub use value::{
     BuiltinModule, Value, DEFAULT_MAX_INSPECT_DEPTH,
 };
 
+/// Shortest entry point for embedding flare. Uses [`Services::in_memory`],
+/// which pairs the in-memory Firestore / Storage / Auth backends with
+/// **real host file I/O** through [`StdIo`]. `IO.File.read` /
+/// `IO.File.write` in the script can therefore read and write any path on
+/// the host filesystem subject to [`RuntimeLimits::max_file_io_bytes`].
+///
+/// For untrusted scripts or embedded sandboxes, build a [`Services`] with
+/// [`Services::sandboxed`] (or `Services::in_memory().with_io(UnavailableIO)`)
+/// and call [`run_script_with_services`]:
+///
+/// ```
+/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// use flare::{run_script_with_services, Services};
+///
+/// let _ = run_script_with_services("1 + 1", Services::sandboxed())?;
+/// # Ok(()) }
+/// # example().unwrap();
+/// ```
 pub fn run_script(source: &str) -> Result<Value, Box<dyn Error>> {
     run_script_with_services(source, Services::in_memory())
 }
