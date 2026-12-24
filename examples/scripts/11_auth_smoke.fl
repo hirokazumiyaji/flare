@@ -12,9 +12,8 @@ password = "password123"
 session = try {
   auth_sign_up(email, password)
 } rescue |err| {
-  # The Auth emulator persists users, so a rerun hits UserAlreadyExists.
-  # Fall back to sign-in for the exact pair, and re-raise anything else.
-  if err["message"] == "auth user already exists" {
+  # The Auth emulator persists users, so a rerun finds the user it created.
+  if err["code"] == "auth/user-already-exists" {
     auth_sign_in(email, password)
   } else {
     raise(err["message"])

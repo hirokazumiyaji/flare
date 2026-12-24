@@ -5,7 +5,7 @@ Firestore.set(Firestore.doc("examples/services"), {ready: true})
 user = try {
   Auth.sign_up("all-services@example.com", "password123")
 } rescue |err| {
-  if err["message"] == "auth user already exists" {
+  if err["code"] == "auth/user-already-exists" {
     Auth.sign_in("all-services@example.com", "password123")
   } else {
     raise(err["message"])
