@@ -2,33 +2,16 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use super::{validate_content_type, validate_storage_path, Storage, StorageError, StorageMetadata};
-use crate::domain::accounting::resized_total;
-use crate::error::BackendByteLimitExceeded;
-use crate::limits::SharedByteBudget;
+use crate::domain::memory::{MemoryShare, SharedByteBudget};
 
 /// Deterministic in-memory Storage backend used by the default runtime and
 /// by unit tests. It stores bytes as `Vec<u8>`; no UTF-8 conversion occurs.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct InMemoryStorage {
     objects: BTreeMap<String, StoredObject>,
     next_generation: u64,
-    total_bytes: usize,
-    max_total_bytes: Option<usize>,
-    shared_budget: Option<SharedByteBudget>,
-}
-
-impl Clone for InMemoryStorage {
-    fn clone(&self) -> Self {
-        Self {
-            objects: self.objects.clone(),
-            next_generation: self.next_generation,
-            total_bytes: self.total_bytes,
-            max_total_bytes: self.max_total_bytes,
-            // A clone is an independent store; the original keeps its share
-            // of the runtime's aggregate ledger.
-            shared_budget: None,
-        }
-    }
+    /// The aggregate length of every object's data.
+    memory: MemoryShare,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,23 +21,8 @@ struct StoredObject {
 }
 
 impl Storage for InMemoryStorage {
-    fn set_max_total_bytes(&mut self, max_total_bytes: Option<usize>) {
-        self.max_total_bytes = max_total_bytes;
-    }
-
-    fn set_shared_memory_budget(&mut self, budget: Option<SharedByteBudget>) {
-        if let Some(current) = self.shared_budget.as_ref() {
-            if budget.as_ref().is_some_and(|next| next.same(current)) {
-                return;
-            }
-        }
-        if let Some(previous) = self.shared_budget.take() {
-            previous.release(self.total_bytes);
-        }
-        if let Some(next) = budget {
-            next.attach_existing(self.total_bytes);
-            self.shared_budget = Some(next);
-        }
+    fn set_shared_memory_budget(&mut self, budget: SharedByteBudget) {
+        self.memory.move_to(budget);
     }
 
     fn upload(
@@ -75,16 +43,7 @@ impl Storage for InMemoryStorage {
             .get(path)
             .map(|object| object.data.len())
             .unwrap_or(0);
-        let new_total = resized_total(
-            self.total_bytes,
-            prev_bytes,
-            data.len(),
-            self.max_total_bytes,
-        )
-        .map_err(BackendByteLimitExceeded::from)?;
-        if let Some(budget) = &self.shared_budget {
-            budget.try_resize(prev_bytes, data.len())?;
-        }
+        self.memory.resize(prev_bytes, data.len())?;
         self.next_generation = self.next_generation.saturating_add(1);
         let generation = self.next_generation.max(1).to_string();
         let metadata = StorageMetadata {
@@ -103,7 +62,6 @@ impl Storage for InMemoryStorage {
                 metadata: metadata.clone(),
             },
         );
-        self.total_bytes = new_total;
         Ok(metadata)
     }
 
@@ -128,10 +86,7 @@ impl Storage for InMemoryStorage {
         let Some(removed) = self.objects.remove(path) else {
             return Err(StorageError::not_found(path).into());
         };
-        self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
-        if let Some(budget) = &self.shared_budget {
-            budget.release(removed.data.len());
-        }
+        self.memory.resize(removed.data.len(), 0)?;
         Ok(())
     }
 }
