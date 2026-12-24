@@ -194,15 +194,13 @@ impl Parser {
         self.suppress_block_calls -= 1;
         let cond = cond?;
         let then_body = self.parse_brace_block()?;
-        // 仕様 §2: delimiter の内側では `}` と `else` の間の改行も無視する。
-        // `parse_brace_block` は本体を読む間 `depth` を 0 に落としているため、
-        // ブロックを読み終えて depth が復元された後にスキップする。
-        self.skip_newlines_inside_delimiter();
+        // Without an `else` the newline ends this statement (spec §2).
+        self.skip_newlines_if_followed_by(&[Token::Else]);
         let mut else_body = vec![];
         if self.at(&Token::Else) {
             self.bump();
-            // デリミタ内では `else` と本体の間の改行も無視する(spec §2)。
-            self.skip_newlines_inside_delimiter();
+            // `rescue` と同じく、本体の前の改行は delimiter の外でも無視する。
+            self.skip_newlines();
             // `else if ...` は else の直後が If なら再帰的にパースし、
             // else_body に1文だけ入れる。`elsif` は増やさない。
             if self.at(&Token::If) {
@@ -905,7 +903,7 @@ impl Parser {
     }
     /// 次の非改行トークンが `tokens` のいずれかなら、その間の改行を読み飛ばす。
     /// 一致しない場合は位置を元に戻す。delimiter の内外によらず使える。
-    /// 式継続判定(行末の二項演算子 / 行末 `.` / 次行先頭の `.` = 仕様 §2)に使う。
+    /// 式継続判定(行末の二項演算子 / 行末 `.` / 次行先頭の `.` や `else` = 仕様 §2)に使う。
     fn skip_newlines_if_followed_by(&mut self, tokens: &[Token]) {
         let start = self.pos;
         while self.at(&Token::Newline) {

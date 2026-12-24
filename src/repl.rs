@@ -557,6 +557,38 @@ pub fn prepare_history_file<W: Write>(options: &ReplOptions, mut warn: W) -> Opt
     }
 }
 
+/// Hint for an input that can only continue a previous expression.
+///
+/// Each REPL submission is evaluated on its own. A buffer starting with `.`
+/// is a stray method-chain tail; one starting with `else` / `rescue` is a
+/// stray control-flow clause. The previous line has already run, so spell
+/// out how to keep the construct on one line (spec §10).
+fn follow_up_hint(input: &str) -> Option<&'static str> {
+    let trimmed = input.trim_start();
+    if trimmed.starts_with('.') {
+        return Some(
+            "hint: the previous line has already run; end that line with `.` to continue a method chain",
+        );
+    }
+    if starts_with_keyword(trimmed, "else") {
+        return Some(
+            "hint: the previous line has already run; keep `} else {` (or `} else if ... {`) on one line",
+        );
+    }
+    if starts_with_keyword(trimmed, "rescue") {
+        return Some("hint: the previous line has already run; keep `} rescue |e| {` on one line");
+    }
+    None
+}
+
+fn starts_with_keyword(s: &str, word: &str) -> bool {
+    s.strip_prefix(word).is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+    })
+}
+
 /// Format a REPL result with the same `inspect` string-size limit as the
 /// builtin, before any part of the `=> ...` line is written.
 fn format_result<F: Firestore, S: Storage>(
@@ -655,6 +687,9 @@ where
                     }
                     Err(err) => {
                         writeln!(stderr, "error: {err}")?;
+                        if let Some(hint) = follow_up_hint(&input) {
+                            writeln!(stderr, "{hint}")?;
+                        }
                     }
                 }
             }
@@ -1038,6 +1073,9 @@ pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write, E: Write>(
             }
             Err(err) => {
                 writeln!(stderr, "error: {err}")?;
+                if let Some(hint) = follow_up_hint(&input) {
+                    writeln!(stderr, "{hint}")?;
+                }
             }
         }
     }
