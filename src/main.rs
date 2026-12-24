@@ -630,6 +630,9 @@ fn make_storage_unconnected(
 fn select_auth(mode: &str, _project_id: &str) -> Result<Box<dyn Auth>, Box<dyn Error>> {
     match mode {
         "in-memory" => Ok(Box::new(InMemoryAuth::default())),
+        #[cfg(not(feature = "emulator"))]
+        "emulator" => Err(EMULATOR_FEATURE_ERROR.into()),
+        #[cfg(feature = "emulator")]
         "emulator" => {
             let host = match env::var("FIREBASE_AUTH_EMULATOR_HOST") {
                 Ok(host) => host,
@@ -644,23 +647,14 @@ fn select_auth(mode: &str, _project_id: &str) -> Result<Box<dyn Auth>, Box<dyn E
                 }
             };
             validate_emulator_host(&host)?;
-            #[cfg(feature = "emulator")]
-            {
-                Ok(Box::new(AuthEmulator::new_with_options(
-                    host,
-                    _project_id,
-                    AuthEmulatorOptions {
-                        api_key: env::var("FIREBASE_API_KEY")
-                            .unwrap_or_else(|_| "fake-api-key".into()),
-                        ..AuthEmulatorOptions::default()
-                    },
-                )?))
-            }
-            #[cfg(not(feature = "emulator"))]
-            {
-                let _ = host;
-                Err(EMULATOR_FEATURE_ERROR.into())
-            }
+            Ok(Box::new(AuthEmulator::new_with_options(
+                host,
+                _project_id,
+                AuthEmulatorOptions {
+                    api_key: env::var("FIREBASE_API_KEY").unwrap_or_else(|_| "fake-api-key".into()),
+                    ..AuthEmulatorOptions::default()
+                },
+            )?))
         }
         other => Err(format!("unknown auth backend: {other} (use in-memory or emulator)").into()),
     }
@@ -852,7 +846,12 @@ fn usage_text() -> String {
     line!();
     line!("  Auth backend:");
     line!("    in-memory   (default) use the in-memory Auth stub");
+    #[cfg(feature = "emulator")]
     line!("    emulator    use FIREBASE_AUTH_EMULATOR_HOST and shared Firebase project settings");
+    #[cfg(not(feature = "emulator"))]
+    line!(
+        "    emulator    ({EMULATOR_FEATURE_ERROR}) use FIREBASE_AUTH_EMULATOR_HOST and shared Firebase project settings"
+    );
     line!();
     line!("  REPL options:");
     line!("    --no-history                disable persistent REPL history");
