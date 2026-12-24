@@ -573,6 +573,220 @@ fn json_parse_rejects_duplicate_map_keys_at_any_depth() {
     assert_eq!(m.len(), 3);
 }
 
+/// #551: serde_json delivers `-0` on another path than `0`.
+#[test]
+fn json_parse_zero_and_negative_zero_consume_identical_budgets() {
+    fn result_as_string(r: Result<Value, Box<dyn std::error::Error>>) -> String {
+        match r {
+            Ok(v) => format!("ok:{v:?}"),
+            Err(e) => format!("err:{e}"),
+        }
+    }
+    // The string argument counts as value bytes too, hence the padding.
+    let pairs = [
+        (r#"JSON.parse("[ 0]")"#, r#"JSON.parse("[-0]")"#),
+        (r#"JSON.parse("[[ 0]]")"#, r#"JSON.parse("[[-0]]")"#),
+        (r#"JSON.parse("{\"a\": 0}")"#, r#"JSON.parse("{\"a\":-0}")"#),
+    ];
+    for (bare_src, neg_src) in pairs {
+        for budget in 0..=40 {
+            for (axis, make) in [
+                (
+                    "max_value_nodes",
+                    (|n: usize| RuntimeLimits::default().with_max_value_nodes(n))
+                        as fn(usize) -> RuntimeLimits,
+                ),
+                (
+                    "max_value_bytes",
+                    (|n: usize| RuntimeLimits::default().with_max_value_bytes(n))
+                        as fn(usize) -> RuntimeLimits,
+                ),
+                (
+                    "max_value_depth",
+                    (|n: usize| RuntimeLimits::default().with_max_value_depth(n))
+                        as fn(usize) -> RuntimeLimits,
+                ),
+            ] {
+                let limits = make(budget);
+                let bare = result_as_string(run_script_with_services_and_limits(
+                    bare_src,
+                    Services::in_memory(),
+                    limits,
+                ));
+                let neg = result_as_string(run_script_with_services_and_limits(
+                    neg_src,
+                    Services::in_memory(),
+                    limits,
+                ));
+                assert_eq!(
+                    bare, neg,
+                    "{bare_src} vs {neg_src} diverge at {axis}={budget}",
+                );
+            }
+        }
+    }
+}
+
+/// #556: serde_json marks wrapped numbers with this key, but a document may
+/// contain it as well.
+#[test]
+fn json_parse_treats_number_token_keys_as_user_data() {
+    let tag_as_map = [
+        r#"JSON.parse("{\"$serde_json::private::Number\":\"-0\"}")"#,
+        r#"JSON.parse("{\"$serde_json::private::Number\":\"1.5\"}")"#,
+        r#"JSON.parse("{\"$serde_json::private::Number\":\"1e5\"}")"#,
+        r#"JSON.parse("{\"$serde_json::private::Number\":\"99999999999999999999\"}")"#,
+        r#"JSON.parse("{\"$serde_json::private::Number\":123}")"#,
+        r#"JSON.parse("{\"$serde_json::private::Number\":null}")"#,
+        r#"JSON.parse("{\"$serde_json::private::Number\":true}")"#,
+        r#"JSON.parse("{\"$serde_json::private::Number\":[1,2,3]}")"#,
+        r#"JSON.parse("{\"$serde_json::private::Number\":{}}")"#,
+    ];
+    for script in tag_as_map {
+        let v = run_script(script).unwrap_or_else(|e| panic!("{script}: {e}"));
+        assert!(
+            matches!(v, Value::Map(_)),
+            "{script} must deserialize as a Map, got {v:?}",
+        );
+    }
+
+    // Round-tripping `JSON.generate` preserves the token-as-key shape.
+    for raw in [
+        r#"{"$serde_json::private::Number":"-0"}"#,
+        r#"{"$serde_json::private::Number":"1.5"}"#,
+        r#"{"$serde_json::private::Number":"99999999999999999999"}"#,
+    ] {
+        let literal = serde_json::to_string(raw).unwrap();
+        let out = run_script(&format!("JSON.generate(JSON.parse({literal}))")).unwrap();
+        assert_eq!(out, Value::Str(raw.to_string()));
+    }
+
+    // Numbers at the root and in arrays still decode to `Int`.
+    assert_eq!(run_script(r#"JSON.parse("-0")"#).unwrap(), Value::Int(0));
+    assert_eq!(run_script(r#"JSON.parse("42")"#).unwrap(), Value::Int(42));
+    assert_eq!(run_script(r#"JSON.parse("-42")"#).unwrap(), Value::Int(-42));
+
+    // Out-of-range and float-form rejections still carry the raw digits.
+    let err = run_script(r#"JSON.parse("1e1000")"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("number 1e+1000 is not an integer"));
+    let err = run_script(r#"JSON.parse("18446744073709551616")"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("number 18446744073709551616 is out of range for Int"));
+}
+
+/// Fails if a serde_json update delivers the digits of wrapped numbers
+/// elsewhere than to `visit_string`; they would then parse as a map.
+#[test]
+fn json_parse_number_token_arrives_via_visit_string() {
+    let err = run_script(r#"JSON.parse("1.5")"#).unwrap_err().to_string();
+    assert!(
+        err.contains("JSON.parse error: number 1.5 is not an integer"),
+        "{err}"
+    );
+}
+
+/// #557: a parse error quotes the input, which may read like a limit.
+#[test]
+fn codec_parse_error_classification_does_not_depend_on_user_input() {
+    let script_for_json = |raw: &str| {
+        let literal = serde_json::to_string(raw).unwrap();
+        format!("try {{ JSON.parse({literal}) }} rescue |e| {{ e[\"kind\"] }}")
+    };
+    let script_for_yaml = |raw: &str| {
+        let literal = serde_json::to_string(raw).unwrap();
+        format!("try {{ YAML.parse({literal}) }} rescue |e| {{ e[\"kind\"] }}")
+    };
+
+    for key in [
+        "resource limit exceeded",
+        "value byte limit exceeded",
+        "max value nodes (100)",
+    ] {
+        let doc = format!("{{\"{key}\":1,\"{key}\":2}}");
+        let out = run_script(&script_for_json(&doc)).unwrap();
+        assert!(
+            matches!(&out, Value::Str(s) if s == "Runtime"),
+            "JSON dup key `{key}` must stay Runtime, got {out:?}",
+        );
+
+        let doc_y = format!("{key}: 1\n{key}: 2\n");
+        let out = run_script(&script_for_yaml(&doc_y)).unwrap();
+        assert!(
+            matches!(&out, Value::Str(s) if s == "Runtime"),
+            "YAML dup key `{key}` must stay Runtime, got {out:?}",
+        );
+    }
+
+    let out = run_script(&script_for_json("{\"resource limit exceeded\":1.5}")).unwrap();
+    assert!(
+        matches!(&out, Value::Str(s) if s == "Runtime"),
+        "float rejection must stay Runtime, got {out:?}",
+    );
+
+    // Real budget breaches stay uncatchable.
+    let limits = RuntimeLimits::default().with_max_value_nodes(1);
+    let err = run_script_with_services_and_limits(
+        "try { JSON.parse(\"[1,2,3,4,5]\") } rescue |e| { e[\"kind\"] }",
+        Services::in_memory(),
+        limits,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("resource limit exceeded: max value nodes"),
+        "actual budget breaches bypass rescue: {err}",
+    );
+}
+
+/// The limit is reported through the error types of serde and csv, and must
+/// stay uncatchable (#557).
+#[test]
+fn codec_generate_size_limits_are_uncatchable_budget_errors() {
+    let limits_small = RuntimeLimits::default().with_max_string_bytes(32);
+    let items = r#"["aaaa","bbbb","cccc","dddd","eeee","ffff","gggg","hhhh","iiii"]"#;
+
+    let err = run_script_with_services_and_limits(
+        &format!("try {{ JSON.generate({items}) }} rescue |e| {{ e[\"kind\"] }}"),
+        Services::in_memory(),
+        limits_small,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("resource limit exceeded: string size limit exceeded"),
+        "JSON.generate overflow must bypass rescue: {err}",
+    );
+
+    let err = run_script_with_services_and_limits(
+        &format!("try {{ YAML.generate({items}) }} rescue |e| {{ e[\"kind\"] }}"),
+        Services::in_memory(),
+        limits_small,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("resource limit exceeded: string size limit exceeded"),
+        "YAML.generate overflow must bypass rescue: {err}",
+    );
+
+    // Output this short is only written, and refused, when the writer closes.
+    let rows = r#"[["aaaa","bbbb","cccc"],["dddd","eeee","ffff"],["gggg","hhhh","iiii"]]"#;
+    let err = run_script_with_services_and_limits(
+        &format!("try {{ CSV.generate({rows}) }} rescue |e| {{ e[\"kind\"] }}"),
+        Services::in_memory(),
+        limits_small,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("resource limit exceeded: string size limit exceeded"),
+        "CSV.generate overflow must bypass rescue: {err}",
+    );
+}
+
 #[test]
 fn json_generate_pretty_option() {
     let script = r#"

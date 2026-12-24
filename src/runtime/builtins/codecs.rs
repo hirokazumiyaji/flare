@@ -35,10 +35,16 @@ struct ParseBudget {
     max_depth: Option<usize>,
     max_nodes: Option<usize>,
     max_bytes: Option<usize>,
+    kind: CodecKind,
+    /// The limit that stopped the parse. The text of the error cannot tell: it
+    /// may quote the input.
+    exceeded: Option<BudgetError>,
+    /// The value just read is a number that serde_json wrapped in a map.
+    read_number: bool,
 }
 
 impl ParseBudget {
-    fn new(rt: &Evaluator<'_>) -> Self {
+    fn new(rt: &Evaluator<'_>, kind: CodecKind) -> Self {
         Self {
             depth: 0,
             nodes: 0,
@@ -46,15 +52,25 @@ impl ParseBudget {
             max_depth: rt.state.limits.max_value_depth,
             max_nodes: rt.state.limits.max_value_nodes,
             max_bytes: rt.state.limits.max_value_bytes,
+            kind,
+            exceeded: None,
+            read_number: false,
         }
     }
 
-    fn check_depth(&self) -> Result<(), String> {
+    fn exceed(&mut self, detail: String) -> String {
+        let full = format!("{}: {detail}", self.kind.prefix());
+        self.exceeded = Some(BudgetError::new(full.clone()));
+        full
+    }
+
+    /// Let `slack` levels more than the limit through.
+    fn check_depth(&mut self, slack: usize) -> Result<(), String> {
         if let Some(limit) = self.max_depth {
-            if self.depth > limit {
-                return Err(format!(
+            if self.depth > limit.saturating_add(slack) {
+                return Err(self.exceed(format!(
                     "resource limit exceeded: max value depth ({limit})"
-                ));
+                )));
             }
         }
         Ok(())
@@ -64,9 +80,9 @@ impl ParseBudget {
         self.nodes = self.nodes.saturating_add(1);
         if let Some(limit) = self.max_nodes {
             if self.nodes > limit {
-                return Err(format!(
+                return Err(self.exceed(format!(
                     "resource limit exceeded: max value nodes ({limit})"
-                ));
+                )));
             }
         }
         Ok(())
@@ -76,7 +92,7 @@ impl ParseBudget {
         self.bytes = self.bytes.saturating_add(added);
         if let Some(limit) = self.max_bytes {
             if self.bytes > limit {
-                return Err(format!("value byte limit exceeded (max {limit})"));
+                return Err(self.exceed(format!("value byte limit exceeded (max {limit})")));
             }
         }
         Ok(())
@@ -156,8 +172,6 @@ impl CodecKind {
         }
     }
 }
-
-const JSON_NUMBER_TAG: &str = "$serde_json::private::Number";
 
 struct ValueSeed<'a> {
     budget: &'a mut ParseBudget,
@@ -254,6 +268,13 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
     }
 
     fn visit_string<E: de::Error>(mut self, v: String) -> Result<Value, E> {
+        // serde_json passes the strings of a document to `visit_str`. Only the
+        // digits of a number that fits no integer type (or `-0`) arrive here.
+        if self.kind == CodecKind::Json {
+            let value = self.decode_json_number(&v).map_err(E::custom)?;
+            self.budget.read_number = true;
+            return Ok(value);
+        }
         self.charge_str(v.len())?;
         Ok(Value::Str(v))
     }
@@ -299,7 +320,7 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
     {
         self.budget.charge_node().map_err(A::Error::custom)?;
         self.budget.depth = self.budget.depth.saturating_add(1);
-        self.budget.check_depth().map_err(A::Error::custom)?;
+        self.budget.check_depth(0).map_err(A::Error::custom)?;
         let mut items = Vec::new();
         while let Some(item) = seq.next_element_seed(ValueSeed {
             budget: &mut *self.budget,
@@ -315,57 +336,46 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
     where
         A: MapAccess<'de>,
     {
-        let first = map.next_key_seed(MapKeySeed { kind: self.kind })?;
-        // `serde_json` with `arbitrary_precision` smuggles a Number as a
-        // single-entry map keyed by `$serde_json::private::Number`; decode its
-        // raw digits as an integer or the exact float / out-of-range error
-        // (§17.2).
-        if self.kind == CodecKind::Json {
-            if let Some(ref k) = first {
-                if k == JSON_NUMBER_TAG {
-                    let raw: String = map.next_value()?;
-                    return self.decode_json_number(&raw).map_err(A::Error::custom);
-                }
-            }
-        }
-
         self.budget.charge_node().map_err(A::Error::custom)?;
         self.budget.depth = self.budget.depth.saturating_add(1);
-        self.budget.check_depth().map_err(A::Error::custom)?;
+        // In JSON this may be a wrapped number instead of a map. That is only
+        // known after the first value, and a number is not a level of its own.
+        let slack = usize::from(self.kind == CodecKind::Json);
+        self.budget.check_depth(slack).map_err(A::Error::custom)?;
 
         let mut entries: BTreeMap<String, Value> = BTreeMap::new();
         let mut merged: BTreeMap<String, Value> = BTreeMap::new();
-        if let Some(mut key) = first {
-            loop {
-                self.budget
-                    .charge_bytes(key.len())
-                    .map_err(A::Error::custom)?;
-                let value = map.next_value_seed(ValueSeed {
-                    budget: &mut *self.budget,
-                    kind: self.kind,
-                })?;
-                if self.kind == CodecKind::Yaml && key == YAML_MERGE_KEY {
-                    apply_yaml_merge(value, &mut merged).map_err(A::Error::custom)?;
-                } else {
-                    // JSON objects and YAML mappings both reject duplicate keys at
-                    // any depth so an import cannot silently drop a repeated field
-                    // (§17.2).
-                    if entries.contains_key(&key) {
-                        return Err(A::Error::custom(format!(
-                            "{}: duplicate map key \"{key}\"",
-                            self.kind.prefix()
-                        )));
-                    }
-                    entries.insert(key, value);
+
+        while let Some(key) = map.next_key_seed(MapKeySeed { kind: self.kind })? {
+            let value = map.next_value_seed(ValueSeed {
+                budget: &mut *self.budget,
+                kind: self.kind,
+            })?;
+            if std::mem::take(&mut self.budget.read_number) {
+                self.budget.depth -= 1;
+                return Ok(value);
+            }
+            self.budget.check_depth(0).map_err(A::Error::custom)?;
+            self.budget
+                .charge_bytes(key.len())
+                .map_err(A::Error::custom)?;
+            if self.kind == CodecKind::Yaml && key == YAML_MERGE_KEY {
+                apply_yaml_merge(value, &mut merged).map_err(A::Error::custom)?;
+            } else {
+                // An import must not silently drop a repeated field (§17.2).
+                if entries.contains_key(&key) {
+                    return Err(A::Error::custom(format!(
+                        "{}: duplicate map key \"{key}\"",
+                        self.kind.prefix()
+                    )));
                 }
-                match map.next_key_seed(MapKeySeed { kind: self.kind })? {
-                    Some(next) => key = next,
-                    None => break,
-                }
+                entries.insert(key, value);
             }
         }
-        // YAML merge keys contribute defaults; explicit keys always win,
-        // regardless of their position relative to `<<` (§17.2).
+        // The loop has not checked an empty map.
+        self.budget.check_depth(0).map_err(A::Error::custom)?;
+
+        // Explicit keys always win over YAML merge defaults (§17.2).
         for (k, v) in entries {
             merged.insert(k, v);
         }
@@ -569,7 +579,7 @@ pub fn builtin_json_parse(
     // Accept a leading UTF-8 BOM to match `CSV.parse` / `YAML.parse` and files
     // produced by Windows editors (§17.2).
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut budget = ParseBudget::new(rt);
+    let mut budget = ParseBudget::new(rt, CodecKind::Json);
     let seed = ValueSeed {
         budget: &mut budget,
         kind: CodecKind::Json,
@@ -577,10 +587,10 @@ pub fn builtin_json_parse(
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let val = seed
         .deserialize(&mut deserializer)
-        .map_err(|e| codec_parse_error(CodecKind::Json, e.to_string()))?;
+        .map_err(|e| codec_parse_error(CodecKind::Json, e, &mut budget))?;
     deserializer
         .end()
-        .map_err(|e| codec_parse_error(CodecKind::Json, e.to_string()))?;
+        .map_err(|e| codec_parse_error(CodecKind::Json, e, &mut budget))?;
     Ok(ExecFlow::Value(val))
 }
 
@@ -788,7 +798,7 @@ pub fn builtin_csv_generate(
 
     let bounded = wtr
         .into_inner()
-        .map_err(|e| promote_resource_limit(e.error().to_string().into()))?;
+        .map_err(|e| promote_resource_limit(Box::new(e.into_error())))?;
     let bytes = bounded.into_inner();
     let text = String::from_utf8(bytes).map_err(|e| format!("CSV.generate error: {e}"))?;
     let result = Value::Str(text);
@@ -804,7 +814,7 @@ pub fn builtin_yaml_parse(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let text = expect_string(args.first())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut budget = ParseBudget::new(rt);
+    let mut budget = ParseBudget::new(rt, CodecKind::Yaml);
     let seed = ValueSeed {
         budget: &mut budget,
         kind: CodecKind::Yaml,
@@ -812,25 +822,29 @@ pub fn builtin_yaml_parse(
     let deserializer = serde_yaml::Deserializer::from_str(text);
     let val = seed
         .deserialize(deserializer)
-        .map_err(|e| codec_parse_error(CodecKind::Yaml, e.to_string()))?;
+        .map_err(|e| codec_parse_error(CodecKind::Yaml, e, &mut budget))?;
     Ok(ExecFlow::Value(val))
 }
 
 /// Normalizes a serde error back to flare's codec wording. Visitor errors
 /// already carry the `{JSON,YAML}.parse error:` prefix, which the deserializer
 /// may wrap in a path (`a: …`) or a trailing location (` at line N column M`);
-/// recover the flare message and keep budget breaches uncatchable (§17.2).
-fn codec_parse_error(kind: CodecKind, msg: String) -> Box<dyn Error> {
+/// recover the flare message (§17.2).
+fn codec_parse_error<E: fmt::Display>(
+    kind: CodecKind,
+    err: E,
+    budget: &mut ParseBudget,
+) -> Box<dyn Error> {
+    if let Some(budget_err) = budget.exceeded.take() {
+        return budget_err.into();
+    }
+    let msg = err.to_string();
     let prefix = kind.prefix();
     let core = match msg.find(prefix) {
         Some(idx) => strip_serde_location(&msg[idx..]).to_string(),
         None => format!("{prefix}: {}", strip_serde_location(&msg)),
     };
-    if core.contains("resource limit exceeded") || core.contains("value byte limit exceeded") {
-        BudgetError::new(core).into()
-    } else {
-        core.into()
-    }
+    core.into()
 }
 
 fn strip_serde_location(msg: &str) -> &str {

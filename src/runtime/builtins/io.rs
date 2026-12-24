@@ -34,6 +34,14 @@ fn find_budget_error<'a>(e: &'a (dyn Error + 'static)) -> Option<&'a BudgetError
         if let Some(budget) = err.downcast_ref::<BudgetError>() {
             return Some(budget);
         }
+        // `io::Error::source` skips the error it wraps.
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            if let Some(inner) = io_err.get_ref() {
+                if let Some(budget) = inner.downcast_ref::<BudgetError>() {
+                    return Some(budget);
+                }
+            }
+        }
         current = err.source();
     }
     None
