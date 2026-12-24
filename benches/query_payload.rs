@@ -1,18 +1,18 @@
 use std::collections::BTreeMap;
-use std::hint::black_box;
 use std::time::Instant;
 
 use flare::firestore::{Firestore, InMemoryFirestore, WriteOp};
+use flare::limits::DEFAULT_MAX_QUERY_RESULTS;
 use flare::value::{QueryRef, QuerySource, Value};
 
 const DOCUMENT_COUNT: usize = 1_000;
 const PAYLOAD_BYTES: usize = 4 * 1024;
-const ITERATIONS: usize = 3;
+const WARMUP_ITERATIONS: usize = 3;
+const MEASURED_ITERATIONS: usize = 20;
+/// Below `DOCUMENT_COUNT`, so that the scan stops early with an error.
+const TIGHT_LIMIT: usize = DOCUMENT_COUNT / 2;
 
 fn main() {
-    // `cargo test --all-targets` は bench target も test として実行するため、
-    // 絶対時間より「全件を複製する経路」と「page に含まれる行だけ複製する
-    // 経路」の比を見る。dataset は CI でも数 ms で終わる大きさに留める。
     let payload = "x".repeat(PAYLOAD_BYTES);
     let writes = (0..DOCUMENT_COUNT)
         .map(|index| WriteOp::Set {
@@ -27,52 +27,56 @@ fn main() {
     let mut firestore = InMemoryFirestore::default();
     firestore.apply(writes).unwrap();
 
-    let count_query = QueryRef {
+    let all = QueryRef {
         source: QuerySource::Collection("items".to_string()),
         filters: vec![],
         order_by: vec![],
         offset: None,
         limit: None,
     };
-    let page_query = QueryRef {
+    let first = QueryRef {
         limit: Some(1),
-        ..count_query.clone()
+        ..all.clone()
     };
 
-    let started = Instant::now();
-    for _ in 0..ITERATIONS {
-        let count = black_box(firestore.count_query(&count_query).unwrap());
-        assert_eq!(count, DOCUMENT_COUNT as i64);
-    }
-    let optimized_count = started.elapsed();
+    println!(
+        "{DOCUMENT_COUNT} documents of {PAYLOAD_BYTES} bytes, {MEASURED_ITERATIONS} runs each"
+    );
+    // `Runtime` calls the bounded methods, unless `max_query_results` is unlimited.
+    measure("count, default limit", || {
+        let count = firestore.count_query_bounded(&all, DEFAULT_MAX_QUERY_RESULTS);
+        assert_eq!(count.unwrap(), DOCUMENT_COUNT as i64);
+    });
+    measure("count, no limit", || {
+        assert_eq!(firestore.count_query(&all).unwrap(), DOCUMENT_COUNT as i64);
+    });
+    measure("count, over the limit", || {
+        assert!(firestore.count_query_bounded(&all, TIGHT_LIMIT).is_err());
+    });
+    measure("get limit(1), default limit", || {
+        let rows = firestore.run_query_bounded(&first, DEFAULT_MAX_QUERY_RESULTS);
+        assert_eq!(rows.unwrap().len(), 1);
+    });
+    measure("get limit(1), no limit", || {
+        assert_eq!(firestore.run_query_page(&first).unwrap().len(), 1);
+    });
+    measure("get limit(1), over the limit", || {
+        assert!(firestore.run_query_bounded(&first, TIGHT_LIMIT).is_err());
+    });
+}
 
-    let started = Instant::now();
-    for _ in 0..ITERATIONS {
-        let rows = black_box(firestore.run_query(&count_query).unwrap());
-        assert_eq!(rows.len(), DOCUMENT_COUNT);
+fn measure(label: &str, mut run: impl FnMut()) {
+    for _ in 0..WARMUP_ITERATIONS {
+        run();
     }
-    let fallback_count = started.elapsed();
-
-    let started = Instant::now();
-    for _ in 0..ITERATIONS {
-        let rows = black_box(firestore.run_query_page(&page_query).unwrap());
-        assert_eq!(rows.len(), 1);
-    }
-    let optimized_page = started.elapsed();
-
-    // 旧経路は全件を複製してから offset/limit を本地で適用していた。複製が
-    // 済んだ時点でコストは確定するので、切り詰めずに全件件数を測る。
-    let started = Instant::now();
-    for _ in 0..ITERATIONS {
-        let rows = black_box(firestore.run_query(&page_query).unwrap());
-        assert_eq!(rows.len(), DOCUMENT_COUNT);
-    }
-    let fallback_page = started.elapsed();
-
-    let payload_mib = DOCUMENT_COUNT as f64 * PAYLOAD_BYTES as f64 / 1024.0 / 1024.0;
-    println!("{payload_mib:.2} MiB of document payload, {ITERATIONS} iterations");
-    println!("count direct:      {optimized_count:?}");
-    println!("count fallback:    {fallback_count:?}");
-    println!("limit(1) direct:   {optimized_page:?}");
-    println!("limit(1) fallback: {fallback_page:?}");
+    let mut times: Vec<_> = (0..MEASURED_ITERATIONS)
+        .map(|_| {
+            let started = Instant::now();
+            run();
+            started.elapsed()
+        })
+        .collect();
+    times.sort();
+    let median = times[times.len() / 2];
+    println!("{label:<30} median {median:?}, min {:?}", times[0]);
 }
