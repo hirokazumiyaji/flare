@@ -198,6 +198,12 @@ impl Firestore for InMemoryFirestore {
     /// Count with the query-result budget applied to the scan. The count is
     /// computed from borrowed candidates, so the first match beyond
     /// `max_results` is neither cloned nor retained.
+    ///
+    /// The budget is consumed by every filter-matching candidate, before the
+    /// implicit existence filter of `order_by`; the returned count is the
+    /// subset that also has every `order_by` field, so unpaged
+    /// `get().len() == count()` holds whenever both finish within budget
+    /// (spec §7 / §13, option A of #560).
     fn count_query_bounded(
         &self,
         query: &QueryRef,
@@ -212,8 +218,9 @@ impl Firestore for InMemoryFirestore {
                     &query.filters,
                     &prepared.field_paths,
                     &prepared.normalized_values,
-                ) && super::candidate_has_order_fields(doc, &prepared.order_by)
+                )
             }),
+            &prepared.order_by,
             max_results,
         )
     }
@@ -355,21 +362,31 @@ fn validate_query(query: &QueryRef) -> Result<PreparedQuery, Box<dyn Error>> {
 
 /// Count matching candidates while enforcing the query-result budget.
 ///
-/// The scan stops at the first candidate beyond `max_results`; candidates are
-/// only borrowed, so a counting query never clones a payload and never walks
-/// the rest of the store after the excess is proven.
+/// The scan stops at the first filter-matching candidate beyond `max_results`;
+/// candidates are only borrowed, so a counting query never clones a payload
+/// and never walks the rest of the store after the excess is proven.
+///
+/// The budget is consumed by every filter-matching candidate (before the
+/// `order_by` existence filter), and the returned count is the subset that
+/// also has every `order_by` field — so unpaged `get().len() == count()`
+/// holds whenever both finish within budget (#560, option A).
 fn count_candidates_bounded<'a>(
     candidates: impl Iterator<Item = (&'a String, &'a DocMap)>,
+    order_by: &[(super::QueryFieldPath, super::Direction)],
     max_results: usize,
 ) -> Result<i64, Box<dyn Error>> {
     let mut scanned = 0usize;
-    for _ in candidates {
+    let mut counted = 0usize;
+    for (_, doc) in candidates {
         scanned += 1;
         if scanned > max_results {
             return Err(super::query_result_limit_error(max_results));
         }
+        if super::candidate_has_order_fields(doc, order_by) {
+            counted += 1;
+        }
     }
-    i64::try_from(scanned).map_err(|_| "query count overflow".into())
+    i64::try_from(counted).map_err(|_| "query count overflow".into())
 }
 
 fn is_direct_child(collection: &str, doc_path: &str) -> bool {
@@ -861,7 +878,7 @@ mod tests {
         let mut polls = 0usize;
         let source = QuerySource::Collection("users".to_string());
         let candidates = fs.candidates(&source).inspect(|_| polls += 1);
-        let err = count_candidates_bounded(candidates, 2).unwrap_err();
+        let err = count_candidates_bounded(candidates, &[], 2).unwrap_err();
         assert!(
             err.to_string()
                 .contains("query result limit exceeded (max 2)"),
@@ -1176,5 +1193,102 @@ mod tests {
         q.limit = Some(0);
         assert!(fs.run_query_page(&q).unwrap().is_empty());
         assert!(fs.run_query_bounded(&q, 0).unwrap().is_empty());
+    }
+
+    fn seed_order_missing_field() -> (InMemoryFirestore, QueryRef) {
+        // Five documents all lack the `x` field, so the `order_by("x")`
+        // implicit existence filter drops every row.  The reproducer in #560
+        // relies on exactly this shape.
+        let mut fs = InMemoryFirestore::default();
+        fs.apply((0..5i64).map(|i| set_doc(&format!("c/{i}"), i)).collect())
+            .unwrap();
+        let q = QueryRef {
+            source: QuerySource::Collection("c".into()),
+            filters: vec![],
+            order_by: vec![("x".into(), Direction::Asc)],
+            offset: None,
+            limit: None,
+        };
+        (fs, q)
+    }
+
+    #[test]
+    fn bounded_count_and_bounded_get_agree_on_the_order_by_existence_filter() {
+        // #560 option A: `max_query_results` counts every filter-matching
+        // candidate before the `order_by` existence filter.  `count()` and
+        // `get()` therefore pass or fail together at the same budget, and
+        // both return 0 / `[]` once the budget is large enough to cover the
+        // filter matches.
+        let (fs, q) = seed_order_missing_field();
+        for budget in [0_usize, 4] {
+            let get_err = fs.run_query_bounded(&q, budget).unwrap_err();
+            assert!(
+                get_err
+                    .to_string()
+                    .contains(&format!("query result limit exceeded (max {budget})")),
+                "get budget={budget}: {get_err}",
+            );
+            let count_err = fs.count_query_bounded(&q, budget).unwrap_err();
+            assert!(
+                count_err
+                    .to_string()
+                    .contains(&format!("query result limit exceeded (max {budget})")),
+                "count budget={budget}: {count_err}",
+            );
+        }
+        for budget in [5_usize, 6] {
+            let rows = fs.run_query_bounded(&q, budget).unwrap();
+            assert!(rows.is_empty(), "get budget={budget}: {rows:?}");
+            let count = fs.count_query_bounded(&q, budget).unwrap();
+            assert_eq!(count, 0, "count budget={budget}");
+        }
+    }
+
+    #[test]
+    fn bounded_count_counts_order_by_matches_but_bills_every_filter_match() {
+        // Mixed shape: three of six documents carry the `ord` field.  The
+        // count must return 3 (the order-filter matches) while the budget
+        // must still be charged for all six filter matches.
+        let mut fs = InMemoryFirestore::default();
+        fs.apply(vec![
+            set_doc("c/a", 1),
+            set_doc("c/b", 2),
+            set_doc("c/c", 3),
+            WriteOp::Set {
+                path: "c/d".into(),
+                data: BTreeMap::from([("n".into(), Value::Int(4)), ("ord".into(), Value::Int(0))]),
+                merge: false,
+            },
+            WriteOp::Set {
+                path: "c/e".into(),
+                data: BTreeMap::from([("n".into(), Value::Int(5)), ("ord".into(), Value::Int(1))]),
+                merge: false,
+            },
+            WriteOp::Set {
+                path: "c/f".into(),
+                data: BTreeMap::from([("n".into(), Value::Int(6)), ("ord".into(), Value::Int(2))]),
+                merge: false,
+            },
+        ])
+        .unwrap();
+        let q = QueryRef {
+            source: QuerySource::Collection("c".into()),
+            filters: vec![],
+            order_by: vec![("ord".into(), Direction::Asc)],
+            offset: None,
+            limit: None,
+        };
+
+        // Budget 5 (N-1 filter matches) must still reject, even though only
+        // three documents carry the order field.
+        let err = fs.count_query_bounded(&q, 5).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("query result limit exceeded (max 5)"),
+            "{err}"
+        );
+
+        assert_eq!(fs.count_query_bounded(&q, 6).unwrap(), 3);
+        assert_eq!(fs.count_query(&q).unwrap(), 3);
     }
 }

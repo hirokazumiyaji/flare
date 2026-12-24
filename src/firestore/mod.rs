@@ -1307,8 +1307,10 @@ pub(crate) fn query_result_limit_error(max_results: usize) -> Box<dyn Error> {
 
 /// Reject a count that exceeds the query-result budget.
 ///
-/// Shared by the trait's compatibility fallback and the built-in backends so
-/// every path reports the same `query result limit exceeded (max N)` error.
+/// Used by the emulator's aggregation path: when no `order_by` is set and
+/// every filter is server-safe, the server returns the filter-match count
+/// and this helper applies the budget to it (spec §7 / §13).
+#[cfg(feature = "emulator")]
 pub(crate) fn bounded_count_result(count: i64, max_results: usize) -> Result<i64, Box<dyn Error>> {
     let scanned = usize::try_from(count).map_err(|_| "query count overflow")?;
     if scanned > max_results {
@@ -1443,21 +1445,37 @@ pub trait Firestore {
         Ok(apply_query_shape(self.run_query(query)?, query, &order_by))
     }
 
-    /// Counts all documents matching the filters, ignoring order, offset, and
-    /// limit. Backends may count without returning document payloads. The
-    /// default is a safe fallback over [`Firestore::run_query`].
+    /// Counts all documents matching the filters, ignoring offset and limit.
+    /// Backends may count without returning document payloads. The default is
+    /// a safe fallback over [`Firestore::run_query`].
+    ///
+    /// The returned count only includes documents that also carry every
+    /// `order_by` field (its implicit existence filter; spec §7). The built-in
+    /// in-memory and emulator backends share this contract so a custom backend
+    /// that relies on the default never disagrees with them (#560).
     fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
-        Ok(self.run_query(query)?.len() as i64)
+        let rows = self.run_query(query)?;
+        let order_by = parse_order_by(query)?;
+        let count = rows
+            .iter()
+            .filter(|(_, doc)| candidate_has_order_fields(doc, &order_by))
+            .count();
+        i64::try_from(count).map_err(|_| "query count overflow".into())
     }
 
     /// Counts matching documents without scanning more than `max_results`
     /// candidates.
     ///
+    /// The budget is consumed by every filter-matching candidate (before the
+    /// `order_by` existence filter), and the returned count is the subset that
+    /// also has every `order_by` field. Unpaged `get().len() == count()`
+    /// therefore holds whenever both finish within budget (#560, option A).
+    ///
     /// The count itself never reaches the script, so the budget bounds the
     /// candidates the backend walks, not the returned value. The default is a
-    /// compatibility fallback over [`Firestore::count_query`]: it enforces the
-    /// budget on the returned count but cannot stop the backend's own scan.
-    /// Backends that can bound their scan (the built-in in-memory and emulator
+    /// compatibility fallback over [`Firestore::run_query`]: it enforces the
+    /// budget on the filter matches before order shaping. Backends that can
+    /// bound their own scan (the built-in in-memory and emulator
     /// implementations do) must override this and return the normal
     /// `query result limit exceeded (max N)` error as soon as `max_results + 1`
     /// matching candidates are found, so counting cannot materialize the full
@@ -1467,8 +1485,16 @@ pub trait Firestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        let count = self.count_query(query)?;
-        bounded_count_result(count, max_results)
+        let rows = self.run_query(query)?;
+        if rows.len() > max_results {
+            return Err(query_result_limit_error(max_results));
+        }
+        let order_by = parse_order_by(query)?;
+        let count = rows
+            .iter()
+            .filter(|(_, doc)| candidate_has_order_fields(doc, &order_by))
+            .count();
+        i64::try_from(count).map_err(|_| "query count overflow".into())
     }
 
     /// Run a query while refusing to return more than `max_results` matching
@@ -2300,6 +2326,65 @@ mod tests {
             .downcast_ref::<QueryResultLimitExceeded>()
             .expect("budget marker");
         assert_eq!(limit.max_results, 2);
+    }
+
+    struct FallbackWithoutOrderField;
+
+    impl Firestore for FallbackWithoutOrderField {
+        fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+            Ok(None)
+        }
+        fn apply(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn run_query(&self, _query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
+            // Three filter-matching candidates, none of which carries the
+            // `ord` field.  The default `count_query_bounded` must agree with
+            // the built-in backends: the budget covers filter matches (3),
+            // but the returned count is the subset that also has `ord` (0).
+            Ok((0..3)
+                .map(|i| {
+                    (
+                        format!("users/{i}"),
+                        BTreeMap::from([("n".to_string(), Value::Int(i))]),
+                    )
+                })
+                .collect())
+        }
+        fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+            Ok(None)
+        }
+        fn commit_transaction(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn default_count_and_bounded_count_agree_with_built_in_backends_on_option_a() {
+        // #560 option A: a custom backend that relies on the trait defaults
+        // must bill the budget on filter matches (before the `order_by`
+        // existence filter) and return the post-order count, matching both
+        // built-in backends.  Here three documents match the (empty) filters
+        // but none has the ordered field, so `count()` returns 0, the budget
+        // is charged on 3, and budget < 3 fails just like `get()` does.
+        let firestore = FallbackWithoutOrderField;
+        let query = shaped_page_query();
+        assert_eq!(firestore.count_query(&query).unwrap(), 0);
+        assert_eq!(firestore.count_query_bounded(&query, 3).unwrap(), 0);
+        let err = firestore.count_query_bounded(&query, 2).unwrap_err();
+        let limit = err
+            .downcast_ref::<QueryResultLimitExceeded>()
+            .expect("budget marker");
+        assert_eq!(limit.max_results, 2);
+        // `get()` must fail at the same budget: the contract is symmetric.
+        let err = firestore.run_query_bounded(&query, 2).unwrap_err();
+        assert!(err.downcast_ref::<QueryResultLimitExceeded>().is_some());
     }
 
     #[test]

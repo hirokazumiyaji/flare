@@ -1236,7 +1236,7 @@ fn run_count_candidates_bounded(
     let max_value_depth = fs.max_value_depth;
     let filters = filters.to_vec();
     let order_by = order_by.to_vec();
-    let (matched, exceeded) = client::run_operation(
+    let (counted, exceeded) = client::run_operation(
         &fs.client.runtime,
         fs.client.operation_timeout,
         "count",
@@ -1253,7 +1253,8 @@ fn run_count_candidates_bounded(
                 }))
                 .await?;
             let mut stream = response.into_inner();
-            let mut matched: usize = 0;
+            let mut scanned: usize = 0;
+            let mut counted: usize = 0;
             let mut exceeded = false;
             while let Some(row) = stream.message().await? {
                 let Some(doc) = row.document else {
@@ -1278,22 +1279,27 @@ fn run_count_candidates_bounded(
                 ) {
                     continue;
                 }
-                if !super::candidate_has_order_fields(&fields, &order_by) {
-                    continue;
-                }
-                matched += 1;
-                if matched > max_results {
+                // Option A (#560): every filter-matching candidate consumes
+                // the budget, before the `order_by` existence filter.  The
+                // returned count only includes documents that also carry
+                // every `order_by` field, so unpaged `get().len() == count()`
+                // holds whenever both finish within budget.
+                scanned += 1;
+                if scanned > max_results {
                     exceeded = true;
                     break;
                 }
+                if super::candidate_has_order_fields(&fields, &order_by) {
+                    counted += 1;
+                }
             }
-            Ok::<_, QueryStreamError>((matched, exceeded))
+            Ok::<_, QueryStreamError>((counted, exceeded))
         },
     )?;
     if exceeded {
         return Err(super::query_result_limit_error(max_results));
     }
-    i64::try_from(matched).map_err(|_| "query count overflow".into())
+    i64::try_from(counted).map_err(|_| "query count overflow".into())
 }
 
 fn structured_query(
