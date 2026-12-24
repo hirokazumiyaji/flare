@@ -1941,9 +1941,9 @@ fn newlines_before_else_and_after_try_inside_delimiters_are_ignored() {
 
 #[test]
 fn else_and_rescue_may_follow_a_newline_outside_delimiters() {
-    // Spec §2: a newline between `}` and `else` / `else if` / `rescue` is
-    // consumed so the clause may sit on the next line, like Ruby's `end`.
     let out = run_script("x = if false { 1 }\nelse { 2 }\nx").unwrap();
+    assert_eq!(out, Value::Int(2));
+    let out = run_script("x = if false { 1 }\n\nelse\n{ 2 }\nx").unwrap();
     assert_eq!(out, Value::Int(2));
     let out = run_script("x = if false { 1 }\nelse if true { 3 }\nelse { 4 }\nx").unwrap();
     assert_eq!(out, Value::Int(3));

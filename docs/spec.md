@@ -54,7 +54,7 @@ puts "found #{rows}"
   ]
   ```
   In contrast, newlines remain statement separators inside `{ ... }` statement blocks for `fn`, `if`, `while`, and methods with blocks. Newlines outside delimiters also separate statements. Inside delimiters, `;` is not equivalent to a newline; elements are separated only by commas, so forms such as `[;1]` are errors.
-- Outside every delimiter, a newline also continues the expression when (a) the line ends with a binary operator (`+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`), (b) the line ends with `.`, or (c) the next line starts with `.`. A newline between `} else { ... }` (or `} else if ... { ... }`) and between `} rescue |e| { ... }` is likewise consumed, so these clauses may be placed on the line after the preceding block. Method-chain and arithmetic continuations can therefore be written without wrapping parentheses:
+- Outside every delimiter, a newline also continues the expression when (a) the line ends with a binary operator (`+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`), (b) the line ends with `.`, or (c) the next line starts with `.`. Newlines before and after the keywords `else` and `rescue` are ignored too, so such a clause may start on the line after the preceding block. Method-chain and arithmetic continuations can therefore be written without wrapping parentheses:
   ```ruby
   col("users")
     .where("age", ">=", 20)
@@ -359,7 +359,7 @@ while cond { ... }
 try { ... } rescue |err| { ... }                    # err binding is optional; returns last evaluated value
 ```
 
-Blocks always use `{ ... }`. `if`, `while`, and `try / rescue` are expressions that return the last evaluated value (`while` returns nil if it never runs). An `else` / `else if` clause and the `rescue` clause may be written on a new line after the preceding block, so `if cond { ... }` immediately followed by `else { ... }` on the next line is one expression (§2).
+Blocks always use `{ ... }`. `if`, `while`, and `try / rescue` are expressions that return the last evaluated value (`while` returns nil if it never runs). An `else`, `else if`, or `rescue` clause may start on the line after the preceding block (§2).
 
 A method call inside an `if` / `while` **condition cannot have a block**, to distinguish it from the body `{ ... }`. Conditions such as `if m.active { ... }` and `if f() { ... }` are valid, but calls with blocks such as `rows.each { ... }` must be written as statements. The restriction does not apply inside parentheses, argument lists, index expressions, or array / map literals: a `{ ... }` there can never be the body of the enclosing `if` / `while`, so `if ([1].any { |x| x > 0 }) { 1 }` and `if f([1].map { |x| x }) { 1 }` parse.
 
@@ -530,7 +530,7 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
   ```
 - Interactive REPL features:
   - Evaluates inputs line-by-line or block-by-block and prints results as `=> <inspect representation>`.
-  - Continuation prompt (`fl* `) for multiline blocks, functions, arrays, and maps until all brackets and quotes are balanced. Each submission is parsed on its own, so a chain written as `[1, 2].get()` with the leading `.get()` on a fresh line is two submissions, not one. The REPL does not hold a complete line back to wait on the next one; after an error whose input begins with `.`, `else`, or `rescue`, both REPL modes write a `hint:` line reminding the author that the previous line has already run and showing how to keep the construct on one line (`end that line with \`.\` to continue a method chain`, `keep \`} else {\` ... on one line`, `keep \`} rescue |e| {\` on one line`).
+  - Continuation prompt (`fl* `) for multiline blocks, functions, arrays, and maps until all brackets and quotes are balanced. A complete input runs at once, without waiting for the next line. Unlike in a script file, a line that starts with `.`, `else`, or `rescue` therefore cannot continue the line before it: it is an error, followed by a `hint:` line that says how to write the construct instead (end the line with `.`, or keep `} else {` / `} rescue |e| {` on one line).
   - Maintains variables, functions, and service sessions (Firestore, Auth, Storage) across statements.
   - Allows top-level variable re-assignment and function re-definition within the interactive session.
   - Line editing and persistent history via `rustyline` with Tab-completion for keywords, modules, builtins, and in-scope variables.
