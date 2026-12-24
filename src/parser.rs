@@ -194,15 +194,18 @@ impl Parser {
         self.suppress_block_calls -= 1;
         let cond = cond?;
         let then_body = self.parse_brace_block()?;
-        // 仕様 §2: delimiter の内側では `}` と `else` の間の改行も無視する。
-        // `parse_brace_block` は本体を読む間 `depth` を 0 に落としているため、
-        // ブロックを読み終えて depth が復元された後にスキップする。
-        self.skip_newlines_inside_delimiter();
+        // Spec §2: a newline between `}` and `else` (or `else if`) continues
+        // the `if` expression. Only consume the newline when `else` follows;
+        // otherwise the newline remains a statement separator so `if a { 1 }`
+        // / `b` on the next line stays two statements. `try` / `rescue`
+        // behave the same way inside their own helper.
+        self.skip_newlines_if_followed_by(&[Token::Else]);
         let mut else_body = vec![];
         if self.at(&Token::Else) {
             self.bump();
-            // デリミタ内では `else` と本体の間の改行も無視する(spec §2)。
-            self.skip_newlines_inside_delimiter();
+            // `else` と本体 `{` の間の改行も無視する(delimiter の内側では
+            // 従来通り、外側でも `else` 直後は本体の開始が続くので許容する)。
+            self.skip_newlines();
             // `else if ...` は else の直後が If なら再帰的にパースし、
             // else_body に1文だけ入れる。`elsif` は増やさない。
             if self.at(&Token::If) {

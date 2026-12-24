@@ -137,6 +137,54 @@ fn repl_stream_runs_statements_preserves_state_and_handles_errors() {
 }
 
 #[test]
+fn repl_stream_hints_at_stray_continuations_without_waiting() {
+    // Each REPL submission is evaluated on its own (spec §10): a line that
+    // starts with `.`, `else`, or `rescue` cannot continue the one before it.
+    // The hint tells the author the previous line has already run and how
+    // to keep the construct on one line, without the REPL buffering the next
+    // physical line (piped drivers would hang).
+    let input = b"[1, 2, 3]\n.len()\nif false { 1 }\nelse { 2 }\nrescue |e| { 2 }\n";
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    run_stream(&mut rt, &input[..], &mut stdout, &mut stderr, false).unwrap();
+
+    let err_lines: Vec<&str> = std::str::from_utf8(&stderr).unwrap().lines().collect();
+    assert_eq!(
+        err_lines.len(),
+        6,
+        "one error line and one hint per stray clause, got {err_lines:?}"
+    );
+    assert!(
+        err_lines[0].contains("unexpected token: `.`"),
+        "{err_lines:?}"
+    );
+    assert!(
+        err_lines[1].starts_with("hint: the previous line has already run")
+            && err_lines[1].contains("end that line with `.`"),
+        "{err_lines:?}"
+    );
+    assert!(
+        err_lines[2].contains("unexpected token: `else`"),
+        "{err_lines:?}"
+    );
+    assert!(
+        err_lines[3].starts_with("hint: the previous line has already run")
+            && err_lines[3].contains("`} else {`"),
+        "{err_lines:?}"
+    );
+    assert!(
+        err_lines[4].contains("unexpected token: `rescue`"),
+        "{err_lines:?}"
+    );
+    assert!(
+        err_lines[5].starts_with("hint: the previous line has already run")
+            && err_lines[5].contains("`} rescue |e| {`"),
+        "{err_lines:?}"
+    );
+}
+
+#[test]
 fn repl_stream_and_completeness_strip_exactly_one_leading_bom() {
     assert!(is_complete_input("\u{feff}1 + 2"));
 

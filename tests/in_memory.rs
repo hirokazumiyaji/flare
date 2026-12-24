@@ -1929,18 +1929,31 @@ fn newlines_before_else_and_after_try_inside_delimiters_are_ignored() {
     let out = run_script("x = [if false { 1 } else\nif true { 3 }]\nx").unwrap();
     assert_eq!(out, Value::Array(vec![Value::Int(3)]));
 
-    // Outside delimiters the same newline is a statement separator, so those
-    // positions must stay errors.
-    let err = run_script("if true { 1 }\nelse { 2 }").unwrap_err();
-    assert!(
-        format!("{err}").contains("unexpected token: `else`"),
-        "{err}"
-    );
+    // Outside delimiters, a newline between `try` and its body `{` is still
+    // a statement separator — only the explicit `}` / `else` / `rescue` and
+    // `}` / `.` continuations consume it (§2).
     let err = run_script("try\n{ 1 } rescue { 2 }").unwrap_err();
     assert!(
         format!("{err}").contains("expected `{`, got newline"),
         "{err}"
     );
+}
+
+#[test]
+fn else_and_rescue_may_follow_a_newline_outside_delimiters() {
+    // Spec §2: a newline between `}` and `else` / `else if` / `rescue` is
+    // consumed so the clause may sit on the next line, like Ruby's `end`.
+    let out = run_script("x = if false { 1 }\nelse { 2 }\nx").unwrap();
+    assert_eq!(out, Value::Int(2));
+    let out = run_script("x = if false { 1 }\nelse if true { 3 }\nelse { 4 }\nx").unwrap();
+    assert_eq!(out, Value::Int(3));
+    let out = run_script("x = try { raise(\"oops\") }\nrescue |e| { e.message }\nx").unwrap();
+    assert_eq!(out, Value::Str("oops".into()));
+
+    // A newline that is not followed by `else` still ends the `if`
+    // expression, so the next statement begins there.
+    let out = run_script("if false { 1 }\nb = 5\nb").unwrap();
+    assert_eq!(out, Value::Int(5));
 }
 
 #[test]
