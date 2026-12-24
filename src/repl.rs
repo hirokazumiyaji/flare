@@ -212,6 +212,10 @@ pub fn is_complete_input_with_limits(source: &str, limits: ParserLimits) -> bool
 pub struct ReplOptions {
     pub history_file: Option<PathBuf>,
     pub no_history: bool,
+    /// When true, suppress the `=> <inspect>` result line from both the
+    /// interactive REPL and `run_stream`. `puts` output, errors, and the
+    /// interactive prompt are not affected.
+    pub quiet: bool,
 }
 
 impl Default for ReplOptions {
@@ -240,6 +244,11 @@ impl ReplOptions {
         self
     }
 
+    pub fn with_quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
     pub fn resolve() -> Self {
         Self::resolve_from(|k| std::env::var(k).ok())
     }
@@ -260,6 +269,7 @@ impl ReplOptions {
             return Self {
                 history_file: None,
                 no_history: true,
+                quiet: false,
             };
         }
 
@@ -280,6 +290,7 @@ impl ReplOptions {
         Self {
             history_file,
             no_history: false,
+            quiet: false,
         }
     }
 }
@@ -561,6 +572,7 @@ pub fn run_repl_loop<F, S, InputFn, HistFn, OutW, ErrW>(
     mut add_history: HistFn,
     mut stdout: OutW,
     mut stderr: ErrW,
+    quiet: bool,
 ) -> Result<(), Box<dyn Error>>
 where
     F: Firestore,
@@ -623,10 +635,14 @@ where
                     add_history(trimmed_input);
                 }
                 match result {
-                    Ok(val) => match format_result(rt, &val) {
-                        Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
-                        Err(err) => writeln!(stderr, "error: {err}")?,
-                    },
+                    Ok(val) => {
+                        if !quiet {
+                            match format_result(rt, &val) {
+                                Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
+                                Err(err) => writeln!(stderr, "error: {err}")?,
+                            }
+                        }
+                    }
                     Err(err) => {
                         writeln!(stderr, "error: {err}")?;
                     }
@@ -756,6 +772,7 @@ pub fn run_interactive_with_options<F: Firestore, S: Storage>(
 
     println!("Flare interactive console (type exit or quit to leave)");
 
+    let quiet = options.quiet;
     let rl = RefCell::new(rl);
     let res = run_repl_loop(
         rt,
@@ -779,6 +796,7 @@ pub fn run_interactive_with_options<F: Firestore, S: Storage>(
         },
         std::io::stdout(),
         std::io::stderr(),
+        quiet,
     );
 
     let mut rl = rl.into_inner();
@@ -947,6 +965,7 @@ pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write, E: Write>(
     reader: R,
     mut stdout: W,
     mut stderr: E,
+    quiet: bool,
 ) -> Result<(), Box<dyn Error>> {
     rt.set_repl_mode(true);
 
@@ -999,10 +1018,14 @@ pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write, E: Write>(
         }
 
         match rt.run(&input) {
-            Ok(val) => match format_result(rt, &val) {
-                Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
-                Err(err) => writeln!(stderr, "error: {err}")?,
-            },
+            Ok(val) => {
+                if !quiet {
+                    match format_result(rt, &val) {
+                        Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
+                        Err(err) => writeln!(stderr, "error: {err}")?,
+                    }
+                }
+            }
             Err(err) => {
                 writeln!(stderr, "error: {err}")?;
             }

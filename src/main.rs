@@ -529,7 +529,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut rt = flare::Runtime::from_services_with_limits(services, limits);
 
     if is_repl {
-        let mut repl_options = flare::repl::ReplOptions::resolve();
+        let mut repl_options = flare::repl::ReplOptions::resolve().with_quiet(quiet);
         if no_history {
             repl_options = repl_options.with_no_history(true);
         } else if let Some(hf) = history_file {
@@ -542,7 +542,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
             let stderr = std::io::stderr();
-            flare::repl::run_stream(&mut rt, stdin.lock(), stdout.lock(), stderr.lock())?;
+            flare::repl::run_stream(&mut rt, stdin.lock(), stdout.lock(), stderr.lock(), quiet)?;
         }
         return Ok(());
     }
@@ -715,7 +715,7 @@ fn usage_text() -> String {
     #[cfg(not(feature = "emulator"))]
     let emulator_timeout_usage = "";
     line!(
-        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator]{} [budget options] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]",
+        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator]{} [budget options] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]",
         emulator_timeout_usage
     );
     line!();
@@ -729,7 +729,7 @@ fn usage_text() -> String {
     line!("    --help, -h    print this help message");
     line!("    --version, -V print \"fl <version>\" (with \" (emulator)\" when built with that feature)");
     line!(
-        "    --quiet, -q   suppress the final \"=> ...\" result line (puts and errors unchanged)"
+        "    --quiet, -q   suppress \"=> ...\" result lines, including in --repl (puts, errors, and the prompt unchanged)"
     );
     line!();
     line!("  Firestore backend:");

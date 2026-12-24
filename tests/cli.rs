@@ -2683,6 +2683,51 @@ fn fl_quiet_suppresses_only_the_result_line() {
 }
 
 #[test]
+fn fl_quiet_suppresses_result_lines_in_repl() {
+    for args in [
+        vec!["--repl", "--quiet"],
+        vec!["--quiet", "--repl"],
+        vec!["-q", "-i"],
+        vec!["-i", "-q"],
+    ] {
+        let out = run_fl_with_piped_stdin(&args, "1 + 1\nputs(\"x\")\n");
+        assert!(
+            out.status.success(),
+            "args {args:?}: stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "x\n",
+            "args {args:?}: should keep puts, drop => lines"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "",
+            "args {args:?}: no errors expected"
+        );
+    }
+}
+
+#[test]
+fn fl_quiet_help_lists_quiet_in_usage_line() {
+    let out = Command::new(FL_EXE)
+        .arg("--help")
+        .output()
+        .expect("spawn fl");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let usage_line = stdout
+        .lines()
+        .find(|line| line.starts_with("usage: fl "))
+        .expect("usage line in --help");
+    assert!(
+        usage_line.contains("--quiet"),
+        "usage line is missing --quiet: {usage_line}"
+    );
+}
+
+#[test]
 fn fl_quiet_leaves_errors_and_exit_codes_alone() {
     let out = Command::new(FL_EXE)
         .args(["--quiet", "-e", "nope()"])

@@ -104,7 +104,7 @@ fn repl_stream_runs_statements_preserves_state_and_handles_errors() {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
 
-    run_stream(&mut rt, &input[..], &mut stdout, &mut stderr).unwrap();
+    run_stream(&mut rt, &input[..], &mut stdout, &mut stderr, false).unwrap();
 
     let out_str = String::from_utf8(stdout).unwrap();
     let lines: Vec<&str> = out_str.lines().collect();
@@ -144,7 +144,7 @@ fn repl_stream_and_completeness_strip_exactly_one_leading_bom() {
     let input = "\u{feff}1 + 2\n\u{feff}\u{feff}3\n";
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    run_stream(&mut rt, input.as_bytes(), &mut stdout, &mut stderr).unwrap();
+    run_stream(&mut rt, input.as_bytes(), &mut stdout, &mut stderr, false).unwrap();
 
     assert_eq!(String::from_utf8(stdout).unwrap(), "=> 3\n");
     let errors = String::from_utf8(stderr).unwrap();
@@ -169,6 +169,7 @@ fn repl_stream_and_interactive_agree_on_stdout_stderr_separation() {
         input.as_bytes(),
         &mut stream_stdout,
         &mut stream_stderr,
+        false,
     )
     .unwrap();
 
@@ -186,6 +187,7 @@ fn repl_stream_and_interactive_agree_on_stdout_stderr_separation() {
         |_entry| {},
         &mut interactive_stdout,
         &mut interactive_stderr,
+        false,
     )
     .unwrap();
 
@@ -243,7 +245,7 @@ fn repl_stream_enforces_source_size_budget_on_pending_buffer() {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
 
-    run_stream(&mut rt, &input[..], &mut stdout, &mut stderr).unwrap();
+    run_stream(&mut rt, &input[..], &mut stdout, &mut stderr, false).unwrap();
 
     assert_eq!(String::from_utf8(stdout).unwrap(), "=> 2\n");
     let err_str = String::from_utf8(stderr).unwrap();
@@ -259,7 +261,14 @@ fn repl_stream_diagnoses_incomplete_input_at_eof() {
 
     let mut output = Vec::new();
     let mut err_output = Vec::new();
-    run_stream(&mut rt, &b"1 + 1\n"[..], &mut output, &mut err_output).unwrap();
+    run_stream(
+        &mut rt,
+        &b"1 + 1\n"[..],
+        &mut output,
+        &mut err_output,
+        false,
+    )
+    .unwrap();
     assert_eq!(String::from_utf8(output).unwrap(), "=> 2\n");
     assert!(err_output.is_empty());
 
@@ -270,6 +279,7 @@ fn repl_stream_diagnoses_incomplete_input_at_eof() {
         &b"1 + 1\nfn unfinished() {\n"[..],
         &mut output,
         &mut err_output,
+        false,
     )
     .unwrap_err();
     assert!(
@@ -282,7 +292,14 @@ fn repl_stream_diagnoses_incomplete_input_at_eof() {
 
     let mut output = Vec::new();
     let mut err_output = Vec::new();
-    let err = run_stream(&mut rt, &b"[1, 2,\n"[..], &mut output, &mut err_output).unwrap_err();
+    let err = run_stream(
+        &mut rt,
+        &b"[1, 2,\n"[..],
+        &mut output,
+        &mut err_output,
+        false,
+    )
+    .unwrap_err();
     assert!(
         err.to_string()
             .contains("incomplete input at end of stream"),
@@ -298,6 +315,7 @@ fn repl_stream_diagnoses_incomplete_input_at_eof() {
         &b"\"unterminated\n"[..],
         &mut output,
         &mut err_output,
+        false,
     )
     .unwrap_err();
     assert!(
@@ -310,7 +328,7 @@ fn repl_stream_diagnoses_incomplete_input_at_eof() {
 
     let mut output = Vec::new();
     let mut err_output = Vec::new();
-    run_stream(&mut rt, &b""[..], &mut output, &mut err_output).unwrap();
+    run_stream(&mut rt, &b""[..], &mut output, &mut err_output, false).unwrap();
     assert!(output.is_empty());
     assert!(err_output.is_empty());
 }
@@ -345,6 +363,7 @@ fn repl_loop_handles_continuation_prompt_and_syntax_error_recovery() {
         |entry| history.push(entry.to_string()),
         &mut stdout,
         &mut stderr,
+        false,
     )
     .unwrap();
 
@@ -391,6 +410,7 @@ fn repl_loop_handles_ctrl_c_interrupted_branches() {
         |entry| history.push(entry.to_string()),
         &mut stdout,
         &mut stderr,
+        false,
     )
     .unwrap();
 
@@ -430,6 +450,7 @@ fn repl_loop_handles_ctrl_d_eof_branches() {
         |entry| history.push(entry.to_string()),
         &mut stdout,
         &mut stderr,
+        false,
     )
     .unwrap();
 
@@ -773,6 +794,7 @@ fn history_file_directory_is_rejected_without_chmodding_it() {
     let options = ReplOptions {
         history_file: Some(history_dir.clone()),
         no_history: false,
+        quiet: false,
     };
     let mut warn = Vec::new();
     assert!(prepare_history_file(&options, &mut warn).is_none());
@@ -824,6 +846,7 @@ fn history_file_symlink_is_rejected_without_touching_target() {
     let options = ReplOptions {
         history_file: Some(link.clone()),
         no_history: false,
+        quiet: false,
     };
     let mut warn = Vec::new();
     assert!(prepare_history_file(&options, &mut warn).is_none());
@@ -848,6 +871,7 @@ fn history_file_symlink_is_rejected_without_touching_target() {
     let options = ReplOptions {
         history_file: Some(regular.clone()),
         no_history: false,
+        quiet: false,
     };
     let mut warn = Vec::new();
     assert_eq!(
@@ -893,6 +917,7 @@ fn prepare_history_file_respects_disabled_history() {
     let options = ReplOptions {
         history_file: Some(path.clone()),
         no_history: true,
+        quiet: false,
     };
     let mut warn = Vec::new();
 
@@ -936,6 +961,7 @@ fn repl_skips_history_for_wrapper_sign_in_and_records_variable_assignments() {
         |entry| history.borrow_mut().push(entry.to_string()),
         &mut stdout,
         &mut stderr,
+        false,
     )
     .unwrap();
 
@@ -981,7 +1007,7 @@ fn repl_stream_oversized_physical_line_is_bounded_and_recovers() {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
 
-    run_stream(&mut rt, input, &mut stdout, &mut stderr).unwrap();
+    run_stream(&mut rt, input, &mut stdout, &mut stderr, false).unwrap();
 
     assert_eq!(String::from_utf8(stdout).unwrap(), "=> 2\n");
     assert_eq!(
@@ -999,7 +1025,7 @@ fn repl_stream_source_budget_preserves_exact_limit_multiline_and_unlimited() {
     );
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    run_stream(&mut rt, &b"1 + 1"[..], &mut stdout, &mut stderr).unwrap();
+    run_stream(&mut rt, &b"1 + 1"[..], &mut stdout, &mut stderr, false).unwrap();
     assert_eq!(String::from_utf8(stdout).unwrap(), "=> 2\n");
     assert!(stderr.is_empty());
 
@@ -1012,7 +1038,7 @@ fn repl_stream_source_budget_preserves_exact_limit_multiline_and_unlimited() {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let input = b"fn add(a, b) {\r\n  a + b\r\n}\r\nadd(20, 22)\r\n";
-    run_stream(&mut rt, &input[..], &mut stdout, &mut stderr).unwrap();
+    run_stream(&mut rt, &input[..], &mut stdout, &mut stderr, false).unwrap();
     assert_eq!(String::from_utf8(stdout).unwrap(), "=> nil\n=> 42\n");
     assert!(stderr.is_empty());
 
@@ -1027,7 +1053,7 @@ fn repl_stream_source_budget_preserves_exact_limit_multiline_and_unlimited() {
         "#{}\r\n1 + 1\n",
         "a".repeat(flare::DEFAULT_MAX_SOURCE_BYTES + 32)
     );
-    run_stream(&mut rt, input.as_bytes(), &mut stdout, &mut stderr).unwrap();
+    run_stream(&mut rt, input.as_bytes(), &mut stdout, &mut stderr, false).unwrap();
     assert_eq!(String::from_utf8(stdout).unwrap(), "=> nil\n=> 2\n");
     assert!(stderr.is_empty());
 }
@@ -1051,6 +1077,7 @@ fn repl_result_display_respects_max_string_bytes_in_stream_and_interactive() {
         input.as_bytes(),
         &mut stream_stdout,
         &mut stream_stderr,
+        false,
     )
     .unwrap();
     assert_eq!(String::from_utf8(stream_stdout).unwrap(), expected_stdout);
@@ -1069,6 +1096,7 @@ fn repl_result_display_respects_max_string_bytes_in_stream_and_interactive() {
         |_entry| {},
         &mut interactive_stdout,
         &mut interactive_stderr,
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -1112,6 +1140,7 @@ fn repl_skips_history_for_wrapper_auth_calls_rejected_by_validation() {
         |entry| history.borrow_mut().push(entry.to_string()),
         &mut stdout,
         &mut stderr,
+        false,
     )
     .unwrap();
 
