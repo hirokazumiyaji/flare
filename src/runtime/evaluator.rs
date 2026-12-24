@@ -48,6 +48,7 @@ fn attach_stmt_span(err: Box<dyn Error>, span: Span) -> Box<dyn Error> {
         },
     }
 }
+use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::firestore::QueryResultLimitExceeded;
 use crate::runtime::builtins::auth::auth_session_field;
 use crate::runtime::builtins::storage::forbid_storage_in_batch_or_transaction;
@@ -506,10 +507,9 @@ impl Evaluator<'_> {
             // validator と共有し、走査スタックを確保しない高速経路を保つ。
             value::check_leaf_value_limits(
                 value,
-                self.limits.max_value_nodes,
+                self.limits.value_cost(),
                 self.limits.max_string_bytes,
                 self.limits.max_bytes_size,
-                self.limits.max_value_bytes,
             )
             .map_err(|e| BudgetError::new(e.to_string()))?;
             return Ok(());
@@ -525,72 +525,6 @@ impl Evaluator<'_> {
         .map_err(|e| BudgetError::new(e.to_string()))?;
         self.usage.max_value_depth = self.usage.max_value_depth.max(observed_depth);
         Ok(())
-    }
-
-    /// Charge `added` content bytes against a container-under-construction's
-    /// running total.
-    ///
-    /// Callers pass each element exactly once, right before appending it, so
-    /// the aggregate budget fires as soon as the budget is crossed instead of
-    /// after a whole multi-gigabyte value has been built. The walk that
-    /// produces `added` is linear (see [`value::value_bytes`]), never
-    /// quadratic in the constructed size.
-    pub(super) fn charge_value_bytes(
-        &self,
-        total: &mut usize,
-        added: usize,
-    ) -> Result<(), Box<dyn Error>> {
-        let Some(max) = self.limits.max_value_bytes else {
-            return Ok(());
-        };
-        *total = total.saturating_add(added);
-        if *total > max {
-            return Err(BudgetError::new(format!("value byte limit exceeded (max {max})")).into());
-        }
-        Ok(())
-    }
-
-    /// Charge the whole content of `value` (see [`value::value_bytes`])
-    /// against a container-under-construction's running total.
-    pub(super) fn charge_value_tree(
-        &self,
-        total: &mut usize,
-        value: &Value,
-    ) -> Result<(), Box<dyn Error>> {
-        if self.limits.max_value_bytes.is_none() {
-            return Ok(());
-        }
-        self.charge_value_bytes(total, value::value_bytes(value))
-    }
-
-    /// Charge `added` nodes against `max_value_nodes` for a multi-value
-    /// aggregate (argument tuple, literal container, accumulated method
-    /// result, or temporary sort keys).
-    pub(super) fn charge_value_node_count(
-        &self,
-        total: &mut usize,
-        added: usize,
-    ) -> Result<(), Box<dyn Error>> {
-        let Some(max) = self.limits.max_value_nodes else {
-            return Ok(());
-        };
-        *total = total.saturating_add(added);
-        if *total > max {
-            return Err(BudgetError::new(format!("value node limit exceeded (max {max})")).into());
-        }
-        Ok(())
-    }
-
-    /// Charge the nodes of one value being appended to an aggregate.
-    pub(super) fn charge_value_subtree_nodes(
-        &self,
-        total: &mut usize,
-        value: &Value,
-    ) -> Result<(), Box<dyn Error>> {
-        if self.limits.max_value_nodes.is_none() {
-            return Ok(());
-        }
-        self.charge_value_node_count(total, value::value_nodes(value))
     }
 
     pub(super) fn eval_stmt(&mut self, stmt: &Stmt) -> Result<ExecFlow, Box<dyn Error>> {
@@ -954,38 +888,6 @@ impl Evaluator<'_> {
                             }
                         }
                     }
-                    if let (Value::Array(a), Value::Array(b)) = (&l, &r) {
-                        if self.limits.max_value_nodes.is_some()
-                            || self.limits.max_value_depth.is_some()
-                        {
-                            let mut count = 1usize;
-                            let mut stack: Vec<(&Value, usize)> =
-                                a.iter().chain(b.iter()).map(|v| (v, 1usize)).collect();
-                            while let Some((val, depth)) = stack.pop() {
-                                if let Some(max) = self.limits.max_value_depth {
-                                    if depth > max {
-                                        return Err(BudgetError::new(format!(
-                                            "value nesting limit exceeded (max {max})"
-                                        ))
-                                        .into());
-                                    }
-                                }
-                                if let Some(max) = self.limits.max_value_nodes {
-                                    count = count.saturating_add(1);
-                                    if count > max {
-                                        return Err(BudgetError::new(format!(
-                                            "value node limit exceeded (max {max})"
-                                        ))
-                                        .into());
-                                    }
-                                }
-                                let child_depth = depth.saturating_add(1);
-                                if let Some(children) = val.children() {
-                                    stack.extend(children.map(|v| (v, child_depth)));
-                                }
-                            }
-                        }
-                    }
                 }
                 eval_binary(l, *op, r).map(ExecFlow::Value)
             }
@@ -1014,20 +916,18 @@ impl Evaluator<'_> {
             unreachable!()
         };
         let mut out = BTreeMap::new();
-        // The aggregate byte budget is charged per entry, key included (keys
-        // are part of the runtime `Value` tree), so a map cannot be used to
-        // clone a large value past the budget.
-        let mut bytes = 0usize;
-        let mut nodes = 1usize;
+        let mut budget = TreeBudget::container(self.limits.value_cost());
         for (index, (k, expr)) in entries.iter().enumerate() {
             if index & 1023 == 0 {
                 self.check_wall_clock()?;
             }
-            self.charge_value_bytes(&mut bytes, k.len())?;
+            budget.charge(ValueCost {
+                nodes: 0,
+                bytes: k.len(),
+            })?;
             match self.eval_expr(expr)? {
                 ExecFlow::Value(v) => {
-                    self.charge_value_tree(&mut bytes, &v)?;
-                    self.charge_value_subtree_nodes(&mut nodes, &v)?;
+                    budget.charge_value(&v)?;
                     out.insert(k.clone(), v);
                 }
                 flow @ ExecFlow::Return(_) => return Ok(flow),
@@ -1041,19 +941,14 @@ impl Evaluator<'_> {
             unreachable!()
         };
         let mut out = vec![];
-        // Charge each element as it is appended: `[b, b, ...]` must fail on
-        // the element that crosses the budget, before the rest of the clones
-        // are allocated.
-        let mut bytes = 0usize;
-        let mut nodes = 1usize;
+        let mut budget = TreeBudget::container(self.limits.value_cost());
         for (index, item) in items.iter().enumerate() {
             if index & 1023 == 0 {
                 self.check_wall_clock()?;
             }
             match self.eval_expr(item)? {
                 ExecFlow::Value(v) => {
-                    self.charge_value_tree(&mut bytes, &v)?;
-                    self.charge_value_subtree_nodes(&mut nodes, &v)?;
+                    budget.charge_value(&v)?;
                     out.push(v);
                 }
                 flow @ ExecFlow::Return(_) => return Ok(flow),
@@ -1474,13 +1369,9 @@ impl Evaluator<'_> {
     ) -> Result<ControlFlow<ExecFlow, CallArgValues>, Box<dyn Error>> {
         let mut argv = vec![];
         let mut kw = BTreeMap::new();
-        // The evaluated argument tuple is itself a value tree: every element
-        // an attacker clones into it counts, so `array(b, b, ...)` stops on the
-        // argument that crosses the aggregate budget rather than after all of
-        // them have been materialized. A flat argument list can also span a
-        // long evaluation interval, so the wall clock is re-checked here.
-        let mut arg_bytes = 0usize;
-        let mut arg_nodes = 0usize;
+        // A flat argument list can span a long evaluation interval, so the
+        // wall clock is re-checked here.
+        let mut budget = TreeBudget::new(self.limits.value_cost());
         for (index, arg) in args.iter().enumerate() {
             if index & 1023 == 0 {
                 self.check_wall_clock()?;
@@ -1488,16 +1379,14 @@ impl Evaluator<'_> {
             match arg {
                 CallArg::Positional(expr) => match self.eval_expr(expr)? {
                     ExecFlow::Value(v) => {
-                        self.charge_value_tree(&mut arg_bytes, &v)?;
-                        self.charge_value_subtree_nodes(&mut arg_nodes, &v)?;
+                        budget.charge_value(&v)?;
                         argv.push(v);
                     }
                     flow @ ExecFlow::Return(_) => return Ok(ControlFlow::Break(flow)),
                 },
                 CallArg::Keyword { name, value } => match self.eval_expr(value)? {
                     ExecFlow::Value(v) => {
-                        self.charge_value_tree(&mut arg_bytes, &v)?;
-                        self.charge_value_subtree_nodes(&mut arg_nodes, &v)?;
+                        budget.charge_value(&v)?;
                         kw.insert(name.clone(), v);
                     }
                     flow @ ExecFlow::Return(_) => return Ok(ControlFlow::Break(flow)),

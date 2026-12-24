@@ -4,7 +4,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::{entity_bytes, prepare_query_filters, validate_write_op, Firestore, WriteOp};
-use crate::limits::{resized_total, SharedByteBudget};
+use crate::domain::accounting::resized_total;
+use crate::error::BackendByteLimitExceeded;
+use crate::limits::SharedByteBudget;
 use crate::value::{QueryRef, QuerySource, Timestamp, Value};
 
 /// in-memory backend が `server_timestamp()` の request time を取得する時計。
@@ -363,7 +365,8 @@ fn apply_writes_in_place(
         undo.push((path.clone(), prev));
         let applied = apply_write_to_docs(docs, op, request_time).and_then(|()| {
             let new_bytes = docs.get(&path).map(|d| entity_bytes(d)).unwrap_or(0);
-            let new_total = resized_total(*total_bytes, prev_bytes, new_bytes, max_total)?;
+            let new_total = resized_total(*total_bytes, prev_bytes, new_bytes, max_total)
+                .map_err(BackendByteLimitExceeded::from)?;
             if let Some(budget) = shared_budget {
                 budget.try_resize(prev_bytes, new_bytes)?;
             }

@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::domain::accounting::{resized_total, CostLimits};
 use crate::error::BackendByteLimitExceeded;
 
 /// Conservative defaults used by the library and the `fl` command line.
@@ -449,6 +450,15 @@ impl RuntimeLimits {
             max_interpolation_depth: self.max_interpolation_depth,
         }
     }
+
+    /// The bounds on one value tree.
+    pub(crate) fn value_cost(&self) -> CostLimits {
+        CostLimits {
+            name: "value",
+            nodes: self.max_value_nodes,
+            bytes: self.max_value_bytes,
+        }
+    }
 }
 
 /// Limits used by the public lexer/parser APIs.
@@ -553,8 +563,8 @@ impl SharedByteBudget {
 
     /// Replace `previous` bytes contributed by one backend with `next` bytes.
     ///
-    /// Returns `Err` without changing the ledger when [`resized_total`]
-    /// refuses the replacement.
+    /// Returns `Err` without changing the ledger when `resized_total` refuses
+    /// the replacement.
     pub(crate) fn try_resize(
         &self,
         previous: usize,
@@ -580,23 +590,6 @@ impl SharedByteBudget {
         } else {
             state.used = state.used.saturating_sub(from - to);
         }
-    }
-}
-
-/// The aggregate after `previous` of the `used` bytes become `next` bytes.
-///
-/// Only growth is checked against `max`: a store left above a lowered ceiling
-/// could otherwise never delete or shrink its way back under it (#562).
-pub(crate) fn resized_total(
-    used: usize,
-    previous: usize,
-    next: usize,
-    max: Option<usize>,
-) -> Result<usize, BackendByteLimitExceeded> {
-    let total = used.saturating_sub(previous).saturating_add(next);
-    match max {
-        Some(max) if next > previous && total > max => Err(BackendByteLimitExceeded { max }),
-        _ => Ok(total),
     }
 }
 
