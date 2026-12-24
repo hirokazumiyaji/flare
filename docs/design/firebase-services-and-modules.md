@@ -1,4 +1,18 @@
-# Design Proposal: Firebase Services and Built-in Modules
+# Design Proposal: Firebase Services and Built-in Modules (Historical)
+
+> **Historical — not current architecture.** This is the pre-implementation
+> design proposal for [Issue #78](https://github.com/hirokazumiyaji/flare/issues/78),
+> captured against baseline `b38bc96` (2026-10). The runtime has since diverged:
+> `Services` now owns an `io: Box<dyn Io>` alongside Firestore / Auth / Storage,
+> `ServiceId` includes `IO`, and both Auth and Storage expose
+> `set_timeout` / `supports_backend_timeout` fed by `RuntimeLimits::backend_timeout`
+> (default 5 s), not the fixed values below. Read it as historical context, not
+> as a map of today's code.
+>
+> For current behaviour and the list of builtins, see
+> [docs/spec.md](../spec.md). For the current implementation, see
+> [src/services.rs](../../src/services.rs) and
+> [src/runtime.rs](../../src/runtime.rs).
 
 Applies to [Issue #78](https://github.com/hirokazumiyaji/flare/issues/78).
 
