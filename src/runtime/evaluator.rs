@@ -155,7 +155,7 @@ impl<'guard, 'runtime> StagedBlockGuard<'guard, 'runtime> {
             .take()
             .expect("staged block writes taken more than once");
         match std::mem::replace(&mut self.runtime.exec, prev) {
-            ExecCtx::Batch { writes } | ExecCtx::Transaction { writes } => writes,
+            ExecCtx::Batch(staged) | ExecCtx::Transaction(staged) => staged.into_writes(),
             ExecCtx::Normal => unreachable!("exec ctx changed inside batch/transaction"),
         }
     }
@@ -168,7 +168,7 @@ impl Drop for StagedBlockGuard<'_, '_> {
             let staged = std::mem::replace(&mut self.runtime.exec, prev);
             // A panic skipped the caller's abort path. Clear the backend txn
             // so the next begin does not see "already in transaction".
-            if matches!(staged, ExecCtx::Transaction { .. }) {
+            if matches!(staged, ExecCtx::Transaction(_)) {
                 self.runtime.abort_transaction_best_effort();
             }
         }
@@ -580,8 +580,8 @@ impl Evaluator<'_> {
 
     pub(super) fn forbid_query_in_batch_or_transaction(&self) -> Result<(), Box<dyn Error>> {
         match self.exec {
-            ExecCtx::Batch { .. } => Err(RuntimeError::QueryInBatch.into()),
-            ExecCtx::Transaction { .. } => Err(RuntimeError::QueryInTransaction.into()),
+            ExecCtx::Batch(_) => Err(RuntimeError::QueryInBatch.into()),
+            ExecCtx::Transaction(_) => Err(RuntimeError::QueryInTransaction.into()),
             ExecCtx::Normal => Ok(()),
         }
     }
@@ -639,8 +639,8 @@ impl Evaluator<'_> {
                 // backend deadline configured in `with_limits`.
                 result
             }
-            ExecCtx::Batch { writes } | ExecCtx::Transaction { writes } => {
-                writes.push(op);
+            ExecCtx::Batch(staged) | ExecCtx::Transaction(staged) => {
+                staged.push(op).map_err(BudgetError::from)?;
                 Ok(())
             }
         }
@@ -1033,9 +1033,9 @@ impl Evaluator<'_> {
         else {
             unreachable!()
         };
-        let prev_writes_len = match &self.exec {
-            ExecCtx::Batch { writes } | ExecCtx::Transaction { writes } => Some(writes.len()),
-            ExecCtx::Normal => None,
+        let staged_before = match &self.exec {
+            ExecCtx::Batch(staged) | ExecCtx::Transaction(staged) => staged.len(),
+            ExecCtx::Normal => 0,
         };
         let scope = ScopeGuard::block(self);
         let try_result = scope.runtime.eval_block(try_body);
@@ -1050,13 +1050,8 @@ impl Evaluator<'_> {
                 // Discard any staged Firestore writes buffered during the failed try body,
                 // preserving writes staged before entering try. Unstaged side effects (e.g., File I/O)
                 // are outside the transaction buffer and cannot be rolled back.
-                if let Some(prev_len) = prev_writes_len {
-                    match &mut self.exec {
-                        ExecCtx::Batch { writes } | ExecCtx::Transaction { writes } => {
-                            writes.truncate(prev_len);
-                        }
-                        ExecCtx::Normal => {}
-                    }
+                if let ExecCtx::Batch(staged) | ExecCtx::Transaction(staged) = &mut self.exec {
+                    staged.truncate(staged_before);
                 }
 
                 let (kind_str, message_str, code) =
@@ -1363,8 +1358,8 @@ impl Evaluator<'_> {
         });
         if is_document_get {
             match &self.exec {
-                ExecCtx::Batch { .. } => return Err(RuntimeError::GetInBatch.into()),
-                ExecCtx::Transaction { writes } if !writes.is_empty() => {
+                ExecCtx::Batch(_) => return Err(RuntimeError::GetInBatch.into()),
+                ExecCtx::Transaction(staged) if !staged.is_empty() => {
                     return Err(RuntimeError::GetAfterWriteInTransaction.into());
                 }
                 _ => {}

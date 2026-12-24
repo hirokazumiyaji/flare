@@ -44,7 +44,7 @@ pub(crate) fn document_bytes(path: &str, fields: &BTreeMap<String, Value>) -> us
     total
 }
 
-/// Shared aggregate byte ledger for the in-memory backends.
+/// Shared aggregate byte ledger for the in-memory backends and staged writes.
 ///
 /// The runtime attaches one ledger to all of them, so that
 /// `RuntimeLimits::max_in_memory_backend_bytes` bounds them together. It is
@@ -88,7 +88,7 @@ impl SharedByteBudget {
     }
 }
 
-/// What one in-memory store holds, counted in exactly one ledger until it is
+/// What one holder of records has, counted in exactly one ledger until it is
 /// dropped.
 #[derive(Debug)]
 pub(crate) struct MemoryShare {

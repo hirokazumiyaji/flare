@@ -4,3 +4,4 @@
 pub(crate) mod accounting;
 pub(crate) mod bindings;
 pub(crate) mod memory;
+pub(crate) mod staging;

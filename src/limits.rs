@@ -235,7 +235,8 @@ pub struct RuntimeLimits {
     /// Maximum number of bytes allowed for one file read or write.
     pub max_file_io_bytes: Option<usize>,
     /// Maximum estimated memory of the in-memory Firestore documents, Storage
-    /// objects, and Auth users together.
+    /// objects, and Auth users together, plus the writes that an open `batch`
+    /// or `transaction` block has staged for any backend.
     ///
     /// Content counts its length, and every value, name, and string adds 64
     /// bytes; every document, Map, object, and user adds 512.
@@ -246,8 +247,8 @@ pub struct RuntimeLimits {
     /// Only growth is refused, so lowering it below current usage still
     /// lets scripts delete and shrink.
     /// Exceeding it is a positioned, uncatchable `BudgetError`
-    /// (`in-memory backend byte limit exceeded (max N)`). Does not apply
-    /// to the emulator backends, which the real server bounds.
+    /// (`in-memory backend byte limit exceeded (max N)`). Does not cover what
+    /// an emulator stores, which the real server bounds.
     pub max_in_memory_backend_bytes: Option<usize>,
 }
 

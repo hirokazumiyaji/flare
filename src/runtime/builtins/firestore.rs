@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::ast::Block;
+use crate::domain::staging::StagedWrites;
 use crate::firestore::{validate_merge_set_expansion, validate_write_data, WriteOp};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
@@ -59,13 +60,13 @@ pub fn builtin_get(
     let path = expect_doc_path(args.first())?;
     rt.check_wall_clock()?;
     let v = match &rt.exec {
-        ExecCtx::Batch { .. } => {
+        ExecCtx::Batch(_) => {
             return Err(RuntimeError::GetInBatch.into());
         }
-        ExecCtx::Transaction { writes } if !writes.is_empty() => {
+        ExecCtx::Transaction(staged) if !staged.is_empty() => {
             return Err(RuntimeError::GetAfterWriteInTransaction.into());
         }
-        ExecCtx::Transaction { .. } => rt
+        ExecCtx::Transaction(_) => rt
             .services
             .firestore
             .transaction_get(path)
@@ -90,11 +91,12 @@ pub fn builtin_set(
     kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let path = expect_doc_path(args.first())?.to_string();
-    let data = expect_map(args.get(1))?.clone();
-    let merge = match (args.get(2), kwargs.get("merge")) {
+    let mut args = args.into_iter();
+    let path = expect_doc_path(args.next().as_ref())?.to_string();
+    let data = expect_map(args.next())?;
+    let merge = match (args.next(), kwargs.get("merge")) {
         (_, Some(Value::Bool(v))) => *v,
-        (Some(Value::Bool(v)), None) => *v,
+        (Some(Value::Bool(v)), None) => v,
         (None, None) => false,
         _ => return Err("set merge must be bool".into()),
     };
@@ -114,8 +116,9 @@ pub fn builtin_update(
     _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let path = expect_doc_path(args.first())?.to_string();
-    let data = expect_map(args.get(1))?.clone();
+    let mut args = args.into_iter();
+    let path = expect_doc_path(args.next().as_ref())?.to_string();
+    let data = expect_map(args.next())?;
     validate_write_data(&data, true)?;
     rt.dispatch_write(WriteOp::Update { path, data })?;
     Ok(ExecFlow::Value(Value::Nil))
@@ -144,7 +147,8 @@ pub fn builtin_batch(
     if !stmts.params.is_empty() {
         return Err(RuntimeError::BlockTakesNoParameters("batch".to_string()).into());
     }
-    let (flow, writes) = rt.run_staged_block(ExecCtx::Batch { writes: vec![] }, &stmts.body);
+    let staged = StagedWrites::new(rt.backend_memory.clone());
+    let (flow, writes) = rt.run_staged_block(ExecCtx::Batch(staged), &stmts.body);
     let flow = flow?;
     rt.check_wall_clock()?;
     // `apply` は永続書き込みなので、ここでは wall-clock を再検査しない。
@@ -183,7 +187,8 @@ pub fn builtin_transaction(
         rt.abort_transaction_best_effort();
         return Err(e);
     }
-    let (flow, writes) = rt.run_staged_block(ExecCtx::Transaction { writes: vec![] }, &stmts.body);
+    let staged = StagedWrites::new(rt.backend_memory.clone());
+    let (flow, writes) = rt.run_staged_block(ExecCtx::Transaction(staged), &stmts.body);
     match flow {
         Ok(flow) => {
             // commit 前の budget 超過でも transaction を開いたままにしない。
