@@ -2,3 +2,4 @@
 //! builtins, and the in-memory backends.
 
 pub(crate) mod accounting;
+pub(crate) mod bindings;
