@@ -70,6 +70,15 @@ pub struct Runtime<F: Firestore, S: Storage = InMemoryStorage> {
 
 impl<F: Firestore> Runtime<F, InMemoryStorage> {
     /// Construct a runtime with conservative, finite limits.
+    ///
+    /// The underlying [`Services`] is [`Services::in_memory`], which pairs
+    /// the supplied Firestore backend with an in-memory Storage / Auth and
+    /// **real host file I/O** via [`crate::StdIo`]. Scripts that call
+    /// `IO.File.read` / `IO.File.write` can therefore reach the host
+    /// filesystem within [`RuntimeLimits::max_file_io_bytes`]. For
+    /// sandboxing, build [`Services::sandboxed`] (or
+    /// `Services::in_memory().with_io(UnavailableIO)`) and call
+    /// [`Runtime::from_services`].
     pub fn new(fs: F) -> Self {
         Self::with_limits(fs, RuntimeLimits::default())
     }

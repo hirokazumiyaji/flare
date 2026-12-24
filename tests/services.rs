@@ -218,6 +218,40 @@ fn runtime_keeps_auth_session_and_resets_usage_across_runs() {
 }
 
 #[test]
+fn services_sandboxed_blocks_file_io_but_keeps_other_services_available() {
+    for (source, expected_service) in [
+        ("File.read(\"x\")", ServiceId::IO),
+        ("File.write(\"x\", \"y\")", ServiceId::IO),
+        ("IO.File.read(\"x\")", ServiceId::IO),
+        ("IO.File.write(\"x\", \"y\")", ServiceId::IO),
+    ] {
+        let err = run_script_with_services(source, Services::sandboxed()).unwrap_err();
+        let capability = err
+            .downcast_ref::<CapabilityError>()
+            .unwrap_or_else(|| panic!("{source}: expected CapabilityError, got {err}"));
+        assert_eq!(capability.service, expected_service, "{source}: {err}");
+    }
+
+    // The in-memory services remain available in a sandboxed configuration
+    // so scripts can still use Firestore, Auth, Storage, and codecs.
+    let value = run_script_with_services(
+        r#"
+        set("users/a", {n: 1})
+        auth_sign_up("user@example.com", "password")
+        [get("users/a")["n"], auth_current_user()["email"], JSON.generate({ok: true})]
+        "#,
+        Services::sandboxed(),
+    )
+    .unwrap();
+    let Value::Array(items) = value else {
+        panic!("expected array result");
+    };
+    assert_eq!(items[0], Value::Int(1));
+    assert_eq!(items[1], Value::Str("user@example.com".to_string()));
+    assert_eq!(items[2], Value::Str("{\"ok\":true}".to_string()));
+}
+
+#[test]
 fn unavailable_services_report_typed_errors_with_source_spans() {
     for (source, service) in [
         ("set(\"users/a\", {n: 1})", ServiceId::Firestore),

@@ -25,6 +25,16 @@ pub(crate) struct ServiceAccess<'a> {
 }
 
 impl Services<InMemoryFirestore, InMemoryStorage> {
+    /// In-memory Firestore / Storage / Auth, plus **real host file I/O**
+    /// through [`StdIo`]. Scripts that call `IO.File.read` or `IO.File.write`
+    /// can read and write arbitrary paths on the host filesystem subject to
+    /// [`crate::RuntimeLimits::max_file_io_bytes`]. The `in_memory` name
+    /// refers only to the three service backends, not to file I/O.
+    ///
+    /// For untrusted scripts or embedded sandboxes, prefer
+    /// [`Services::sandboxed`], which replaces `StdIo` with
+    /// [`UnavailableIO`] so every file-I/O builtin reports
+    /// `CapabilityError(ServiceId::IO)` before touching the host.
     pub fn in_memory() -> Self {
         Self {
             firestore: InMemoryFirestore::default(),
@@ -33,6 +43,32 @@ impl Services<InMemoryFirestore, InMemoryStorage> {
             io: Box::new(StdIo),
             project: ProjectConfig::default(),
         }
+    }
+
+    /// A sandboxed `Services` for untrusted scripts: in-memory Firestore,
+    /// Storage, and Auth, and [`UnavailableIO`] in place of [`StdIo`] so
+    /// `IO.File.read`, `IO.File.write`, and `IO.File.exists?` all return a
+    /// `CapabilityError(ServiceId::IO)` before any argument side effects or
+    /// host filesystem access. Data codecs (`JSON.*`, `YAML.*`, `CSV.*`)
+    /// remain available because they never touch the filesystem.
+    ///
+    /// Use this for anything that evaluates user-supplied source.
+    ///
+    /// ```
+    /// use flare::{run_script_with_services, CapabilityError, ServiceId, Services};
+    ///
+    /// let err = run_script_with_services(
+    ///     r#"File.write("/tmp/flare-doctest-unused", "nope")"#,
+    ///     Services::sandboxed(),
+    /// )
+    /// .unwrap_err();
+    /// let cap = err
+    ///     .downcast_ref::<CapabilityError>()
+    ///     .expect("sandboxed IO returns a CapabilityError");
+    /// assert_eq!(cap.service, ServiceId::IO);
+    /// ```
+    pub fn sandboxed() -> Self {
+        Self::in_memory().with_io(UnavailableIO)
     }
 }
 
