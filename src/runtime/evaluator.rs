@@ -49,6 +49,7 @@ fn attach_stmt_span(err: Box<dyn Error>, span: Span) -> Box<dyn Error> {
     }
 }
 use crate::domain::accounting::{TreeBudget, ValueCost};
+use crate::domain::bindings::ScopeMark;
 use crate::firestore::QueryResultLimitExceeded;
 use crate::runtime::builtins::auth::auth_session_field;
 use crate::runtime::builtins::storage::forbid_storage_in_batch_or_transaction;
@@ -107,65 +108,25 @@ impl DerefMut for Evaluator<'_> {
 /// and panic unwinding.
 pub(super) struct ScopeGuard<'guard, 'runtime> {
     pub(super) runtime: &'guard mut Evaluator<'runtime>,
-    // `Some` is a function frame and contains the previous frame base. `None`
-    // is a block frame, which is removed from the end on drop.
-    saved_base: Option<usize>,
+    mark: ScopeMark,
 }
 
 impl<'guard, 'runtime> ScopeGuard<'guard, 'runtime> {
     pub(super) fn function(runtime: &'guard mut Evaluator<'runtime>) -> Self {
-        let saved_base = runtime.current_frame_base;
-        runtime.current_frame_base = runtime.scopes.len();
-        runtime.scopes.push(HashMap::new());
-        Self {
-            runtime,
-            saved_base: Some(saved_base),
-        }
+        let mark = runtime.bindings.enter_function();
+        Self { runtime, mark }
     }
 
     pub(super) fn block(runtime: &'guard mut Evaluator<'runtime>) -> Self {
-        runtime.scopes.push(HashMap::new());
-        Self {
-            runtime,
-            saved_base: None,
-        }
+        let mark = runtime.bindings.enter_block();
+        Self { runtime, mark }
     }
 }
 
 impl Drop for ScopeGuard<'_, '_> {
     fn drop(&mut self) {
-        if let Some(saved_base) = self.saved_base {
-            // Keep the caller frames and discard every frame created while the
-            // function was running before restoring the caller frame base.
-            let base = self.runtime.current_frame_base;
-            let removed: Vec<_> = self.runtime.scopes.drain(base..).collect();
-            release_live_bindings(self.runtime, removed);
-            self.runtime.current_frame_base = saved_base;
-        } else if let Some(scope) = self.runtime.scopes.pop() {
-            release_live_bindings(self.runtime, std::iter::once(scope));
-        }
+        self.runtime.bindings.leave(self.mark);
     }
-}
-
-/// Release the live-binding accounting for every binding in `scopes`.
-///
-/// [`ScopeGuard`] (function and block frames) and [`StagedBlockGuard`]
-/// (`batch` / `transaction` frames) both discard bindings through this helper
-/// so the byte and node counters stay in sync on success, error, and panic.
-fn release_live_bindings(
-    runtime: &mut RuntimeState,
-    scopes: impl IntoIterator<Item = HashMap<String, Value>>,
-) {
-    let mut released_bytes: usize = 0;
-    let mut released_nodes: usize = 0;
-    for scope in scopes {
-        for value in scope.values() {
-            released_bytes = released_bytes.saturating_add(value::value_bytes(value));
-            released_nodes = released_nodes.saturating_add(value::value_nodes(value));
-        }
-    }
-    runtime.live_binding_bytes = runtime.live_binding_bytes.saturating_sub(released_bytes);
-    runtime.live_binding_nodes = runtime.live_binding_nodes.saturating_sub(released_nodes);
 }
 
 /// Restores the caller's `exec` and scope depth when a staged batch/transaction
@@ -174,21 +135,17 @@ fn release_live_bindings(
 struct StagedBlockGuard<'guard, 'runtime> {
     runtime: &'guard mut Evaluator<'runtime>,
     prev: Option<ExecCtx>,
-    caller_scope_depth: usize,
+    mark: ScopeMark,
 }
 
 impl<'guard, 'runtime> StagedBlockGuard<'guard, 'runtime> {
-    fn enter(
-        runtime: &'guard mut Evaluator<'runtime>,
-        ctx: ExecCtx,
-        caller_scope_depth: usize,
-    ) -> Self {
+    fn enter(runtime: &'guard mut Evaluator<'runtime>, ctx: ExecCtx) -> Self {
         let prev = std::mem::replace(&mut runtime.exec, ctx);
-        runtime.scopes.push(HashMap::new());
+        let mark = runtime.bindings.enter_block();
         Self {
             runtime,
             prev: Some(prev),
-            caller_scope_depth,
+            mark,
         }
     }
 
@@ -206,19 +163,7 @@ impl<'guard, 'runtime> StagedBlockGuard<'guard, 'runtime> {
 
 impl Drop for StagedBlockGuard<'_, '_> {
     fn drop(&mut self) {
-        // Release every frame the staged block created, not only its own
-        // scope: on an unwind a leaked or caller-visible frame must still be
-        // accounted for exactly once. `truncate` used to drop these bindings
-        // without returning their live-binding bytes or nodes.
-        let removed: Vec<_> = if self.caller_scope_depth < self.runtime.scopes.len() {
-            self.runtime
-                .scopes
-                .drain(self.caller_scope_depth..)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        release_live_bindings(self.runtime, removed);
+        self.runtime.bindings.leave(self.mark);
         if let Some(prev) = self.prev.take() {
             let staged = std::mem::replace(&mut self.runtime.exec, prev);
             // A panic skipped the caller's abort path. Clear the backend txn
@@ -316,7 +261,6 @@ impl Evaluator<'_> {
         }
         self.call_depth = 0;
         self.eval_depth = 0;
-        self.current_frame_base = 0;
         self.execution_active = false;
     }
 
@@ -545,7 +489,7 @@ impl Evaluator<'_> {
         // 変数参照時(Expr::Var)は変数テーブルから読み出されるため構文上区別できる。
         // 一方で fn 定義(Stmt::Def)は定義してもビルトインに隠されて呼び出せないため
         // 禁止している。
-        if self.var_exists(name) && !self.at_repl_top_level() {
+        if self.get_var(name).is_some() && !self.at_repl_top_level() {
             return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
         }
         let flow = self.eval_expr(value)?;
@@ -567,7 +511,7 @@ impl Evaluator<'_> {
         if is_builtin_name(name) {
             return Err(RuntimeError::CannotRedefineBuiltin(name.to_string()).into());
         }
-        if self.var_exists(name) && !self.at_repl_top_level() {
+        if self.get_var(name).is_some() && !self.at_repl_top_level() {
             return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
         }
         // The AST stores the params and body as `Arc<[...]>` (issue #413),
@@ -628,20 +572,8 @@ impl Evaluator<'_> {
         // batch / transaction は呼び出し元を読める字句的な子スコープで
         // 評価する。ブロック内で定義した変数・関数は外へ漏れず、成功・
         // ランタイムエラー/backend エラーのどちらでも同じスコープを片付ける。
-        // Scope frames are balanced by eval_call/call_block before any
-        // fallible work is performed. Record only the caller's depth instead
-        // of deep-cloning every global and local value for each staged block.
-        let caller_scope_depth = self.scopes.len();
-        let mut guard = StagedBlockGuard::enter(self, ctx, caller_scope_depth);
+        let mut guard = StagedBlockGuard::enter(self, ctx);
         let flow = guard.runtime.eval_block(body);
-        // `truncate` would silently discard a frame leaked by a nested call,
-        // so assert the balance explicitly. This only runs in debug builds,
-        // which is where the test suite executes.
-        debug_assert_eq!(
-            guard.runtime.scopes.len(),
-            caller_scope_depth + 1,
-            "staged block must leave the scope stack balanced"
-        );
         let writes = guard.take_writes();
         (flow, writes)
     }
@@ -1547,81 +1479,21 @@ impl Evaluator<'_> {
         result
     }
     pub(super) fn get_var(&self, name: &str) -> Option<&Value> {
-        for scope in self.scopes[self.current_frame_base..].iter().rev() {
-            if let Some(v) = scope.get(name) {
-                return Some(v);
-            }
-        }
-        if self.current_frame_base > 0 {
-            if let Some(v) = self.scopes[0].get(name) {
-                return Some(v);
-            }
-        }
-        None
+        self.bindings.get(name)
     }
 
     pub(super) fn set_var(&mut self, name: &str, value: Value) -> Result<(), Box<dyn Error>> {
-        let is_reassign = self.scopes.last().expect("scope").contains_key(name);
-        if is_reassign && !self.at_repl_top_level() {
+        if self.bindings.in_innermost(name) && !self.at_repl_top_level() {
             return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
         }
-        let added_bytes = value::value_bytes(&value);
-        let added_nodes = value::value_nodes(&value);
-        let (released_bytes, released_nodes) = if is_reassign {
-            self.scopes
-                .last()
-                .expect("scope")
-                .get(name)
-                .map(|previous| (value::value_bytes(previous), value::value_nodes(previous)))
-                .unwrap_or((0, 0))
-        } else {
-            (0, 0)
-        };
-        let new_bytes = self
-            .live_binding_bytes
-            .saturating_sub(released_bytes)
-            .saturating_add(added_bytes);
-        if let Some(max) = self.limits.max_live_binding_bytes {
-            if new_bytes > max {
-                return Err(BudgetError::new(format!(
-                    "live binding byte limit exceeded (max {max})"
-                ))
-                .into());
-            }
-        }
-        let new_nodes = self
-            .live_binding_nodes
-            .saturating_sub(released_nodes)
-            .saturating_add(added_nodes);
-        if let Some(max) = self.limits.max_live_binding_nodes {
-            if new_nodes > max {
-                return Err(BudgetError::new(format!(
-                    "live binding node limit exceeded (max {max})"
-                ))
-                .into());
-            }
-        }
-        self.live_binding_bytes = new_bytes;
-        self.live_binding_nodes = new_nodes;
-        self.scopes
-            .last_mut()
-            .expect("scope")
-            .insert(name.to_string(), value);
-        Ok(())
+        let limits = self.limits.live_binding_cost();
+        self.bindings.bind(name, value, limits)
     }
 
     // The REPL lets the user rebind names at the prompt, so its top-level scope
     // is the one place where reassignment is allowed.
     fn at_repl_top_level(&self) -> bool {
-        self.repl_mode && self.current_frame_base == 0 && self.scopes.len() == 1
-    }
-
-    pub(super) fn var_exists(&self, name: &str) -> bool {
-        self.scopes[self.current_frame_base..]
-            .iter()
-            .rev()
-            .any(|s| s.contains_key(name))
-            || (self.current_frame_base > 0 && self.scopes[0].contains_key(name))
+        self.repl_mode && self.bindings.only_global()
     }
 
     fn require_service(&self, service: ServiceId) -> Result<(), Box<dyn Error>> {

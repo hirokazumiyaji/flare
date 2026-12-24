@@ -2202,3 +2202,16 @@ fn auth_sessions_count_their_user_fields_and_tokens() {
     let err = sign_in_with_string_limit(99).unwrap_err();
     assert_budget_error(err, "string size limit exceeded (max 99)");
 }
+
+#[test]
+fn a_lowered_live_binding_limit_still_lets_the_repl_shrink_a_binding() {
+    let mut rt = runtime_with(RuntimeLimits::default());
+    rt.set_repl_mode(true);
+    rt.run("s = \"xxxxxxxxxx\"\nt = \"yyyyyyyyyy\"").unwrap();
+    rt.set_limits(RuntimeLimits::default().with_max_live_binding_bytes(5));
+
+    rt.run("s = \"xxxx\"").unwrap();
+    let err = rt.run("s = \"xxxxx\"").unwrap_err();
+    assert_budget_error(err, "live binding byte limit exceeded (max 5)");
+    assert_eq!(rt.run("s").unwrap(), Value::Str("xxxx".into()));
+}

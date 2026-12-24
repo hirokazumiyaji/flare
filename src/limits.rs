@@ -205,19 +205,18 @@ pub struct RuntimeLimits {
     pub max_bytes_size: Option<usize>,
     /// Maximum aggregate content bytes across every live variable binding.
     ///
-    /// Charged at `set_var` and released when the scope is dropped.
-    /// Exceeding it is a positioned, uncatchable `BudgetError`:
-    /// `live binding byte limit exceeded (max N)`.
+    /// Charged when a name is bound and released when its scope ends. Only
+    /// growth is refused, so lowering it below current use still lets the REPL
+    /// rebind a name to something smaller. Exceeding it is a positioned,
+    /// uncatchable `BudgetError`: `live binding byte limit exceeded (max N)`.
     pub max_live_binding_bytes: Option<usize>,
     /// Maximum aggregate node count across every live variable and parameter
     /// binding.
     ///
     /// Counts the same nodes as [`Self::max_value_nodes`]: the root of each
-    /// bound value is one node and every child adds one. Charged at `set_var`
-    /// (REPL reassignment subtracts the previous value's nodes first) and
-    /// released when the enclosing function, block, `batch`, or `transaction`
-    /// scope is dropped. Exceeding it is a positioned, uncatchable
-    /// `BudgetError`: `live binding node limit exceeded (max N)`.
+    /// bound value is one node and every child adds one. Charged and released
+    /// like [`Self::max_live_binding_bytes`]. Exceeding it is a positioned,
+    /// uncatchable `BudgetError`: `live binding node limit exceeded (max N)`.
     pub max_live_binding_nodes: Option<usize>,
     /// Per-call timeout propagated to Auth, Storage, and (unless overridden by
     /// [`Self::firestore_timeout`]) Firestore.
@@ -453,6 +452,15 @@ impl RuntimeLimits {
             name: "value",
             nodes: self.max_value_nodes,
             bytes: self.max_value_bytes,
+        }
+    }
+
+    /// The bounds on everything bound to a variable at the same time.
+    pub(crate) fn live_binding_cost(&self) -> CostLimits {
+        CostLimits {
+            name: "live binding",
+            nodes: self.max_live_binding_nodes,
+            bytes: self.max_live_binding_bytes,
         }
     }
 }

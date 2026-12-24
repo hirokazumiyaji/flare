@@ -1,6 +1,6 @@
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::HashSet;
-use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::time::{Duration, Instant};
 
@@ -288,11 +288,7 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
     }
 
     pub fn global_variable_names(&self) -> Vec<String> {
-        self.state
-            .scopes
-            .first()
-            .map(|s| s.keys().cloned().collect())
-            .unwrap_or_default()
+        self.state.bindings.global_names().cloned().collect()
     }
 
     pub fn run(&mut self, source: &str) -> Result<Value, Box<dyn Error>> {
@@ -1143,18 +1139,15 @@ mod tests {
     #[test]
     fn scope_guards_restore_after_binding_error() {
         let mut runtime = Runtime::new(InMemoryFirestore::default());
-        runtime.state.scopes.push(std::collections::HashMap::from([(
-            "caller".to_string(),
-            Value::Int(7),
-        )]));
+        let mut evaluator = runtime.evaluator();
+        let caller = evaluator.bindings.enter_block();
+        evaluator.set_var("caller", Value::Int(7)).unwrap();
 
         {
-            let mut evaluator = runtime.evaluator();
             let scope = ScopeGuard::function(&mut evaluator);
             scope.runtime.set_var("param", Value::Int(1)).unwrap();
             assert!(scope.runtime.set_var("param", Value::Int(2)).is_err());
         }
-        let mut evaluator = runtime.evaluator();
         assert_eq!(evaluator.get_var("caller"), Some(&Value::Int(7)));
         assert!(evaluator.get_var("param").is_none());
 
@@ -1165,7 +1158,7 @@ mod tests {
         }
         assert_eq!(evaluator.get_var("caller"), Some(&Value::Int(7)));
         assert!(evaluator.get_var("item").is_none());
-        evaluator.scopes.pop();
+        evaluator.bindings.leave(caller);
     }
 
     #[test]
@@ -1240,7 +1233,7 @@ mod tests {
         assert!(result.is_err());
 
         assert!(matches!(runtime.state.exec, ExecCtx::Normal));
-        assert_eq!(runtime.state.scopes.len(), 1);
+        assert!(runtime.state.bindings.only_global());
         assert!(!runtime.state.execution_active);
         assert!(!runtime.services.firestore.in_tx);
         assert!(runtime.services.firestore.aborted);
