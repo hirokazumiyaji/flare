@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use crate::domain::bindings::Bindings;
+use crate::domain::memory::SharedByteBudget;
 use crate::limits::{RuntimeLimits, RuntimeUsage};
 
 use super::ExecCtx;
@@ -10,6 +11,8 @@ pub(crate) struct RuntimeState {
     pub(super) exec: ExecCtx,
     pub(super) pending_rollback: bool,
     pub(super) limits: RuntimeLimits,
+    /// Shared by the in-memory backends and the writes of an open block.
+    pub(super) backend_memory: SharedByteBudget,
     pub(super) usage: RuntimeUsage,
     pub(super) call_depth: usize,
     pub(super) eval_depth: usize,
@@ -30,6 +33,7 @@ impl RuntimeState {
             exec: ExecCtx::Normal,
             pending_rollback: false,
             limits,
+            backend_memory: SharedByteBudget::new(limits.max_in_memory_backend_bytes),
             usage: RuntimeUsage::default(),
             call_depth: 0,
             eval_depth: 0,

@@ -98,8 +98,8 @@ pub fn builtin_storage_delete(
 
 pub fn forbid_storage_in_batch_or_transaction(rt: &Evaluator<'_>) -> Result<(), Box<dyn Error>> {
     match rt.exec {
-        ExecCtx::Batch { .. } => Err(RuntimeError::StorageInBatch.into()),
-        ExecCtx::Transaction { .. } => Err(RuntimeError::StorageInTransaction.into()),
+        ExecCtx::Batch(_) => Err(RuntimeError::StorageInBatch.into()),
+        ExecCtx::Transaction(_) => Err(RuntimeError::StorageInTransaction.into()),
         ExecCtx::Normal => Ok(()),
     }
 }

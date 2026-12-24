@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use crate::ast::{BinOp, Block, Expr, Stmt};
 use crate::auth::Auth;
+use crate::domain::staging::StagedWrites;
 use crate::error::{BudgetError, CapabilityError, FlareError, ServiceId, Span, UserRaisedError};
 use crate::firestore::{
     validate_document_path_elements, validate_firestore_id, Firestore, WriteOp,
 };
-use crate::limits::{RuntimeLimits, RuntimeUsage, SharedByteBudget};
+use crate::limits::{RuntimeLimits, RuntimeUsage};
 use crate::parser::Parser;
 use crate::services::ServiceAccess;
 use crate::services::Services;
@@ -38,14 +39,13 @@ use state::RuntimeState;
 
 pub(crate) enum ExecCtx {
     Normal,
-    Batch { writes: Vec<WriteOp> },
-    Transaction { writes: Vec<WriteOp> },
+    Batch(StagedWrites),
+    Transaction(StagedWrites),
 }
 
 pub struct Runtime<F: Firestore, S: Storage = InMemoryStorage> {
     services: Services<F, S>,
     state: RuntimeState,
-    shared_budget: SharedByteBudget,
 }
 
 impl<F: Firestore> Runtime<F, InMemoryStorage> {
@@ -123,7 +123,6 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         let mut runtime = Self {
             services,
             state: RuntimeState::new(limits),
-            shared_budget: SharedByteBudget::new(None),
         };
         runtime.set_limits(limits);
         runtime
@@ -181,8 +180,8 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
 
     pub fn set_limits(&mut self, limits: RuntimeLimits) {
         self.state.limits = limits;
-        self.shared_budget
-            .set_max(limits.max_in_memory_backend_bytes);
+        let memory = &self.state.backend_memory;
+        memory.set_max(limits.max_in_memory_backend_bytes);
 
         let firestore = &mut self.services.firestore;
         // Firestore may carry its own deadline (the CLI resolves it from
@@ -196,16 +195,16 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
                 .max_value_depth
                 .unwrap_or(crate::limits::DEFAULT_MAX_VALUE_DEPTH),
         );
-        firestore.set_shared_memory_budget(self.shared_budget.clone());
+        firestore.set_shared_memory_budget(memory.clone());
 
         let auth = &mut self.services.auth;
         auth.set_timeout(limits.backend_timeout);
-        auth.set_shared_memory_budget(self.shared_budget.clone());
+        auth.set_shared_memory_budget(memory.clone());
 
         let storage = &mut self.services.storage;
         storage.set_timeout(limits.backend_timeout);
         storage.set_max_bytes_size(limits.max_bytes_size);
-        storage.set_shared_memory_budget(self.shared_budget.clone());
+        storage.set_shared_memory_budget(memory.clone());
     }
 
     /// Return a snapshot of the counters consumed by the most recent run.
@@ -360,7 +359,7 @@ pub(crate) fn expect_int(v: Option<&Value>) -> Result<i64, Box<dyn Error>> {
     }
 }
 
-pub(crate) fn expect_map(v: Option<&Value>) -> Result<&BTreeMap<String, Value>, Box<dyn Error>> {
+pub(crate) fn expect_map(v: Option<Value>) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
     match v {
         Some(Value::Map(m)) => Ok(m),
         _ => Err("expected map argument".into()),

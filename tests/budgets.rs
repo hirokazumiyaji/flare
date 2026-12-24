@@ -1873,8 +1873,8 @@ fn with_memory_ceiling(limit: usize) -> RuntimeLimits {
     RuntimeLimits::default().with_max_in_memory_backend_bytes(limit)
 }
 
-/// What the stores hold after `script`, as the smallest ceiling it runs under.
-/// Only meaningful for a script that never holds more than it ends with.
+/// The most that is held at any time while `script` runs, as the smallest
+/// ceiling it runs under.
 fn memory_needed(script: &str) -> usize {
     let runs = |limit| runtime_with(with_memory_ceiling(limit)).run(script).is_ok();
     let (mut refused, mut enough) = (0, 1 << 24);
@@ -2007,6 +2007,95 @@ fn all_in_memory_backends_share_one_byte_ceiling() {
         let mut rt = runtime_with(with_memory_ceiling(all - 1));
         rt.run(&order[..2].join("\n")).unwrap();
         assert_ceiling_refuses(&mut rt, order[2], all - 1);
+    }
+}
+
+const STAGING_BLOCKS: [&str; 2] = ["batch", "transaction"];
+
+#[test]
+fn staged_writes_count_until_they_are_undone_or_committed() {
+    // #547: a block could hold any amount of memory until its commit.
+    let set_a = r#"set("c/a", {v: "document"})"#;
+    let set_b = r#"set("c/b", {v: "document"})"#;
+    let update_a = r#"update("c/a", {v: "document"})"#;
+    let delete_a = r#"delete("c/a")"#;
+    let undone = format!("try {{ {set_b}\n raise(\"undo\") }} rescue {{ nil }}");
+    let one = memory_needed(set_a);
+    let empty = memory_needed(r#"set("c/a", {})"#);
+    for block in STAGING_BLOCKS {
+        for (script, expected) in [
+            (format!("{block} {{ {set_a} }}"), one),
+            (format!("{block} {{ {set_a}\n{set_b} }}"), 2 * one),
+            // Both writes wait, although only one document will be left.
+            (format!("{block} {{ {set_a}\n{set_a} }}"), 2 * one),
+            // Undoing gives back `set_b`, but not the `set_a` before it.
+            (
+                format!("{block} {{ {set_a}\n{undone}\n{set_b}\n{set_b} }}"),
+                3 * one,
+            ),
+            // A stored document stays until the commit replaces it.
+            (format!("{set_a}\n{block} {{ {update_a} }}"), 2 * one),
+            (
+                format!("{set_a}\n{block} {{ {delete_a} }}\n{set_a}"),
+                one + empty,
+            ),
+            (
+                format!("{block} {{ {set_a} }}\n{block} {{ {set_b} }}"),
+                2 * one,
+            ),
+        ] {
+            assert_eq!(memory_needed(&script), expected, "{script}");
+        }
+    }
+}
+
+#[test]
+fn a_block_over_the_memory_ceiling_fails_at_the_write_and_keeps_nothing() {
+    let set = r#"set("c/a", {v: "document"})"#;
+    let one = memory_needed(set);
+    let limit = 2 * one - 1;
+    for block in STAGING_BLOCKS {
+        let mut rt = runtime_with(with_memory_ceiling(limit));
+        let script = format!("{block} {{\n  {set}\n  try {{ {set} }} rescue {{ nil }}\n}}");
+        let err = rt.run(&script).unwrap_err();
+        assert!(err.to_string().starts_with("3:9: "), "{err}");
+        assert_budget_error(err, "in-memory backend byte limit exceeded");
+        assert_eq!(rt.run(r#"get("c/a")"#).unwrap(), Value::Nil);
+        rt.run(&format!("{block} {{ {set} }}")).unwrap();
+    }
+}
+
+#[test]
+fn a_panic_in_a_block_releases_its_staged_writes() {
+    struct PanickingIo;
+    impl flare::Io for PanickingIo {
+        fn read(
+            &self,
+            _path: &std::path::Path,
+            _max_bytes: Option<usize>,
+        ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            panic!("read panic")
+        }
+        fn write(
+            &mut self,
+            _path: &std::path::Path,
+            _content: &[u8],
+            _max_bytes: Option<usize>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    let set = r#"set("c/a", {v: "document"})"#;
+    let read = r#"IO.File.read("x")"#;
+    let limits = with_memory_ceiling(memory_needed(set));
+    for block in STAGING_BLOCKS {
+        let services = flare::Services::in_memory().with_io(PanickingIo);
+        let mut rt = Runtime::from_services_with_limits(services, limits);
+        let script = format!("{block} {{ {set}\n{read} }}");
+        let run = std::panic::AssertUnwindSafe(|| rt.run(&script));
+        assert!(std::panic::catch_unwind(run).is_err());
+        rt.run(&format!("{block} {{ {set} }}")).unwrap();
     }
 }
 
