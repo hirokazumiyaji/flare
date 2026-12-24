@@ -588,10 +588,11 @@ impl Parser {
         Ok(Expr::new(ExprKind::Map(entries), span))
     }
     fn parse_map_entries(&mut self) -> Result<Vec<(String, Expr)>, Box<dyn Error>> {
+        let mut seen = HashSet::new();
         self.parse_comma_separated(Token::RBrace, |p| {
+            let span = p.peek_span();
             let key = match p.peek().clone() {
                 Token::Str(parts) => {
-                    let span = p.peek_span();
                     p.bump();
                     match parts.as_slice() {
                         [StrPart::Lit(s)] => s.clone(),
@@ -614,6 +615,7 @@ impl Parser {
                     )
                 }
             };
+            let key = require_unique(&mut seen, key, span, "map key")?;
             p.expect(Token::Colon)?;
             let value = p.parse_expr()?;
             Ok((key, value))
@@ -848,12 +850,7 @@ impl Parser {
     ) -> Result<String, Box<dyn Error>> {
         let span = self.peek_span();
         let name = self.expect_ident()?;
-        if !seen.insert(name.clone()) {
-            return Err(
-                FlareError::parse(format!("duplicate {kind} parameter: {name}"), span).into(),
-            );
-        }
-        Ok(name)
+        require_unique(seen, name, span, &format!("{kind} parameter"))
     }
     fn is_arg_start(&self) -> bool {
         matches!(
@@ -1254,6 +1251,20 @@ impl Parser {
             t => Err(self.parse_err(format!("expected ident, got {t}"))),
         }
     }
+}
+
+/// Add `name` to the names `seen` so far, or fail at `span` if it is one of
+/// them.
+fn require_unique(
+    seen: &mut HashSet<String>,
+    name: String,
+    span: Option<Span>,
+    kind: &str,
+) -> Result<String, Box<dyn Error>> {
+    if !seen.insert(name.clone()) {
+        return Err(FlareError::parse(format!("duplicate {kind}: {name}"), span).into());
+    }
+    Ok(name)
 }
 
 /// ソース上のトークン数を数える(補間内のトークンも含めて再帰的に数える)。

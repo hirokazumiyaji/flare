@@ -1889,6 +1889,21 @@ fn newlines_before_operators_and_postfix_inside_delimiters_parse() {
 }
 
 #[test]
+fn duplicate_map_literal_keys_are_rejected_at_parse_time() {
+    for (source, expected) in [
+        ("{a: 1, a: 2}", "1:8: duplicate map key: a"),
+        (r#"{"a": 1, "a": 2}"#, "1:10: duplicate map key: a"),
+        (r#"{a: 1, "a": 2}"#, "1:8: duplicate map key: a"),
+        (r#"{"a": 1, a: 2}"#, "1:10: duplicate map key: a"),
+        ("{a: {b: 1, b: 2}}", "1:12: duplicate map key: b"),
+    ] {
+        assert_eq!(run_script(source).unwrap_err().to_string(), expected);
+    }
+    // The same key may appear again in another map.
+    run_script("{a: 1, b: {a: 2}, c: [{a: 3}, {a: 4}]}").unwrap();
+}
+
+#[test]
 fn duplicate_function_params_are_rejected_at_definition() {
     let mut runtime = Runtime::new(InMemoryFirestore::default());
     let err = run_in(&mut runtime, "fn f(a, a) { a }\nf(1, 2)").unwrap_err();
