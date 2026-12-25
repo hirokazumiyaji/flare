@@ -996,6 +996,8 @@ fn query_limit_is_deterministic_by_path() {
 fn supports_ruby_style_string_interpolation() {
     let out = run_script("name = \"fire\"\n\"hello #{name} #{1 + 2}\"").unwrap();
     assert_eq!(out, Value::from("hello fire 3"));
+    let out = run_script(r##""a#{1}b#{2}#{3}c""##).unwrap();
+    assert_eq!(out, Value::from("a1b23c"));
 }
 
 #[test]
@@ -1220,8 +1222,14 @@ fn interpolation_in_map_key_is_rejected() {
 
 #[test]
 fn unterminated_interpolation_fails_at_lex_time() {
-    let err = flare::lexer::lex("\"#{1 + 2\"").unwrap_err();
-    assert!(format!("{err}").contains("unterminated"), "{err}");
+    for (source, error) in [
+        ("\"ab#{1 + 2", "1:4: unterminated string interpolation"),
+        // The quote starts another string.
+        ("\"ab#{1 + 2\"", "1:11: unterminated string literal"),
+    ] {
+        let err = flare::lexer::lex(source).unwrap_err();
+        assert_eq!(err.to_string(), error);
+    }
 }
 
 #[test]
@@ -1426,6 +1434,10 @@ fn method_calls_in_conditions_do_not_consume_control_flow_braces() {
 fn block_calls_still_work_outside_conditions() {
     let out = run_script("batch { set(\"users/bb\", {n: 1}) }\nget(\"users/bb\")[\"n\"]").unwrap();
     assert_eq!(out, Value::Int(1));
+    for before in ["if true { 1 }", "while false { 1 }"] {
+        let out = run_script(&format!("{before}\n[1].each {{ |x| x }}")).unwrap();
+        assert_eq!(out, Value::Nil, "{before}");
+    }
 }
 
 #[test]
@@ -1895,6 +1907,8 @@ fn multiline_nested_literals_parse() {
 fn newlines_still_separate_statements_outside_brackets() {
     let out = run_script("a = 1\nb = a + 1\nb").unwrap();
     assert_eq!(out, Value::Int(2));
+    let err = run_script("a =\n1").unwrap_err();
+    assert_eq!(err.to_string(), "1:4: unexpected token: newline");
 }
 
 #[test]
@@ -1912,6 +1926,8 @@ fn newlines_inside_contained_expressions_are_ignored() {
     assert_eq!(out, Value::Int(2));
     let out = run_script("(1 +\n -2)").unwrap();
     assert_eq!(out, Value::Int(-1));
+    let out = run_script("(-\n2)").unwrap();
+    assert_eq!(out, Value::Int(-2));
     let out = run_script("[1 +\n -0]").unwrap();
     assert_eq!(out, Value::from(vec![Value::Int(1)]));
     let out = run_script("[\n !false]").unwrap();
@@ -3932,6 +3948,11 @@ fn string_comparison_operators_support_utf8_lexicographical_order() {
     let out = run_script("\"あ\" < \"い\"").unwrap();
     assert_eq!(out, Value::Bool(true));
     // Cross-type errors
+    let err = run_script("true < false").unwrap_err();
+    assert!(
+        format!("{err}").contains("unsupported operands for <: Bool and Bool"),
+        "{err}"
+    );
     let err = run_script("\"a\" < 1").unwrap_err();
     assert!(
         format!("{err}").contains("unsupported operands for <: Str and Int"),
@@ -4841,6 +4862,21 @@ fn range_builtin_generates_bounded_int_arrays() {
             Value::Int(1),
         ])
     );
+
+    // The end is never part of it. What would come after it may not even be an Int.
+    for (range, expected) in [
+        ("range(0, 10, 5)", "[0, 5]"),
+        ("range(0, 11, 5)", "[0, 5, 10]"),
+        ("range(10, 0, -5)", "[10, 5]"),
+        ("range(10, -1, -5)", "[10, 5, 0]"),
+        (
+            "range(9223372036854775804, 9223372036854775807, 2)",
+            "[9223372036854775804, 9223372036854775806]",
+        ),
+    ] {
+        let numbers = run_script(range).unwrap();
+        assert_eq!(numbers, run_script(expected).unwrap(), "{range}");
+    }
 
     let out = run_script("range(3, 3)").unwrap();
     assert_eq!(out, Value::from(vec![]));

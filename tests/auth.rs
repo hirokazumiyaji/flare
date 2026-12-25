@@ -8,6 +8,7 @@ mod common;
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use flare::runtime::Runtime;
 use flare::{
@@ -28,7 +29,9 @@ fn sign_up_returns_session_with_redacted_tokens() {
     assert!(session.user.created_at.is_none());
     assert!(!session.id_token.is_empty());
     assert!(!session.refresh_token.is_empty());
-    assert!(session.expires_at > 0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let left = session.expires_at - now.as_secs() as i64;
+    assert!((3_500..=3_600).contains(&left), "{left}");
 }
 
 #[test]
@@ -207,6 +210,10 @@ fn unusable_emails_and_passwords_are_typed_errors() {
     let longest_password = "あ".repeat(4096);
     for (email, password, expected) in [
         ("not-an-email", "password", Err(AuthErrorKind::InvalidEmail)),
+        ("@example.com", "password", Err(AuthErrorKind::InvalidEmail)),
+        ("a@example", "password", Err(AuthErrorKind::InvalidEmail)),
+        ("a@b@c.com", "password", Err(AuthErrorKind::InvalidEmail)),
+        ("a b@c.com", "password", Err(AuthErrorKind::InvalidEmail)),
         (
             &format!("a{longest_email}"),
             "password",

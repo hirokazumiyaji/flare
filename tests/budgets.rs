@@ -127,6 +127,9 @@ fn a_run_applies_the_limits_of_the_lexer() {
         let err = runtime_with(limits).run(source).unwrap_err();
         assert!(err.to_string().contains(error), "{err}");
     }
+    let mut rt = runtime_with(limits.with_max_interpolation_depth(1));
+    let side_by_side = rt.run(r##""#{1}#{2}#{3}""##).unwrap();
+    assert_eq!(side_by_side, Value::from("123"));
 }
 
 #[test]
@@ -441,21 +444,14 @@ fn raised_parser_depth_stays_safe_on_a_2_mib_stack() {
 
 #[test]
 fn chain_nesting_is_released_between_sibling_expressions() {
-    // Each array item holds a 20-operand chain, well under the default of 32.
+    // Each array item holds a chain of 20 links, well under the default of 32.
     // If a completed chain did not return its nesting charges, the later
     // siblings would inherit them and be rejected incorrectly.
-    let item = vec!["1"; 20].join(" + ");
-    let src = format!("[{}]", vec![item; 4].join(", "));
-    let value = flare::run_script(&src).unwrap();
-    assert_eq!(
-        value,
-        Value::from(vec![
-            Value::Int(20),
-            Value::Int(20),
-            Value::Int(20),
-            Value::Int(20),
-        ])
-    );
+    for link in [" + 1", " * 1", " && 1", " || 1", ".a", "[0]", "()"] {
+        let item = format!("x{}", link.repeat(20));
+        let items = vec![item; 4].join(", ");
+        flare::run_script(&format!("fn unused(x) {{ [{items}] }}")).expect(link);
+    }
 }
 
 #[test]

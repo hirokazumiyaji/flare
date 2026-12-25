@@ -293,11 +293,17 @@ mod tests {
 
     #[test]
     fn malformed_url_components_are_rejected() {
-        assert!(validate_emulator_host("localhost:8080?x=remote").is_err());
-        assert!(validate_emulator_host("http://localhost?x=remote").is_err());
-        assert!(validate_emulator_host("http://localhost:8080#tag").is_err());
-        assert!(validate_emulator_host("user:pass@localhost:8080").is_err());
-        assert!(validate_emulator_host("http://user:pass@localhost:8080/firestore").is_err());
+        for (host, reason) in [
+            ("localhost:8080?x=remote", "query parameters or fragments"),
+            ("http://localhost?x=remote", "query parameters or fragments"),
+            ("http://localhost:8080#tag", "query parameters or fragments"),
+            ("user:pass@localhost:8080", "userinfo"),
+            ("http://user:pass@localhost:8080/firestore", "userinfo"),
+            ("[::1]remote", "unexpected characters after IPv6 bracket"),
+        ] {
+            let err = validate_emulator_host(host).unwrap_err();
+            assert!(err.contains(reason), "{host}: {err}");
+        }
     }
 
     #[test]
