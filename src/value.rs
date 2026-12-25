@@ -492,6 +492,15 @@ mod tests {
     }
 
     #[test]
+    fn the_hash_of_a_container_depends_on_its_content() {
+        use std::hash::{BuildHasher, RandomState};
+        let state = RandomState::new();
+        let hash = |item| state.hash_one(Value::from(vec![Value::Int(item)]));
+        assert_eq!(hash(1), hash(1));
+        assert_ne!(hash(1), hash(2));
+    }
+
+    #[test]
     fn deeply_nested_values_inspect_and_drop_without_stack_overflow() {
         // Construct deeply nested values (10,000 levels deep) which would
         // overflow the native thread stack if inspect() or drop were recursive.

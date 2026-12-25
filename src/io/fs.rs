@@ -292,4 +292,42 @@ mod tests {
         let err = io.read(&path, Some(2)).unwrap_err().to_string();
         assert_eq!(err, "file size limit exceeded (max 2)");
     }
+
+    /// A process that is killed leaves its temporary file behind, and another
+    /// one can get the same number later.
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_file_does_not_replace_one_that_is_left_over() {
+        let dir = tempfile::tempdir().unwrap();
+        // Other tests take some of the next numbers at the same time.
+        let next = NEXT_TEMP_FILE_ID.load(Ordering::Relaxed);
+        let left_over: Vec<_> = (next..next + 16)
+            .map(|id| {
+                dir.path()
+                    .join(format!(".fl-tmp.{}.{id}", std::process::id()))
+            })
+            .collect();
+        for path in &left_over {
+            std::fs::write(path, b"left over").unwrap();
+        }
+        let path = dir.path().join("data.txt");
+        StdIo.write(&path, b"new", None).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        for path in &left_over {
+            assert_eq!(std::fs::read(path).unwrap(), b"left over");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_that_is_not_possible_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let err = StdIo.write(&file.join("data.txt"), b"new", None);
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("Not a directory"), "{err}");
+        let err = create_temp_file(&dir.path().join("missing/data.txt"), 0o600);
+        assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
 }

@@ -7,6 +7,7 @@
 | Trace of a model | an order of events after which flare is not in the state of [a model](../../specs/README.md) | `specs/`, `tests/mbt/` |
 | Emulator | a difference between the in-memory backends and the Firebase emulators | `tests/*_emulator.rs`, `tests/cli.rs` |
 | Fuzzing | an input that crashes the interpreter or gets around a limit | `fuzz/`, `.github/workflows/fuzz.yml` |
+| Mutation | a change in the code that no test notices | `.cargo/mutants.toml`, [the baseline](mutation-baseline.md) |
 
 A property knows the right result, so its input is generated and small. A fuzz
 target only knows that nothing may crash, so it takes any bytes and runs for
