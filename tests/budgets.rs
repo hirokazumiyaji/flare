@@ -1841,29 +1841,27 @@ fn raised_step_limit_message_is_runtime_not_budget() {
 }
 
 #[test]
-fn eval_program_and_run_return_the_same_error_type() {
-    // `Runtime::eval_program` must normalise failures the same way `run` does,
-    // so an embedder that feeds a pre-parsed AST sees FlareError::budget and
-    // FlareError::runtime, not the raw BudgetError.
-    use flare::lexer::lex;
+fn eval_program_and_run_fail_with_the_same_error() {
+    use flare::lexer::lex_spanned;
     use flare::parser::Parser;
-    let src = "a = 1\nb = 2\nc = 3\nd = 4";
-    let tokens = lex(src).unwrap();
-    let program = Parser::new(tokens).parse_program().unwrap();
 
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_steps(2));
-    let err = rt.eval_program(&program).unwrap_err();
-    let ferr = err
-        .downcast_ref::<FlareError>()
-        .expect("eval_program should normalise BudgetError to FlareError");
-    assert_eq!(ferr.kind, ErrorKind::Budget, "{ferr}");
-
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_steps(2));
-    let err = rt.run(src).unwrap_err();
-    let ferr = err
-        .downcast_ref::<FlareError>()
-        .expect("run should normalise BudgetError to FlareError");
-    assert_eq!(ferr.kind, ErrorKind::Budget, "{ferr}");
+    let limits = RuntimeLimits::default().with_max_steps(3);
+    for (source, kind) in [
+        ("a = 1\nb = 2\nc = 3\n\nd = 4", ErrorKind::Budget),
+        ("a = 1\n\n\nraise(\"wrong\")", ErrorKind::Runtime),
+        ("a = 1\n\n\na = 2", ErrorKind::Runtime),
+        ("a = 1\n\n\nupdate(\"a/b\", {})", ErrorKind::Backend),
+    ] {
+        let tokens = lex_spanned(source).unwrap();
+        let program = Parser::from_spanned(tokens).parse_program().unwrap();
+        let by_run = runtime_with(limits).run(source).unwrap_err();
+        let error = by_run.downcast_ref::<FlareError>().unwrap();
+        assert_eq!(error.kind, kind, "{error}");
+        // Each of them fails in its last line.
+        assert_eq!(error.span.unwrap().line, source.lines().count());
+        let by_program = runtime_with(limits).eval_program(&program).unwrap_err();
+        assert_eq!(by_program.downcast_ref::<FlareError>(), Some(error));
+    }
 }
 
 #[test]

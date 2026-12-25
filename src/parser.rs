@@ -91,23 +91,15 @@ impl Parser {
         }
     }
     pub fn parse_program(&mut self) -> Result<Vec<Stmt>, Box<dyn Error>> {
-        Ok(self.parse_program_with_spans()?.0)
-    }
-
-    /// トップレベル文と各文の開始位置を返す。runtime のエラーに文単位の
-    /// 位置を付与するために使う。
-    pub fn parse_program_with_spans(&mut self) -> Result<(Vec<Stmt>, Vec<Span>), Box<dyn Error>> {
         self.check_token_budget()?;
-        let mut out = Vec::new();
-        let mut spans = Vec::new();
+        let mut program = Vec::new();
         self.skip_separators();
         while !self.at(&Token::Eof) {
-            spans.push(self.peek_span().unwrap_or(Span::new(1, 1)));
-            out.push(self.parse_stmt()?);
+            program.push(self.parse_stmt()?);
             self.require_statement_separator(&Token::Eof)?;
         }
-        self.validate_program_limits(&out)?;
-        Ok((out, spans))
+        self.validate_program_limits(&program)?;
+        Ok(program)
     }
     fn parse_stmt(&mut self) -> Result<Stmt, Box<dyn Error>> {
         let span = self.peek_span().unwrap_or(Span::new(1, 1));
@@ -720,7 +712,7 @@ impl Parser {
     /// 補間の中身(トークン列、末尾 Eof 付き)を単一の式として読む。
     /// 前後の改行・`;` は許すが、文が 2 つ以上あるとエラー。
     ///
-    /// ここでは `max_tokens` を再検査しない。`parse_program_with_spans` の
+    /// ここでは `max_tokens` を再検査しない。`parse_program` の
     /// `check_token_budget` が `count_source_tokens` で補間内のトークンまで
     /// 含めて数えるため、ここで同じ budget を掛けると二重計上になる。
     /// 構文の深さ(`max_depth`)は補間ごとに独立した経路なので別途検査する。

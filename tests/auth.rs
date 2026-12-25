@@ -6,8 +6,14 @@
 #[macro_use]
 mod common;
 
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+
 use flare::runtime::Runtime;
-use flare::{run_script, AuthError, AuthErrorKind, BackendCategory, ErrorKind, FlareError, Value};
+use flare::{
+    run_script, AuthError, AuthErrorKind, BackendCategory, ErrorKind, FlareError, InMemoryAuth,
+    Services, Value, DEFAULT_ID_TOKEN_TTL_SECONDS,
+};
 
 #[test]
 fn sign_up_returns_session_with_redacted_tokens() {
@@ -121,6 +127,25 @@ fn email_is_canonicalized_for_sign_in() {
         runtime.run("auth_current_user()[\"email\"]").unwrap(),
         Value::from("édith@example.com")
     );
+}
+
+#[test]
+fn a_session_ends_when_its_token_expires() {
+    let now = Arc::new(AtomicI64::new(0));
+    let clock = Arc::clone(&now);
+    let auth = InMemoryAuth::with_clock(move || clock.load(Ordering::Relaxed));
+    let mut runtime = Runtime::from_services(Services::in_memory().with_auth(auth));
+    runtime
+        .run(r#"auth_sign_up("ttl@example.com", "password")"#)
+        .unwrap();
+    for (seconds, email) in [
+        (DEFAULT_ID_TOKEN_TTL_SECONDS - 1, "ttl@example.com".into()),
+        (DEFAULT_ID_TOKEN_TTL_SECONDS, Value::Nil),
+    ] {
+        now.store(seconds, Ordering::Relaxed);
+        let script = "user = auth_current_user()\nif user { user.email }";
+        assert_eq!(runtime.run(script).unwrap(), email, "{seconds}");
+    }
 }
 
 #[test]
