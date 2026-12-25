@@ -1,6 +1,7 @@
 mod common;
 
 use common::query_model::{arb_case, arb_field_value, arb_scalar, Key};
+use common::script_model::{Counters, Failure, Script};
 use flare::firestore::{QueryCandidates, WriteOp};
 use flare::value::{CollectionGroupRef, QueryRef, Timestamp, Value};
 use flare::{
@@ -164,6 +165,43 @@ proptest! {
     #[test]
     fn default_query_methods_agree_with_the_model(case in arb_case("t/1", "items")) {
         case.check(&mut RequiredMethodsOnly(InMemoryFirestore::default()))?;
+    }
+
+    /// All scripts of a case run in one `Runtime`: whether they succeed or
+    /// fail, they must leave nothing behind.
+    #[test]
+    fn scripts_agree_with_the_model(
+        scripts in prop::collection::vec(
+            (prop::collection::vec(any::<u8>(), 0..300), 0..8, 0.0..1.0),
+            1..8,
+        ),
+    ) {
+        let mut runtime = Runtime::new(InMemoryFirestore::default());
+        for (choices, limited, share) in scripts {
+            let script = Script::new(&choices);
+            let mut limits = Counters { steps: 2_000, loops: 200 };
+            let (_, used) = script.run(limits);
+            match limited {
+                1 => limits.steps = (used.steps as f64 * share) as u64,
+                2 => limits.loops = (used.loops as f64 * share) as u64,
+                _ => {}
+            }
+            let (expected, used) = script.run(limits);
+
+            let mut runtime_limits = RuntimeLimits::default()
+                .with_max_steps(limits.steps)
+                .with_max_loop_iterations(limits.loops);
+            runtime_limits.max_wall_clock = None;
+            runtime.set_limits(runtime_limits);
+            let result = runtime.run(&script.to_string()).map_err(|error| {
+                let error = error.downcast_ref::<FlareError>().expect("a FlareError");
+                Failure { kind: error.kind, message: error.message.clone() }
+            });
+            prop_assert_eq!(result, expected.map(Value::Int), "{}", script);
+            let usage = runtime.usage();
+            let usage = Counters { steps: usage.steps, loops: usage.loop_iterations };
+            prop_assert_eq!(usage, used, "{}", script);
+        }
     }
 
     #[test]
