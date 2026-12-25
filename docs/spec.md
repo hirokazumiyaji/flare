@@ -430,7 +430,7 @@ In **replacement** `set` (`merge` is not set), `increment` / `array_union` / `ar
 
 In **merge** `set` (`merge: true`), a nested plain `Map` value is expanded to **leaf field paths** so sibling fields survive, matching the Firebase SDK's `set(..., {merge: true})` (#405). Given `set("a/1", {p: {x: 1, y: 2}}); set("a/1", {p: {x: 9}}, merge: true)`, the stored document is `{p: {x: 9, y: 2}}` — not `{p: {x: 9}}`. Each nested child key must be a simple field name (`[A-Za-z_][A-Za-z0-9_]*`); non-simple keys are rejected with the same positioned error as `validate_field_path`. An **empty** `Map` is treated as a leaf and replaces the entire subtree (`set("a/1", {p: {}}, merge: true)` sets `p` to `{}`). `update` keeps its existing semantics: nested `Map` values in an `update` are written as-is (callers who need field-path semantics must spell out the dotted key themselves, e.g. `update("a/1", {"p.x": 9})`).
 
-`server_timestamp()` uses the commit request time. Each ordinary `set` / `update` is one write request; `batch` / `transaction` each use one commit request. **All `ServerTimestamp` sentinels in one request resolve to the same Timestamp.** Separate ordinary writes are separate requests and need not have the same Timestamp. This matches the Firestore emulator `REQUEST_TIME` transform and differs from `now()`, which returns the current time on each call.
+`server_timestamp()` uses the commit request time. Each ordinary `set` / `update` is one write request; `batch` / `transaction` each use one commit request. **All `ServerTimestamp` sentinels in one request resolve to the same Timestamp.** Separate ordinary writes are separate requests and need not have the same Timestamp. This matches the Firestore emulator `REQUEST_TIME` transform and differs from `now()`, which returns the current time on each call. Reading a field written with `server_timestamp()` drops the sub-second part (§9).
 
 ```ruby
 set(doc("users/1"), {name: "alice", age: 20})
@@ -507,6 +507,8 @@ transaction {
 ```
 
 ## 9. Timestamp API
+
+A Timestamp holds whole seconds. Firestore stores fractions of a second, for example for `server_timestamp()`, and reading such a field drops the fraction. Writing the value back stores the whole second, so `update` only the fields that change if the exact time matters to other clients.
 
 | Expression | Description |
 |----|------|
