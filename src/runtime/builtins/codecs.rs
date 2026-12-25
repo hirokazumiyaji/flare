@@ -100,14 +100,20 @@ impl JsonDocument {
         })
     }
 
-    fn error(&mut self, error: serde_json::Error) -> Box<dyn Error> {
+    /// Why `text` could not be read, and where in it.
+    fn error(&mut self, text: &str, error: &serde_json::Error) -> Box<dyn Error> {
         if let Some(exceeded) = self.exceeded.take() {
             return exceeded;
         }
+        // serde_json counts the column in bytes.
+        let (line, bytes) = (error.line(), error.column());
+        let start = text.split('\n').nth(line - 1).unwrap_or_default();
+        let characters = start.char_indices().take_while(|(at, _)| *at < bytes);
+        let column = characters.count();
         let message = error.to_string();
-        let position = format!(" at line {} column {}", error.line(), error.column());
-        let message = message.strip_suffix(&position).unwrap_or(&message);
-        format!("JSON.parse error: {message}").into()
+        let position = format!(" at line {line} column {bytes}");
+        let reason = message.strip_suffix(&position).unwrap_or(&message);
+        format!("JSON.parse error: {reason} at line {line} column {column}").into()
     }
 }
 
@@ -185,16 +191,16 @@ impl<'de> Visitor<'de> for JsonReader<'_> {
         self.0.check(ParseBudget::enter)?;
         let mut entries = BTreeMap::new();
         while let Some(name) = map.next_key::<String>()? {
+            // An import must not silently drop a repeated field (§17.2).
+            if entries.contains_key(&name) {
+                return Err(A::Error::custom(format!("duplicate map key \"{name}\"")));
+            }
             let value = map.next_value_seed(JsonReader(self.0))?;
             if std::mem::take(&mut self.0.read_number) {
                 self.0.budget.leave();
                 return Ok(value);
             }
             self.0.check(|budget| budget.key(&name))?;
-            // An import must not silently drop a repeated field (§17.2).
-            if entries.contains_key(&name) {
-                return Err(A::Error::custom(format!("duplicate map key \"{name}\"")));
-            }
             entries.insert(name, value);
         }
         self.0.budget.leave();
@@ -229,7 +235,8 @@ pub fn builtin_json_parse(
     deserializer.disable_recursion_limit();
     let value = JsonReader(&mut document).deserialize(&mut deserializer);
     let value = value.and_then(|value| deserializer.end().map(|()| value));
-    Ok(ExecFlow::Value(value.map_err(|e| document.error(e))?))
+    let value = value.map_err(|error| document.error(text, &error))?;
+    Ok(ExecFlow::Value(value))
 }
 
 pub fn builtin_json_generate(

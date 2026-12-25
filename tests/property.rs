@@ -256,14 +256,17 @@ proptest! {
     /// The error names the key, which may read like a limit (#557).
     #[test]
     fn a_repeated_key_is_an_error_that_can_be_rescued(key in arb_text(), value in arb_json()) {
-        let entry = format!("{}: {}", to_json(&key.as_str().into()), to_json(&value));
+        let name = to_json(&key.as_str().into()).to_string();
+        let first = format!("{{{name}: {}, ", to_json(&value));
         let io = InMemoryIo::new();
-        io.insert("text", format!("{{{entry}, {entry}}}"));
-        for format in ["JSON", "YAML"] {
+        io.insert("text", format!("{first}{name}: 1}}"));
+        let start = first.chars().count();
+        for (format, column) in [("JSON", start + name.chars().count()), ("YAML", start + 1)] {
             let parse = format!("{format}.parse(File.read(\"text\"))");
             let script = format!("try {{ {parse} }} rescue |e| {{ [e.kind, e.message] }}");
             let error = run_script_with_services(&script, Services::in_memory().with_io(io.clone()));
-            let message = format!("{format}.parse error: duplicate map key \"{key}\"");
+            let reason = format!("duplicate map key \"{key}\" at line 1 column {column}");
+            let message = format!("{format}.parse error: {reason}");
             prop_assert_eq!(error.unwrap(), Value::from(vec!["Runtime".into(), message.into()]));
         }
     }

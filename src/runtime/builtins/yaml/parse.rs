@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 
-use granit_parser::{Event, Parser, ScalarStyle, StrInput, Tag};
+use granit_parser::{Event, Marker, Parser, ScalarStyle, StrInput, Tag};
 
 use super::super::codecs::{not_an_integer, ParseBudget};
 use super::resolve;
@@ -23,54 +23,66 @@ pub fn builtin_yaml_parse(
     _block: Option<&Block>,
 ) -> Result<ExecFlow> {
     let text = expect_string(args.first())?;
-    match parse(text, ParseBudget::new(&rt.state.limits)) {
-        Ok(value) => Ok(ExecFlow::Value(value)),
-        Err(error) if error.is::<BudgetError>() => Err(error),
-        Err(error) => Err(format!("YAML.parse error: {error}").into()),
-    }
-}
-
-fn parse(text: &str, budget: ParseBudget) -> Result<Value> {
-    let options = granit_parser::options! {
-        // The budget limits the depth.
-        flow_nesting_limit: usize::MAX,
-        block_nesting_limit: usize::MAX,
-        // `|` does not add a line break that the end of the text lacks.
-        block_scalar_eof_without_line_feed: true,
-    };
-    let mut reader = Reader {
-        events: Parser::new_from_str_with_options(text, options),
-        budget,
-        anchors: HashMap::new(),
-    };
-    let mut document = None;
-    loop {
-        match reader.next()? {
-            Event::StreamStart { .. } | Event::DocumentEnd { .. } => {}
-            Event::DocumentStart { .. } if document.is_none() => {}
-            Event::DocumentStart { .. } => return Err("a second document is not allowed".into()),
-            Event::StreamEnd { .. } => return Ok(document.unwrap_or(Value::Nil)),
-            event => document = Some(reader.value(event)?),
+    let mut reader = Reader::new(text, ParseBudget::new(&rt.state.limits));
+    let document = reader.document().map_err(|error| {
+        if error.is::<BudgetError>() {
+            return error;
         }
-    }
+        let (line, column) = (reader.at.line(), reader.at.col() + 1);
+        format!("YAML.parse error: {error} at line {line} column {column}").into()
+    })?;
+    Ok(ExecFlow::Value(document))
 }
 
 struct Reader<'a> {
     events: Parser<'a, StrInput<'a>>,
+    /// Where the last event starts.
+    at: Marker,
     budget: ParseBudget,
     /// The finished values with an anchor.
     anchors: HashMap<usize, Value>,
 }
 
 impl<'a> Reader<'a> {
+    fn new(text: &'a str, budget: ParseBudget) -> Self {
+        let options = granit_parser::options! {
+            // The budget limits the depth.
+            flow_nesting_limit: usize::MAX,
+            block_nesting_limit: usize::MAX,
+            // `|` does not add a line break that the end of the text lacks.
+            block_scalar_eof_without_line_feed: true,
+        };
+        Self {
+            events: Parser::new_from_str_with_options(text, options),
+            at: Marker::default(),
+            budget,
+            anchors: HashMap::new(),
+        }
+    }
+
     fn next(&mut self) -> Result<Event<'a>> {
-        let next = self.events.next();
-        let (event, _) = next.expect("the text ends once").map_err(|error| {
-            let at = error.marker();
-            let (line, column) = (at.line(), at.col() + 1);
-            format!("{} at line {line} column {column}", error.info())
+        let next = self.events.next().expect("the text ends once");
+        let (event, span) = next.map_err(|error| {
+            self.at = *error.marker();
+            error.info().to_string()
         })?;
+        self.at = span.start;
         Ok(event)
+    }
+
+    fn document(&mut self) -> Result<Value> {
+        let mut document = None;
+        loop {
+            match self.next()? {
+                Event::StreamStart { .. } | Event::DocumentEnd { .. } => {}
+                Event::DocumentStart { .. } if document.is_none() => {}
+                Event::DocumentStart { .. } => {
+                    return Err("a second document is not allowed".into())
+                }
+                Event::StreamEnd { .. } => return Ok(document.unwrap_or(Value::Nil)),
+                event => document = Some(self.value(event)?),
+            }
+        }
     }
 
     fn value(&mut self, event: Event<'a>) -> Result<Value> {
@@ -121,18 +133,19 @@ impl<'a> Reader<'a> {
                 Event::MappingEnd { .. } => break,
                 event => self.name(event)?,
             };
+            if let Some(name) = &name {
+                self.budget.key(name)?;
+                // An import must not silently drop a repeated field (§17.2).
+                if entries.contains_key(name) {
+                    return Err(format!("duplicate map key \"{name}\"").into());
+                }
+            }
             let event = self.next()?;
             let value = self.value(event)?;
-            let Some(name) = name else {
-                merge(&mut merged, &value)?;
-                continue;
-            };
-            self.budget.key(&name)?;
-            // An import must not silently drop a repeated field (§17.2).
-            if entries.contains_key(&name) {
-                return Err(format!("duplicate map key \"{name}\"").into());
+            match name {
+                Some(name) => _ = entries.insert(name, value),
+                None => merge(&mut merged, &value)?,
             }
-            entries.insert(name, value);
         }
         self.budget.leave();
         // The entries of the mapping itself win, wherever `<<` stands.

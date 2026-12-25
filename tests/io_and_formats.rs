@@ -501,33 +501,23 @@ re_parsed = JSON.parse(generated)
 
 #[test]
 fn json_parse_rejects_float_and_out_of_range_numbers() {
-    let cases = [
-        (
-            r#"JSON.parse("1.5")"#,
-            "JSON.parse error: number 1.5 is not an integer (Float is unsupported)",
-        ),
-        (
-            r#"JSON.parse("1e3")"#,
-            // serde_json normalizes exponent spelling while keeping integer
-            // digits exact.
-            "JSON.parse error: number 1e+3 is not an integer (Float is unsupported)",
-        ),
-        (
-            r#"JSON.parse("9223372036854775808")"#,
-            "JSON.parse error: number 9223372036854775808 is out of range for Int",
-        ),
-        (
-            r#"JSON.parse("-9223372036854775809")"#,
-            "JSON.parse error: number -9223372036854775809 is out of range for Int",
-        ),
-        (
-            r#"JSON.parse("18446744073709551616")"#,
-            "JSON.parse error: number 18446744073709551616 is out of range for Int",
-        ),
-    ];
-    for (script, expected) in cases {
-        let err = run_script(script).unwrap_err().to_string();
-        assert_eq!(err, format!("1:1: {expected}"), "wrong error for {script}");
+    let float = "is not an integer (Float is unsupported)";
+    let range = "is out of range for Int";
+    for (number, reported, reason) in [
+        ("1.5", "1.5", float),
+        // serde_json normalizes exponent spelling while keeping integer
+        // digits exact.
+        ("1e3", "1e+3", float),
+        ("9223372036854775808", "9223372036854775808", range),
+        ("-9223372036854775809", "-9223372036854775809", range),
+        ("18446744073709551616", "18446744073709551616", range),
+    ] {
+        let err = run_script(&format!(r#"JSON.parse("{number}")"#));
+        let column = number.len();
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            format!("1:1: JSON.parse error: number {reported} {reason} at line 1 column {column}"),
+        );
     }
 
     // Numbers nested in collections fail at parse time, so `type_of` can no
@@ -558,17 +548,57 @@ fn json_parse_accepts_leading_utf8_bom() {
     );
 }
 
+/// The column counts characters, as it does in a script.
+#[test]
+fn parse_errors_name_the_place_in_the_document() {
+    let float = "number 1.5 is not an integer (Float is unsupported)";
+    for (format, text, error) in [
+        ("JSON", "", "EOF while parsing a value at line 1 column 0"),
+        ("JSON", "[\n1,\n]", "trailing comma at line 3 column 1"),
+        (
+            "JSON",
+            "[\n \"\u{65e5}\u{672c}\", 1.5]",
+            &format!("{float} at line 2 column 10"),
+        ),
+        (
+            "YAML",
+            "- \u{65e5}\u{672c}\n- [\u{65e5}, 1.5]",
+            &format!("{float} at line 2 column 7"),
+        ),
+        (
+            "YAML",
+            "a:\n  - b: *c",
+            "while parsing node, found unknown anchor at line 2 column 8",
+        ),
+    ] {
+        let io = InMemoryIo::new();
+        io.insert("text", text);
+        let script = format!("{format}.parse(File.read(\"text\"))");
+        let result = run_script_with_services(&script, Services::in_memory().with_io(io));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("1:1: {format}.parse error: {error}"),
+        );
+    }
+}
+
 #[test]
 fn json_parse_rejects_duplicate_map_keys_at_any_depth() {
     let flat = run_script(r#"JSON.parse("{\"a\":1,\"a\":2}")"#)
         .unwrap_err()
         .to_string();
-    assert_eq!(flat, "1:1: JSON.parse error: duplicate map key \"a\"");
+    assert_eq!(
+        flat,
+        "1:1: JSON.parse error: duplicate map key \"a\" at line 1 column 10"
+    );
 
     let nested = run_script(r#"JSON.parse("{\"outer\":{\"a\":1,\"a\":2}}")"#)
         .unwrap_err()
         .to_string();
-    assert_eq!(nested, "1:1: JSON.parse error: duplicate map key \"a\"");
+    assert_eq!(
+        nested,
+        "1:1: JSON.parse error: duplicate map key \"a\" at line 1 column 19"
+    );
 
     // A unique-keyed object is unaffected, including the arbitrary-precision
     // number fast path.
@@ -1305,15 +1335,18 @@ try { JSON.generate(YAML.parse(yaml)) } rescue |e| { e.message }"#;
         ("{!!str <<: {a: 1}}", r#"{"<<":{"a":1}}"#),
         (
             "{<<: 1}",
-            "YAML.parse error: merge key << value must be a mapping or sequence of mappings, got Int",
+            "YAML.parse error: merge key << value must be a mapping or sequence of mappings, got Int at line 1 column 6",
         ),
         // An alias means the last anchor before it, also in a name.
         ("[&x 1, *x, &x 2, *x]", "[1,1,2,2]"),
-        ("{&x a: &y [1], *x : *y}", r#"YAML.parse error: duplicate map key "a""#),
+        (
+            "{&x a: &y [1], *x : *y}",
+            r#"YAML.parse error: duplicate map key "a" at line 1 column 16"#,
+        ),
         ("[{&x <<: {a: 1}}, *x]", r#"[{"a":1},"<<"]"#),
         (
             "&x [*x]",
-            "YAML.parse error: a value cannot contain an alias to itself",
+            "YAML.parse error: a value cannot contain an alias to itself at line 1 column 5",
         ),
         // A block has the line breaks that the text has.
         ("|\n  a", r#""a""#),
@@ -1321,9 +1354,12 @@ try { JSON.generate(YAML.parse(yaml)) } rescue |e| { e.message }"#;
         ("|+\n  a\n\n", r#""a\n\n""#),
         (
             "a: 1\n---\nb: 2",
-            "YAML.parse error: a second document is not allowed",
+            "YAML.parse error: a second document is not allowed at line 2 column 1",
         ),
-        ("!!int x", r#"YAML.parse error: "x" is not a valid !!int"#),
+        (
+            "!!int x",
+            r#"YAML.parse error: "x" is not a valid !!int at line 1 column 7"#,
+        ),
         (
             "a: b: c",
             "YAML.parse error: mapping values are not allowed in this context at line 1 column 5",
@@ -1398,31 +1434,20 @@ re_parsed = YAML.parse(generated)
 
 #[test]
 fn yaml_parse_rejects_float_and_out_of_range_numbers() {
-    let cases = [
-        (
-            r#"YAML.parse("a: 1.5")"#,
-            "YAML.parse error: number 1.5 is not an integer (Float is unsupported)",
-        ),
-        (
-            r#"YAML.parse("a: 1e3")"#,
-            "YAML.parse error: number 1e3 is not an integer (Float is unsupported)",
-        ),
-        (
-            r#"YAML.parse("a: 9223372036854775808")"#,
-            "YAML.parse error: number 9223372036854775808 is out of range for Int",
-        ),
-        (
-            r#"YAML.parse("a: -9223372036854775809")"#,
-            "YAML.parse error: number -9223372036854775809 is out of range for Int",
-        ),
-        (
-            r#"YAML.parse("a: 18446744073709551616")"#,
-            "YAML.parse error: number 18446744073709551616 is out of range for Int",
-        ),
-    ];
-    for (script, expected) in cases {
-        let err = run_script(script).unwrap_err().to_string();
-        assert_eq!(err, format!("1:1: {expected}"), "wrong error for {script}");
+    let float = "is not an integer (Float is unsupported)";
+    let range = "is out of range for Int";
+    for (number, reason) in [
+        ("1.5", float),
+        ("1e3", float),
+        ("9223372036854775808", range),
+        ("-9223372036854775809", range),
+        ("18446744073709551616", range),
+    ] {
+        let err = run_script(&format!(r#"YAML.parse("a: {number}")"#));
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            format!("1:1: YAML.parse error: number {number} {reason} at line 1 column 4"),
+        );
     }
 
     // YAML uses the same rule as JSON, so `type_of` cannot observe an Opaque

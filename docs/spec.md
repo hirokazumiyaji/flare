@@ -853,14 +853,14 @@ Data codecs operate purely in memory and remain available even when `Unavailable
 | `YAML` | `YAML.parse(str)` | Map / Array / Scalar | Parses a YAML string into corresponding flare `Value`s. |
 | `YAML` | `YAML.generate(value)` | Str | Serializes a value to YAML string. |
 
-Numbers follow the Int-only rule (§14). `JSON.parse` and `YAML.parse` return `Value::Int` only for integer values that fit in a 64-bit signed integer, and `-0` parses as `Int(0)`. Errors are positioned at the `JSON.parse` / `YAML.parse` call site:
+Numbers follow the Int-only rule (§14). `JSON.parse` and `YAML.parse` return `Value::Int` only for integer values that fit in a 64-bit signed integer, and `-0` parses as `Int(0)`. Errors are positioned at the `JSON.parse` / `YAML.parse` call site. Unless a limit is exceeded, the message ends with the place in the document, for example `JSON.parse error: trailing comma at line 3 column 1`; columns count characters. The messages in this section leave the place out.
 
 - Float syntax (a JSON number token containing `.`, `e`, or `E`, or a YAML scalar resolved as a float, such as `1.5` or `1e3`) fails with `JSON.parse error: number 1.5 is not an integer (Float is unsupported)` / `YAML.parse error: ...`. YAML reports the number as it is written; JSON may normalize the exponent (`1e3` is reported as `1e+3`).
 - Integers outside the `i64` range fail with `JSON.parse error: number -9223372036854775809 is out of range for Int` / `YAML.parse error: ...`.
 
 Neither codec returns `Opaque` for a number; `Opaque` is reserved for emulator reads (§3).
 
-`YAML.parse` reads one document of YAML 1.2; a second one is an error. A plain scalar means what the core schema says: `null`, `~`, or no text at all is nil, `true` and `false` are Bool, and decimal, `0x`, and `0o` numbers are Int, as are binary ones (`0b`), which the schema lacks. Any other plain scalar is text, for example `yes`, `017`, `1_000`, or `2026-12-25`. An alias stands for the last value before it that has an anchor of that name. A syntax error names the line and the column in the document: `YAML.parse error: mapping values are not allowed in this context at line 1 column 5`.
+`YAML.parse` reads one document of YAML 1.2; a second one is an error. A plain scalar means what the core schema says: `null`, `~`, or no text at all is nil, `true` and `false` are Bool, and decimal, `0x`, and `0o` numbers are Int, as are binary ones (`0b`), which the schema lacks. Any other plain scalar is text, for example `yes`, `017`, `1_000`, or `2026-12-25`. An alias stands for the last value before it that has an anchor of that name.
 
 Codec conversion errors name the flare type of unsupported values, for example `cannot convert Function to JSON` or `cannot convert Function to YAML`; they do not include Rust `Debug` representations of internal values.
 
