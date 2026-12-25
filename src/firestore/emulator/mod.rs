@@ -24,6 +24,7 @@ use crate::domain::paths::DocumentPath;
 use crate::domain::query::{Page, QueryResultLimitExceeded};
 use crate::limits::{RuntimeLimits, ValueLimits};
 use crate::value::{QueryFilter, QueryOp, QueryRef, QuerySource, Shared, Timestamp, Value};
+use client::EmulatorClient;
 use codec::Codec;
 
 const COUNT_ALIAS: &str = "all";
@@ -42,7 +43,7 @@ pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const OPERATION_TIMEOUT_ENV: &str = "FIRESTORE_EMULATOR_TIMEOUT_MS";
 
 pub struct FirestoreEmulator {
-    client: client::EmulatorClient,
+    client: EmulatorClient,
     // `Some` means the server-side transaction is still eligible for
     // rollback. It is cleared only after commit or rollback succeeds.
     //
@@ -137,7 +138,7 @@ impl Error for EmulatorConnectionError {
 impl FirestoreEmulator {
     pub fn connect(config: EmulatorConfig) -> Result<Self, Box<dyn Error>> {
         config.validate()?;
-        match client::connect(&config) {
+        match EmulatorClient::connect(&config) {
             Ok(client) => Ok(Self {
                 client,
                 transaction_id: None,
@@ -199,14 +200,12 @@ impl FirestoreEmulator {
             transaction,
             request_options: None,
         };
-        client::run_operation(
-            &self.client.runtime,
-            self.client.operation_timeout,
-            "commit",
-            async move { db.client().get().commit(Request::new(request)).await },
-        )
-        .map(|_| ())
-        .map_err(|error| writes::commit_error(error, writes))
+        self.client
+            .run("commit", async move {
+                db.client().get().commit(Request::new(request)).await
+            })
+            .map(|_| ())
+            .map_err(|error| writes::commit_error(error, writes))
     }
 }
 
@@ -224,22 +223,17 @@ impl Firestore for FirestoreEmulator {
     fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         let db = &self.client.db;
         let name = self.codec().document_name(path);
-        let result = client::run_operation(
-            &self.client.runtime,
-            self.client.operation_timeout,
-            "get",
-            async move {
-                db.client()
-                    .get()
-                    .get_document(Request::new(GetDocumentRequest {
-                        name,
-                        mask: None,
-                        consistency_selector: None,
-                        request_options: None,
-                    }))
-                    .await
-            },
-        );
+        let result = self.client.run("get", async move {
+            db.client()
+                .get()
+                .get_document(Request::new(GetDocumentRequest {
+                    name,
+                    mask: None,
+                    consistency_selector: None,
+                    request_options: None,
+                }))
+                .await
+        });
         match result {
             Ok(response) => {
                 let fields = self.codec().decode_document(&response.into_inner())?;
@@ -341,23 +335,18 @@ impl Firestore for FirestoreEmulator {
         }
         let db = &self.client.db;
         let database = db.get_database_path().clone();
-        let transaction_id = client::run_operation(
-            &self.client.runtime,
-            self.client.operation_timeout,
-            "transaction",
-            async move {
-                let resp = db
-                    .client()
-                    .get()
-                    .begin_transaction(Request::new(BeginTransactionRequest {
-                        database,
-                        options: None,
-                        request_options: None,
-                    }))
-                    .await?;
-                Ok::<_, gcloud_sdk::tonic::Status>(resp.into_inner().transaction)
-            },
-        )?;
+        let transaction_id = self.client.run("transaction", async move {
+            let resp = db
+                .client()
+                .get()
+                .begin_transaction(Request::new(BeginTransactionRequest {
+                    database,
+                    options: None,
+                    request_options: None,
+                }))
+                .await?;
+            Ok::<_, gcloud_sdk::tonic::Status>(resp.into_inner().transaction)
+        })?;
         self.transaction_id = Some(transaction_id);
         Ok(())
     }
@@ -367,37 +356,32 @@ impl Firestore for FirestoreEmulator {
         let db = &self.client.db;
         let database = db.get_database_path().clone();
         let document = self.codec().document_name(path);
-        let result = client::run_operation(
-            &self.client.runtime,
-            self.client.operation_timeout,
-            "transaction_get",
-            async move {
-                let response = db
-                    .client()
-                    .get()
-                    .batch_get_documents(Request::new(BatchGetDocumentsRequest {
-                        database,
-                        documents: vec![document],
-                        mask: None,
-                        consistency_selector: Some(
-                            batch_get_documents_request::ConsistencySelector::Transaction(tid),
-                        ),
-                        request_options: None,
-                    }))
-                    .await?;
-                let mut stream = response.into_inner();
-                while let Some(row) = stream.message().await? {
-                    match row.result {
-                        Some(batch_get_documents_response::Result::Found(doc)) => {
-                            return Ok(Some(doc));
-                        }
-                        Some(batch_get_documents_response::Result::Missing(_)) => return Ok(None),
-                        None => {}
+        let result = self.client.run("transaction_get", async move {
+            let response = db
+                .client()
+                .get()
+                .batch_get_documents(Request::new(BatchGetDocumentsRequest {
+                    database,
+                    documents: vec![document],
+                    mask: None,
+                    consistency_selector: Some(
+                        batch_get_documents_request::ConsistencySelector::Transaction(tid),
+                    ),
+                    request_options: None,
+                }))
+                .await?;
+            let mut stream = response.into_inner();
+            while let Some(row) = stream.message().await? {
+                match row.result {
+                    Some(batch_get_documents_response::Result::Found(doc)) => {
+                        return Ok(Some(doc));
                     }
+                    Some(batch_get_documents_response::Result::Missing(_)) => return Ok(None),
+                    None => {}
                 }
-                Ok::<_, gcloud_sdk::tonic::Status>(None)
-            },
-        )?;
+            }
+            Ok::<_, gcloud_sdk::tonic::Status>(None)
+        })?;
         let fields = result.map(|document| self.codec().decode_document(&document));
         Ok(fields.transpose()?.map(Value::from))
     }
@@ -427,22 +411,17 @@ impl Firestore for FirestoreEmulator {
         };
         let db = &self.client.db;
         let database = db.get_database_path().clone();
-        let result = client::run_operation(
-            &self.client.runtime,
-            self.client.operation_timeout,
-            "transaction_rollback",
-            async move {
-                db.client()
-                    .get()
-                    .rollback(Request::new(RollbackRequest {
-                        database,
-                        transaction: tid,
-                        request_options: None,
-                    }))
-                    .await?;
-                Ok::<_, gcloud_sdk::tonic::Status>(())
-            },
-        );
+        let result = self.client.run("transaction_rollback", async move {
+            db.client()
+                .get()
+                .rollback(Request::new(RollbackRequest {
+                    database,
+                    transaction: tid,
+                    request_options: None,
+                }))
+                .await?;
+            Ok::<_, gcloud_sdk::tonic::Status>(())
+        });
         match result {
             Ok(()) => {}
             // NOT_FOUND means the server no longer holds this transaction:
@@ -521,46 +500,41 @@ fn run_count_aggregation(
 ) -> Result<Option<i64>, Box<dyn Error>> {
     let db = &fs.client.db;
     let query = count_aggregation_query(query);
-    let values = client::run_operation(
-        &fs.client.runtime,
-        fs.client.operation_timeout,
-        "count",
-        async move {
-            let response = match db
-                .client()
-                .get()
-                .run_aggregation_query(Request::new(RunAggregationQueryRequest {
-                    parent,
-                    explain_options: None,
-                    query_type: Some(
-                        run_aggregation_query_request::QueryType::StructuredAggregationQuery(query),
-                    ),
-                    consistency_selector: None,
-                    request_options: None,
-                }))
-                .await
-            {
-                Ok(response) => response,
+    let values = fs.client.run("count", async move {
+        let response = match db
+            .client()
+            .get()
+            .run_aggregation_query(Request::new(RunAggregationQueryRequest {
+                parent,
+                explain_options: None,
+                query_type: Some(
+                    run_aggregation_query_request::QueryType::StructuredAggregationQuery(query),
+                ),
+                consistency_selector: None,
+                request_options: None,
+            }))
+            .await
+        {
+            Ok(response) => response,
+            Err(status) if status.code() == Code::Unimplemented => return Ok(vec![]),
+            Err(status) => return Err(status),
+        };
+        let mut stream = response.into_inner();
+        let mut values = vec![];
+        loop {
+            match stream.message().await {
+                Ok(Some(row)) => {
+                    if let Some(result) = row.result {
+                        values.extend(result.aggregate_fields.into_values());
+                    }
+                }
+                Ok(None) => break,
                 Err(status) if status.code() == Code::Unimplemented => return Ok(vec![]),
                 Err(status) => return Err(status),
-            };
-            let mut stream = response.into_inner();
-            let mut values = vec![];
-            loop {
-                match stream.message().await {
-                    Ok(Some(row)) => {
-                        if let Some(result) = row.result {
-                            values.extend(result.aggregate_fields.into_values());
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(status) if status.code() == Code::Unimplemented => return Ok(vec![]),
-                    Err(status) => return Err(status),
-                }
             }
-            Ok::<_, gcloud_sdk::tonic::Status>(values)
-        },
-    )?;
+        }
+        Ok::<_, gcloud_sdk::tonic::Status>(values)
+    })?;
 
     match values.as_slice() {
         [] => Ok(None),
@@ -635,42 +609,37 @@ impl FirestoreEmulator {
         } = server_query;
         let codec = self.codec();
         let mut remaining = max_results;
-        client::run_operation(
-            &self.client.runtime,
-            self.client.operation_timeout,
-            operation,
-            async {
-                let response = db
-                    .client()
-                    .get()
-                    .run_query(Request::new(RunQueryRequest {
-                        parent,
-                        explain_options: None,
-                        query_type: Some(run_query_request::QueryType::StructuredQuery(sent)),
-                        consistency_selector: None,
-                        request_options: None,
-                    }))
-                    .await?;
-                let mut stream = response.into_inner();
-                while let Some(row) = stream.message().await? {
-                    let Some(document) = row.document else {
-                        continue;
-                    };
-                    let path = codec
-                        .document_path(&document.name)
-                        .ok_or_else(|| format!("unexpected document name: {}", document.name))?;
-                    let fields = Shared::from(codec.decode_document(&document)?);
-                    if !query.selects(&path, &fields) {
-                        continue;
-                    }
-                    remaining = remaining
-                        .checked_sub(1)
-                        .ok_or(QueryResultLimitExceeded { max_results })?;
-                    visit(path, fields)?;
+        self.client.run(operation, async {
+            let response = db
+                .client()
+                .get()
+                .run_query(Request::new(RunQueryRequest {
+                    parent,
+                    explain_options: None,
+                    query_type: Some(run_query_request::QueryType::StructuredQuery(sent)),
+                    consistency_selector: None,
+                    request_options: None,
+                }))
+                .await?;
+            let mut stream = response.into_inner();
+            while let Some(row) = stream.message().await? {
+                let Some(document) = row.document else {
+                    continue;
+                };
+                let path = codec
+                    .document_path(&document.name)
+                    .ok_or_else(|| format!("unexpected document name: {}", document.name))?;
+                let fields = Shared::from(codec.decode_document(&document)?);
+                if !query.selects(&path, &fields) {
+                    continue;
                 }
-                Ok::<_, Box<dyn Error>>(())
-            },
-        )
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or(QueryResultLimitExceeded { max_results })?;
+                visit(path, fields)?;
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
     }
 }
 
