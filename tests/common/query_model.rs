@@ -294,12 +294,8 @@ impl Case {
     pub fn check(&self, backend: &mut impl Firestore) -> Result<(), TestCaseError> {
         let writes = self.documents.iter().cloned();
         let writes = writes.map(|(path, fields)| match fields {
-            Some(data) => WriteOp::Set {
-                path,
-                data,
-                merge: false,
-            },
-            None => WriteOp::Delete { path },
+            Some(data) => WriteOp::set(path, data).unwrap(),
+            None => WriteOp::delete(path),
         });
         backend.apply(writes.collect()).unwrap();
         let mut queries = self.queries.iter();

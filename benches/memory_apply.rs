@@ -21,38 +21,31 @@ fn seed_unrelated(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let payload = "x".repeat(payload_bytes);
     let mut writes: Vec<WriteOp> = (0..DOCUMENT_COUNT)
-        .map(|index| WriteOp::Set {
-            path: format!("items/{index:05}").parse().unwrap(),
-            data: BTreeMap::from([("payload".to_string(), Value::from(payload.clone()))]),
-            merge: false,
+        .map(|index| {
+            let path = format!("items/{index:05}").parse().unwrap();
+            let payload = Value::from(payload.clone());
+            WriteOp::set(path, BTreeMap::from([("payload".to_string(), payload)])).unwrap()
         })
         .collect();
     // Tiny target so make_mut cost stays constant across payload sizes.
-    writes.push(WriteOp::Set {
-        path: "target/doc".parse().unwrap(),
-        data: BTreeMap::from([("n".to_string(), Value::Int(0))]),
-        merge: false,
-    });
+    let target = "target/doc".parse().unwrap();
+    writes.push(WriteOp::set(target, BTreeMap::from([("n".to_string(), Value::Int(0))])).unwrap());
     firestore.apply(writes)
 }
 
 fn time_target_updates(firestore: &mut InMemoryFirestore) -> Duration {
     let path: DocumentPath = "target/doc".parse().unwrap();
+    let update = |n| {
+        let data = BTreeMap::from([("n".to_string(), Value::Int(n))]);
+        vec![WriteOp::update(path.clone(), data).unwrap()]
+    };
     for _ in 0..WARMUP {
-        firestore
-            .apply(vec![WriteOp::Update {
-                path: path.clone(),
-                data: BTreeMap::from([("n".to_string(), Value::Int(1))]),
-            }])
-            .unwrap();
+        firestore.apply(update(1)).unwrap();
     }
 
     let mut total = Duration::ZERO;
     for sample in 0..SAMPLES {
-        let write = vec![WriteOp::Update {
-            path: path.clone(),
-            data: BTreeMap::from([("n".to_string(), Value::Int(sample as i64 + 2))]),
-        }];
+        let write = update(sample as i64 + 2);
         let started = Instant::now();
         firestore.apply(black_box(write)).unwrap();
         total += started.elapsed();

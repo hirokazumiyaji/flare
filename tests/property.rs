@@ -110,15 +110,12 @@ proptest! {
     #[test]
     fn prop_in_memory_firestore_round_trip(data in arb_map_value()) {
         let mut fs = InMemoryFirestore::default();
-        fs.apply(vec![WriteOp::Set {
-            path: "test_col/test_doc".parse().unwrap(),
-            data: data.clone(),
-            merge: false,
-        }])
-        .expect("in-memory set must succeed");
+        let path: DocumentPath = "test_col/test_doc".parse().unwrap();
+        fs.apply(vec![WriteOp::set(path.clone(), data.clone()).unwrap()])
+            .expect("in-memory set must succeed");
 
         let retrieved = fs
-            .get(&"test_col/test_doc".parse().unwrap())
+            .get(&path)
             .expect("in-memory get must succeed")
             .expect("document must exist");
 
@@ -144,11 +141,7 @@ proptest! {
             if collection == "items" {
                 expected.push(path.clone());
             }
-            writes.push(WriteOp::Set {
-                path,
-                data: BTreeMap::new(),
-                merge: false,
-            });
+            writes.push(WriteOp::set(path, BTreeMap::new()).unwrap());
         }
 
         let mut fs = InMemoryFirestore::default();
@@ -332,10 +325,9 @@ proptest! {
         items in prop::collection::vec(arb_field_value(arb_scalar()), 0..24),
     ) {
         let mut firestore = InMemoryFirestore::default();
-        let writes = items.iter().enumerate().map(|(index, item)| WriteOp::Set {
-            path: format!("t/{index}").parse().unwrap(),
-            data: BTreeMap::from([("item".to_string(), item.clone())]),
-            merge: false,
+        let writes = items.iter().enumerate().map(|(index, item)| {
+            let path = format!("t/{index}").parse().unwrap();
+            WriteOp::set(path, BTreeMap::from([("item".to_string(), item.clone())])).unwrap()
         });
         firestore.apply(writes.collect()).unwrap();
         let script = r#"col("t").get().map { |row| row.item }.sort()"#;

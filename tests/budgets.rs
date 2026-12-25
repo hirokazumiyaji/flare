@@ -2340,12 +2340,9 @@ storage_upload("o/replace", bytes("b"))"#,
 fn a_seeded_backend_over_the_ceiling_can_shrink() {
     let mut fs = InMemoryFirestore::default();
     for path in ["a/1", "a/2"] {
-        fs.apply(vec![WriteOp::Set {
-            path: path.parse().unwrap(),
-            data: [("x".to_string(), Value::from("a".repeat(20)))].into(),
-            merge: false,
-        }])
-        .unwrap();
+        let data = [("x".to_string(), Value::from("a".repeat(20)))].into();
+        let write = WriteOp::set(path.parse().unwrap(), data).unwrap();
+        fs.apply(vec![write]).unwrap();
     }
     let set = r#"set("a/3", {x: "b"})"#;
     let limit = memory_needed(set);
