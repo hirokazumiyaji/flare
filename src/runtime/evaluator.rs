@@ -649,7 +649,7 @@ impl Evaluator<'_> {
     pub(super) fn eval_expr_inner(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
         match &expr.kind {
             ExprKind::Int(i) => Ok(ExecFlow::Value(Value::Int(*i))),
-            ExprKind::Str(s) => Ok(ExecFlow::Value(Value::Str(s.clone()))),
+            ExprKind::Str(s) => Ok(ExecFlow::Value(Value::from(s.as_str()))),
             ExprKind::Bool(b) => Ok(ExecFlow::Value(Value::Bool(*b))),
             ExprKind::Nil => Ok(ExecFlow::Value(Value::Nil)),
             ExprKind::Var(_) => self.eval_var_expr(expr),

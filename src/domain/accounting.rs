@@ -88,7 +88,8 @@ impl Measure {
         // No wildcard arm here or in `Value::container`: a new variant must
         // state what it holds, or the budgets would silently miss it (#548).
         match value {
-            Value::Str(text) | Value::Opaque(text) => node.add_string(text),
+            Value::Str(text) => node.add_string(text),
+            Value::Opaque(text) => node.add_string(text),
             Value::Bytes(bytes) => {
                 node.cost.bytes = bytes.len();
                 node.longest_bytes = bytes.len();
@@ -311,8 +312,8 @@ mod tests {
             Just(Value::Nil),
             Just(Value::ServerTimestamp),
             any::<i64>().prop_map(|seconds| Value::Timestamp(Timestamp { seconds })),
-            vec(any::<u8>(), 0..12).prop_map(Value::Bytes),
-            arb_text().prop_map(Value::Str),
+            vec(any::<u8>(), 0..12).prop_map(|bytes| Value::Bytes(bytes.into())),
+            arb_text().prop_map(Value::from),
             arb_text().prop_map(Value::Opaque),
             arb_text().prop_map(|path| Value::DocRef(DocRef { path })),
             arb_text().prop_map(|path| Value::CollectionRef(CollectionRef { path })),
@@ -389,7 +390,8 @@ mod tests {
             self.nodes += 1;
             self.depth = self.depth.max(depth);
             match value {
-                Value::Str(s) | Value::Opaque(s) => self.strings.push(s.len()),
+                Value::Str(s) => self.strings.push(s.len()),
+                Value::Opaque(s) => self.strings.push(s.len()),
                 Value::DocRef(DocRef { path }) | Value::CollectionRef(CollectionRef { path }) => {
                     self.strings.push(path.len())
                 }

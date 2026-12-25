@@ -169,7 +169,7 @@ pub fn builtin_len(
     match args.first() {
         Some(Value::Array(a)) => Ok(ExecFlow::Value(Value::Int(a.len() as i64))),
         Some(Value::Map(m)) => Ok(ExecFlow::Value(Value::Int(m.len() as i64))),
-        Some(Value::Str(s)) => Ok(ExecFlow::Value(Value::Int(s.chars().count() as i64))),
+        Some(Value::Str(s)) => Ok(ExecFlow::Value(Value::Int(s.char_count() as i64))),
         Some(Value::Bytes(bytes)) => Ok(ExecFlow::Value(Value::Int(bytes.len() as i64))),
         _ => Err("len expects array, map, string, or bytes".into()),
     }
@@ -215,7 +215,7 @@ pub fn builtin_bytes(
                     );
                 }
             }
-            s.into_bytes()
+            s.as_bytes().into()
         }
         Some(Value::Array(items)) => {
             if let Some(max) = rt.limits.max_bytes_size {
@@ -233,7 +233,7 @@ pub fn builtin_bytes(
                     }
                     _ => Err(BYTES_ELEMENT_ERR.to_string()),
                 })
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<_, _>>()?
         }
         _ => return Err(BYTES_USAGE.into()),
     };

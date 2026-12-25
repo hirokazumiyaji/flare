@@ -1226,7 +1226,7 @@ fn split_checks_node_budget_before_allocating() {
         Value::Array(
             "abcdefghij"
                 .chars()
-                .map(|c| Value::Str(c.to_string()))
+                .map(|c| Value::from(c.to_string()))
                 .collect()
         )
     );
@@ -1250,7 +1250,7 @@ fn string_method_edges_close_to_the_string_budget_are_unchanged() {
         Value::Array(
             "abcdefghij"
                 .chars()
-                .map(|c| Value::Str(c.to_string()))
+                .map(|c| Value::from(c.to_string()))
                 .collect()
         )
     );
@@ -1328,7 +1328,7 @@ fn bytes_size_budget_enforces_limit_on_bytes_and_storage() {
 
     // bytes(...) within limit
     let out = rt.run("bytes([1, 2, 3, 4, 5])").unwrap();
-    assert_eq!(out, Value::Bytes(vec![1, 2, 3, 4, 5]));
+    assert_eq!(out, Value::Bytes(vec![1, 2, 3, 4, 5].into()));
 
     // storage_download exceeding limit
     let mut storage_rt = Runtime::new_unlimited(InMemoryFirestore::default());
@@ -1351,7 +1351,7 @@ fn validate_value_limits_with_sizes_checks_bounds() {
     assert!(validate_value_limits_with_sizes(&leaf_str, None, None, Some(5), None).is_err());
     assert!(validate_value_limits_with_sizes(&leaf_str, None, None, Some(20), None).is_ok());
 
-    let leaf_bytes = Value::Bytes(vec![0; 10]);
+    let leaf_bytes = Value::Bytes(vec![0; 10].into());
     assert!(validate_value_limits_with_sizes(&leaf_bytes, None, None, None, Some(5)).is_err());
     assert!(validate_value_limits_with_sizes(&leaf_bytes, None, None, None, Some(20)).is_ok());
 
@@ -1525,7 +1525,7 @@ fn value_bytes_counts_strings_bytes_and_map_keys() {
     map.insert("key".to_string(), Value::from("value"));
     let value = Value::from(vec![
         Value::from("abc"),
-        Value::Bytes(vec![0; 4]),
+        Value::Bytes(vec![0; 4].into()),
         Value::from(map),
         Value::Int(1),
         Value::Bool(true),
@@ -1534,7 +1534,9 @@ fn value_bytes_counts_strings_bytes_and_map_keys() {
     assert_eq!(flare::value_bytes(&value), 15);
     assert_eq!(flare::value_bytes(&Value::Int(1)), 0);
     assert_eq!(
-        flare::value_bytes(&Value::ArrayUnion(vec![Value::Bytes(vec![1, 2])].into())),
+        flare::value_bytes(&Value::ArrayUnion(
+            vec![Value::Bytes(vec![1, 2].into())].into()
+        )),
         2
     );
 }

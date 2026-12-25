@@ -60,7 +60,7 @@ pub fn encode_field_value_bounded(
     }
     Ok(SdkValue {
         value_type: Some(match v {
-            Value::Str(s) => value::ValueType::StringValue(s.clone()),
+            Value::Str(s) => value::ValueType::StringValue(s.to_string()),
             Value::Int(i) => value::ValueType::IntegerValue(*i),
             Value::Bool(b) => value::ValueType::BooleanValue(*b),
             Value::Nil => value::ValueType::NullValue(NullValue::NullValue.into()),
@@ -68,7 +68,7 @@ pub fn encode_field_value_bounded(
                 seconds: ts.seconds,
                 nanos: 0,
             }),
-            Value::Bytes(bytes) => value::ValueType::BytesValue(bytes.clone()),
+            Value::Bytes(bytes) => value::ValueType::BytesValue(bytes.to_vec()),
             Value::DocRef(doc_ref) => {
                 value::ValueType::ReferenceValue(query_reference_name(project_id, doc_ref)?)
             }
@@ -94,7 +94,7 @@ pub fn encode_field_value_bounded(
 pub(super) fn encode_query_value(project_id: &str, v: &Value) -> Result<SdkValue, Box<dyn Error>> {
     Ok(SdkValue {
         value_type: Some(match v {
-            Value::Str(s) => value::ValueType::StringValue(s.clone()),
+            Value::Str(s) => value::ValueType::StringValue(s.to_string()),
             Value::Int(i) => value::ValueType::IntegerValue(*i),
             Value::Bool(b) => value::ValueType::BooleanValue(*b),
             Value::Nil => value::ValueType::NullValue(NullValue::NullValue.into()),
@@ -173,14 +173,14 @@ pub fn decode_field_value_bounded(
         .as_ref()
         .ok_or("missing Firestore value type")?
     {
-        value::ValueType::StringValue(s) => Ok(Value::Str(s.clone())),
+        value::ValueType::StringValue(s) => Ok(Value::from(s.as_str())),
         value::ValueType::IntegerValue(n) => Ok(Value::Int(*n)),
         value::ValueType::BooleanValue(b) => Ok(Value::Bool(*b)),
         value::ValueType::NullValue(_) => Ok(Value::Nil),
         value::ValueType::TimestampValue(ts) => Ok(Value::Timestamp(Timestamp {
             seconds: ts.seconds,
         })),
-        value::ValueType::BytesValue(bytes) => Ok(Value::Bytes(bytes.clone())),
+        value::ValueType::BytesValue(bytes) => Ok(Value::Bytes(bytes.as_slice().into())),
         value::ValueType::ArrayValue(arr) => {
             let mut out = vec![];
             for x in &arr.values {
@@ -384,7 +384,7 @@ mod tests {
                 RESOURCE_ROOT,
             )
             .unwrap(),
-            Value::Bytes(vec![0x00, 0xff])
+            Value::Bytes(vec![0x00, 0xff].into())
         );
         assert_eq!(
             decode_field_value(
@@ -538,7 +538,7 @@ mod tests {
     fn bytes_encode_and_decode_losslessly_when_nested() {
         let value = Value::from(vec![Value::from(BTreeMap::from([(
             "payload".to_string(),
-            Value::Bytes(vec![0x00, 0x7f, 0x80, 0xff]),
+            Value::Bytes(vec![0x00, 0x7f, 0x80, 0xff].into()),
         )]))]);
         let encoded = encode_field_value(&value).unwrap();
         assert_eq!(decode_field_value(&encoded, RESOURCE_ROOT).unwrap(), value);

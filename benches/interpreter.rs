@@ -79,10 +79,19 @@ fn fib(n) {
     assert_eq!(val, flare::value::Value::Int(10_000));
     let index_scan_elapsed = start.elapsed();
 
+    // 6. ASCII string scan, quadratic before issue #569.
+    rt.run(r#"text = range(0, 10000).map { |i| "0123456789" }.join()"#)
+        .unwrap();
+    let start = Instant::now();
+    let scan = "range(0, 10000).each { |i| text[i] == text.slice(i, 1) && i < text.len() }";
+    black_box(rt.run(scan).unwrap());
+    let string_scan_elapsed = start.elapsed();
+
     println!("Interpreter Benchmarks:");
     println!("  recursion (fib(20) x5):           {recursion_elapsed:?}");
     println!("  loop (items.each x100):           {loop_elapsed:?}");
     println!("  method chain (map/filter/len x100): {method_chain_elapsed:?}");
     println!("  range iteration (100 steps x50):  {while_elapsed:?}");
     println!("  index scan (big[i] x10000):       {index_scan_elapsed:?}");
+    println!("  string scan (text[i] x10000):     {string_scan_elapsed:?}");
 }

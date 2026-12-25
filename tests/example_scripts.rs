@@ -40,7 +40,7 @@ fn runs_example_scripts_successfully() {
         (
             "examples/scripts/11_storage_crud.fl",
             Value::from(vec![
-                Value::Bytes(vec![0, 255, 128, 10]),
+                Value::Bytes(vec![0, 255, 128, 10].into()),
                 Value::from("application/octet-stream"),
                 Value::Int(4),
             ]),
@@ -50,7 +50,7 @@ fn runs_example_scripts_successfully() {
             Value::from(vec![
                 Value::Bool(true),
                 Value::from("all-services@example.com"),
-                Value::Bytes(b"flare".to_vec()),
+                Value::Bytes(b"flare".to_vec().into()),
             ]),
         ),
     ];

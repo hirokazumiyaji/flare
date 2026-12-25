@@ -1469,9 +1469,12 @@ fn encode_document_id_query_value(
     value: &Value,
 ) -> Result<gcloud_sdk::google::firestore::v1::Value, Box<dyn Error>> {
     match value {
-        Value::Str(path) => {
-            codec::encode_query_value(project_id, &Value::DocRef(DocRef { path: path.clone() }))
-        }
+        Value::Str(path) => codec::encode_query_value(
+            project_id,
+            &Value::DocRef(DocRef {
+                path: path.to_string(),
+            }),
+        ),
         Value::Array(items) => Ok(gcloud_sdk::google::firestore::v1::Value {
             value_type: Some(
                 gcloud_sdk::google::firestore::v1::value::ValueType::ArrayValue(

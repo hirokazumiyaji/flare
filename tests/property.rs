@@ -19,12 +19,12 @@ fn arb_timestamp_seconds() -> impl Strategy<Value = i64> {
 
 fn arb_leaf_value() -> impl Strategy<Value = Value> {
     prop_oneof![
-        any::<String>().prop_map(Value::Str),
+        any::<String>().prop_map(Value::from),
         any::<i64>().prop_map(Value::Int),
         any::<bool>().prop_map(Value::Bool),
         Just(Value::Nil),
         arb_timestamp_seconds().prop_map(|s| Value::Timestamp(Timestamp { seconds: s })),
-        any::<Vec<u8>>().prop_map(Value::Bytes),
+        any::<Vec<u8>>().prop_map(|bytes| Value::Bytes(bytes.into())),
     ]
 }
 

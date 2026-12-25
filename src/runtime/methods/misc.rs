@@ -48,15 +48,15 @@ pub fn eval_timestamp_method(
 
 pub fn eval_bytes_method(
     rt: &mut Evaluator<'_>,
-    bytes: Vec<u8>,
+    bytes: &[u8],
     name: &str,
     _args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
         "len" => Ok(ExecFlow::Value(Value::Int(bytes.len() as i64))),
         "to_str" => {
-            let s = String::from_utf8(bytes)
-                .map_err(|e| format!("invalid UTF-8 at byte {}", e.utf8_error().valid_up_to()))?;
+            let s = std::str::from_utf8(bytes)
+                .map_err(|e| format!("invalid UTF-8 at byte {}", e.valid_up_to()))?;
             Ok(ExecFlow::Value(Value::from(s)))
         }
         "to_array" => {
@@ -69,7 +69,7 @@ pub fn eval_bytes_method(
                 }
             }
             Ok(ExecFlow::Value(Value::Array(
-                bytes.into_iter().map(|b| Value::Int(b as i64)).collect(),
+                bytes.iter().map(|b| Value::Int(i64::from(*b))).collect(),
             )))
         }
         _ => Err(RuntimeError::UnknownMethod {

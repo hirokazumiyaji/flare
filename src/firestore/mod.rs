@@ -628,7 +628,7 @@ pub(crate) fn parse_query_field_path(path: &str) -> Result<QueryFieldPath, Box<d
 /// convenience and is equivalent to its relative path string.
 pub(crate) fn normalize_document_id_filter_value(value: &Value) -> Value {
     match value {
-        Value::DocRef(reference) => Value::Str(reference.path.clone()),
+        Value::DocRef(reference) => Value::from(reference.path.as_str()),
         Value::Array(items) => Value::Array(
             items
                 .iter()
@@ -924,7 +924,7 @@ fn matches_document_name_filter(
     // `__name__` のフィルタ値は `doc()` で渡された DocRef と文字列 path の
     // どちらでも同じ意味になるよう、正規化済みの値だけを使う。
     let value = normalized_value.as_ref().unwrap_or(&filter.value);
-    let is_path = |value: &Value| matches!(value, Value::Str(actual) if actual == path);
+    let is_path = |value: &Value| matches!(value, Value::Str(actual) if actual.as_str() == path);
     // 範囲演算子は `order_by("__name__")` と同じ順序で相対パス文字列を比較する。
     let compare = |predicate: fn(Ordering) -> bool| match value {
         Value::Str(expected) => predicate(path.cmp(expected.as_str())),
@@ -1951,7 +1951,7 @@ mod tests {
         // Bytes は第一級の保存可能値。transform 要素でも許可する。
         let fields = BTreeMap::from([(
             "values".to_string(),
-            Value::ArrayUnion(vec![Value::Bytes(vec![1, 2])].into()),
+            Value::ArrayUnion(vec![Value::Bytes(vec![1, 2].into())].into()),
         )]);
         assert!(validate_firestore_fields(&fields).is_ok());
     }
@@ -1999,7 +1999,7 @@ mod tests {
     fn value_size_limit_is_inclusive_and_byte_based() {
         for value in [
             Value::from("x".repeat(MAX_VALUE_BYTES)),
-            Value::Bytes(vec![0; MAX_VALUE_BYTES]),
+            Value::Bytes(vec![0; MAX_VALUE_BYTES].into()),
         ] {
             let fields = BTreeMap::from([("payload".to_string(), value)]);
             assert!(validate_firestore_fields(&fields).is_ok());
@@ -2007,7 +2007,7 @@ mod tests {
 
         for value in [
             Value::from("x".repeat(MAX_VALUE_BYTES + 1)),
-            Value::Bytes(vec![0; MAX_VALUE_BYTES + 1]),
+            Value::Bytes(vec![0; MAX_VALUE_BYTES + 1].into()),
             // 文字数ではなく UTF-8 バイト数で判定する。
             Value::from("界".repeat(MAX_VALUE_BYTES / 3 + 1)),
         ] {
@@ -2381,7 +2381,7 @@ mod tests {
 
     #[test]
     fn filter_values_are_bounded_for_str_and_bytes() {
-        let big_bytes = Value::Bytes(vec![0u8; MAX_QUERY_STRING_BYTES]);
+        let big_bytes = Value::Bytes(vec![0u8; MAX_QUERY_STRING_BYTES].into());
         // ちょうど 1,500 バイトの Str / Bytes はどちらも却下する。
         let err = validate_query_filters(&[filter(QueryOp::Eq, Value::from("x".repeat(1500)))])
             .unwrap_err();
@@ -2392,7 +2392,7 @@ mod tests {
 
     #[test]
     fn filter_values_below_the_bound_are_accepted() {
-        let just_under = Value::Bytes(vec![0u8; MAX_QUERY_STRING_BYTES - 1]);
+        let just_under = Value::Bytes(vec![0u8; MAX_QUERY_STRING_BYTES - 1].into());
         validate_query_filters(&[filter(QueryOp::Eq, just_under)]).unwrap();
     }
 
@@ -2401,7 +2401,7 @@ mod tests {
         // `in` の配列要素も同じ上限の対象になる。
         let operand = Value::from(vec![
             Value::Int(1),
-            Value::Bytes(vec![0u8; MAX_QUERY_STRING_BYTES]),
+            Value::Bytes(vec![0u8; MAX_QUERY_STRING_BYTES].into()),
         ]);
         let err = validate_query_filters(&[filter(QueryOp::In, operand)]).unwrap_err();
         assert!(err.to_string().contains("too large"), "{err}");

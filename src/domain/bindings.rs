@@ -130,7 +130,7 @@ mod tests {
     }
 
     fn arb_step() -> impl Strategy<Value = Step> {
-        let text = "[a-z]{0,6}".prop_map(Value::Str);
+        let text = "[a-z]{0,6}".prop_map(Value::from);
         let value = prop_oneof![
             any::<i64>().prop_map(Value::Int),
             text.clone(),

@@ -727,7 +727,7 @@ pub fn builtin_csv_parse(
 /// output (§17.2).
 fn csv_cell(v: &Value) -> Result<String, Box<dyn Error>> {
     match v {
-        Value::Str(s) => Ok(s.clone()),
+        Value::Str(s) => Ok(s.to_string()),
         Value::Nil => Ok(String::new()),
         Value::Int(i) => Ok(i.to_string()),
         Value::Bool(b) => Ok(b.to_string()),

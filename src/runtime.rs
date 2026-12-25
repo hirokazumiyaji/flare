@@ -524,7 +524,9 @@ pub(crate) fn eval_index(base: Value, index: Value) -> Result<Value, Box<dyn Err
 /// deep clone of the container on every read; this version lifts the hit.
 pub(crate) fn eval_index_ref(base: &Value, index: Value) -> Result<Value, Box<dyn Error>> {
     match (base, index) {
-        (Value::Map(map), Value::Str(key)) => Ok(map.get(&key).cloned().unwrap_or(Value::Nil)),
+        (Value::Map(map), Value::Str(key)) => {
+            Ok(map.get(key.as_str()).cloned().unwrap_or(Value::Nil))
+        }
         (Value::AuthSession(session), Value::Str(key)) => Ok(auth_session_field(session, &key)),
         (Value::Array(items), Value::Int(i)) => {
             let index = match checked_array_index::<usize>(i) {
@@ -538,10 +540,10 @@ pub(crate) fn eval_index_ref(base: &Value, index: Value) -> Result<Value, Box<dy
                 Some(index) => index,
                 None => return Ok(Value::Nil),
             };
-            Ok(s.chars()
-                .nth(index)
-                .map(|c| Value::Str(c.to_string()))
-                .unwrap_or(Value::Nil))
+            Ok(match s.slice_chars(index, 1) {
+                "" => Value::Nil,
+                char => Value::from(char),
+            })
         }
         (Value::Str(_), _) => Err("string index must be an int".into()),
         (Value::Map(_), _) => Err("map index must be a string".into()),

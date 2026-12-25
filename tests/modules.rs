@@ -29,7 +29,7 @@ Storage.upload("avatars/alice", bytes([1, 2]), content_type: "application/octet-
             Value::Str("alice@example.com".into()),
             Value::Str("alice@example.com".into()),
             Value::Int(1),
-            Value::Bytes(vec![1, 2]),
+            Value::Bytes(vec![1, 2].into()),
             Value::Str("application/octet-stream".into()),
             Value::Nil,
         ])
@@ -82,7 +82,7 @@ fn module_global_names_share_handlers_and_call_contracts() {
         (
             "Storage.upload(\"x\", bytes([1]), content_type: \"application/octet-stream\")\nStorage.download(\"x\")",
             "storage_upload(\"x\", bytes([1]), content_type: \"application/octet-stream\")\nstorage_download(\"x\")",
-            Value::Bytes(vec![1]),
+            Value::Bytes(vec![1].into()),
         ),
         (
             "Firestore.batch { Firestore.set(\"users/a\", {n: 1}) }\nFirestore.get(\"users/a\")[\"n\"]",

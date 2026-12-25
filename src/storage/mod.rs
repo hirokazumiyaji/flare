@@ -90,20 +90,20 @@ impl StorageMetadata {
     /// Convert backend metadata into the Map shape returned by scripts.
     pub fn to_value(&self) -> Value {
         let mut out = BTreeMap::new();
-        out.insert("name".to_string(), Value::Str(self.name.clone()));
-        out.insert("bucket".to_string(), Value::Str(self.bucket.clone()));
+        out.insert("name".to_string(), Value::from(self.name.as_str()));
+        out.insert("bucket".to_string(), Value::from(self.bucket.as_str()));
         out.insert(
             "content_type".to_string(),
-            Value::Str(self.content_type.clone()),
+            Value::from(self.content_type.as_str()),
         );
         out.insert("size".to_string(), Value::Int(clamp_i64(self.size)));
         out.insert(
             "generation".to_string(),
-            Value::Str(self.generation.clone()),
+            Value::from(self.generation.as_str()),
         );
         out.insert(
             "metageneration".to_string(),
-            Value::Str(self.metageneration.clone()),
+            Value::from(self.metageneration.as_str()),
         );
         out.insert(
             "time_created".to_string(),
@@ -138,7 +138,7 @@ impl StorageMetadata {
             Value::Map(
                 self.metadata
                     .iter()
-                    .map(|(k, v)| (k.clone(), Value::Str(v.clone())))
+                    .map(|(k, v)| (k.clone(), Value::from(v.as_str())))
                     .collect(),
             ),
         );

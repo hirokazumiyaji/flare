@@ -4,7 +4,7 @@ use crate::error::BudgetError;
 use crate::runtime::contract::CallContract;
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::value::Value;
+use crate::value::{Text, Value};
 
 use super::{slice_bounds, MethodTable};
 
@@ -24,12 +24,12 @@ pub const STR_METHODS: &MethodTable = &[
 
 pub fn eval_string_method(
     rt: &mut Evaluator<'_>,
-    s: String,
+    s: &Text,
     name: &str,
     args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
-        "len" => Ok(ExecFlow::Value(Value::Int(s.chars().count() as i64))),
+        "len" => Ok(ExecFlow::Value(Value::Int(s.char_count() as i64))),
         "trim" => Ok(ExecFlow::Value(Value::from(s.trim()))),
         "upcase" => Ok(ExecFlow::Value(Value::from(s.to_uppercase()))),
         "downcase" => Ok(ExecFlow::Value(Value::from(s.to_lowercase()))),
@@ -63,12 +63,11 @@ pub fn eval_string_method(
                     .into());
                 }
             }
-            Ok(ExecFlow::Value(Value::Str(s.replace(from, to))))
+            Ok(ExecFlow::Value(Value::from(s.replace(from.as_str(), to))))
         }
         "slice" => {
             let (start, len) = slice_bounds(&args)?;
-            let out: String = s.chars().skip(start).take(len).collect();
-            Ok(ExecFlow::Value(Value::Str(out)))
+            Ok(ExecFlow::Value(Value::from(s.slice_chars(start, len))))
         }
         "split" => {
             let sep = match args.first() {
@@ -79,7 +78,7 @@ pub fn eval_string_method(
             // pieces first so a large receiver cannot materialize an
             // over-budget array before `check_value` sees it.
             let piece_count = if sep.is_empty() {
-                s.chars().count()
+                s.char_count()
             } else {
                 s.matches(sep.as_str()).count().saturating_add(1)
             };
@@ -105,7 +104,7 @@ pub fn eval_string_method(
                             .into());
                         }
                     }
-                    parts.push(Value::Str(ch.to_string()));
+                    parts.push(Value::from(ch.to_string()));
                 }
             } else {
                 for piece in s.split(sep.as_str()) {
