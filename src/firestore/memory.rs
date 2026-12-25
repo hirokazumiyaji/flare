@@ -21,22 +21,6 @@ use crate::value::{QueryRef, Timestamp, Value};
 /// 共有し、commit ごとに値が同じでも次の commit でまた呼ばれる。
 pub type RequestClock = Arc<dyn Fn() -> Result<Timestamp, Box<dyn Error>> + Send + Sync + 'static>;
 
-struct RequestTime<'a> {
-    clock: &'a RequestClock,
-    value: Option<Timestamp>,
-}
-
-impl RequestTime<'_> {
-    fn get(&mut self) -> Result<&Timestamp, Box<dyn Error>> {
-        if self.value.is_none() {
-            self.value = Some((self.clock)()?);
-        }
-        self.value
-            .as_ref()
-            .ok_or_else(|| "request time was not initialized".into())
-    }
-}
-
 type DocMap = BTreeMap<String, Value>;
 type DocStore = HashMap<DocumentPath, Rc<DocMap>>;
 /// Documents as they were before a write, `None` where there was none.
@@ -97,18 +81,7 @@ impl Firestore for InMemoryFirestore {
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
-        // Sample REQUEST_TIME lazily: ordinary writes must not depend on a
-        // fallible clock callback, and all sentinels in one commit share it.
-        let mut request_time = RequestTime {
-            clock: &self.request_clock,
-            value: None,
-        };
-        // Mutate `self.docs` in place and keep a per-path undo log of the
-        // prior `Rc<DocMap>` entries so a failed batch rolls back without
-        // ever cloning the whole store. Shared payloads stay shared until a
-        // write `make_mut`s that entry, as before.
-        let replaced =
-            apply_writes_in_place(&mut self.docs, writes, &mut request_time, &mut self.memory)?;
+        let replaced = self.commit(writes)?;
         if let Some(snapshot) = &mut self.transaction {
             for (path, document) in replaced {
                 snapshot.entry(path).or_insert(document);
@@ -174,16 +147,7 @@ impl Firestore for InMemoryFirestore {
         if self.transaction.is_none() {
             return Err("not in transaction".into());
         }
-        if writes.is_empty() {
-            self.transaction = None;
-            return Ok(());
-        }
-        // transaction も同じ commit request の clock を全 write で共有する。
-        let mut request_time = RequestTime {
-            clock: &self.request_clock,
-            value: None,
-        };
-        apply_writes_in_place(&mut self.docs, writes, &mut request_time, &mut self.memory)?;
+        self.commit(writes)?;
         self.transaction = None;
         Ok(())
     }
@@ -204,56 +168,48 @@ impl InMemoryFirestore {
             .map(|(path, doc)| (path, doc.as_ref()))
             .filter(|(path, doc)| query.covers(path) && query.selects(path, doc))
     }
-}
 
-/// Apply a batch of writes to `docs` in place with a per-path undo log.
-///
-/// Snapshotting the whole `HashMap` before every write turned sequential
-/// `set` loops into O(N^2) (#400); instead each write saves the previous
-/// `Rc<DocMap>` entry for its path and, on the first failure, rollback
-/// restores those entries in reverse order. Unrelated documents are never
-/// touched, and failed batches leave the store unchanged. The log is returned.
-///
-/// `memory` follows every write, and a write it refuses is rolled back like
-/// any other failure, so the store never exposes the rejected state (#416).
-fn apply_writes_in_place(
-    docs: &mut DocStore,
-    writes: Vec<WriteOp>,
-    request_time: &mut RequestTime<'_>,
-    memory: &mut MemoryShare,
-) -> Result<Replaced, Box<dyn Error>> {
-    let mut undo = Vec::with_capacity(writes.len());
-    let held_before = memory.held();
-    let applied = writes.into_iter().try_for_each(|write| {
-        let bytes = |doc: Option<&DocMap>| doc.map_or(0, |doc| document_bytes(&write.path, doc));
-        let prev = docs.get(&write.path).map(Rc::as_ref);
-        let next = write.apply(prev, || request_time.get().cloned())?;
-        memory.resize(bytes(prev), bytes(next.as_ref()))?;
-        let prev = match next {
-            Some(doc) => docs.insert(write.path.clone(), Rc::new(doc)),
-            None => docs.remove(&write.path),
+    /// Apply all of `writes` or none, and return the documents they replaced.
+    ///
+    /// A copy of all documents before every commit made a loop of writes take
+    /// quadratic time (#400). So the documents change one by one, and an error
+    /// puts back those that were replaced, also one of the memory limit (#416).
+    fn commit(&mut self, writes: Vec<WriteOp>) -> Result<Replaced, Box<dyn Error>> {
+        // Ordinary writes must not depend on a clock that can fail, and all
+        // `server_timestamp()` of a commit share one time.
+        let mut time = None;
+        let mut request_time = || match &time {
+            Some(time) => Ok(Timestamp::clone(time)),
+            None => (self.request_clock)().map(|now| time.insert(now).clone()),
         };
-        undo.push((write.path, prev));
-        Ok(())
-    });
-    if let Err(error) = applied {
-        rollback_writes(docs, undo);
-        memory.hold_unchecked(held_before);
-        return Err(error);
+        let mut replaced = Vec::with_capacity(writes.len());
+        let held = self.memory.held();
+        let applied = writes.into_iter().try_for_each(|write| {
+            let bytes =
+                |doc: Option<&DocMap>| doc.map_or(0, |doc| document_bytes(&write.path, doc));
+            let old = self.docs.get(&write.path).map(Rc::as_ref);
+            let new = write.apply(old, &mut request_time)?;
+            self.memory.resize(bytes(old), bytes(new.as_ref()))?;
+            let old = put(&mut self.docs, &write.path, new.map(Rc::new));
+            replaced.push((write.path, old));
+            Ok(())
+        });
+        if let Err(error) = applied {
+            for (path, old) in replaced.into_iter().rev() {
+                put(&mut self.docs, &path, old);
+            }
+            self.memory.hold_unchecked(held);
+            return Err(error);
+        }
+        Ok(replaced)
     }
-    Ok(undo)
 }
 
-fn rollback_writes(docs: &mut DocStore, undo: Replaced) {
-    for (path, prev) in undo.into_iter().rev() {
-        match prev {
-            Some(doc) => {
-                docs.insert(path, doc);
-            }
-            None => {
-                docs.remove(&path);
-            }
-        }
+/// Store a document, or remove it, and return the one before.
+fn put(docs: &mut DocStore, path: &DocumentPath, doc: Option<Rc<DocMap>>) -> Option<Rc<DocMap>> {
+    match doc {
+        Some(doc) => docs.insert(path.clone(), doc),
+        None => docs.remove(path),
     }
 }
 
