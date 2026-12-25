@@ -1777,6 +1777,10 @@ fn user_and_unknown_call_contracts_validate_before_evaluation() {
             "fn f(x) { x }\nf(replacement(), 2)",
             "too many positional args",
         ),
+        (
+            "fn f(name) { name }\nf(nmae: replacement())",
+            "unknown keyword arguments: nmae",
+        ),
         ("missing(replacement())", "undefined function: missing"),
         (
             "fn f(x) { x }\nf(1) { set(\"users/user-block-effect\", {written: true}) }",
