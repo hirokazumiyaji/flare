@@ -79,6 +79,11 @@ impl SharedByteBudget {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The bytes that everything in this ledger counts now.
+    pub fn used(&self) -> usize {
+        self.state().used
+    }
+
     pub(crate) fn set_max(&self, max: Option<usize>) {
         self.state().max = max;
     }
