@@ -315,14 +315,11 @@ b = bytes([102, 105, 114, 101])
         ])
     );
 
-    let values = (0u8..40)
-        .map(|n| n.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let out = run_script(&format!("bytes([{values}])")).unwrap();
-    let prefix = (0u8..32).map(|n| format!("{n:02x}")).collect::<String>();
-    assert_eq!(out.inspect(), format!("Bytes({prefix}, 8 more bytes)"));
-    assert!(out.inspect().len() < 128);
+    let shown = (0..32).map(|n| format!("{n:02x}")).collect::<String>();
+    for (count, rest) in [(32, ""), (40, ", 8 more bytes")] {
+        let out = run_script(&format!("bytes(range(0, {count}))")).unwrap();
+        assert_eq!(out.inspect(), format!("Bytes({shown}{rest})"));
+    }
 
     for source in [
         "bytes()",
@@ -1810,16 +1807,26 @@ fn unknown_method_is_reported_before_block_or_kwarg_error() {
         ("col(\"a\").each { |x| x }", "unknown query method: each"),
         ("[1].nope { |x| x }", "unknown array method: nope"),
         ("{a: 1}.each(foo: 1)", "unknown map method: each"),
+        ("timestamp(1).nope()", "unknown timestamp method: nope"),
+        ("bytes([1]).nope()", "unknown bytes method: nope"),
+        (
+            "auth_sign_up(\"a@example.com\", \"secret1\").nope()",
+            "unknown auth session method: nope",
+        ),
+        // 既知のメソッドは、受け手の種類とメソッドの名前で示す。
+        ("[1].len() { }", "array method len does not take a block"),
+        (
+            "col(\"a\").where()",
+            "query method where is missing positional arguments",
+        ),
+        (
+            "col(\"a\").doc()",
+            "collection method doc is missing positional arguments",
+        ),
     ] {
         let err = run_script(source).unwrap_err();
         assert!(format!("{err}").contains(expected), "{source}: {err}");
     }
-    // 既知のメソッドがブロックを拒否する場合は、従来のメッセージを保つ。
-    let err = run_script("[1].len() { }").unwrap_err();
-    assert!(
-        format!("{err}").contains("array method len does not take a block"),
-        "{err}"
-    );
 }
 
 #[test]
@@ -5828,20 +5835,18 @@ fn array_extended_methods_issue_182() {
         ])
     );
 
-    // sort() with mixed types follows cmp_for_order (Nil < Bool < Int < Str < Array)
-    let out = run_script(r#"[ [1], "b", 2, nil, true, 1, "a", false ].sort()"#).unwrap();
+    // Values of different types have an order too (§7).
+    let out = run_script(
+        r#"[
+          Auth, {a: 1}, [1], doc("a/b"), bytes([1]), "b", "a", timestamp(1), 2, 1, true, false, nil
+        ].sort().map { |value| value.inspect() }.join(" ")"#,
+    )
+    .unwrap();
     assert_eq!(
         out,
-        Value::from(vec![
-            Value::Nil,
-            Value::Bool(false),
-            Value::Bool(true),
-            Value::Int(1),
-            Value::Int(2),
-            Value::from("a"),
-            Value::from("b"),
-            Value::from(vec![Value::Int(1)]),
-        ])
+        Value::from(
+            r#"nil false true 1 2 Timestamp(1) "a" "b" Bytes(01) #<DocRef path="a/b"> [1] {"a" => 1} Auth"#
+        )
     );
 
     // sort() on nested arrays orders elements lexicographically
