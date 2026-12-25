@@ -13,10 +13,10 @@ use gcloud_sdk::tonic::{Code, Request, Status};
 use tokio::runtime::Runtime;
 
 use super::client;
-use super::codec::encode_fields_bounded;
+use super::codec::{encode_array_items_bounded, encode_fields_bounded};
 use super::path::document_name;
 use crate::domain::paths::{DocumentPath, UpdateFieldPath};
-use crate::firestore::plan::{Change, Transform, WriteValues};
+use crate::firestore::plan::{Change, Transform};
 use crate::firestore::WriteOp;
 use crate::value::{Timestamp, Value};
 
@@ -157,154 +157,72 @@ pub(super) fn build_write(
     write: &WriteOp,
     max_value_depth: usize,
 ) -> Result<Write, Box<dyn Error>> {
-    match &write.change {
-        Change::Delete => Ok(Write {
-            update_mask: None,
-            update_transforms: vec![],
-            current_document: None,
-            operation: Some(write::Operation::Delete(document_name(
-                project_id,
-                &write.path,
-            ))),
-        }),
-        Change::Replace(values) => {
-            let fields = nest_field_paths(&values.plain)?;
-            let fields = encode_fields_bounded(project_id, &fields, 0, max_value_depth)?;
-            Ok(Write {
-                update_mask: None,
-                update_transforms: encode_field_transforms(
-                    project_id,
-                    &values.transforms,
-                    max_value_depth,
-                )?,
-                current_document: None,
-                operation: Some(write::Operation::Update(Document {
-                    name: document_name(project_id, &write.path),
-                    fields,
-                    create_time: None,
-                    update_time: None,
-                })),
+    let name = document_name(project_id, &write.path);
+    let (values, update_mask, current_document) = match &write.change {
+        Change::Delete => {
+            return Ok(Write {
+                operation: Some(write::Operation::Delete(name)),
+                ..Write::default()
             })
         }
-        Change::Merge { values, must_exist } => build_masked_write(
-            project_id,
-            &write.path,
-            values,
-            *must_exist,
-            max_value_depth,
-        ),
+        Change::Replace(values) => (values, None, None),
+        Change::Merge { values, must_exist } => {
+            // The server deletes a field that only the mask has.
+            let written = values.plain.keys().chain(&values.deletes);
+            let field_paths = written.map(ToString::to_string).collect();
+            let exists = Precondition {
+                condition_type: Some(precondition::ConditionType::Exists(true)),
+            };
+            let current_document = must_exist.then_some(exists);
+            (values, Some(DocumentMask { field_paths }), current_document)
+        }
+    };
+    let mut fields = BTreeMap::new();
+    for (path, value) in &values.plain {
+        path.write(&mut fields, Some(value.clone()))?;
     }
-}
-
-/// merge `set` と `update` の共通組み立て。違いは存在事前条件の有無だけ。
-/// マスクには plain と delete のキーが入り、payload は plain をネスト化した
-/// ものになる。
-fn build_masked_write(
-    project_id: &str,
-    path: &str,
-    values: &WriteValues,
-    require_existing: bool,
-    max_value_depth: usize,
-) -> Result<Write, Box<dyn Error>> {
-    let written = values.plain.keys().chain(&values.deletes);
-    let field_paths = written.map(ToString::to_string).collect();
-    let fields = encode_fields_bounded(
-        project_id,
-        &nest_field_paths(&values.plain)?,
-        0,
-        max_value_depth,
-    )?;
+    let document = Document {
+        name,
+        fields: encode_fields_bounded(project_id, &fields, 0, max_value_depth)?,
+        create_time: None,
+        update_time: None,
+    };
+    let transforms = values.transforms.iter().map(|(path, transform)| {
+        encode_field_transform(project_id, path, transform, max_value_depth)
+    });
     Ok(Write {
-        update_mask: Some(DocumentMask { field_paths }),
-        update_transforms: encode_field_transforms(
-            project_id,
-            &values.transforms,
-            max_value_depth,
-        )?,
-        current_document: require_existing.then_some(Precondition {
-            condition_type: Some(precondition::ConditionType::Exists(true)),
-        }),
-        operation: Some(write::Operation::Update(Document {
-            name: document_name(project_id, path),
-            fields,
-            create_time: None,
-            update_time: None,
-        })),
+        update_mask,
+        update_transforms: transforms.collect::<Result<_, _>>()?,
+        current_document,
+        operation: Some(write::Operation::Update(document)),
     })
-}
-
-/// フラットなフィールドパスマップをネストしたマップに組み替える。
-/// update_mask のパス("profile.name" など)が payload から解決されるように
-/// するための変換。
-fn nest_field_paths(
-    plain: &BTreeMap<UpdateFieldPath, Value>,
-) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
-    let mut out = BTreeMap::new();
-    for (path, value) in plain {
-        path.write(&mut out, Some(value.clone()))?;
-    }
-    Ok(out)
-}
-
-fn encode_field_transforms(
-    project_id: &str,
-    transforms: &[(UpdateFieldPath, Transform)],
-    max_value_depth: usize,
-) -> Result<Vec<document_transform::FieldTransform>, Box<dyn Error>> {
-    let mut out = vec![];
-    for (path, transform) in transforms {
-        out.push(encode_field_transform(
-            project_id,
-            path,
-            transform,
-            max_value_depth,
-        )?);
-    }
-    Ok(out)
 }
 
 fn encode_field_transform(
     project_id: &str,
-    field_path: &UpdateFieldPath,
+    path: &UpdateFieldPath,
     transform: &Transform,
     max_value_depth: usize,
 ) -> Result<document_transform::FieldTransform, Box<dyn Error>> {
+    use document_transform::field_transform::{ServerValue, TransformType};
+
+    let array = |items| {
+        let values = encode_array_items_bounded(project_id, items, 1, max_value_depth);
+        values.map(|values| ArrayValue { values })
+    };
     let transform_type = match transform {
+        // The server takes the same time for the whole commit.
         Transform::ServerTimestamp => {
-            // Keep this as a server transform: Firestore assigns one request
-            // time to every ServerTimestamp in the enclosing CommitRequest.
-            document_transform::field_transform::TransformType::SetToServerValue(
-                document_transform::field_transform::ServerValue::RequestTime.into(),
-            )
+            TransformType::SetToServerValue(ServerValue::RequestTime.into())
         }
-        Transform::ArrayUnion(items) => {
-            document_transform::field_transform::TransformType::AppendMissingElements(ArrayValue {
-                values: super::codec::encode_array_items_bounded(
-                    project_id,
-                    items,
-                    1,
-                    max_value_depth,
-                )?,
-            })
-        }
-        Transform::ArrayRemove(items) => {
-            document_transform::field_transform::TransformType::RemoveAllFromArray(ArrayValue {
-                values: super::codec::encode_array_items_bounded(
-                    project_id,
-                    items,
-                    1,
-                    max_value_depth,
-                )?,
-            })
-        }
-        Transform::Increment(n) => {
-            document_transform::field_transform::TransformType::Increment(SdkValue {
-                value_type: Some(value::ValueType::IntegerValue(*n)),
-            })
-        }
+        Transform::Increment(n) => TransformType::Increment(SdkValue {
+            value_type: Some(value::ValueType::IntegerValue(*n)),
+        }),
+        Transform::ArrayUnion(items) => TransformType::AppendMissingElements(array(items)?),
+        Transform::ArrayRemove(items) => TransformType::RemoveAllFromArray(array(items)?),
     };
     Ok(document_transform::FieldTransform {
-        field_path: field_path.to_string(),
+        field_path: path.to_string(),
         transform_type: Some(transform_type),
     })
 }
