@@ -98,7 +98,9 @@ impl Parser {
             program.push(self.parse_stmt()?);
             self.require_statement_separator(&Token::Eof)?;
         }
-        self.validate_program_limits(&program)?;
+        if let Some(max) = self.limits.max_depth {
+            Self::validate_stmt_depth(&program, max)?;
+        }
         Ok(program)
     }
     fn parse_stmt(&mut self) -> Result<Stmt, Box<dyn Error>> {
@@ -922,13 +924,8 @@ impl Parser {
         }
         // Same guard as the evaluator (issue #317): raising `max_depth` on a
         // small stack must still fail with a positioned error instead of
-        // aborting the process with a stack overflow (issue #417). Each
-        // parser nesting level spans several `parse_*` frames, so reserve
-        // extra headroom above the evaluator's red zone: one level uses
-        // ~24 KiB of native stack in a debug build, and the check only fires
-        // at delimiter boundaries.
-        let is_low = |left| left < 256 * 1024;
-        if self.limits.max_depth.is_some() && native_stack_left().is_some_and(is_low) {
+        // aborting the process with a stack overflow (issue #417).
+        if self.limits.max_depth.is_some() && native_stack_left() == Some(0) {
             return Err(self.parse_err("native stack limit exceeded"));
         }
         self.nesting = self.nesting.saturating_add(1);
@@ -982,204 +979,112 @@ impl Parser {
         self.leave_nesting();
     }
 
-    /// Validate an externally constructed AST against the parser-depth budget.
+    /// Refuses a program that nests deeper than `max`.
     ///
-    /// The public `eval_program` entry points accept a `&[Stmt]` the parser did
-    /// not produce, so the guard the parser applies to its own output has to be
-    /// reachable without a `Parser`. Returns the same message the in-parser
-    /// walk produces.
+    /// The parser counts the levels while it reads. That is not enough for an
+    /// interpolated expression, which has a parser of its own, or for a program
+    /// that a host has built.
+    ///
+    /// The walk has its own stack. If it were recursive, it would overflow the
+    /// native one on the programs that it is here to refuse.
     pub fn validate_stmt_depth(stmts: &[Stmt], max: usize) -> Result<(), Box<dyn Error>> {
-        let limits = ParserLimits {
-            max_depth: Some(max),
-            ..ParserLimits::default()
-        };
-        Self::new_with_limits(Vec::new(), limits).validate_program_limits(stmts)
-    }
-
-    fn validate_program_limits(&self, stmts: &[Stmt]) -> Result<(), Box<dyn Error>> {
-        let Some(max) = self.limits.max_depth else {
-            return Ok(());
-        };
-        stmts
-            .iter()
-            .try_for_each(|stmt| self.validate_stmt_depth_iterative(stmt, 0, max))
-    }
-
-    /// Iterative AST walk: validating with recursive Rust calls would itself
-    /// overflow on precisely the input this guard is meant to reject.
-    fn validate_expr_depth(
-        &self,
-        expr: &Expr,
-        initial_depth: usize,
-        max: usize,
-    ) -> Result<(), Box<dyn Error>> {
-        let mut stack = vec![(expr, initial_depth)];
-        while let Some((expr, depth)) = stack.pop() {
-            if depth > max {
-                // Point at the expression that tripped the guard rather than
-                // at the current parser position (usually EOF for the
-                // post-parse walk).
-                return Err(FlareError::parse(
-                    format!("parser nesting limit exceeded (max {max}, observed {depth})"),
-                    Some(expr.span),
-                )
-                .into());
-            }
-            let child_depth = depth.saturating_add(1);
-            match &expr.kind {
-                ExprKind::StrInterp(pieces) => {
-                    for piece in pieces {
-                        if let StrPiece::Expr(child) = piece {
-                            stack.push((child, child_depth));
-                        }
-                    }
-                }
-                ExprKind::Binary { left, right, .. }
-                | ExprKind::Index {
-                    base: left,
-                    index: right,
-                } => {
-                    stack.push((left, child_depth));
-                    stack.push((right, child_depth));
-                }
-                ExprKind::Unary { expr, .. } | ExprKind::FieldAccess { receiver: expr, .. } => {
-                    stack.push((expr, child_depth))
-                }
-                ExprKind::Call {
-                    receiver,
-                    args,
-                    block,
-                    ..
-                } => {
-                    if let Some(receiver) = receiver {
-                        stack.push((receiver, child_depth));
-                    }
-                    for arg in args {
-                        // Positional and keyword arguments share one ordered
-                        // sequence; the value expression lives in either arm.
-                        let value = match arg {
-                            CallArg::Positional(expr) => expr,
-                            CallArg::Keyword { value, .. } => value,
-                        };
-                        stack.push((value, child_depth));
-                    }
-                    if let Some(block) = block {
-                        for stmt in &block.body {
-                            self.validate_stmt_depth_iterative(stmt, child_depth, max)?;
-                        }
-                    }
-                }
-                ExprKind::Map(entries) => {
-                    for (_, value) in entries {
-                        stack.push((value, child_depth));
-                    }
-                }
-                ExprKind::Array(items) => {
-                    for item in items {
-                        stack.push((item, child_depth));
-                    }
-                }
-                ExprKind::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } => {
-                    stack.push((cond, child_depth));
-                    for child in then_body.iter().chain(else_body) {
-                        self.validate_stmt_depth_iterative(child, child_depth, max)?;
-                    }
-                }
-                ExprKind::While { cond, body } => {
-                    stack.push((cond, child_depth));
-                    for child in body {
-                        self.validate_stmt_depth_iterative(child, child_depth, max)?;
-                    }
-                }
-                ExprKind::TryRescue {
-                    try_body,
-                    rescue_body,
-                    ..
-                } => {
-                    for child in try_body.iter().chain(rescue_body) {
-                        self.validate_stmt_depth_iterative(child, child_depth, max)?;
-                    }
-                }
-                ExprKind::Fn { params, body } => {
-                    for param in params.iter() {
-                        if let Some(default) = &param.default {
-                            stack.push((default, child_depth));
-                        }
-                    }
-                    for child in body.iter() {
-                        self.validate_stmt_depth_iterative(child, child_depth, max)?;
-                    }
-                }
-                ExprKind::Invoke {
-                    callee,
-                    args,
-                    block,
-                } => {
-                    stack.push((callee, child_depth));
-                    for arg in args {
-                        let value = match arg {
-                            CallArg::Positional(expr) => expr,
-                            CallArg::Keyword { value, .. } => value,
-                        };
-                        stack.push((value, child_depth));
-                    }
-                    if let Some(block) = block {
-                        for stmt in &block.body {
-                            self.validate_stmt_depth_iterative(stmt, child_depth, max)?;
-                        }
-                    }
-                }
-                ExprKind::Int(_)
-                | ExprKind::Str(_)
-                | ExprKind::Bool(_)
-                | ExprKind::Nil
-                | ExprKind::Var(_) => {}
-            }
+        enum Node<'a> {
+            Stmt(&'a Stmt),
+            Expr(&'a Expr),
         }
-        Ok(())
-    }
-
-    fn validate_stmt_depth_iterative(
-        &self,
-        stmt: &Stmt,
-        initial_depth: usize,
-        max: usize,
-    ) -> Result<(), Box<dyn Error>> {
-        let mut stack = vec![(stmt, initial_depth)];
-        while let Some((stmt, depth)) = stack.pop() {
+        let mut stack: Vec<_> = stmts.iter().rev().map(|s| (Node::Stmt(s), 0)).collect();
+        while let Some((node, depth)) = stack.pop() {
             if depth > max {
-                // Report the statement's own span so the error points at the
-                // offending construct, not at EOF.
+                let span = match node {
+                    Node::Stmt(stmt) => stmt.span(),
+                    Node::Expr(expr) => expr.span,
+                };
                 return Err(FlareError::parse(
                     format!("parser nesting limit exceeded (max {max}, observed {depth})"),
-                    Some(stmt.span()),
+                    Some(span),
                 )
                 .into());
             }
-            // Expressions ride the statement's depth (`enter_nesting` only
-            // advances for constructs). Def params/body step one level deeper,
-            // whether the Def is top-level or nested inside another block.
-            match stmt {
-                Stmt::Expr(expr) => self.validate_expr_depth(expr, depth, max)?,
-                Stmt::Assign { value, .. } => self.validate_expr_depth(value, depth, max)?,
-                Stmt::Def { params, body, .. } => {
-                    let child_depth = depth.saturating_add(1);
-                    for param in params.iter() {
-                        if let Some(default) = &param.default {
-                            self.validate_expr_depth(default, child_depth, max)?;
-                        }
-                    }
-                    for child in body.iter() {
-                        stack.push((child, child_depth));
-                    }
+            let stmt = |child| (Node::Stmt(child), depth + 1);
+            let expr = |child| (Node::Expr(child), depth + 1);
+            let first = stack.len();
+            match node {
+                Node::Stmt(Stmt::Return(None, _)) => {}
+                Node::Stmt(
+                    Stmt::Expr(value) | Stmt::Assign { value, .. } | Stmt::Return(Some(value), _),
+                ) => stack.push((Node::Expr(value), depth)),
+                Node::Stmt(Stmt::Def { params, body, .. }) => {
+                    stack.extend(params.iter().filter_map(|p| p.default.as_ref()).map(expr));
+                    stack.extend(body.iter().map(stmt));
                 }
-                Stmt::Return(Some(expr), _) => self.validate_expr_depth(expr, depth, max)?,
-                Stmt::Return(None, _) => {}
+                Node::Expr(node) => match &node.kind {
+                    ExprKind::Int(_)
+                    | ExprKind::Str(_)
+                    | ExprKind::Bool(_)
+                    | ExprKind::Nil
+                    | ExprKind::Var(_) => {}
+                    ExprKind::StrInterp(pieces) => {
+                        stack.extend(pieces.iter().filter_map(|piece| match piece {
+                            StrPiece::Expr(child) => Some(expr(child)),
+                            StrPiece::Lit(_) => None,
+                        }))
+                    }
+                    ExprKind::Unary { expr: child, .. }
+                    | ExprKind::FieldAccess {
+                        receiver: child, ..
+                    } => stack.push(expr(child)),
+                    ExprKind::Binary { left, right, .. }
+                    | ExprKind::Index {
+                        base: left,
+                        index: right,
+                    } => stack.extend([expr(left), expr(right)]),
+                    ExprKind::Map(entries) => {
+                        stack.extend(entries.iter().map(|(_, value)| expr(value)))
+                    }
+                    ExprKind::Array(items) => stack.extend(items.iter().map(expr)),
+                    ExprKind::Call {
+                        receiver,
+                        args,
+                        block,
+                        ..
+                    } => {
+                        stack.extend(receiver.iter().map(|receiver| expr(receiver)));
+                        stack.extend(args.iter().map(CallArg::value).map(expr));
+                        stack.extend(block.iter().flat_map(|block| &block.body).map(stmt));
+                    }
+                    ExprKind::Invoke {
+                        callee,
+                        args,
+                        block,
+                    } => {
+                        stack.push(expr(callee));
+                        stack.extend(args.iter().map(CallArg::value).map(expr));
+                        stack.extend(block.iter().flat_map(|block| &block.body).map(stmt));
+                    }
+                    ExprKind::If {
+                        cond,
+                        then_body,
+                        else_body,
+                    } => {
+                        stack.push(expr(cond));
+                        stack.extend(then_body.iter().chain(else_body).map(stmt));
+                    }
+                    ExprKind::While { cond, body } => {
+                        stack.push(expr(cond));
+                        stack.extend(body.iter().map(stmt));
+                    }
+                    ExprKind::TryRescue {
+                        try_body,
+                        rescue_body,
+                        ..
+                    } => stack.extend(try_body.iter().chain(rescue_body).map(stmt)),
+                    ExprKind::Fn { params, body } => {
+                        stack.extend(params.iter().filter_map(|p| p.default.as_ref()).map(expr));
+                        stack.extend(body.iter().map(stmt));
+                    }
+                },
             }
+            stack[first..].reverse();
         }
         Ok(())
     }
@@ -1426,6 +1331,49 @@ mod tests {
         assert!(parse_ok_with_tokens(interp, counted));
         assert!(!lex_ok(interp, counted - 1));
         assert!(!parse_ok_with_tokens(interp, counted - 1));
+    }
+
+    #[test]
+    fn everything_inside_a_construct_is_one_level_below_it() {
+        let check = |source: &str, levels, column| {
+            let tokens = crate::lexer::lex_spanned(source).unwrap();
+            let program = Parser::from_spanned(tokens).parse_program().unwrap();
+            Parser::validate_stmt_depth(&program, levels).unwrap();
+            let err = Parser::validate_stmt_depth(&program, levels - 1).unwrap_err();
+            let expected = format!("1:{column}: parser nesting limit exceeded");
+            assert!(err.to_string().starts_with(&expected), "{source}: {err}");
+        };
+        // Each `@` is a place for an expression.
+        let same_level = ["@", "a = @", "return @", "x; @; @"];
+        let one_level_below = [
+            "-@",
+            "!@",
+            "@ + @",
+            "@[@]",
+            "@.name",
+            r##""#{@} and #{@}""##,
+            "[@, @]",
+            "{a: @, b: @}",
+            "f(@, k: @) { @; @ }",
+            "@.f(@)",
+            "(@)(@, k: @) { @; @ }",
+            "if @ { @; @ } else { @; @ }",
+            "while @ { @; @ }",
+            "try { @; @ } rescue { @; @ }",
+            "fn(p = @, q = @) { @; @ }",
+            "fn f(p = @, q = @) { @; @ }",
+        ];
+        for (levels, shapes) in [(0, &same_level[..]), (1, &one_level_below)] {
+            for shape in shapes {
+                for (at, _) in shape.match_indices('@') {
+                    let (before, after) = (&shape[..at], &shape[at + 1..]);
+                    let source = format!("{before}[[0]]{after}").replace('@', "x");
+                    check(&source, levels + 2, at + 3);
+                }
+            }
+        }
+        // The first one is reported.
+        check("[x, [[0]], [[0]]]; [[[0]]]", 3, 7);
     }
 
     #[test]

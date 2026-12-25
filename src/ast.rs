@@ -92,6 +92,14 @@ pub enum CallArg {
     Keyword { name: String, value: Expr },
 }
 
+impl CallArg {
+    pub(crate) fn value(&self) -> &Expr {
+        match self {
+            Self::Positional(value) | Self::Keyword { value, .. } => value,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add,

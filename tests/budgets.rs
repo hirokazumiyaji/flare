@@ -519,6 +519,27 @@ fn deep_else_if_chain_does_not_overflow_the_stack() {
 }
 
 #[test]
+fn an_else_if_chain_that_can_be_parsed_does_not_overflow_the_stack_later() {
+    // A level costs the parser less here than in any other construct, so what
+    // comes after the parser has to do with even less.
+    let run = || {
+        let limits = RuntimeLimits::default()
+            .with_max_parser_depth(100_000)
+            .with_max_tokens(1_000_000);
+        for levels in (1_000..20_000).step_by(100) {
+            let source = "if false { 1 } else ".repeat(levels) + "{ 1 }";
+            let err = runtime_with(limits).run(&source).unwrap_err();
+            if err.to_string().contains("native stack limit exceeded") {
+                break;
+            }
+            assert_budget_error(err, "evaluation nesting limit exceeded");
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(8 << 20).spawn(run);
+    thread.unwrap().join().unwrap();
+}
+
+#[test]
 fn deep_if_chain_does_not_overflow_the_stack() {
     // Issue #316: a ~1.4 KB `if if if ...` chain overflowed the native stack
     // because the condition expression did not enter the parser-depth guard.
