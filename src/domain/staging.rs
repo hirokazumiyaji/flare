@@ -12,9 +12,18 @@ use crate::firestore::WriteOp;
 /// The block a script is in.
 pub(crate) enum Staging {
     /// No block is open.
-    Normal,
-    Batch(StagedWrites),
+    Normal(Backend),
+    Batch(StagedWrites, Backend),
+    /// The backend has a transaction open for this block.
     Transaction(StagedWrites),
+}
+
+/// What earlier `transaction` blocks have left in the backend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Backend {
+    Idle,
+    /// A transaction that is neither committed nor rolled back.
+    TransactionOpen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,8 +52,8 @@ impl Staging {
     /// The one place that decides what a script may do in which block.
     pub(crate) fn check(&self, operation: Operation) -> Result<(), NotAllowed> {
         let inside = match self {
-            Self::Normal => return Ok(()),
-            Self::Batch(_) => BlockKind::Batch,
+            Self::Normal(_) => return Ok(()),
+            Self::Batch(..) => BlockKind::Batch,
             Self::Transaction(writes) if operation == Operation::Get && writes.is_empty() => {
                 return Ok(());
             }
@@ -53,10 +62,47 @@ impl Staging {
         Err(NotAllowed { operation, inside })
     }
 
+    /// Enter a block. For a transaction, the backend has to have begun one.
+    pub(crate) fn enter(
+        &mut self,
+        kind: BlockKind,
+        writes: StagedWrites,
+    ) -> Result<(), NotAllowed> {
+        let Self::Normal(backend) = *self else {
+            return self.check(Operation::Open(kind));
+        };
+        *self = match kind {
+            BlockKind::Batch => Self::Batch(writes, backend),
+            BlockKind::Transaction => Self::Transaction(writes),
+        };
+        Ok(())
+    }
+
     pub(crate) fn writes_mut(&mut self) -> Option<&mut StagedWrites> {
         match self {
-            Self::Normal => None,
-            Self::Batch(writes) | Self::Transaction(writes) => Some(writes),
+            Self::Normal(_) => None,
+            Self::Batch(writes, _) | Self::Transaction(writes) => Some(writes),
+        }
+    }
+
+    /// Leave the block with its writes. A transaction is still open in the
+    /// backend then, until it is committed or rolled back.
+    pub(crate) fn leave(&mut self) -> Vec<WriteOp> {
+        let backend = match self {
+            Self::Normal(backend) | Self::Batch(_, backend) => *backend,
+            Self::Transaction(_) => Backend::TransactionOpen,
+        };
+        match std::mem::replace(self, Self::Normal(backend)) {
+            Self::Normal(_) => Vec::new(),
+            Self::Batch(writes, _) | Self::Transaction(writes) => writes.into_writes(),
+        }
+    }
+
+    /// The backend has committed or rolled back the transaction of a block
+    /// that the script has left.
+    pub(crate) fn transaction_closed(&mut self) {
+        if let Self::Normal(backend) = self {
+            *backend = Backend::Idle;
         }
     }
 }
@@ -143,22 +189,50 @@ fn write_bytes(write: &WriteOp) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::Backend::{Idle, TransactionOpen};
+    use super::BlockKind::{Batch, Transaction};
     use super::*;
 
-    fn staged(writes: usize) -> StagedWrites {
-        let mut staged = StagedWrites::new(SharedByteBudget::new(None));
-        for _ in 0..writes {
-            let path = "c/d".to_string();
-            staged.push(WriteOp::Delete { path }).unwrap();
+    /// The open block, how many writes it has staged, and the backend.
+    type State = (Option<BlockKind>, usize, Backend);
+
+    const NORMAL: State = (None, 0, Idle);
+    const LEFT_OPEN: State = (None, 0, TransactionOpen);
+
+    fn state_of(staging: &Staging) -> State {
+        match staging {
+            Staging::Normal(backend) => (None, 0, *backend),
+            Staging::Batch(writes, backend) => (Some(Batch), writes.len(), *backend),
+            Staging::Transaction(writes) => (Some(Transaction), writes.len(), TransactionOpen),
         }
-        staged
+    }
+
+    fn enter(staging: &mut Staging, kind: BlockKind) -> Result<(), NotAllowed> {
+        staging.enter(kind, StagedWrites::new(SharedByteBudget::new(None)))
+    }
+
+    fn stage(staging: &mut Staging) {
+        if let Some(writes) = staging.writes_mut() {
+            let path = "c/d".to_string();
+            writes.push(WriteOp::Delete { path }).unwrap();
+        }
+    }
+
+    fn staging_in((block, writes, backend): State) -> Staging {
+        let mut staging = Staging::Normal(backend);
+        if let Some(kind) = block {
+            enter(&mut staging, kind).unwrap();
+        }
+        (0..writes).for_each(|_| stage(&mut staging));
+        assert_eq!(state_of(&staging), (block, writes, backend));
+        staging
     }
 
     #[test]
     fn each_operation_is_allowed_or_refused_in_each_state() {
         const OPERATIONS: [Operation; 5] = [
-            Operation::Open(BlockKind::Batch),
-            Operation::Open(BlockKind::Transaction),
+            Operation::Open(Batch),
+            Operation::Open(Transaction),
             Operation::Get,
             Operation::Query,
             Operation::Storage,
@@ -180,28 +254,75 @@ mod tests {
         let mut after_the_first_write = before_the_first_write;
         after_the_first_write[2] = "get is not allowed after the first write in a transaction";
 
-        for (state, staging, refusals) in [
-            ("no block", Staging::Normal, [""; 5]),
-            ("batch", Staging::Batch(staged(0)), in_batch),
-            ("batch with a write", Staging::Batch(staged(1)), in_batch),
+        for (state, refusals) in [
+            (NORMAL, [""; 5]),
+            (LEFT_OPEN, [""; 5]),
+            ((Some(Batch), 0, Idle), in_batch),
+            ((Some(Batch), 1, Idle), in_batch),
+            ((Some(Batch), 0, TransactionOpen), in_batch),
+            ((Some(Batch), 1, TransactionOpen), in_batch),
             (
-                "transaction",
-                Staging::Transaction(staged(0)),
+                (Some(Transaction), 0, TransactionOpen),
                 before_the_first_write,
             ),
             (
-                "transaction with a write",
-                Staging::Transaction(staged(1)),
+                (Some(Transaction), 1, TransactionOpen),
                 after_the_first_write,
             ),
         ] {
+            let mut staging = staging_in(state);
             for (operation, refusal) in OPERATIONS.into_iter().zip(refusals) {
                 let answer = staging.check(operation).map_err(|e| e.to_string());
                 let expected = match refusal {
                     "" => Ok(()),
                     refusal => Err(refusal.to_string()),
                 };
-                assert_eq!(answer, expected, "{operation:?} in {state}");
+                assert_eq!(answer, expected, "{operation:?} in {state:?}");
+                if let (Operation::Open(kind), Err(refusal)) = (operation, answer) {
+                    let entered = enter(&mut staging, kind).map_err(|e| e.to_string());
+                    assert_eq!(entered, Err(refusal), "{operation:?} in {state:?}");
+                    assert_eq!(state_of(&staging), state, "{operation:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_step_leads_from_each_state_to_the_next() {
+        let batch = |writes, backend| (Some(Batch), writes, backend);
+        let transaction = |writes| (Some(Transaction), writes, TransactionOpen);
+        // The state, and the one after a write, leaving the block, and closing
+        // the transaction in the backend.
+        for (state, written, left, closed) in [
+            (NORMAL, NORMAL, NORMAL, NORMAL),
+            (LEFT_OPEN, LEFT_OPEN, LEFT_OPEN, NORMAL),
+            (batch(0, Idle), batch(1, Idle), NORMAL, batch(0, Idle)),
+            (
+                batch(1, TransactionOpen),
+                batch(2, TransactionOpen),
+                LEFT_OPEN,
+                batch(1, TransactionOpen),
+            ),
+            (transaction(0), transaction(1), LEFT_OPEN, transaction(0)),
+            (transaction(1), transaction(2), LEFT_OPEN, transaction(1)),
+        ] {
+            let mut staging = staging_in(state);
+            stage(&mut staging);
+            assert_eq!(state_of(&staging), written, "a write in {state:?}");
+
+            let mut staging = staging_in(state);
+            assert_eq!(staging.leave().len(), state.1);
+            assert_eq!(state_of(&staging), left, "leaving {state:?}");
+
+            let mut staging = staging_in(state);
+            staging.transaction_closed();
+            assert_eq!(state_of(&staging), closed, "closing in {state:?}");
+        }
+        for backend in [Idle, TransactionOpen] {
+            for (kind, entered) in [(Batch, batch(0, backend)), (Transaction, transaction(0))] {
+                let mut staging = Staging::Normal(backend);
+                enter(&mut staging, kind).unwrap();
+                assert_eq!(state_of(&staging), entered, "{kind:?} from {backend:?}");
             }
         }
     }

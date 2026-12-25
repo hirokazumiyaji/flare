@@ -2,13 +2,12 @@ use std::time::Instant;
 
 use crate::domain::bindings::Bindings;
 use crate::domain::memory::SharedByteBudget;
-use crate::domain::staging::Staging;
+use crate::domain::staging::{Backend, Staging};
 use crate::limits::{RuntimeLimits, RuntimeUsage};
 
 pub(crate) struct RuntimeState {
     pub(super) bindings: Bindings,
     pub(super) staging: Staging,
-    pub(super) pending_rollback: bool,
     pub(super) limits: RuntimeLimits,
     /// Shared by the in-memory backends and the writes of an open block.
     pub(super) backend_memory: SharedByteBudget,
@@ -29,8 +28,7 @@ impl RuntimeState {
     pub(crate) fn new(limits: RuntimeLimits) -> Self {
         Self {
             bindings: Bindings::new(),
-            staging: Staging::Normal,
-            pending_rollback: false,
+            staging: Staging::Normal(Backend::Idle),
             limits,
             backend_memory: SharedByteBudget::new(limits.max_in_memory_backend_bytes),
             usage: RuntimeUsage::default(),

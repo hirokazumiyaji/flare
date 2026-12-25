@@ -1069,11 +1069,13 @@ fn a_transaction_that_outruns_its_budget_is_aborted_before_commit() {
         },
         limits,
     );
-    assert_budget_error(
-        rt.run("transaction { set(\"users/tx_slow\", {x: 1}) }")
-            .unwrap_err(),
-        "wall-clock limit exceeded",
-    );
+    // No statement of an empty block notices the time before the commit does.
+    for block in [
+        "transaction { }",
+        "transaction { set(\"users/tx_slow\", {x: 1}) }",
+    ] {
+        assert_budget_error(rt.run(block).unwrap_err(), "wall-clock limit exceeded");
+    }
     // Same runtime, budget restored: a left-behind transaction would make the
     // next one fail with "already in transaction", and the write from the
     // aborted transaction must not have persisted.

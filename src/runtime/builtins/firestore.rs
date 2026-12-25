@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::ast::Block;
-use crate::domain::staging::{Operation, StagedWrites, Staging};
+use crate::domain::staging::{BlockKind, Operation, Staging};
 use crate::firestore::{validate_merge_set_expansion, validate_write_data, WriteOp};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
@@ -134,16 +134,19 @@ pub fn builtin_batch(
     if !stmts.params.is_empty() {
         return Err(RuntimeError::BlockTakesNoParameters("batch".to_string()).into());
     }
-    let staged = StagedWrites::new(rt.backend_memory.clone());
-    let (flow, writes) = rt.run_staged_block(Staging::Batch(staged), &stmts.body);
-    let flow = flow?;
-    rt.check_wall_clock()?;
-    // `apply` は永続書き込みなので、ここでは wall-clock を再検査しない。
-    // 書き込み後の timeout 判定は「成功したはずの write」を失敗として返し、
-    // 呼び出し側の再試行と重なって二重書き込みを招く。実際の RPC には
-    // `Runtime::with_limits` が設定した backend deadline が効く。
+    let (flow, writes) = rt.run_staged_block(BlockKind::Batch, &stmts.body)?;
     rt.services.firestore.apply(writes).map_err(backend_err)?;
     Ok(flow)
+}
+
+/// Rolls the transaction back on every way out of its block but a commit, a
+/// panic included. The backend would refuse to begin another one.
+struct RollbackGuard<'guard, 'runtime>(&'guard mut Evaluator<'runtime>);
+
+impl Drop for RollbackGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.0.roll_back_open_transaction();
+    }
 }
 
 pub fn builtin_transaction(
@@ -158,47 +161,20 @@ pub fn builtin_transaction(
     if !stmts.params.is_empty() {
         return Err(RuntimeError::BlockTakesNoParameters("transaction".to_string()).into());
     }
-    // A previous transaction may have left the backend with an open
-    // transaction because its rollback failed. Clear it before starting a
-    // new one, otherwise the begin below fails forever.
-    rt.retry_pending_rollback();
+    // An earlier block may have failed to roll back.
+    rt.roll_back_open_transaction();
     rt.check_wall_clock()?;
     rt.services
         .firestore
         .begin_transaction()
         .map_err(backend_err)?;
-    // `begin_transaction` は遅いことがあるため、budget 超過を begin 後に
-    // 検出したら必ず abort する。さもないと server transaction が開き続け、
-    // 以降の `begin_transaction` が "already in transaction" で失敗する。
-    if let Err(e) = rt.check_wall_clock() {
-        rt.abort_transaction_best_effort();
-        return Err(e);
-    }
-    let staged = StagedWrites::new(rt.backend_memory.clone());
-    let (flow, writes) = rt.run_staged_block(Staging::Transaction(staged), &stmts.body);
-    match flow {
-        Ok(flow) => {
-            // commit 前の budget 超過でも transaction を開いたままにしない。
-            // in-memory は tx_snapshot、emulator は transaction_id を保持し、
-            // どちらの backend も以降の transaction を "already in
-            // transaction" で失敗させるため、ここは abort が必要。
-            if let Err(e) = rt.check_wall_clock() {
-                rt.abort_transaction_best_effort();
-                return Err(e);
-            }
-            if let Err(e) = rt.services.firestore.commit_transaction(writes) {
-                rt.abort_transaction_best_effort();
-                return Err(backend_err(e));
-            }
-            // commit 後も wall-clock を再検査しない。batch と同じく、
-            // 永続化済みの操作を timeout として返すと再試行が二重書き込みに
-            // つながる。commit 自体の deadline は backend timeout が担保する。
-            Ok(flow)
-        }
-        Err(e) => {
-            // Preserve the block error if rollback also fails.
-            rt.abort_transaction_best_effort();
-            Err(e)
-        }
-    }
+    let guard = RollbackGuard(rt);
+    let rt = &mut *guard.0;
+    let (flow, writes) = rt.run_staged_block(BlockKind::Transaction, &stmts.body)?;
+    rt.services
+        .firestore
+        .commit_transaction(writes)
+        .map_err(backend_err)?;
+    rt.staging.transaction_closed();
+    Ok(flow)
 }
