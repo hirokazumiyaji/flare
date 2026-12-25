@@ -21,6 +21,7 @@ Most properties compare the crate with a model of [the specification](../spec.md
 | `tests/common/query_model.rs` | which documents a query returns, in which order, and when it exceeds the limit. The same cases run against the emulator. |
 | `tests/common/script_model.rs` | the result of a script with variables, functions, blocks, `rescue`, `batch` and `transaction`, and how many steps and loop iterations it uses |
 | `tests/common/value_model.rs` | the result of the methods of arrays, Maps, strings and bytes, and how much it counts towards the limits |
+| `src/firestore/memory/properties.rs` | which documents a commit leaves behind: all of its writes or none of them |
 
 - Write a model from the specification and not from the code. It shares no code
   with the crate, or both would make the same mistake.
@@ -32,9 +33,10 @@ Most properties compare the crate with a model of [the specification](../spec.md
 ## When a property fails
 
 proptest prints the smallest input that it can find and adds its seed to
-`tests/property.proptest-regressions`. Commit that file with the fix, so that
-the case runs first from then on. The seed means another input once the
-generator changes: a case that must stay needs an example.
+`tests/property.proptest-regressions`, or to a file in `proptest-regressions/`
+if the property is in `src/`. Commit that file with the fix, so that the case
+runs first from then on. The seed means another input once the generator
+changes: a case that must stay needs an example.
 
 A property runs 256 random cases by default. For more:
 

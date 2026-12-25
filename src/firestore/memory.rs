@@ -256,6 +256,9 @@ fn rollback_writes(docs: &mut DocStore, undo: Vec<(String, Option<Rc<DocMap>>)>)
 }
 
 #[cfg(test)]
+mod properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::value::{Direction, QueryFilter, QueryOp, QuerySource};
