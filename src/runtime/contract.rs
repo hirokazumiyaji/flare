@@ -127,6 +127,7 @@ pub fn validate_user_call_contract(
         return Err(RuntimeError::TooManyPositionalArgs.into());
     }
     let mut keywords = keyword_names(args);
+    let mut missing = None;
     for (index, param) in params.iter().enumerate() {
         let by_keyword = keywords.remove(param.name.as_str());
         if index < positional_count {
@@ -134,10 +135,15 @@ pub fn validate_user_call_contract(
                 return Err(RuntimeError::DuplicateArgument(param.name.clone()).into());
             }
         } else if !by_keyword && param.default.is_none() {
-            return Err(RuntimeError::MissingArgument(param.name.clone()).into());
+            missing = missing.or(Some(param));
         }
     }
-    reject_unknown_keywords(keywords)
+    // Before a missing argument, which a misspelled name also causes.
+    reject_unknown_keywords(keywords)?;
+    match missing {
+        Some(param) => Err(RuntimeError::MissingArgument(param.name.clone()).into()),
+        None => Ok(()),
+    }
 }
 
 fn reject_unknown_keywords(names: BTreeSet<&str>) -> Result<(), Box<dyn Error>> {
