@@ -169,21 +169,24 @@ The defaults apply both to library embedding and the `fl` CLI.
 Set budgets through the embedding API:
 
 ```rust
-use std::time::Duration;
 use flare::{InMemoryFirestore, Runtime, RuntimeLimits};
+use std::time::Duration;
 
-let limits = RuntimeLimits::default()
-    .with_max_call_depth(32)
-    .with_max_eval_depth(160)
-    .with_max_wall_clock(Duration::from_millis(500));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let limits = RuntimeLimits::default()
+        .with_max_call_depth(32)
+        .with_max_eval_depth(160)
+        .with_max_wall_clock(Duration::from_millis(500));
 
-let mut rt = Runtime::with_limits(InMemoryFirestore::default(), limits);
-let out = rt.run("col(\"users\").limit(10).get()")?;
+    let mut rt = Runtime::with_limits(InMemoryFirestore::default(), limits);
+    let users = rt.run(r#"col("users").limit(10).get()"#)?;
+    println!("{users}");
 
-// Usage metrics can be inspected in tests.
-let usage = rt.usage();
-println!("steps={} loops={} max_depth={} max_eval_depth={}",
-    usage.steps, usage.loop_iterations, usage.max_call_depth, usage.max_eval_depth);
+    // Usage metrics can be inspected in tests.
+    let usage = rt.usage();
+    println!("steps={} loops={}", usage.steps, usage.loop_iterations);
+    Ok(())
+}
 ```
 
 `Runtime::new_unlimited` / `RuntimeLimits::unlimited()` and the CLI's `fl --unlimited` flag are **explicit opt-ins for trusted scripts**. Do not use them for user input or uploaded files. `fl --unlimited` composes order-independently with explicit `--max-*` flags: a `--max-*` value always wins over the `--unlimited` default regardless of flag order (`fl --unlimited --max-steps 1000` and `fl --max-steps 1000 --unlimited` both keep `max_steps = 1000`).

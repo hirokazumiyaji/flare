@@ -145,3 +145,8 @@ pub fn run_script_with_services_and_limits<F: Firestore, S: Storage>(
 ) -> Result<Value, Box<dyn Error>> {
     Runtime::from_services_with_limits(services, limits).run(source)
 }
+
+/// Runs the Rust examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
