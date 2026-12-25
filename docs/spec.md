@@ -163,7 +163,8 @@ rows[0]["__name__"]  # => "users/1" (query-result Map indexing; __name__ is acce
 - Indexing a receiver other than Map, Array, or Str is an error (`unsupported index receiver`).
 - The `m.key` form without parentheses is field access on Maps (and AuthSession). It accesses the map key directly, even when the key matches a Map method name (`keys`, `values`, `len`, `has_key`, `entries`, `delete`, `merge`). A missing key returns **nil**.
 - Calling `m.method(...)` with parentheses or a block is a method call. Map methods are `.keys()`, `.values()`, `.len()`, `.has_key(k)`, `.entries()`, `.delete(k)`, and `.merge(other)`. Calling an unknown method with parentheses on a Map reports an error (`unknown map method: ...`).
-- Receivers other than Map (such as Array, Str, Bytes) do not support field access; unparenthesized `a.len` is an error (`field access is only supported on map`). Use `a.len()` or `len(a)` instead.
+- On a module, the form without parentheses calls the function without arguments: `Auth.current_user` is `Auth.current_user()`. A function that needs an argument or a block says so.
+- Other receivers (such as Array, Str, Bytes) do not support field access; unparenthesized `a.len` is an error (`field access is only supported on map`). Use `a.len()` or `len(a)` instead.
 
 ### Operators and Precedence (Low to High)
 

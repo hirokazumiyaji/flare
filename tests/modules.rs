@@ -183,6 +183,27 @@ fn modules_report_unknown_methods_and_reject_modules_in_stored_values() {
 }
 
 #[test]
+fn a_module_function_without_parentheses_is_called_without_arguments() {
+    let run = |source: &str| {
+        run_script_with_services(source, Services::in_memory()).map_err(|error| error.to_string())
+    };
+    for function in [
+        "Auth.current_user",
+        "Firestore.server_timestamp",
+        "IO.File",
+        "JSON.type_of",
+        "Firestore.batch",
+        "Auth.nope",
+    ] {
+        assert_eq!(run(function), run(&format!("{function}()")));
+    }
+    assert_eq!(
+        run("Firestore.doc").unwrap_err(),
+        "1:1: Firestore.doc is missing positional arguments: expected 1, got 0"
+    );
+}
+
+#[test]
 fn unavailable_module_service_is_typed_and_checked_before_arguments() {
     let err = run_script_with_services(
         "Auth.sign_up(Firestore.set(\"users/a\", {n: 1}), \"secret1\")",
