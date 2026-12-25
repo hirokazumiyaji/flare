@@ -35,10 +35,8 @@ pub fn builtin_to_s(
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = &args[0];
-    let res = Value::from(rt.display(val)?);
-    rt.check_value(&res)?;
-    Ok(ExecFlow::Value(res))
+    let text = rt.display(&args[0])?;
+    Ok(ExecFlow::Value(Value::from(text)))
 }
 
 pub fn builtin_inspect(
@@ -46,42 +44,32 @@ pub fn builtin_inspect(
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = &args[0];
-    let res = Value::from(val.inspect_within(rt.limits.max_string_bytes)?);
-    rt.check_value(&res)?;
-    Ok(ExecFlow::Value(res))
+    let text = args[0].inspect_within(rt.limits.max_string_bytes)?;
+    Ok(ExecFlow::Value(Value::from(text)))
 }
 
 pub fn builtin_type_of(
-    rt: &mut Evaluator<'_>,
+    _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = &args[0];
-    let res = Value::from(val.type_name());
-    rt.check_value(&res)?;
-    Ok(ExecFlow::Value(res))
+    Ok(ExecFlow::Value(Value::from(args[0].type_name())))
 }
 
 pub fn builtin_to_i(
-    rt: &mut Evaluator<'_>,
+    _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = &args[0];
-    let res = match val {
-        Value::Int(i) => Value::Int(*i),
-        Value::Str(s) => {
-            let parsed = s
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| format!("invalid integer: {s}"))?;
-            Value::Int(parsed)
+    let number = match &args[0] {
+        Value::Int(number) => *number,
+        Value::Str(text) => {
+            let number = text.trim().parse();
+            number.map_err(|_| format!("invalid integer: {text}"))?
         }
         _ => return Err("to_i expects string or int argument".into()),
     };
-    rt.check_value(&res)?;
-    Ok(ExecFlow::Value(res))
+    Ok(ExecFlow::Value(Value::Int(number)))
 }
 
 pub fn builtin_array(

@@ -14,7 +14,7 @@ use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::expect_string;
 use crate::value::Value;
 
-use super::io::{promote_resource_limit, validate_value_budget};
+use super::io::promote_resource_limit;
 
 /// Counts a document against the limits while it is read, so that a short text
 /// cannot build a huge value (§13, §17.2).
@@ -244,7 +244,7 @@ pub fn builtin_json_generate(
     })
 }
 
-/// The text that `write` produces, within the limits on strings and values.
+/// The text that `write` produces, within the limit on strings.
 pub(super) fn generated(
     rt: &Evaluator<'_>,
     write: impl FnOnce(&mut LimitedWriter) -> Result<(), Box<dyn Error>>,
@@ -254,9 +254,8 @@ pub(super) fn generated(
         max_bytes: rt.limits.max_string_bytes,
     };
     write(&mut out).map_err(promote_resource_limit)?;
-    let text = Value::from(String::from_utf8(out.content)?);
-    validate_value_budget(rt, &text)?;
-    Ok(ExecFlow::Value(text))
+    let text = String::from_utf8(out.content)?;
+    Ok(ExecFlow::Value(Value::from(text)))
 }
 
 /// Stops a generator as soon as its text exceeds the limit on strings.
@@ -409,9 +408,8 @@ pub fn builtin_csv_parse(
     let text = expect_string(args.first())?;
     let headers = args.get(1).is_some_and(Value::truthy);
 
-    let val = parse_csv(text, headers, rt.limits.value_cost())?;
-    validate_value_budget(rt, &val)?;
-    Ok(ExecFlow::Value(val))
+    let rows = parse_csv(text, headers, rt.limits.value_cost())?;
+    Ok(ExecFlow::Value(rows))
 }
 
 /// Converts a single value to its CSV string form.  Shared by the Map-row

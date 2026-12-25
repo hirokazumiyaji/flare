@@ -4,7 +4,7 @@ use crate::ast::Block;
 use crate::error::BudgetError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::expect_string;
-use crate::value::{validate_value_limits_with_bytes, BuiltinModule, Value};
+use crate::value::{BuiltinModule, Value};
 
 pub fn builtin_io_file(
     _rt: &mut Evaluator<'_>,
@@ -45,25 +45,6 @@ fn find_budget_error<'a>(e: &'a (dyn Error + 'static)) -> Option<&'a BudgetError
     None
 }
 
-/// Validate a builtin's result against the value budgets and promote the
-/// validator's plain-string errors to `BudgetError`, so `try/rescue` cannot
-/// swallow an engine budget breach.
-pub(super) fn validate_value_budget(
-    rt: &Evaluator<'_>,
-    value: &Value,
-) -> Result<(), Box<dyn Error>> {
-    validate_value_limits_with_bytes(
-        value,
-        rt.state.limits.max_value_depth,
-        rt.state.limits.max_value_nodes,
-        rt.state.limits.max_string_bytes,
-        rt.state.limits.max_bytes_size,
-        rt.state.limits.max_value_bytes,
-    )
-    .map_err(|e| BudgetError::new(e.to_string()))?;
-    Ok(())
-}
-
 pub fn builtin_file_read(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
@@ -77,12 +58,10 @@ pub fn builtin_file_read(
         .io
         .read(path, max_bytes)
         .map_err(promote_resource_limit)?;
-    let val = match String::from_utf8(data) {
-        Ok(s) => Value::from(s),
-        Err(e) => Value::Bytes(e.into_bytes().into()),
-    };
-    validate_value_budget(rt, &val)?;
-    Ok(ExecFlow::Value(val))
+    Ok(ExecFlow::Value(match String::from_utf8(data) {
+        Ok(text) => Value::from(text),
+        Err(error) => Value::Bytes(error.into_bytes().into()),
+    }))
 }
 
 pub fn builtin_file_write(

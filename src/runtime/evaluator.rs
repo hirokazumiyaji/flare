@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crate::ast::{CallArg, ExprKind, FuncParam, StrPiece, UnOp};
 use crate::error::{
-    add_call_frame, check_limit, BackendCategory, BudgetError, CapabilityError, ErrorKind,
-    FlareError, ServiceId, Span, UserRaisedError,
+    add_call_frame, BackendCategory, BudgetError, CapabilityError, ErrorKind, FlareError,
+    ServiceId, Span, UserRaisedError,
 };
 
 /// Attach the statement's span to an error that has no span yet.
@@ -62,7 +62,7 @@ use crate::runtime::contract::{
 use crate::runtime::error::RuntimeError;
 use crate::runtime::methods::{eval_method_call, method_call_label, method_contract};
 use crate::services::ServiceAccess;
-use crate::value::{self, BuiltinModule, LimitedText, UserFunc};
+use crate::value::{BuiltinModule, LimitedText, UserFunc};
 
 use super::state::RuntimeState;
 use super::*;
@@ -396,25 +396,6 @@ impl Evaluator<'_> {
         Ok(())
     }
 
-    /// 検証と depth 観測を 1 パスで行う。
-    ///
-    /// スカラー(数値・文字列・真偽値など)も root 1 ノードとして数える。
-    /// 子が無いので depth は 0 相当だが、ノード予算は 0 のときに「ルートが
-    /// すでに 1 ノードである」ことで拒否する。Composite 値のときは子を展開
-    /// しながら数えるので、巨大な配列を 1 ノードとして誤認しない。
-    pub(super) fn check_value(&mut self, value: &Value) -> Result<(), Box<dyn Error>> {
-        let observed_depth = value::validate_value_limits_with_bytes(
-            value,
-            self.limits.max_value_depth,
-            self.limits.max_value_nodes,
-            self.limits.max_string_bytes,
-            self.limits.max_bytes_size,
-            self.limits.max_value_bytes,
-        )?;
-        self.usage.max_value_depth = self.usage.max_value_depth.max(observed_depth);
-        Ok(())
-    }
-
     pub(super) fn eval_stmt(&mut self, stmt: &Stmt) -> Result<ExecFlow, Box<dyn Error>> {
         self.consume_step()?;
         match stmt {
@@ -554,11 +535,12 @@ impl Evaluator<'_> {
         firestore.apply(vec![write]).map_err(backend_err)
     }
 
-    /// Evaluate one expression and validate the resulting `Value` against the
-    /// node/depth budgets.
+    /// Evaluate one expression and check its value against the limits.
     ///
-    /// This is the single entry point for expression evaluation, so it also
-    /// accounts for the evaluation-nesting budget. Every active `eval_expr`
+    /// Everything that a script can get is the value of an expression, so no
+    /// builtin has to check what it returns.
+    ///
+    /// This also accounts for the evaluation-nesting budget. Every active `eval_expr`
     /// frame on the native stack owns one counter unit, whether it belongs to
     /// a call argument, an array literal, an `if` body, and so on. Function
     /// calls additionally consume `max_call_depth` units through
@@ -569,26 +551,19 @@ impl Evaluator<'_> {
     /// unwinds through `finish_execution`, which resets the counter.
     pub(super) fn eval_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
         self.enter_eval()?;
-        let outcome = match self.eval_expr_inner(expr) {
-            Ok(flow) => {
-                // `Var` returns a value that was already validated when it
-                // was bound.
-                if let ExecFlow::Value(value) = &flow {
-                    if !matches!(expr.kind, ExprKind::Var(_)) {
-                        self.check_value(value)
-                            .map_err(|e| attach_expr_span(e, expr.span))
-                            .map(|()| flow)
-                    } else {
-                        Ok(flow)
-                    }
-                } else {
-                    Ok(flow)
+        let outcome = self.eval_expr_inner(expr).and_then(|flow| {
+            match &flow {
+                // The value of a variable was checked before it was bound.
+                ExecFlow::Value(value) if !matches!(expr.kind, ExprKind::Var(_)) => {
+                    let depth = self.limits.check_value(value)?;
+                    self.usage.max_value_depth = self.usage.max_value_depth.max(depth);
                 }
+                _ => {}
             }
-            Err(error) => Err(attach_expr_span(error, expr.span)),
-        };
+            Ok(flow)
+        });
         self.leave_eval();
-        outcome
+        outcome.map_err(|error| attach_expr_span(error, expr.span))
     }
 
     /// Dispatch one expression to its evaluator.
@@ -701,12 +676,6 @@ impl Evaluator<'_> {
                     ExecFlow::Value(v) => v,
                     flow @ ExecFlow::Return(_) => return Ok(flow),
                 };
-                if *op == BinOp::Add {
-                    if let (Value::Str(a), Value::Str(b)) = (&l, &r) {
-                        let bytes = a.len().saturating_add(b.len());
-                        check_limit("string size", bytes, self.limits.max_string_bytes)?;
-                    }
-                }
                 eval_binary(l, *op, r).map(ExecFlow::Value)
             }
         }

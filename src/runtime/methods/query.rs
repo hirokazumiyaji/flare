@@ -67,17 +67,10 @@ pub fn eval_query_method(
             Ok(Value::Int(count_query_with_budget(rt, &unpaged)?))
         }
         "get" => {
-            let rows = run_query_with_budget(rt, &query)?;
-            let result = Value::Array(
-                rows.into_iter()
-                    .map(|(path, fields)| wrap_doc(path, fields))
-                    .collect(),
-            );
-            // `run_query_with_budget` checks each document field, but the
-            // value handed to the script also contains the row maps, their
-            // `__name__` entries, and the enclosing array.
-            rt.check_value(&result)?;
-            Ok(result)
+            let rows = run_query_with_budget(rt, &query)?.into_iter();
+            Ok(Value::Array(
+                rows.map(|(path, fields)| wrap_doc(path, fields)).collect(),
+            ))
         }
         _ => unreachable!("no contract for {name}"),
     }
@@ -114,11 +107,6 @@ pub fn run_query_with_budget(
     };
     let rows = rows.map_err(|error| query_error(rt, error))?;
     charge_results(rt, rows.len())?;
-    for (_, fields) in &rows {
-        for value in fields.values() {
-            rt.check_value(value)?;
-        }
-    }
     Ok(rows)
 }
 
