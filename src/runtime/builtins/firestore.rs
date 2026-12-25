@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::ast::Block;
@@ -14,7 +13,6 @@ use crate::value::{CollectionGroupRef, CollectionRef, DocRef, Value};
 pub fn builtin_doc(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_string(args.first())?;
@@ -27,7 +25,6 @@ pub fn builtin_doc(
 pub fn builtin_col(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_string(args.first())?;
@@ -40,7 +37,6 @@ pub fn builtin_col(
 pub fn builtin_col_group(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let id = expect_string(args.first())?;
@@ -53,7 +49,6 @@ pub fn builtin_col_group(
 pub fn builtin_get(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_doc_path(args.first())?;
@@ -74,17 +69,15 @@ pub fn builtin_get(
 pub fn builtin_set(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let mut args = args.into_iter();
     let path = expect_doc_path(args.next().as_ref())?.to_string();
     let data = expect_map(args.next())?;
-    let merge = match (args.next(), kwargs.get("merge")) {
-        (_, Some(Value::Bool(v))) => *v,
-        (Some(Value::Bool(v)), None) => v,
-        (None, None) => false,
-        _ => return Err("set merge must be bool".into()),
+    let merge = match args.next() {
+        Some(Value::Bool(merge)) => merge,
+        Some(_) => return Err("set merge must be bool".into()),
+        None => false,
     };
     // merge set のキーは update と同じ field path なので、Map 深さの起点を
     // セグメント数から決める。replacement set はリテラル名として扱う。
@@ -99,7 +92,6 @@ pub fn builtin_set(
 pub fn builtin_update(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let mut args = args.into_iter();
@@ -113,7 +105,6 @@ pub fn builtin_update(
 pub fn builtin_delete(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_doc_path(args.first())?.to_string();
@@ -124,7 +115,6 @@ pub fn builtin_delete(
 pub fn builtin_batch(
     rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let block = block.expect("the contract requires a block");
@@ -146,7 +136,6 @@ impl Drop for RollbackGuard<'_, '_> {
 pub fn builtin_transaction(
     rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let block = block.expect("the contract requires a block");

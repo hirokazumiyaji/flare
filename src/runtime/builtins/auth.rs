@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::ast::Block;
@@ -11,7 +10,6 @@ use crate::value::Value;
 pub fn builtin_auth_sign_up(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let email = expect_string(args.first())?;
@@ -33,7 +31,6 @@ pub fn builtin_auth_sign_up(
 pub fn builtin_auth_sign_in(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let email = expect_string(args.first())?;
@@ -57,7 +54,6 @@ fn auth_validation_err(error: AuthError) -> Box<dyn Error> {
 pub fn builtin_auth_current_user(
     rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(
@@ -73,7 +69,6 @@ pub fn builtin_auth_current_user(
 pub fn builtin_auth_sign_out(
     rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     rt.services.auth.sign_out().map_err(auth_backend_err)?;

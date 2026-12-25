@@ -1043,7 +1043,7 @@ impl Evaluator<'_> {
                         if let Some(service) = spec.required_service {
                             self.require_service(service)?;
                         }
-                        let flow = (spec.handler)(self, vec![], BTreeMap::new(), None)?;
+                        let flow = (spec.handler)(self, vec![], None)?;
                         return Ok(flow.into_value());
                     }
                 }
@@ -1113,12 +1113,16 @@ impl Evaluator<'_> {
             self.staging.check(operation)?;
         }
 
-        let (args, kwargs) = match self.eval_call_args(args)? {
+        let (mut args, kwargs) = match self.eval_call_args(args)? {
             ControlFlow::Continue(values) => values,
             ControlFlow::Break(flow) => return Ok(flow),
         };
         match callee {
-            Callee::Builtin(spec) => (spec.handler)(self, args, kwargs, block),
+            Callee::Builtin(spec) => {
+                // The only argument of a builtin with a name is its last one.
+                args.extend(kwargs.into_values());
+                (spec.handler)(self, args, block)
+            }
             Callee::Method(receiver) => eval_method_call(self, receiver, name, args, block),
             Callee::Function(func) => self
                 .call_user_func(&func, args, kwargs)

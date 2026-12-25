@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::ast::Block;
@@ -11,12 +10,11 @@ use crate::value::Value;
 pub fn builtin_storage_upload(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_storage_path(args.first())?;
     let content = expect_storage_bytes(args.get(1))?;
-    let content_type = match args.get(2).or_else(|| kwargs.get("content_type")) {
+    let content_type = match args.get(2) {
         Some(Value::Str(value)) => value.as_str(),
         Some(_) => return Err("storage_upload content_type must be a string".into()),
         None => "application/octet-stream",
@@ -33,7 +31,6 @@ pub fn builtin_storage_upload(
 pub fn builtin_storage_download(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_storage_path(args.first())?;
@@ -50,7 +47,6 @@ pub fn builtin_storage_download(
 pub fn builtin_storage_metadata(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_storage_path(args.first())?;
@@ -65,7 +61,6 @@ pub fn builtin_storage_metadata(
 pub fn builtin_storage_delete(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_storage_path(args.first())?;

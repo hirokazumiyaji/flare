@@ -219,7 +219,6 @@ pub(super) fn out_of_range(number: impl fmt::Display) -> String {
 pub fn builtin_json_parse(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let text = expect_string(args.first())?;
@@ -242,17 +241,10 @@ pub fn builtin_json_parse(
 pub fn builtin_json_generate(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = &args[0];
-    let pretty = if let Some(p) = kwargs.get("pretty") {
-        p.truthy()
-    } else if let Some(p) = args.get(1) {
-        p.truthy()
-    } else {
-        false
-    };
+    let pretty = args.get(1).is_some_and(Value::truthy);
     generated(rt, |out| {
         let result = if pretty {
             serde_json::to_writer_pretty(out, &JsonValue(val))
@@ -418,17 +410,10 @@ fn parse_csv(text: &str, headers: bool, limits: CostLimits) -> Result<Value, Box
 pub fn builtin_csv_parse(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let text = expect_string(args.first())?;
-    let headers = if let Some(h) = kwargs.get("headers") {
-        h.truthy()
-    } else if let Some(h) = args.get(1) {
-        h.truthy()
-    } else {
-        false
-    };
+    let headers = args.get(1).is_some_and(Value::truthy);
 
     let val = parse_csv(text, headers, rt.limits.value_cost())?;
     validate_value_budget(rt, &val)?;
@@ -459,7 +444,6 @@ fn csv_cell(v: &Value) -> Result<String, Box<dyn Error>> {
 pub fn builtin_csv_generate(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let Value::Array(rows) = &args[0] else {
