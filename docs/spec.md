@@ -574,6 +574,7 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
     in f at 2:1
   ```
   Errors without a position (such as violations of the single-expression rule inside interpolation) print `error: <message>`.
+- When nobody reads the output any more, as in `fl script.fl | head -1`, the next write to it stops the script. `fl` then ends without a message and with status 0.
 
 ## 11. Auth API
 

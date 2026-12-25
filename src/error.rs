@@ -44,6 +44,8 @@ pub enum ErrorKind {
     /// limit). Kept distinct from `Runtime` so a host can tell "sandbox
     /// stopped the script" from "the script raised".
     Budget,
+    /// Nobody reads the output any more, as in `fl ... | head -1`.
+    OutputClosed,
 }
 
 impl fmt::Display for ErrorKind {
@@ -54,6 +56,7 @@ impl fmt::Display for ErrorKind {
             Self::Runtime => "runtime",
             Self::Backend => "backend",
             Self::Budget => "budget",
+            Self::OutputClosed => "output closed",
         };
         write!(f, "{s}")
     }
@@ -256,6 +259,17 @@ pub(crate) fn check_limit<T: PartialOrd + fmt::Display>(
     }
 }
 
+/// Whether an error says that nobody reads the output any more, as in
+/// `fl ... | head -1`. A command line tool then ends without a message.
+pub fn is_output_closed(error: &(dyn Error + 'static)) -> bool {
+    match error.downcast_ref::<FlareError>() {
+        Some(error) => error.kind == ErrorKind::OutputClosed,
+        None => error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe),
+    }
+}
+
 /// Give an error the position where it happened, unless it already has one.
 pub(crate) fn attach_span(error: Box<dyn Error>, span: Span) -> Box<dyn Error> {
     locate(error, |at, _| {
@@ -283,6 +297,8 @@ fn locate(
     let mut error = error.downcast::<FlareError>().unwrap_or_else(|error| {
         let kind = if error.is::<BudgetError>() {
             ErrorKind::Budget
+        } else if is_output_closed(&*error) {
+            ErrorKind::OutputClosed
         } else {
             ErrorKind::Runtime
         };

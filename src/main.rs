@@ -23,17 +23,12 @@ const EMULATOR_FEATURE_ERROR: &str =
     "emulator backend requires the `emulator` Cargo feature; rebuild with --features emulator";
 
 fn main() {
-    match run() {
-        Ok(()) => {}
-        Err(e) => {
-            if let Some(io) = e.downcast_ref::<std::io::Error>() {
-                if io.kind() == std::io::ErrorKind::BrokenPipe {
-                    std::process::exit(0);
-                }
-            }
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
+    let Err(error) = run() else {
+        return;
+    };
+    if !flare::error::is_output_closed(&*error) {
+        eprintln!("error: {error}");
+        std::process::exit(1);
     }
 }
 
