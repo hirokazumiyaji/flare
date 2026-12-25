@@ -29,14 +29,6 @@ pub const DEFAULT_MAX_STORAGE_METADATA_BYTES: usize = 1024 * 1024;
 /// Additional byte allowance for HTTP status line and response headers (64 KiB).
 pub const STORAGE_HEADER_ALLOWANCE_BYTES: usize = 64 * 1024;
 
-/// Default maximum allowed total raw response size (headers + body).
-pub const DEFAULT_MAX_STORAGE_RESPONSE_BYTES: usize =
-    DEFAULT_MAX_STORAGE_BODY_BYTES + STORAGE_HEADER_ALLOWANCE_BYTES;
-
-fn transport_body_limit(max_object_bytes: Option<usize>) -> Option<usize> {
-    max_object_bytes.map(|max| max.max(DEFAULT_MAX_STORAGE_METADATA_BYTES))
-}
-
 use serde_json::Value as JsonValue;
 
 use super::{validate_content_type, validate_storage_path, Storage, StorageError, StorageMetadata};
@@ -49,6 +41,9 @@ pub struct StorageRequest {
     pub target: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// The longest response body the sender accepts. `HttpStorageTransport`
+    /// stops receiving as soon as it is exceeded.
+    pub response_body_limit: Option<usize>,
 }
 
 impl StorageRequest {
@@ -58,6 +53,7 @@ impl StorageRequest {
             target: target.into(),
             headers: vec![],
             body,
+            response_body_limit: None,
         }
     }
 
@@ -100,7 +96,6 @@ impl StorageResponse {
 pub trait StorageTransport {
     fn send(&self, request: &StorageRequest) -> Result<StorageResponse, Box<dyn Error>>;
     fn set_timeout(&mut self, _timeout: Option<Duration>) {}
-    fn set_limits(&mut self, _max_body_bytes: Option<usize>, _header_allowance: usize) {}
 }
 
 /// Minimal HTTP transport for `FIREBASE_STORAGE_EMULATOR_HOST` (which is an
@@ -110,8 +105,6 @@ pub struct HttpStorageTransport {
     address: String,
     host_header: String,
     timeout: Option<Duration>,
-    max_body_bytes: Option<usize>,
-    max_response_bytes: Option<usize>,
 }
 
 impl HttpStorageTransport {
@@ -145,36 +138,7 @@ impl HttpStorageTransport {
             address: without_path.to_string(),
             host_header: without_path.to_string(),
             timeout: Some(Duration::from_secs(30)),
-            max_body_bytes: Some(DEFAULT_MAX_STORAGE_BODY_BYTES),
-            max_response_bytes: Some(DEFAULT_MAX_STORAGE_RESPONSE_BYTES),
         })
-    }
-
-    pub fn with_limits(
-        mut self,
-        max_body_bytes: impl Into<Option<usize>>,
-        header_allowance: usize,
-    ) -> Self {
-        self.set_limits(max_body_bytes, header_allowance);
-        self
-    }
-
-    pub fn set_limits(
-        &mut self,
-        max_body_bytes: impl Into<Option<usize>>,
-        header_allowance: usize,
-    ) {
-        let max_body_bytes = max_body_bytes.into();
-        self.max_body_bytes = max_body_bytes;
-        self.max_response_bytes = max_body_bytes.map(|max| max.saturating_add(header_allowance));
-    }
-
-    pub fn max_body_bytes(&self) -> Option<usize> {
-        self.max_body_bytes
-    }
-
-    pub fn max_response_bytes(&self) -> Option<usize> {
-        self.max_response_bytes
     }
 
     pub fn address(&self) -> &str {
@@ -258,22 +222,21 @@ impl HttpStorageTransport {
         write_with_deadline(&mut stream, wire.as_bytes(), deadline)?;
         write_with_deadline(&mut stream, &request.body, deadline)?;
 
-        let mut recv = HttpResponseRecv::new(self.max_body_bytes);
+        let max_response_bytes = request
+            .response_body_limit
+            .map(|max| max.saturating_add(STORAGE_HEADER_ALLOWANCE_BYTES));
+        let mut recv = HttpResponseRecv::new(request.response_body_limit);
         let mut buffer = [0_u8; 8192];
         loop {
             set_remaining_timeout(&stream, deadline, true)?;
-            let read = stream.read(&mut buffer).map_err(|e| {
-                if is_timeout_error(&e) {
-                    StorageError::backend("storage emulator operation timed out")
-                } else {
-                    StorageError::backend(format!("storage emulator response read failed: {e}"))
-                }
-            })?;
+            let read = stream
+                .read(&mut buffer)
+                .map_err(|error| socket_error("response read", error))?;
             if read == 0 {
                 break;
             }
             // Framed bodies can finish before the peer closes the socket.
-            if recv.push(&buffer[..read], self.max_response_bytes)? {
+            if recv.push(&buffer[..read], max_response_bytes)? {
                 break;
             }
         }
@@ -315,11 +278,13 @@ fn set_remaining_timeout(
     })
 }
 
-fn is_timeout_error(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-    )
+fn socket_error(action: &str, error: std::io::Error) -> StorageError {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    if matches!(error.kind(), TimedOut | WouldBlock) {
+        StorageError::backend("storage emulator operation timed out")
+    } else {
+        StorageError::backend(format!("storage emulator {action} failed: {error}"))
+    }
 }
 
 fn write_with_deadline(
@@ -329,9 +294,9 @@ fn write_with_deadline(
 ) -> Result<(), StorageError> {
     while !bytes.is_empty() {
         set_remaining_timeout(stream, deadline, false)?;
-        let written = stream.write(bytes).map_err(|error| {
-            StorageError::backend(format!("storage emulator request failed: {error}"))
-        })?;
+        let written = stream
+            .write(bytes)
+            .map_err(|error| socket_error("request", error))?;
         if written == 0 {
             return Err(StorageError::backend(
                 "storage emulator request failed: write returned zero",
@@ -349,10 +314,6 @@ impl StorageTransport for HttpStorageTransport {
 
     fn set_timeout(&mut self, timeout: Option<Duration>) {
         self.timeout = timeout;
-    }
-
-    fn set_limits(&mut self, max_body_bytes: Option<usize>, header_allowance: usize) {
-        HttpStorageTransport::set_limits(self, max_body_bytes, header_allowance);
     }
 }
 
@@ -431,7 +392,7 @@ impl StorageEmulator<HttpStorageTransport> {
 impl<T: StorageTransport> StorageEmulator<T> {
     pub fn with_transport(
         project_id: impl Into<String>,
-        mut transport: T,
+        transport: T,
     ) -> Result<Self, StorageError> {
         let project_id = project_id.into();
         if project_id.trim().is_empty()
@@ -444,10 +405,6 @@ impl<T: StorageTransport> StorageEmulator<T> {
                 "invalid storage project id: {project_id:?}"
             )));
         }
-        transport.set_limits(
-            transport_body_limit(Some(DEFAULT_MAX_STORAGE_BODY_BYTES)),
-            STORAGE_HEADER_ALLOWANCE_BYTES,
-        );
         let bucket = format!("{project_id}.appspot.com");
         Ok(Self {
             transport,
@@ -478,19 +435,11 @@ impl<T: StorageTransport> StorageEmulator<T> {
     }
 
     pub fn set_max_bytes_size(&mut self, max: impl Into<Option<usize>>) {
-        let max = max.into();
-        self.max_bytes_size = max;
-        self.transport
-            .set_limits(transport_body_limit(max), STORAGE_HEADER_ALLOWANCE_BYTES);
+        self.max_bytes_size = max.into();
     }
 
     pub fn max_bytes_size(&self) -> Option<usize> {
         self.max_bytes_size
-    }
-
-    fn metadata_response_limit(&self) -> Option<usize> {
-        self.max_bytes_size
-            .map(|_| DEFAULT_MAX_STORAGE_METADATA_BYTES)
     }
 
     /// Override the emulator bucket. Normally it is `{project_id}.appspot.com`.
@@ -582,19 +531,10 @@ impl<T: StorageTransport> StorageEmulator<T> {
         &self,
         request: &StorageRequest,
         path: &str,
-        max_response_body: Option<usize>,
         op: StorageOp,
     ) -> Result<StorageResponse, Box<dyn Error>> {
         let response = self.transport.send(request)?;
-        if let Some(max) = max_response_body {
-            if response.body.len() > max {
-                return Err(StorageError::backend(format!(
-                    "storage emulator response body size exceeds limit: {} (max {max})",
-                    response.body.len()
-                ))
-                .into());
-            }
-        }
+        check_body_size(&response.body, request.response_body_limit)?;
         if (200..300).contains(&response.status) {
             return Ok(response);
         }
@@ -635,6 +575,18 @@ impl<T: StorageTransport> StorageEmulator<T> {
             append_detail(&detail),
         ))
         .into())
+    }
+}
+
+/// Transports other than `HttpStorageTransport` may ignore the limit of a
+/// request.
+fn check_body_size(body: &[u8], limit: Option<usize>) -> Result<(), StorageError> {
+    match limit {
+        Some(max) if body.len() > max => Err(StorageError::backend(format!(
+            "storage emulator response body size exceeds limit: {} (max {max})",
+            body.len()
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -707,13 +659,9 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
             target: self.upload_target(path),
             headers: self.request_headers(Some(content_type)),
             body: data.to_vec(),
+            response_body_limit: Some(DEFAULT_MAX_STORAGE_METADATA_BYTES),
         };
-        let response = self.send_checked(
-            &request,
-            path,
-            self.metadata_response_limit(),
-            StorageOp::Upload,
-        )?;
+        let response = self.send_checked(&request, path, StorageOp::Upload)?;
         parse_metadata(
             &response.body,
             path,
@@ -730,10 +678,14 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
             target: self.object_target(path, true),
             headers: self.request_headers(None),
             body: vec![],
+            // Leaves room for an error message longer than the largest object.
+            response_body_limit: self
+                .max_bytes_size
+                .map(|max| max.max(DEFAULT_MAX_STORAGE_METADATA_BYTES)),
         };
-        Ok(self
-            .send_checked(&request, path, self.max_bytes_size, StorageOp::Download)?
-            .body)
+        let object = self.send_checked(&request, path, StorageOp::Download)?.body;
+        check_body_size(&object, self.max_bytes_size)?;
+        Ok(object)
     }
 
     fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
@@ -743,13 +695,9 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
             target: self.object_target(path, false),
             headers: self.request_headers(None),
             body: vec![],
+            response_body_limit: Some(DEFAULT_MAX_STORAGE_METADATA_BYTES),
         };
-        let response = self.send_checked(
-            &request,
-            path,
-            self.metadata_response_limit(),
-            StorageOp::Metadata,
-        )?;
+        let response = self.send_checked(&request, path, StorageOp::Metadata)?;
         parse_metadata(&response.body, path, &self.bucket, None, None)
     }
 
@@ -760,13 +708,9 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
             target: self.object_target(path, false),
             headers: self.request_headers(None),
             body: vec![],
+            response_body_limit: Some(DEFAULT_MAX_STORAGE_METADATA_BYTES),
         };
-        self.send_checked(
-            &request,
-            path,
-            self.metadata_response_limit(),
-            StorageOp::Delete,
-        )?;
+        self.send_checked(&request, path, StorageOp::Delete)?;
         Ok(())
     }
 }
@@ -1274,30 +1218,30 @@ fn body_framing_from_headers(
             codings.join(", ")
         )));
     }
-    let content_length = headers
+    let mut lengths = headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .map(|(_, value)| {
-            value.parse::<usize>().map_err(|e| {
-                StorageError::backend(format!(
-                    "invalid storage emulator Content-Length header: {e}"
-                ))
-            })
-        });
-    match content_length {
-        Some(Ok(length)) => {
-            if let Some(max) = max_body_bytes {
-                if length > max {
-                    return Err(StorageError::backend(format!(
-                        "storage emulator response Content-Length exceeds limit: {length} (max {max})"
-                    )));
-                }
-            }
-            Ok(BodyFraming::ContentLength(length))
-        }
-        Some(Err(error)) => Err(error),
-        None => Ok(BodyFraming::UntilClose),
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+    let Some((_, length)) = lengths.next() else {
+        return Ok(BodyFraming::UntilClose);
+    };
+    if lengths.next().is_some() {
+        return Err(StorageError::backend(
+            "storage emulator response has more than one Content-Length header",
+        ));
     }
+    let length = length.parse::<usize>().map_err(|e| {
+        StorageError::backend(format!(
+            "invalid storage emulator Content-Length header: {e}"
+        ))
+    })?;
+    if let Some(max) = max_body_bytes {
+        if length > max {
+            return Err(StorageError::backend(format!(
+                "storage emulator response Content-Length exceeds limit: {length} (max {max})"
+            )));
+        }
+    }
+    Ok(BodyFraming::ContentLength(length))
 }
 
 fn materialize_body(
@@ -1970,20 +1914,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         });
 
-        let mut transport = HttpStorageTransport::new(address.to_string())
-            .unwrap()
-            .with_limits(1024, 1024);
+        let mut transport = HttpStorageTransport::new(address.to_string()).unwrap();
         transport.set_timeout(Some(Duration::from_secs(5)));
-        let err = transport
-            .send(&StorageRequest::new("GET", "/test", vec![]))
-            .unwrap_err()
-            .to_string();
+        let mut request = StorageRequest::new("GET", "/test", vec![]);
+        request.response_body_limit = Some(1024);
+        let err = transport.send(&request).unwrap_err().to_string();
         assert!(err.contains("Content-Length exceeds limit"), "{err}");
         server.join().unwrap();
     }
 
     #[test]
-    fn http_transport_aborts_when_raw_stream_exceeds_max_response_bytes() {
+    fn http_transport_aborts_when_a_body_without_a_length_exceeds_the_limit() {
         let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
             Ok(listener) => listener,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -2003,38 +1944,12 @@ mod tests {
             let _ = stream.write_all(&[b'x'; 200]);
         });
 
-        let transport = HttpStorageTransport::new(address.to_string())
-            .unwrap()
-            .with_limits(50, 50); // total max_response_bytes = 100
-        let err = transport
-            .send(&StorageRequest::new("GET", "/test", vec![]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("size limit exceeded"), "{err}");
+        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
+        let mut request = StorageRequest::new("GET", "/test", vec![]);
+        request.response_body_limit = Some(50);
+        let err = transport.send(&request).unwrap_err().to_string();
+        assert!(err.contains("response body size exceeds limit"), "{err}");
         server.join().unwrap();
-    }
-
-    #[test]
-    fn storage_emulator_with_http_transport_configures_limits_without_recursion() {
-        let transport = HttpStorageTransport::new("127.0.0.1:9199").unwrap();
-        let mut emulator = StorageEmulator::with_transport("project-test", transport)
-            .unwrap()
-            .with_max_bytes_size(4096);
-        assert_eq!(emulator.max_bytes_size(), Some(4096));
-        // Transport must allow metadata replies even when the object budget is tight.
-        assert_eq!(
-            emulator.transport().max_body_bytes(),
-            Some(DEFAULT_MAX_STORAGE_METADATA_BYTES)
-        );
-        assert_eq!(
-            emulator.transport().max_response_bytes(),
-            Some(DEFAULT_MAX_STORAGE_METADATA_BYTES + STORAGE_HEADER_ALLOWANCE_BYTES)
-        );
-
-        emulator.set_max_bytes_size(None);
-        assert_eq!(emulator.max_bytes_size(), None);
-        assert_eq!(emulator.transport().max_body_bytes(), None);
-        assert_eq!(emulator.transport().max_response_bytes(), None);
     }
 
     #[test]
@@ -2272,5 +2187,103 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "{BODY_LEN} bytes in {CHUNK_LEN}-byte reads took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn a_reply_over_the_metadata_limit_is_cut_off_while_it_is_received() {
+        const REPLY: usize = 64 * 1024 * 1024;
+        for framing in ["Content-Length: 67108864", "Transfer-Encoding: chunked"] {
+            let Some(listener) = bind_local_listener() else {
+                return;
+            };
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 1024]);
+                let _ =
+                    stream.write_all(format!("HTTP/1.1 200 OK\r\n{framing}\r\n\r\n").as_bytes());
+                let chunk = [b"2000\r\n".as_slice(), &[b'x'; 0x2000], b"\r\n"].concat();
+                let mut sent = 0;
+                while sent < REPLY && stream.write_all(&chunk).is_ok() {
+                    sent += chunk.len();
+                }
+                sent
+            });
+            let mut emulator = StorageEmulator::new_unconnected(address.to_string(), "p").unwrap();
+            emulator.set_max_bytes_size(None);
+            let error = emulator.metadata("a.bin").unwrap_err().to_string();
+            assert!(error.contains("limit"), "{framing}: {error}");
+            assert!(server.join().unwrap() < REPLY, "{framing}");
+        }
+    }
+
+    #[test]
+    fn only_downloads_follow_the_object_limit() {
+        let small = Some(DEFAULT_MAX_STORAGE_METADATA_BYTES);
+        for (object_limit, download_limit) in [
+            (None, None),
+            (Some(50 << 20), Some(50 << 20)),
+            (Some(4), small),
+        ] {
+            let transport = FakeTransport::new(vec![
+                StorageResponse::new(200, metadata_body()),
+                StorageResponse::new(200, metadata_body()),
+                StorageResponse::new(200, vec![1, 2, 3]),
+                StorageResponse::new(204, vec![]),
+            ]);
+            let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
+            emulator.set_max_bytes_size(object_limit);
+            let path = "avatars/a.png";
+            emulator.upload(path, &[1, 2, 3], "image/png").unwrap();
+            emulator.metadata(path).unwrap();
+            emulator.download(path).unwrap();
+            emulator.delete(path).unwrap();
+            let requests = emulator.transport().requests.borrow();
+            let limits: Vec<_> = requests.iter().map(|r| r.response_body_limit).collect();
+            assert_eq!(limits, [small, small, download_limit, small]);
+        }
+    }
+
+    #[test]
+    fn a_missing_object_is_reported_even_if_the_message_exceeds_the_object_limit() {
+        let body = br#"{"error":{"code":404,"message":"Not Found."}}"#;
+        let transport = FakeTransport::new(vec![StorageResponse::new(404, body.to_vec())]);
+        let emulator = StorageEmulator::with_transport("p", transport)
+            .unwrap()
+            .with_max_bytes_size(4);
+        let error = emulator.download("a.bin").unwrap_err();
+        let error = error.downcast_ref::<StorageError>().unwrap();
+        assert_eq!(error.kind, StorageErrorKind::NotFound);
+    }
+
+    #[test]
+    fn parse_http_response_rejects_a_second_content_length() {
+        for second in ["2", "3"] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\ncontent-length: {second}\r\n\r\nabc"
+            );
+            let error = parse_http_response(raw.as_bytes()).unwrap_err().to_string();
+            assert!(
+                error.contains("more than one Content-Length header"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_that_the_server_does_not_read_times_out() {
+        let Some(listener) = bind_local_listener() else {
+            return;
+        };
+        let mut emulator =
+            StorageEmulator::new_unconnected(listener.local_addr().unwrap().to_string(), "p")
+                .unwrap();
+        emulator.set_timeout(Some(Duration::from_millis(100)));
+        // More than the socket buffers of both sides hold.
+        let error = emulator
+            .upload("a.bin", &vec![0; 64 << 20], "application/octet-stream")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "storage emulator operation timed out");
     }
 }
