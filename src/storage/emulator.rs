@@ -5,17 +5,12 @@
 //! seam for deterministic fake-transport tests; production/authenticated
 //! Storage is intentionally not wired here.
 
+mod http;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Display;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
-
-/// Upper bound for establishing the emulator TCP connection. An unreachable
-/// or blackholed host must fail fast instead of stalling startup for the
-/// operating system's multi-minute TCP timeout.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+use std::time::Duration;
 
 use crate::limits::DEFAULT_MAX_BYTES_SIZE;
 
@@ -33,6 +28,8 @@ use serde_json::{Map, Value as JsonValue};
 use super::{validate_content_type, Storage, StorageError, StorageErrorKind, StorageMetadata};
 use crate::domain::paths::StorageObjectPath;
 use crate::error::BudgetError;
+
+pub use http::HttpStorageTransport;
 
 /// A request made by [`StorageEmulator`]. Paths are already URL escaped and
 /// do not include the emulator host.
@@ -97,225 +94,6 @@ impl StorageResponse {
 pub trait StorageTransport {
     fn send(&self, request: &StorageRequest) -> Result<StorageResponse, Box<dyn Error>>;
     fn set_timeout(&mut self, _timeout: Option<Duration>) {}
-}
-
-/// Minimal HTTP transport for `FIREBASE_STORAGE_EMULATOR_HOST` (which is an
-/// HTTP endpoint, normally `127.0.0.1:9199`).
-#[derive(Debug)]
-pub struct HttpStorageTransport {
-    address: String,
-    host_header: String,
-    timeout: Option<Duration>,
-}
-
-impl HttpStorageTransport {
-    pub fn new(host: impl AsRef<str>) -> Result<Self, StorageError> {
-        let raw = host.as_ref().trim();
-        if raw.is_empty() || raw.chars().any(|c| c.is_control()) {
-            return Err(StorageError::backend(
-                "storage emulator host must not be empty",
-            ));
-        }
-        let without_scheme = if let Some(rest) = raw.strip_prefix("http://") {
-            rest
-        } else if raw.starts_with("https://") {
-            return Err(StorageError::backend(
-                "storage emulator host must use http:// (TLS is not supported by the local emulator transport)",
-            ));
-        } else {
-            raw
-        };
-        let without_path = without_scheme.trim_end_matches('/');
-        if without_path.is_empty() || without_path.contains('/') {
-            return Err(StorageError::backend(format!(
-                "invalid storage emulator host: {raw} (expected host:port)"
-            )));
-        }
-        crate::services::validate_emulator_host(without_path)
-            .map_err(|e| StorageError::backend(format!("storage emulator host is invalid: {e}")))?;
-        // `TcpStream::connect` accepts the familiar host:port spelling,
-        // including bracketed IPv6 addresses.
-        Ok(Self {
-            address: without_path.to_string(),
-            host_header: without_path.to_string(),
-            timeout: Some(Duration::from_secs(30)),
-        })
-    }
-
-    pub fn address(&self) -> &str {
-        &self.address
-    }
-
-    /// Verify that the configured emulator endpoint accepts TCP connections.
-    /// The actual HTTP request is still deferred until a CRUD operation.
-    pub fn probe(&self) -> Result<(), StorageError> {
-        self.connect().map(|_| ()).map_err(|e| {
-            StorageError::backend(format!(
-                "storage emulator connection failed for {}: {e}",
-                self.address
-            ))
-        })
-    }
-
-    fn connect(&self) -> Result<TcpStream, std::io::Error> {
-        self.connect_with_deadline(Some(Instant::now() + CONNECT_TIMEOUT))
-    }
-
-    fn connect_with_deadline(
-        &self,
-        deadline: Option<Instant>,
-    ) -> Result<TcpStream, std::io::Error> {
-        let mut last_err = std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("storage emulator host did not resolve: {}", self.address),
-        );
-        for addr in self.address.to_socket_addrs()? {
-            let timeout = deadline
-                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or(CONNECT_TIMEOUT);
-            if timeout.is_zero() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "operation deadline elapsed",
-                ));
-            }
-            match TcpStream::connect_timeout(&addr, timeout.min(CONNECT_TIMEOUT)) {
-                Ok(stream) => return Ok(stream),
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
-    }
-
-    fn send_http(&self, request: &StorageRequest) -> Result<StorageResponse, StorageError> {
-        let deadline = self
-            .timeout
-            .and_then(|timeout| Instant::now().checked_add(timeout));
-        let mut stream = self.connect_with_deadline(deadline).map_err(|e| {
-            StorageError::backend(format!(
-                "storage emulator connection failed for {}: {e}",
-                self.address
-            ))
-        })?;
-        let mut wire = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-            request.method, request.target, self.host_header
-        );
-        for (name, value) in &request.headers {
-            if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("connection") {
-                continue;
-            }
-            wire.push_str(name);
-            wire.push_str(": ");
-            wire.push_str(value);
-            wire.push_str("\r\n");
-        }
-        if !request
-            .headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        {
-            wire.push_str("Content-Length: ");
-            wire.push_str(&request.body.len().to_string());
-            wire.push_str("\r\n");
-        }
-        wire.push_str("\r\n");
-        write_with_deadline(&mut stream, wire.as_bytes(), deadline)?;
-        write_with_deadline(&mut stream, &request.body, deadline)?;
-
-        let max_response_bytes = request
-            .response_body_limit
-            .map(|max| max.saturating_add(STORAGE_HEADER_ALLOWANCE_BYTES));
-        let mut recv = HttpResponseRecv::new(request.response_body_limit);
-        let mut buffer = [0_u8; 8192];
-        loop {
-            set_remaining_timeout(&stream, deadline, true)?;
-            let read = stream
-                .read(&mut buffer)
-                .map_err(|error| socket_error("response read", error))?;
-            if read == 0 {
-                break;
-            }
-            // Framed bodies can finish before the peer closes the socket.
-            if recv.push(&buffer[..read], max_response_bytes)? {
-                break;
-            }
-        }
-        // Framed bodies (Content-Length / chunked) require their end marker.
-        // Connection-delimited bodies complete on EOF with complete == false.
-        recv.ensure_head()?;
-        let framed = match recv.head.as_ref().map(|head| head.framing) {
-            Some(BodyFraming::UntilClose) | None => false,
-            Some(_) => true,
-        };
-        let complete = recv.body_is_complete()?;
-        if framed && !complete {
-            return Err(StorageError::backend(
-                "storage emulator response body incomplete",
-            ));
-        }
-        Ok(recv.into_response()?.0)
-    }
-}
-
-fn set_remaining_timeout(
-    stream: &TcpStream,
-    deadline: Option<Instant>,
-    read: bool,
-) -> Result<(), StorageError> {
-    let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-    if timeout.is_some_and(|timeout| timeout.is_zero()) {
-        return Err(StorageError::backend(
-            "storage emulator operation timed out",
-        ));
-    }
-    let result = if read {
-        stream.set_read_timeout(timeout)
-    } else {
-        stream.set_write_timeout(timeout)
-    };
-    result.map_err(|error| {
-        StorageError::backend(format!("storage emulator timeout setup failed: {error}"))
-    })
-}
-
-fn socket_error(action: &str, error: std::io::Error) -> StorageError {
-    use std::io::ErrorKind::{TimedOut, WouldBlock};
-    if matches!(error.kind(), TimedOut | WouldBlock) {
-        StorageError::backend("storage emulator operation timed out")
-    } else {
-        StorageError::backend(format!("storage emulator {action} failed: {error}"))
-    }
-}
-
-fn write_with_deadline(
-    stream: &mut TcpStream,
-    mut bytes: &[u8],
-    deadline: Option<Instant>,
-) -> Result<(), StorageError> {
-    while !bytes.is_empty() {
-        set_remaining_timeout(stream, deadline, false)?;
-        let written = stream
-            .write(bytes)
-            .map_err(|error| socket_error("request", error))?;
-        if written == 0 {
-            return Err(StorageError::backend(
-                "storage emulator request failed: write returned zero",
-            ));
-        }
-        bytes = &bytes[written..];
-    }
-    Ok(())
-}
-
-impl StorageTransport for HttpStorageTransport {
-    fn send(&self, request: &StorageRequest) -> Result<StorageResponse, Box<dyn Error>> {
-        self.send_http(request).map_err(Into::into)
-    }
-
-    fn set_timeout(&mut self, timeout: Option<Duration>) {
-        self.timeout = timeout;
-    }
 }
 
 /// Storage emulator backend. `T` is replaceable to make the REST contract
@@ -887,6 +665,22 @@ impl HttpResponseRecv {
         }
     }
 
+    fn finish(mut self) -> Result<StorageResponse, StorageError> {
+        // Framed bodies (Content-Length / chunked) require their end marker.
+        // Connection-delimited bodies complete on EOF with complete == false.
+        self.ensure_head()?;
+        let framed = match self.head.as_ref().map(|head| head.framing) {
+            Some(BodyFraming::UntilClose) | None => false,
+            Some(_) => true,
+        };
+        if framed && !self.body_is_complete()? {
+            return Err(StorageError::backend(
+                "storage emulator response body incomplete",
+            ));
+        }
+        Ok(self.into_response()?.0)
+    }
+
     fn into_response(mut self) -> Result<(StorageResponse, usize), StorageError> {
         self.ensure_head()?;
         let head = self.head.take().ok_or_else(|| {
@@ -1088,6 +882,8 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::io::{Read, Write};
+    use std::time::Instant;
 
     use super::*;
 
@@ -1744,16 +1540,6 @@ mod tests {
         let err = transport.send(&request).unwrap_err().to_string();
         assert!(err.contains("response body size exceeds limit"), "{err}");
         server.join().unwrap();
-    }
-
-    #[test]
-    fn http_storage_transport_rejects_remote_host() {
-        let err = HttpStorageTransport::new("192.168.1.1:9199").unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("emulator host must be a loopback address"),
-            "{err}"
-        );
     }
 
     fn content_length_response(body: &[u8]) -> Vec<u8> {
