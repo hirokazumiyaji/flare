@@ -23,7 +23,7 @@ use super::plan::WritePlan;
 use super::{parse_query_field_path, Firestore, Page, PreparedQuery, QueryCandidates, WriteOp};
 use crate::domain::accounting::TreeBudget;
 use crate::limits::{RuntimeLimits, ValueLimits};
-use crate::value::{DocRef, QueryFilter, QueryOp, QueryRef, QuerySource, Shared, Value};
+use crate::value::{QueryFilter, QueryOp, QueryRef, QuerySource, Shared, Value};
 
 const COUNT_ALIAS: &str = "all";
 
@@ -788,11 +788,10 @@ impl ServerQuery {
             }
             QuerySource::CollectionGroup(id) => (None, id.as_str(), true),
         };
-        let project_id = &fs.client.project_id;
         let filters = server_prefilters(&query.filters);
         Ok(Self {
-            parent: path::parent_path(project_id, parent.as_deref()),
-            query: structured_query(project_id, collection_id, all_descendants, &filters)?,
+            parent: path::parent_path(&fs.client.project_id, parent.as_deref()),
+            query: structured_query(collection_id, all_descendants, &filters)?,
         })
     }
 }
@@ -947,7 +946,6 @@ fn is_server_complete_filter(filter: &QueryFilter) -> bool {
 }
 
 fn structured_query(
-    project_id: &str,
     collection_id: &str,
     all_descendants: bool,
     filters: &[QueryFilter],
@@ -958,7 +956,7 @@ fn structured_query(
             collection_id: collection_id.to_string(),
             all_descendants,
         }],
-        r#where: build_where(project_id, filters)?,
+        r#where: build_where(filters)?,
         order_by: vec![],
         start_at: None,
         end_at: None,
@@ -977,35 +975,24 @@ const MAX_TIMESTAMP_NANOS: i32 = 999_999_999;
 // `filters` is the deliberately small, server-safe subset selected by
 // `server_prefilters`; all original filters are checked again locally.
 fn build_where(
-    project_id: &str,
     filters: &[QueryFilter],
 ) -> Result<Option<structured_query::Filter>, Box<dyn Error>> {
     let mut parts = vec![];
     for f in filters {
         let field_path = parse_query_field_path(&f.field)?;
-        if !field_path.is_document_id() {
-            if let Value::Timestamp(ts) = &f.value {
-                push_timestamp_second_filters(&mut parts, field_path.wire(), f.op, ts.seconds)?;
-                continue;
-            }
+        if let Value::Timestamp(ts) = &f.value {
+            push_timestamp_second_filters(&mut parts, field_path.wire(), f.op, ts.seconds)?;
+            continue;
         }
         let op = match f.op {
             QueryOp::Eq => structured_query::field_filter::Operator::Equal,
-            QueryOp::Ne => structured_query::field_filter::Operator::NotEqual,
             QueryOp::Gt => structured_query::field_filter::Operator::GreaterThan,
             QueryOp::Ge => structured_query::field_filter::Operator::GreaterThanOrEqual,
             QueryOp::Lt => structured_query::field_filter::Operator::LessThan,
             QueryOp::Le => structured_query::field_filter::Operator::LessThanOrEqual,
-            QueryOp::In => structured_query::field_filter::Operator::In,
-            QueryOp::NotIn => structured_query::field_filter::Operator::NotIn,
-            QueryOp::ArrayContains => structured_query::field_filter::Operator::ArrayContains,
-            QueryOp::ArrayContainsAny => structured_query::field_filter::Operator::ArrayContainsAny,
+            op => return Err(format!("query op {op:?} is not a server prefilter").into()),
         };
-        let value = if field_path.is_document_id() {
-            encode_document_id_query_value(project_id, &f.value)?
-        } else {
-            codec::encode_query_value(project_id, &f.value)?
-        };
+        let value = codec::encode_query_value(&f.value)?;
         parts.push(field_filter(field_path.wire(), op, value));
     }
     Ok(match parts.len() {
@@ -1108,36 +1095,6 @@ fn push_timestamp_second_filters(
     Ok(())
 }
 
-/// `__name__` is a document reference on the wire, while the public API uses
-/// a relative path string.  Convert both strings and DocRefs recursively so
-/// `==`, `in`, and nested membership values have the same meaning.
-fn encode_document_id_query_value(
-    project_id: &str,
-    value: &Value,
-) -> Result<gcloud_sdk::google::firestore::v1::Value, Box<dyn Error>> {
-    match value {
-        Value::Str(path) => codec::encode_query_value(
-            project_id,
-            &Value::DocRef(DocRef {
-                path: path.to_string(),
-            }),
-        ),
-        Value::Array(items) => Ok(gcloud_sdk::google::firestore::v1::Value {
-            value_type: Some(
-                gcloud_sdk::google::firestore::v1::value::ValueType::ArrayValue(
-                    gcloud_sdk::google::firestore::v1::ArrayValue {
-                        values: items
-                            .iter()
-                            .map(|item| encode_document_id_query_value(project_id, item))
-                            .collect::<Result<Vec<_>, _>>()?,
-                    },
-                ),
-            ),
-        }),
-        other => codec::encode_query_value(project_id, other),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1178,7 +1135,7 @@ mod tests {
         let mut query = query();
         assert!(can_push_path_page(&query));
 
-        let mut sq = structured_query("p", "users", false, &[]).unwrap();
+        let mut sq = structured_query("users", false, &[]).unwrap();
         push_path_page(&query, &mut sq).unwrap();
         assert_eq!(sq.offset, 2);
         assert_eq!(sq.limit, Some(3));
@@ -1331,7 +1288,7 @@ mod tests {
 
     #[test]
     fn count_aggregation_uses_unshaped_count_star_query() {
-        let query = structured_query("p", "users", false, &[]).unwrap();
+        let query = structured_query("users", false, &[]).unwrap();
         let aggregation = count_aggregation_query(query);
         assert_eq!(aggregation.aggregations.len(), 1);
         assert_eq!(aggregation.aggregations[0].alias, COUNT_ALIAS);
@@ -1349,68 +1306,6 @@ mod tests {
         assert_eq!(query.offset, 0);
         assert_eq!(query.limit, None);
         assert!(query.order_by.is_empty());
-    }
-
-    #[test]
-    fn build_where_encodes_doc_refs_for_reference_operators() {
-        let ref_value = || {
-            Value::DocRef(crate::value::DocRef {
-                path: "users/owner".to_string(),
-            })
-        };
-        let cases = [
-            (QueryOp::Eq, ref_value()),
-            (QueryOp::In, Value::from(vec![ref_value()])),
-            (QueryOp::ArrayContains, ref_value()),
-        ];
-        for (op, value) in cases {
-            let filter = build_where(
-                "query-project",
-                &[QueryFilter {
-                    field: "owner".to_string(),
-                    op,
-                    value,
-                }],
-            )
-            .unwrap()
-            .unwrap();
-            let Some(structured_query::filter::FilterType::FieldFilter(field_filter)) =
-                filter.filter_type
-            else {
-                panic!("expected field filter for {op:?}");
-            };
-            let encoded = field_filter.value.expect("filter value");
-            match op {
-                QueryOp::In => {
-                    let Some(gcloud_sdk::google::firestore::v1::value::ValueType::ArrayValue(
-                        values,
-                    )) = encoded.value_type
-                    else {
-                        panic!("expected array filter value");
-                    };
-                    assert_eq!(values.values.len(), 1);
-                    assert_eq!(
-                        values.values[0].value_type,
-                        Some(
-                            gcloud_sdk::google::firestore::v1::value::ValueType::ReferenceValue(
-                                "projects/query-project/databases/(default)/documents/users/owner"
-                                    .to_string()
-                            )
-                        )
-                    );
-                }
-                QueryOp::Eq | QueryOp::ArrayContains => assert_eq!(
-                    encoded.value_type,
-                    Some(
-                        gcloud_sdk::google::firestore::v1::value::ValueType::ReferenceValue(
-                            "projects/query-project/databases/(default)/documents/users/owner"
-                                .to_string()
-                        )
-                    )
-                ),
-                other => panic!("unexpected test case: {other:?}"),
-            }
-        }
     }
 
     fn field_filters(filter: structured_query::Filter) -> Vec<structured_query::FieldFilter> {
@@ -1447,14 +1342,11 @@ mod tests {
 
     #[test]
     fn build_where_expands_timestamp_equality_to_the_flare_second() {
-        let filter = build_where(
-            "p",
-            &[QueryFilter {
-                field: "ts".to_string(),
-                op: QueryOp::Eq,
-                value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
-            }],
-        )
+        let filter = build_where(&[QueryFilter {
+            field: "ts".to_string(),
+            op: QueryOp::Eq,
+            value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
+        }])
         .unwrap()
         .unwrap();
         let parts = field_filters(filter);
@@ -1515,14 +1407,11 @@ mod tests {
             ),
         ];
         for (op, wire_op, bound) in cases {
-            let filter = build_where(
-                "p",
-                &[QueryFilter {
-                    field: "ts".to_string(),
-                    op,
-                    value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
-                }],
-            )
+            let filter = build_where(&[QueryFilter {
+                field: "ts".to_string(),
+                op,
+                value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
+            }])
             .unwrap()
             .unwrap();
             let parts = field_filters(filter);
