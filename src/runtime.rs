@@ -858,7 +858,7 @@ impl ExecFlow {
 mod tests {
     use super::*;
     use crate::ast::ExprKind;
-    use crate::domain::staging::Staging;
+    use crate::domain::staging::{Backend, Staging};
     use crate::firestore::InMemoryFirestore;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -956,6 +956,13 @@ mod tests {
         ))
     }
 
+    fn has_open_transaction<F: Firestore>(runtime: &Runtime<F>) -> bool {
+        matches!(
+            runtime.state.staging,
+            Staging::Normal(Backend::TransactionOpen)
+        )
+    }
+
     fn failing_commit_runtime(abort_failures_remaining: usize) -> Runtime<FailingCommitFirestore> {
         Runtime::new(FailingCommitFirestore {
             in_tx: false,
@@ -1006,7 +1013,7 @@ mod tests {
         let mut runtime = failing_commit_runtime(1);
         assert!(runtime.eval_program(&[empty_transaction_stmt()]).is_err());
         assert!(runtime.services.firestore.in_tx);
-        assert!(runtime.state.pending_rollback);
+        assert!(has_open_transaction(&runtime));
 
         // The fake commit always fails, so this run still errors — but with
         // the commit error, which proves the stale transaction was cleared
@@ -1031,7 +1038,7 @@ mod tests {
             .eval_program(&[empty_transaction_stmt()])
             .unwrap_err();
         assert!(err.to_string().contains("already in transaction"), "{err}");
-        assert!(runtime.state.pending_rollback);
+        assert!(has_open_transaction(&runtime));
     }
 
     #[test]
@@ -1162,12 +1169,13 @@ mod tests {
         assert!(runtime.run("item").is_err());
     }
 
-    struct PanicTransactionGetFirestore {
+    struct PanicInTransactionFirestore {
+        panics_in: &'static str,
         in_tx: bool,
-        aborted: bool,
+        aborts: usize,
     }
 
-    impl Firestore for PanicTransactionGetFirestore {
+    impl Firestore for PanicInTransactionFirestore {
         fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
@@ -1188,42 +1196,49 @@ mod tests {
             Ok(())
         }
         fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
-            panic!("transaction get panic")
+            assert_ne!(self.panics_in, "get");
+            Ok(None)
         }
         fn commit_transaction(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
+            assert_ne!(self.panics_in, "commit");
             self.in_tx = false;
             Ok(())
         }
         fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
-            if !self.in_tx {
-                return Ok(());
-            }
             self.in_tx = false;
-            self.aborted = true;
+            self.aborts += 1;
             Ok(())
         }
     }
 
     #[test]
     fn staged_transaction_restores_after_panic_unwind() {
-        let mut runtime = Runtime::new(PanicTransactionGetFirestore {
-            in_tx: false,
-            aborted: false,
-        });
+        for panics_in in ["get", "commit"] {
+            let mut runtime = Runtime::new(PanicInTransactionFirestore {
+                panics_in,
+                in_tx: false,
+                aborts: 0,
+            });
 
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            runtime.run("transaction { get(\"things/doc\") }")
-        }));
-        assert!(result.is_err());
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                runtime.run("transaction { get(\"things/doc\") }")
+            }));
+            assert!(result.is_err());
 
-        assert!(matches!(runtime.state.staging, Staging::Normal));
-        assert!(runtime.state.bindings.only_global());
-        assert!(!runtime.state.execution_active);
-        assert!(!runtime.services.firestore.in_tx);
-        assert!(runtime.services.firestore.aborted);
+            assert!(matches!(
+                runtime.state.staging,
+                Staging::Normal(Backend::Idle)
+            ));
+            assert!(runtime.state.bindings.only_global());
+            assert!(!runtime.state.execution_active);
+            assert!(!runtime.services.firestore.in_tx);
+            assert_eq!(runtime.services.firestore.aborts, 1);
 
-        assert_eq!(runtime.run("1 + 1").unwrap(), Value::Int(2));
-        assert!(runtime.run("transaction { }").is_ok());
-        assert!(!runtime.services.firestore.in_tx);
+            runtime.services.firestore.panics_in = "";
+            assert_eq!(runtime.run("1 + 1").unwrap(), Value::Int(2));
+            assert!(runtime.run("transaction { }").is_ok());
+            assert!(!runtime.services.firestore.in_tx);
+            assert_eq!(runtime.services.firestore.aborts, 1);
+        }
     }
 }

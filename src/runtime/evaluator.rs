@@ -50,7 +50,7 @@ fn attach_stmt_span(err: Box<dyn Error>, span: Span) -> Box<dyn Error> {
 }
 use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::domain::bindings::{Bindings, ScopeMark};
-use crate::domain::staging::{BlockKind, Operation, Staging};
+use crate::domain::staging::{Backend, BlockKind, Operation, StagedWrites, Staging};
 use crate::firestore::QueryResultLimitExceeded;
 use crate::runtime::builtins::auth::auth_session_field;
 use crate::runtime::builtins::{
@@ -129,49 +129,17 @@ impl Drop for ScopeGuard<'_, '_> {
     }
 }
 
-/// Restores the caller's `staging` and scope depth when a staged batch/transaction
-/// block exits, including panic unwind. On the success path `take_writes`
-/// extracts the staged writes and leaves Drop to discard the staged scopes.
+/// Leaves a `batch` or `transaction` block on every way out of it, a panic
+/// included: the next `run` uses this runtime again.
 struct StagedBlockGuard<'guard, 'runtime> {
     runtime: &'guard mut Evaluator<'runtime>,
-    prev: Option<Staging>,
     mark: ScopeMark,
-}
-
-impl<'guard, 'runtime> StagedBlockGuard<'guard, 'runtime> {
-    fn enter(runtime: &'guard mut Evaluator<'runtime>, staging: Staging) -> Self {
-        let prev = std::mem::replace(&mut runtime.staging, staging);
-        let mark = runtime.bindings.enter_block();
-        Self {
-            runtime,
-            prev: Some(prev),
-            mark,
-        }
-    }
-
-    fn take_writes(&mut self) -> Vec<WriteOp> {
-        let prev = self
-            .prev
-            .take()
-            .expect("staged block writes taken more than once");
-        match std::mem::replace(&mut self.runtime.staging, prev) {
-            Staging::Batch(staged) | Staging::Transaction(staged) => staged.into_writes(),
-            Staging::Normal => unreachable!("staging changed inside batch/transaction"),
-        }
-    }
 }
 
 impl Drop for StagedBlockGuard<'_, '_> {
     fn drop(&mut self) {
         self.runtime.bindings.leave(self.mark);
-        if let Some(prev) = self.prev.take() {
-            let staged = std::mem::replace(&mut self.runtime.staging, prev);
-            // A panic skipped the caller's abort path. Clear the backend txn
-            // so the next begin does not see "already in transaction".
-            if matches!(staged, Staging::Transaction(_)) {
-                self.runtime.abort_transaction_best_effort();
-            }
-        }
+        self.runtime.staging.leave();
     }
 }
 
@@ -562,50 +530,37 @@ impl Evaluator<'_> {
         Ok(ExecFlow::Value(last))
     }
 
-    /// `staging` を差し替え、子スコープでブロックを評価する。
-    /// ブロックの成否にかかわらず元の状態とスコープへ戻し、ステージされた
-    /// writes を返す。
-    ///
-    /// A backend panic must not leave the block or the child scope
-    /// frame behind: the next `run` reuses this Runtime. An open transaction
-    /// is aborted on unwind so the next begin does not inherit it.
+    /// Evaluate the body of a `batch` or `transaction` block in a child scope
+    /// and return the writes it staged.
     pub(super) fn run_staged_block(
         &mut self,
-        staging: Staging,
+        kind: BlockKind,
         body: &[Stmt],
-    ) -> (Result<ExecFlow, Box<dyn Error>>, Vec<WriteOp>) {
-        // batch / transaction は呼び出し元を読める字句的な子スコープで
-        // 評価する。ブロック内で定義した変数・関数は外へ漏れず、成功・
-        // ランタイムエラー/backend エラーのどちらでも同じスコープを片付ける。
-        let mut guard = StagedBlockGuard::enter(self, staging);
-        let flow = guard.runtime.eval_block(body);
-        let writes = guard.take_writes();
-        (flow, writes)
+    ) -> Result<(ExecFlow, Vec<WriteOp>), Box<dyn Error>> {
+        let writes = StagedWrites::new(self.backend_memory.clone());
+        self.staging.enter(kind, writes)?;
+        let mark = self.bindings.enter_block();
+        let block = StagedBlockGuard {
+            runtime: self,
+            mark,
+        };
+        let flow = block.runtime.eval_block(body)?;
+        // Not checked again after the writes have reached the backend. A
+        // script that is told of a timeout tries again, and would apply an
+        // `increment()` twice. The request has a deadline of its own.
+        block.runtime.check_wall_clock()?;
+        Ok((flow, block.runtime.staging.leave()))
     }
 
-    /// Abort is cleanup, not the error being reported by a transaction.
-    /// Keeping the call non-propagating is important: if the block or commit
-    /// already failed, that original error must reach the caller even when
-    /// rollback also fails. A failed rollback is remembered so the next
-    /// `transaction` block retries it; see `retry_pending_rollback`.
-    pub(super) fn abort_transaction_best_effort(&mut self) {
-        if self.services.firestore.abort_transaction().is_err() {
-            // The backend kept the transaction open. Remember it: a script
-            // has no other way to reach the backend and clear the state.
-            self.pending_rollback = true;
-        }
-    }
-
-    /// Retry a rollback that previously failed. Called before every
-    /// `begin_transaction`. If the retry also fails, `begin_transaction`
-    /// surfaces its own "already in transaction" error, which is at least an
-    /// honest report of a backend that is still busy.
-    pub(super) fn retry_pending_rollback(&mut self) {
-        if !self.pending_rollback {
-            return;
-        }
-        if self.services.firestore.abort_transaction().is_ok() {
-            self.pending_rollback = false;
+    /// Roll back the transaction that a block has left open in the backend.
+    ///
+    /// Nobody is told of a failure: the script gets the error that ended the
+    /// block, and the next `transaction` block tries again.
+    pub(super) fn roll_back_open_transaction(&mut self) {
+        if matches!(self.staging, Staging::Normal(Backend::TransactionOpen))
+            && self.services.firestore.abort_transaction().is_ok()
+        {
+            self.staging.transaction_closed();
         }
     }
 
