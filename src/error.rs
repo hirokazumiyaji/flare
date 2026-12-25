@@ -3,7 +3,7 @@ use std::fmt;
 
 use crate::auth::AuthErrorKind;
 use crate::domain::accounting::LimitExceeded;
-use crate::storage::StorageErrorKind;
+use crate::storage::{StorageError, StorageErrorKind};
 
 /// Typed category for a backend-origin failure.
 ///
@@ -263,53 +263,30 @@ impl fmt::Display for CapabilityError {
 
 impl Error for CapabilityError {}
 
-/// An engine-enforced budget or resource limit error.
+/// An exceeded limit, such as the number of steps, the time, or the size of a
+/// value. `rescue` does not catch it.
 ///
-/// Budget limit errors (e.g. step count, wall-clock time, call depth, memory/value nesting)
-/// bypass `try / rescue` blocks and propagate to terminate script execution.
+/// A host gets a [`FlareError`] of the kind [`ErrorKind::Budget`] for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetError {
     pub message: String,
-    pub span: Option<Span>,
-    pub frames: Vec<CallFrame>,
 }
 
 impl BudgetError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            span: None,
-            frames: Vec::new(),
         }
     }
 
     pub(crate) fn exceeded(what: &str, max: impl fmt::Display) -> Self {
         Self::new(format!("{what} limit exceeded (max {max})"))
     }
-
-    pub fn with_span(mut self, span: Span) -> Self {
-        self.span = Some(span);
-        self
-    }
-
-    pub fn push_frame(&mut self, name: impl Into<String>, span: Span) {
-        self.frames.push(CallFrame {
-            name: name.into(),
-            span,
-        });
-    }
 }
 
 impl fmt::Display for BudgetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.span {
-            Some(span) => write!(f, "{span}: {}", self.message)?,
-            None => write!(f, "{}", self.message)?,
-        }
-        for frame in &self.frames {
-            write!(f, "\n  {frame}")?;
-        }
-        Ok(())
+        f.write_str(&self.message)
     }
 }
 
@@ -362,29 +339,61 @@ impl From<LimitExceeded> for BackendByteLimitExceeded {
     }
 }
 
-/// Add a call frame to an error, preserving typed FlareError, CapabilityError, and BudgetError.
-pub fn add_call_frame(e: Box<dyn Error>, name: impl Into<String>, span: Span) -> Box<dyn Error> {
-    match e.downcast::<FlareError>() {
-        Ok(mut ferr) => {
-            ferr.push_frame(name, span);
-            ferr as Box<dyn Error>
+/// Give an error the position where it happened, unless it already has one.
+pub(crate) fn attach_span(error: Box<dyn Error>, span: Span) -> Box<dyn Error> {
+    locate(error, |at, _| {
+        at.get_or_insert(span);
+    })
+}
+
+/// Add the call of a function to the stack trace of an error.
+pub(crate) fn add_call_frame(error: Box<dyn Error>, name: &str, span: Span) -> Box<dyn Error> {
+    locate(error, |_, frames| frames.push(CallFrame::new(name, span)))
+}
+
+/// Every error becomes a `FlareError` here, but for a `CapabilityError`.
+fn locate(
+    error: Box<dyn Error>,
+    change: impl FnOnce(&mut Option<Span>, &mut Vec<CallFrame>),
+) -> Box<dyn Error> {
+    let error = match error.downcast::<CapabilityError>() {
+        Ok(mut error) => {
+            change(&mut error.span, &mut error.frames);
+            return error;
         }
-        Err(e) => match e.downcast::<CapabilityError>() {
-            Ok(mut cap) => {
-                cap.push_frame(name, span);
-                cap as Box<dyn Error>
-            }
-            Err(e) => match e.downcast::<BudgetError>() {
-                Ok(mut berr) => {
-                    berr.push_frame(name, span);
-                    berr as Box<dyn Error>
-                }
-                Err(e) => {
-                    let mut ferr = FlareError::runtime(e.to_string());
-                    ferr.push_frame(name, span);
-                    ferr.into()
-                }
-            },
-        },
+        Err(error) => error,
+    };
+    let mut error = error.downcast::<FlareError>().unwrap_or_else(|error| {
+        let kind = if error.is::<BudgetError>() {
+            ErrorKind::Budget
+        } else {
+            ErrorKind::Runtime
+        };
+        let storage = error.downcast_ref::<StorageError>();
+        Box::new(FlareError {
+            backend: storage.map(|error| BackendCategory::Storage(error.kind)),
+            ..FlareError::new(kind, error.to_string())
+        })
+    });
+    change(&mut error.span, &mut error.frames);
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_keeps_its_first_position() {
+        for error in [
+            FlareError::runtime("wrong").into(),
+            BudgetError::new("wrong").into(),
+            CapabilityError::new(ServiceId::IO).into(),
+            "wrong".into(),
+        ] {
+            let error = attach_span(error, Span::new(2, 3));
+            let error = attach_span(error, Span::new(9, 1));
+            assert!(error.to_string().starts_with("2:3: "), "{error}");
+        }
     }
 }

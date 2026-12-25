@@ -2,45 +2,13 @@ use std::ops::{ControlFlow, Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::ast::{CallArg, ExprKind, FuncParam, StrPiece, UnOp};
-use crate::error::{
-    add_call_frame, BackendCategory, BudgetError, CapabilityError, ErrorKind, FlareError,
-    ServiceId, Span,
-};
-
-/// Attach the statement's span to an error that has no span yet.
-///
-/// `eval_block` calls this between statements so that reassignment,
-/// builtin-redefinition and step-limit errors report the failing line
-/// instead of being reported with the enclosing call site later on
-/// (issue #420). Typed errors that already carry a span (`FlareError`,
-/// `BudgetError`, `CapabilityError`) keep it; plain
-/// `RuntimeError`/others are wrapped into `FlareError`
-/// so the next `add_call_frame` sees a `FlareError` with the stmt span.
-fn attach_stmt_span(err: Box<dyn Error>, span: Span) -> Box<dyn Error> {
-    match err.downcast::<FlareError>() {
-        Ok(mut fe) => {
-            if fe.span.is_none() {
-                fe.span = Some(span);
-            }
-            fe
-        }
-        Err(err) => match err.downcast::<BudgetError>() {
-            Ok(mut berr) => {
-                if berr.span.is_none() {
-                    berr.span = Some(span);
-                }
-                berr
-            }
-            Err(err) => match err.downcast::<CapabilityError>() {
-                Ok(cerr) => cerr,
-                Err(err) => FlareError::runtime(err.to_string()).with_span(span).into(),
-            },
-        },
-    }
-}
 use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::domain::bindings::{Bindings, ScopeMark};
 use crate::domain::staging::{Backend, BlockKind, Operation, StagedWrites, Staging};
+use crate::error::{
+    add_call_frame, attach_span, BackendCategory, BudgetError, CapabilityError, ErrorKind,
+    FlareError, ServiceId, Span,
+};
 use crate::limits::native_stack_left;
 use crate::runtime::builtins::{
     is_builtin_name, lookup_global_builtin, lookup_module_builtin, BuiltinSpec,
@@ -136,7 +104,6 @@ impl Evaluator<'_> {
             rt.check_wall_clock_at_source()
                 .and_then(|_| rt.eval_block(stmts).map(ExecFlow::into_value))
         })
-        .map_err(wrap_as_runtime)
     }
 
     /// トップレベル文の開始位置付きで評価し、失敗した文の位置を
@@ -162,8 +129,7 @@ impl Evaluator<'_> {
         let Some(max) = self.limits.max_parser_depth else {
             return Ok(());
         };
-        Parser::validate_stmt_depth(stmts, max)
-            .map_err(|error| attach_span(error, Some(Span::new(1, 1))))
+        Parser::validate_stmt_depth(stmts, max).map_err(|error| attach_span(error, Span::new(1, 1)))
     }
 
     pub(super) fn eval_program_with_spans_active(
@@ -174,7 +140,7 @@ impl Evaluator<'_> {
         self.validate_external_ast_depth(stmts)?;
         let mut last = Value::Nil;
         for (i, stmt) in stmts.iter().enumerate() {
-            let span = spans.get(i).copied();
+            let span = spans.get(i).copied().unwrap_or(stmt.span());
             match self.eval_stmt(stmt) {
                 Ok(ExecFlow::Value(v)) => last = v,
                 Ok(ExecFlow::Return(v)) => return Ok(v),
@@ -220,7 +186,7 @@ impl Evaluator<'_> {
 
     pub(super) fn check_wall_clock_at_source(&self) -> Result<(), Box<dyn Error>> {
         self.check_wall_clock()
-            .map_err(|e| attach_span(e, Some(Span::new(1, 1))))
+            .map_err(|e| attach_span(e, Span::new(1, 1)))
     }
 
     /// 実行を開始し、budget の起点を記録する。
@@ -468,7 +434,7 @@ impl Evaluator<'_> {
             let stmt_span = stmt.span();
             let result = self
                 .eval_stmt(stmt)
-                .map_err(|err| attach_stmt_span(err, stmt_span))?;
+                .map_err(|err| attach_span(err, stmt_span))?;
             match result {
                 ExecFlow::Value(v) => last = v,
                 ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
@@ -558,7 +524,7 @@ impl Evaluator<'_> {
             Ok(flow)
         });
         self.leave_eval();
-        outcome.map_err(|error| attach_expr_span(error, expr.span))
+        outcome.map_err(|error| attach_span(error, expr.span))
     }
 
     /// Dispatch one expression to its evaluator.
@@ -857,46 +823,13 @@ impl Evaluator<'_> {
         match try_result {
             Ok(flow) => Ok(flow),
             Err(err) => {
-                if err.is::<BudgetError>() {
-                    return Err(err);
-                }
+                let err_val = rescued(err)?;
                 // Discard any staged Firestore writes buffered during the failed try body,
                 // preserving writes staged before entering try. Unstaged side effects (e.g., File I/O)
                 // are outside the transaction buffer and cannot be rolled back.
                 if let Some(staged) = self.staging.writes_mut() {
                     staged.truncate(staged_before);
                 }
-
-                let (kind_str, message_str, code) =
-                    if let Some(ferr) = err.downcast_ref::<FlareError>() {
-                        let k = match ferr.kind {
-                            ErrorKind::Runtime => "Runtime",
-                            ErrorKind::Backend => "Backend",
-                            ErrorKind::Parse => "Parse",
-                            ErrorKind::Lex => "Lex",
-                            ErrorKind::Budget => "Budget",
-                        };
-                        (k, ferr.message.clone(), backend_code(ferr.backend))
-                    } else if let Some(cap) = err.downcast_ref::<CapabilityError>() {
-                        (
-                            "Runtime",
-                            cap.to_string(),
-                            Some(capability_code(cap.service)),
-                        )
-                    } else {
-                        ("Runtime", err.to_string(), None)
-                    };
-                let mut err_map = BTreeMap::new();
-                err_map.insert("kind".to_string(), Value::from(kind_str));
-                err_map.insert("message".to_string(), Value::from(message_str));
-                err_map.insert(
-                    "code".to_string(),
-                    match code {
-                        Some(c) => Value::from(c),
-                        None => Value::Nil,
-                    },
-                );
-                let err_val = Value::from(err_map);
 
                 let scope = ScopeGuard::block(self);
                 if let Some(param) = err_param {
@@ -1223,13 +1156,36 @@ impl Callee {
     }
 }
 
+/// The Map that `rescue` binds for an error, unless it must not catch it.
+fn rescued(error: Box<dyn Error>) -> Result<Value, Box<dyn Error>> {
+    let (kind, message, code) = if let Some(error) = error.downcast_ref::<CapabilityError>() {
+        // Without the position, like every other message.
+        let message = CapabilityError::new(error.service).to_string();
+        ("Runtime", message, Some(capability_code(error.service)))
+    } else {
+        let error = error.downcast::<FlareError>()?;
+        let kind = match error.kind {
+            ErrorKind::Budget => return Err(error),
+            ErrorKind::Backend => "Backend",
+            _ => "Runtime",
+        };
+        (kind, error.message, error.backend.map(backend_code))
+    };
+    Ok(Value::from(BTreeMap::from([
+        ("kind".to_string(), Value::from(kind)),
+        ("message".to_string(), Value::from(message)),
+        ("code".to_string(), code.map_or(Value::Nil, Value::from)),
+    ])))
+}
+
 /// Map a typed backend sub-category to the `rescue` code string. Script
 /// authors branch on this code instead of matching backend messages.
-fn backend_code(backend: Option<BackendCategory>) -> Option<String> {
+fn backend_code(backend: BackendCategory) -> &'static str {
     use crate::auth::AuthErrorKind;
     use crate::storage::StorageErrorKind;
-    let backend = backend?;
-    let code = match backend {
+    match backend {
+        BackendCategory::Firestore => "firestore/backend",
+        BackendCategory::IO => "io/backend",
         BackendCategory::Auth(kind) => match kind {
             AuthErrorKind::Configuration => "auth/configuration",
             AuthErrorKind::UserNotFound => "auth/user-not-found",
@@ -1252,19 +1208,15 @@ fn backend_code(backend: Option<BackendCategory>) -> Option<String> {
             StorageErrorKind::TooLarge => "storage/too-large",
             StorageErrorKind::Backend => "storage/backend",
         },
-        BackendCategory::Firestore => return Some("firestore/backend".into()),
-        BackendCategory::IO => return Some("io/backend".into()),
-    };
-    Some(code.to_string())
+    }
 }
 
 /// `rescue` code for an unavailable-service capability error.
-fn capability_code(service: ServiceId) -> String {
+fn capability_code(service: ServiceId) -> &'static str {
     match service {
         ServiceId::Firestore => "capability/firestore-unavailable",
         ServiceId::Auth => "capability/auth-unavailable",
         ServiceId::Storage => "capability/storage-unavailable",
         ServiceId::IO => "capability/io-unavailable",
     }
-    .to_string()
 }
