@@ -1184,8 +1184,6 @@ fn backend_code(backend: BackendCategory) -> &'static str {
     use crate::auth::AuthErrorKind;
     use crate::storage::StorageErrorKind;
     match backend {
-        BackendCategory::Firestore => "firestore/backend",
-        BackendCategory::IO => "io/backend",
         BackendCategory::Auth(kind) => match kind {
             AuthErrorKind::Configuration => "auth/configuration",
             AuthErrorKind::UserNotFound => "auth/user-not-found",

@@ -7,7 +7,7 @@
 mod common;
 
 use flare::runtime::Runtime;
-use flare::{run_script, AuthError, AuthErrorKind, ErrorKind, FlareError, Value};
+use flare::{run_script, AuthError, AuthErrorKind, BackendCategory, ErrorKind, FlareError, Value};
 
 #[test]
 fn sign_up_returns_session_with_redacted_tokens() {
@@ -130,7 +130,10 @@ fn user_not_found_is_a_typed_error_with_position() {
         .downcast_ref::<FlareError>()
         .expect("auth failures should be FlareError");
     assert_eq!(ferr.kind, ErrorKind::Backend);
-    assert_eq!(ferr.auth_kind(), Some(AuthErrorKind::UserNotFound));
+    assert_eq!(
+        ferr.backend,
+        Some(BackendCategory::Auth(AuthErrorKind::UserNotFound))
+    );
     assert_eq!(ferr.span, Some(flare::Span::new(1, 1)));
     assert_eq!(format!("{err}"), "1:1: auth user not found");
 }
@@ -145,7 +148,10 @@ fn invalid_credentials_are_a_typed_error() {
         .run("\nauth_sign_in(\"erin@example.com\", \"wrong-password\")")
         .unwrap_err();
     let ferr = err.downcast_ref::<FlareError>().unwrap();
-    assert_eq!(ferr.auth_kind(), Some(AuthErrorKind::InvalidCredentials));
+    assert_eq!(
+        ferr.backend,
+        Some(BackendCategory::Auth(AuthErrorKind::InvalidCredentials))
+    );
     assert_eq!(ferr.span, Some(flare::Span::new(2, 1)));
     assert!(
         format!("{err}").contains("invalid auth credentials"),
@@ -163,7 +169,10 @@ fn duplicate_sign_up_is_a_typed_error() {
         .run("auth_sign_up(\"frank@example.com\", \"password\")")
         .unwrap_err();
     let ferr = err.downcast_ref::<FlareError>().unwrap();
-    assert_eq!(ferr.auth_kind(), Some(AuthErrorKind::UserAlreadyExists));
+    assert_eq!(
+        ferr.backend,
+        Some(BackendCategory::Auth(AuthErrorKind::UserAlreadyExists))
+    );
 }
 
 #[test]
@@ -191,7 +200,7 @@ fn unusable_emails_and_passwords_are_typed_errors() {
             let result = runtime.run(&format!(r#"{function}("{email}", "{password}")"#));
             let kind = result.map(|_| ()).map_err(|error| {
                 let error = error.downcast_ref::<FlareError>().unwrap();
-                error.auth_kind().unwrap()
+                error.backend.unwrap()
             });
             let expected = match expected {
                 // The checks come before the user is looked up.
@@ -200,7 +209,7 @@ fn unusable_emails_and_passwords_are_typed_errors() {
             };
             assert_eq!(
                 kind,
-                expected,
+                expected.map_err(BackendCategory::Auth),
                 "{function} {} {}",
                 email.len(),
                 password.len()
@@ -213,8 +222,8 @@ fn unusable_emails_and_passwords_are_typed_errors() {
 fn failed_sign_up_does_not_start_a_session() {
     let err = run_script("auth_sign_up(\"hank@example.com\", \"short\")").unwrap_err();
     assert_eq!(
-        err.downcast_ref::<FlareError>().unwrap().auth_kind(),
-        Some(AuthErrorKind::WeakPassword)
+        err.downcast_ref::<FlareError>().unwrap().backend,
+        Some(BackendCategory::Auth(AuthErrorKind::WeakPassword))
     );
     assert_eq!(
         run_script("auth_current_user()").unwrap(),
@@ -316,7 +325,10 @@ fn backend_errors_are_typed_without_script_access() {
         .unwrap_err();
     let ferr = err.downcast_ref::<FlareError>().unwrap();
     assert_eq!(ferr.kind, ErrorKind::Backend);
-    assert_eq!(ferr.auth_kind(), Some(AuthErrorKind::Network));
+    assert_eq!(
+        ferr.backend,
+        Some(BackendCategory::Auth(AuthErrorKind::Network))
+    );
     assert_eq!(ferr.span, Some(flare::Span::new(1, 1)));
     assert_eq!(
         format!("{err}"),
