@@ -20,9 +20,9 @@ use gcloud_sdk::google::firestore::v1::{
 use gcloud_sdk::tonic::{Code, Request};
 
 use super::plan::WritePlan;
-use super::{Firestore, Page, PreparedQuery, QueryCandidates, QueryFieldPath, WriteOp};
+use super::{Firestore, Page, PreparedQuery, QueryCandidates, WriteOp};
 use crate::domain::accounting::TreeBudget;
-use crate::domain::paths::DocumentPath;
+use crate::domain::paths::{DocumentPath, QueryFieldPath};
 use crate::limits::{RuntimeLimits, ValueLimits};
 use crate::value::{QueryFilter, QueryOp, QueryRef, QuerySource, Shared, Timestamp, Value};
 
@@ -906,7 +906,7 @@ fn server_filter(filter: &QueryFilter) -> Option<structured_query::Filter> {
     use structured_query::field_filter::Operator;
     use structured_query::filter::FilterType;
 
-    let field = QueryFieldPath::parse(&filter.field).ok()?;
+    let field: QueryFieldPath = filter.field.parse().ok()?;
     // The server would need the full name of the document.
     if field.is_document_id() {
         return None;
@@ -922,7 +922,7 @@ fn server_filter(filter: &QueryFilter) -> Option<structured_query::Filter> {
     let compare = |op: Operator, value| structured_query::Filter {
         filter_type: Some(FilterType::FieldFilter(structured_query::FieldFilter {
             field: Some(structured_query::FieldReference {
-                field_path: field.wire().to_string(),
+                field_path: field.to_string(),
             }),
             op: op.into(),
             value: Some(gcloud_sdk::google::firestore::v1::Value {
