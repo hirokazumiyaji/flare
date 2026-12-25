@@ -836,7 +836,8 @@ The hierarchical submodule structure `IO.File` is implemented through runtime mo
 
 #### Atomic Writes and Special Files
 - On POSIX, `IO.File.write` to a regular file (or a not-yet-existing destination) is atomic: the content is written to a temporary file in the destination directory and renamed over the destination, so a reader never observes a truncated file. Because the destination is replaced by a new inode, any existing hard links to the previous destination keep pointing at the old content (they are not updated in place). Preserve the hard link by copying the new content into one of the existing names with a tool that writes in place, or by reading, truncating, and rewriting through the same inode.
-- If the destination already exists and is a device node (such as `/dev/null` or `/dev/stdout`), `IO.File.write` writes to it directly, preserving the special file. This keeps `File.write("/dev/stdout", JSON.generate(...))` working and prevents a root process from replacing a device node with a regular file.
+- `IO.File.write` to `/dev/stdout` or `/dev/stderr` writes to that stream of the process, in order with the output of `puts`, whether it goes to a terminal, a pipe, or a file. `File.write("/dev/stdout", JSON.generate(...))` therefore also works in a pipeline.
+- If the destination already exists and is a device node (such as `/dev/null`), `IO.File.write` writes to it directly, preserving the special file. This prevents a root process from replacing a device node with a regular file.
 - `IO.File.read` reads regular files only, also through a symbolic link or as `/dev/stdin` when a file is redirected to it. `IO.File.write` accepts regular files and device nodes. Anything else, such as a directory, a FIFO, a socket, or the terminal (`/dev/tty`) for reading, is refused with `InvalidInput`: waiting for the other end would not end with the wall-clock budget.
 
 ### 17.2 Data Format Codecs

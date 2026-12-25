@@ -1,13 +1,11 @@
 use std::error::Error;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::ffi::OsString;
 #[cfg(unix)]
 use std::fs::{File, FileType, Metadata, OpenOptions};
-#[cfg(unix)]
-use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
@@ -22,6 +20,15 @@ use super::{file_io_budget_error, Io};
 /// on it while users can see which path failed.
 fn error_with_path(path: &Path, error: std::io::Error) -> Box<dyn Error> {
     std::io::Error::new(error.kind(), format!("{}: {error}", path.display())).into()
+}
+
+/// The stream of this process that `path` names, wherever it goes.
+fn standard_stream(path: &Path) -> Option<Box<dyn Write>> {
+    match path.to_str()? {
+        "/dev/stdout" => Some(Box::new(std::io::stdout())),
+        "/dev/stderr" => Some(Box::new(std::io::stderr())),
+        _ => None,
+    }
 }
 
 /// Open `path` without waiting, and only if the file has an allowed type.
@@ -116,6 +123,14 @@ impl Io for StdIo {
             if content.len() > limit {
                 return Err(file_io_budget_error(limit).into());
             }
+        }
+        // Opened as a file, the end of a pipe would be refused, and a file that
+        // the output is redirected to would be replaced.
+        if let Some(mut stream) = standard_stream(path) {
+            return stream
+                .write_all(content)
+                .and_then(|()| stream.flush())
+                .map_err(|e| error_with_path(path, e));
         }
         // Follow a symlink to its target before doing anything else: renaming
         // over the link path would replace the link instead of updating the
