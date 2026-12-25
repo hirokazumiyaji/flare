@@ -2,6 +2,7 @@ use std::ops::{ControlFlow, Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::ast::{CallArg, ExprKind, FuncParam, StrPiece, UnOp};
+use crate::auth::mentions_sign_in;
 use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::domain::bindings::{Bindings, ScopeMark};
 use crate::domain::staging::{Backend, BlockKind, Operation, StagedWrites, Staging};
@@ -819,7 +820,7 @@ impl Evaluator<'_> {
         call_span: Span,
     ) -> Result<ExecFlow, Box<dyn Error>> {
         // Before anything can fail: the REPL must not keep a line with a password.
-        self.sensitive_auth_called |= is_sensitive_auth_call(name);
+        self.sensitive_auth_called |= mentions_sign_in(name);
 
         // Everything that does not depend on the values of the arguments is
         // checked before they are evaluated: a call that cannot run must not
@@ -1057,14 +1058,6 @@ impl Evaluator<'_> {
             Err(CapabilityError::new(service).into())
         }
     }
-}
-
-/// Whether a function or a method of this name takes a password.
-fn is_sensitive_auth_call(name: &str) -> bool {
-    matches!(
-        name,
-        "auth_sign_in" | "auth_sign_up" | "sign_in" | "sign_up"
-    )
 }
 
 /// What a call runs.

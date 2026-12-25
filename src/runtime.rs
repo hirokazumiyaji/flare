@@ -226,9 +226,9 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         self.state.repl_mode
     }
 
-    /// Whether the last `run` called `auth_sign_in`, `auth_sign_up`, or a
-    /// function or method named `sign_in` or `sign_up`. The REPL then leaves
-    /// its input out of the history, because a function can hide such a call.
+    /// Whether the last `run` called a function or method that takes a password,
+    /// going by its name. The REPL then leaves its input out of the history,
+    /// because a function can hide such a call.
     pub fn took_sensitive_auth_call(&self) -> bool {
         self.state.sensitive_auth_called
     }
