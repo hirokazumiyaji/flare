@@ -1250,7 +1250,7 @@ impl Evaluator<'_> {
         &mut self,
         receiver: Option<Value>,
         name: &str,
-        spec: Option<BuiltinSpec>,
+        spec: Option<&BuiltinSpec>,
         (args, kwargs): CallArgValues,
         block: Option<&Block>,
         call_span: Span,
@@ -1375,7 +1375,7 @@ impl Evaluator<'_> {
     }
 }
 
-fn is_sensitive_auth_builtin(spec: BuiltinSpec) -> bool {
+fn is_sensitive_auth_builtin(spec: &BuiltinSpec) -> bool {
     spec.module == Some(BuiltinModule::Auth) && matches!(spec.method, "sign_in" | "sign_up")
 }
 
@@ -1383,7 +1383,7 @@ fn is_sensitive_auth_builtin(spec: BuiltinSpec) -> bool {
 fn staging_operation(
     receiver: Option<&Value>,
     name: &str,
-    spec: Option<BuiltinSpec>,
+    spec: Option<&BuiltinSpec>,
 ) -> Option<Operation> {
     let Some(spec) = spec else {
         let is_query = matches!(

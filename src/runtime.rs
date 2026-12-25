@@ -28,9 +28,9 @@ pub(crate) mod methods;
 mod state;
 
 use builtins::auth::auth_session_field;
-use builtins::builtin_specs;
 #[cfg(test)]
 use builtins::is_builtin_name;
+use builtins::BUILTIN_SPECS;
 use evaluator::Evaluator;
 #[cfg(test)]
 use evaluator::ScopeGuard;
@@ -278,15 +278,12 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
 
 /// Return the list of all global builtin function names.
 pub fn builtin_names() -> Vec<&'static str> {
-    builtin_specs()
-        .iter()
-        .map(|spec| spec.global_name)
-        .collect()
+    BUILTIN_SPECS.iter().map(|spec| spec.global_name).collect()
 }
 
 /// Return the module and method name of every builtin that has one.
 pub fn builtin_module_methods() -> Vec<(crate::value::BuiltinModule, &'static str)> {
-    builtin_specs()
+    BUILTIN_SPECS
         .iter()
         .filter_map(|spec| spec.module.map(|m| (m, spec.method)))
         .collect()
@@ -875,7 +872,7 @@ mod tests {
 
     #[test]
     fn builtin_table_matches_name_list() {
-        let specs = builtin_specs();
+        let specs = &BUILTIN_SPECS;
         let names: HashSet<_> = specs.iter().map(|spec| spec.global_name).collect();
         assert_eq!(names.len(), specs.len(), "duplicate builtin names");
         assert!(specs.iter().all(|spec| is_builtin_name(spec.global_name)));

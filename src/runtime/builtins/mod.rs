@@ -8,7 +8,7 @@ pub mod yaml;
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use crate::ast::Block;
 use crate::error::ServiceId;
@@ -23,7 +23,6 @@ pub type Builtin = for<'a> fn(
     Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>>;
 
-#[derive(Clone, Copy)]
 pub struct BuiltinSpec {
     pub module: Option<BuiltinModule>,
     pub method: &'static str,
@@ -63,7 +62,7 @@ pub fn universal_value_builtin(name: &str) -> Option<Builtin> {
     }
 }
 
-pub const BUILTIN_SPECS: [BuiltinSpec; 45] = {
+pub static BUILTIN_SPECS: [BuiltinSpec; 45] = {
     use BuiltinModule::{Auth, File, Firestore, Storage, CSV, IO, JSON, YAML};
     use ServiceId::{
         Auth as AuthService, Firestore as FirestoreService, Storage as StorageService,
@@ -434,38 +433,29 @@ pub const BUILTIN_SPECS: [BuiltinSpec; 45] = {
     ]
 };
 
-static GLOBAL_BUILTINS: OnceLock<HashMap<&'static str, BuiltinSpec>> = OnceLock::new();
-static MODULE_BUILTINS: OnceLock<HashMap<(BuiltinModule, &'static str), BuiltinSpec>> =
-    OnceLock::new();
+type GlobalBuiltins = HashMap<&'static str, &'static BuiltinSpec>;
+type ModuleBuiltins = HashMap<(BuiltinModule, &'static str), &'static BuiltinSpec>;
 
-pub fn builtin_specs() -> &'static [BuiltinSpec] {
-    &BUILTIN_SPECS
+static GLOBAL_BUILTINS: LazyLock<GlobalBuiltins> = LazyLock::new(|| {
+    BUILTIN_SPECS
+        .iter()
+        .map(|spec| (spec.global_name, spec))
+        .collect()
+});
+
+static MODULE_BUILTINS: LazyLock<ModuleBuiltins> = LazyLock::new(|| {
+    BUILTIN_SPECS
+        .iter()
+        .filter_map(|spec| Some(((spec.module?, spec.method), spec)))
+        .collect()
+});
+
+pub fn lookup_global_builtin(name: &str) -> Option<&'static BuiltinSpec> {
+    GLOBAL_BUILTINS.get(name).copied()
 }
 
-pub fn lookup_global_builtin(name: &str) -> Option<BuiltinSpec> {
-    let map = GLOBAL_BUILTINS.get_or_init(|| {
-        let specs = builtin_specs();
-        let mut m = HashMap::with_capacity(specs.len());
-        for &spec in specs {
-            m.insert(spec.global_name, spec);
-        }
-        m
-    });
-    map.get(name).copied()
-}
-
-pub fn lookup_module_builtin(module: BuiltinModule, method: &str) -> Option<BuiltinSpec> {
-    let map = MODULE_BUILTINS.get_or_init(|| {
-        let specs = builtin_specs();
-        let mut m = HashMap::with_capacity(specs.len());
-        for &spec in specs {
-            if let Some(mod_) = spec.module {
-                m.insert((mod_, spec.method), spec);
-            }
-        }
-        m
-    });
-    map.get(&(module, method)).copied()
+pub fn lookup_module_builtin(module: BuiltinModule, method: &str) -> Option<&'static BuiltinSpec> {
+    MODULE_BUILTINS.get(&(module, method)).copied()
 }
 
 pub fn is_builtin_name(name: &str) -> bool {
