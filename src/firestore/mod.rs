@@ -16,16 +16,13 @@ pub use emulator::{
 pub use memory::{InMemoryFirestore, RequestClock};
 pub use unavailable::UnavailableFirestore;
 
-use std::borrow::Borrow;
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
 use crate::domain::paths::{is_reserved, is_simple_field_name, DocumentPath};
-use crate::domain::query::{within_budget, Page};
 use crate::limits::ValueLimits;
-use crate::value::{Direction, QueryRef, QuerySource, Timestamp, Value};
+use crate::value::{QueryRef, Timestamp, Value};
 
 use limits::{
     MAX_ENTITY_BYTES, MAX_FIELD_NAME_BYTES, MAX_FIELD_PATH_BYTES, MAX_MAP_NESTING_LEVELS,
@@ -729,107 +726,6 @@ pub(crate) fn bounded_count_result(count: i64, max_results: usize) -> Result<i64
     Ok(count)
 }
 
-/// A query after its parts have been checked. Every query method starts with
-/// one, so all of them refuse the same queries and select the same documents:
-/// the rules of the server are not used, they differ for values of different
-/// types and for values that Flare cannot represent.
-pub(crate) struct PreparedQuery<'a> {
-    pub(crate) query: &'a QueryRef,
-}
-
-impl<'a> PreparedQuery<'a> {
-    pub(crate) fn new(query: &'a QueryRef) -> Self {
-        Self { query }
-    }
-
-    /// Whether a document with this path is in the collection, or in one of
-    /// the collection group.
-    pub(crate) fn covers(&self, path: &str) -> bool {
-        let (collection, _) = path.rsplit_once('/').unwrap_or_default();
-        match &self.query.source {
-            QuerySource::Collection(source) => collection == source.as_str(),
-            QuerySource::CollectionGroup(id) => collection.rsplit('/').next() == Some(id),
-        }
-    }
-
-    /// Whether the filters select a document.
-    pub(crate) fn matches(&self, path: &DocumentPath, fields: &BTreeMap<String, Value>) -> bool {
-        self.query.filters.iter().all(|filter| {
-            if filter.field().is_document_id() {
-                return filter.accepts(&Value::Str(path.clone().into()));
-            }
-            let value = filter.field().lookup(fields);
-            value.is_some_and(|value| filter.accepts(value))
-        })
-    }
-
-    /// `order_by` also selects: a document without one of its fields has no
-    /// place in the order.
-    pub(crate) fn has_order_fields(&self, fields: &BTreeMap<String, Value>) -> bool {
-        self.query
-            .order_by
-            .iter()
-            .all(|(field, _)| field.is_document_id() || field.lookup(fields).is_some())
-    }
-
-    /// Documents that are equal in every field of `order_by` are in the order
-    /// of their paths.
-    pub(crate) fn compare<P, D>(
-        &self,
-        (left_path, left): &(P, D),
-        (right_path, right): &(P, D),
-    ) -> Ordering
-    where
-        P: Borrow<DocumentPath>,
-        D: Borrow<BTreeMap<String, Value>>,
-    {
-        let by_path = left_path.borrow().cmp(right_path.borrow());
-        for (field, direction) in &self.query.order_by {
-            let ordering = match (field.lookup(left.borrow()), field.lookup(right.borrow())) {
-                _ if field.is_document_id() => by_path,
-                (Some(left), Some(right)) => left.cmp_for_order(right),
-                _ => unreachable!("a document without the field was not dropped"),
-            };
-            match direction {
-                _ if ordering.is_eq() => {}
-                Direction::Asc => return ordering,
-                Direction::Desc => return ordering.reverse(),
-            }
-        }
-        by_path
-    }
-
-    /// How many of `matches` the script would get without `offset` and
-    /// `limit`.
-    pub(crate) fn count<'f>(
-        &self,
-        matches: impl IntoIterator<Item = &'f BTreeMap<String, Value>>,
-        max_results: usize,
-    ) -> Result<i64, Box<dyn Error>> {
-        within_budget(matches, max_results).try_fold(0, |count, fields| {
-            Ok(count + i64::from(self.has_order_fields(fields?)))
-        })
-    }
-
-    /// The documents of `matches` that the script gets.
-    pub(crate) fn page<P, D>(
-        &self,
-        matches: impl IntoIterator<Item = (P, D)>,
-        max_results: usize,
-    ) -> Result<Vec<(P, D)>, Box<dyn Error>>
-    where
-        P: Borrow<DocumentPath>,
-        D: Borrow<BTreeMap<String, Value>>,
-    {
-        let mut page = Page::new(self);
-        for matched in within_budget(matches, max_results) {
-            let (path, fields) = matched?;
-            page.push(path, fields);
-        }
-        Ok(page.finish())
-    }
-}
-
 pub trait Firestore {
     fn is_available(&self) -> bool {
         true
@@ -876,11 +772,10 @@ pub trait Firestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query);
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
-        prepared.page(self.run_query(query)?, max_results)
+        query.page_of(self.run_query(query)?, max_results)
     }
 
     /// Counts the documents of a query: [`count_query_bounded`] without a
@@ -905,9 +800,8 @@ pub trait Firestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query);
         let matches = self.run_query(query)?;
-        prepared.count(matches.iter().map(|(_, fields)| fields), max_results)
+        query.count_in(matches.iter().map(|(_, fields)| fields), max_results)
     }
 
     /// Configure a per-call timeout for backends that support one.
@@ -1088,6 +982,8 @@ impl<T: Firestore + ?Sized> Firestore for &mut T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::value::{Direction, QuerySource};
 
     struct FallbackFirestore;
 

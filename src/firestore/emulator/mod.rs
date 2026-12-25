@@ -20,7 +20,7 @@ use gcloud_sdk::google::firestore::v1::{
 use gcloud_sdk::tonic::{Code, Request};
 
 use super::plan::WritePlan;
-use super::{Firestore, PreparedQuery, QueryCandidates, WriteOp};
+use super::{Firestore, QueryCandidates, WriteOp};
 use crate::domain::accounting::TreeBudget;
 use crate::domain::paths::DocumentPath;
 use crate::domain::query::Page;
@@ -411,21 +411,19 @@ impl Firestore for FirestoreEmulator {
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query);
-        self.matches(ServerQuery::new(self, query)?, &prepared)
+        self.matches(ServerQuery::new(self, query)?, query)
     }
 
     fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
         if !can_push_path_page(query) {
             return self.run_query_bounded(query, usize::MAX);
         }
-        let prepared = PreparedQuery::new(query);
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
         let mut server_query = ServerQuery::new(self, query)?;
         push_path_page(query, &mut server_query.query)?;
-        self.matches(server_query, &prepared)
+        self.matches(server_query, query)
     }
 
     fn run_query_bounded(
@@ -433,11 +431,10 @@ impl Firestore for FirestoreEmulator {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query);
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
-        let mut page = Page::new(&prepared);
+        let mut page = Page::new(query);
         // Without `offset` and `limit` the script gets the whole page, so the
         // first document that makes it too large can end the RPC.
         let whole = query.offset.is_none() && query.limit.is_none();
@@ -445,10 +442,10 @@ impl Firestore for FirestoreEmulator {
         self.for_each_match(
             "query",
             ServerQuery::new(self, query)?,
-            &prepared,
+            query,
             max_results,
             |path, fields| {
-                if whole && prepared.has_order_fields(&fields) {
+                if whole && query.has_order_fields(&fields) {
                     budget.charge_value(&Value::Map(fields.clone()))?;
                 }
                 page.push(path, fields.into_inner());
@@ -476,7 +473,6 @@ impl Firestore for FirestoreEmulator {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query);
         let server_query = ServerQuery::new(self, query)?;
         // The server cannot be asked for the documents that have the fields of
         // `order_by`.
@@ -486,16 +482,10 @@ impl Firestore for FirestoreEmulator {
             }
         }
         let mut count = 0;
-        self.for_each_match(
-            "count",
-            server_query,
-            &prepared,
-            max_results,
-            |_, fields| {
-                count += i64::from(prepared.has_order_fields(&fields));
-                Ok(())
-            },
-        )?;
+        self.for_each_match("count", server_query, query, max_results, |_, fields| {
+            count += i64::from(query.has_order_fields(&fields));
+            Ok(())
+        })?;
         Ok(count)
     }
 
@@ -754,7 +744,7 @@ fn run_count_aggregation(
 }
 
 /// The candidates that the server is asked for. Its filters only reduce their
-/// number, `PreparedQuery` decides which of them match.
+/// number, the `QueryRef` decides which of them match.
 #[derive(Clone)]
 struct ServerQuery {
     parent: String,
@@ -784,19 +774,13 @@ impl FirestoreEmulator {
     fn matches(
         &self,
         server_query: ServerQuery,
-        prepared: &PreparedQuery,
+        query: &QueryRef,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
         let mut matches = Vec::new();
-        self.for_each_match(
-            "query",
-            server_query,
-            prepared,
-            usize::MAX,
-            |path, fields| {
-                matches.push((path, fields.into_inner()));
-                Ok(())
-            },
-        )?;
+        self.for_each_match("query", server_query, query, usize::MAX, |path, fields| {
+            matches.push((path, fields.into_inner()));
+            Ok(())
+        })?;
         Ok(matches)
     }
 
@@ -810,8 +794,8 @@ impl FirestoreEmulator {
     fn for_each_match(
         &self,
         operation: &'static str,
-        ServerQuery { parent, query }: ServerQuery,
-        prepared: &PreparedQuery,
+        server_query: ServerQuery,
+        query: &QueryRef,
         max_results: usize,
         mut visit: impl FnMut(
             DocumentPath,
@@ -819,6 +803,10 @@ impl FirestoreEmulator {
         ) -> Result<(), Box<dyn Error>>,
     ) -> Result<(), Box<dyn Error>> {
         let db = &self.client.db;
+        let ServerQuery {
+            parent,
+            query: sent,
+        } = server_query;
         let mut remaining = max_results;
         client::run_operation(
             &self.client.runtime,
@@ -831,7 +819,7 @@ impl FirestoreEmulator {
                     .run_query(Request::new(RunQueryRequest {
                         parent,
                         explain_options: None,
-                        query_type: Some(run_query_request::QueryType::StructuredQuery(query)),
+                        query_type: Some(run_query_request::QueryType::StructuredQuery(sent)),
                         consistency_selector: None,
                         request_options: None,
                     }))
@@ -854,7 +842,7 @@ impl FirestoreEmulator {
                     else {
                         return Err("query result must be a map".into());
                     };
-                    if !prepared.matches(&path, &fields) {
+                    if !query.selects(&path, &fields) {
                         continue;
                     }
                     remaining = remaining

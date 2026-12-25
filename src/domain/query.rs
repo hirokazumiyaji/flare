@@ -1,5 +1,6 @@
-//! Which filters a query may have, and which documents a script gets of those
-//! that match.
+//! Which documents a query gives, and in which order. No backend uses the rules
+//! of its server for that: they differ for values of different types and for
+//! values that Flare cannot represent.
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
@@ -10,8 +11,8 @@ use super::paths::{DocumentPath, QueryFieldPath};
 use crate::firestore::limits::{
     MAX_IN_FILTER_VALUES, MAX_NOT_IN_FILTER_VALUES, MAX_QUERY_STRING_BYTES,
 };
-use crate::firestore::{query_result_limit_error, validate_firestore_timestamp, PreparedQuery};
-use crate::value::{QueryOp, Value};
+use crate::firestore::{query_result_limit_error, validate_firestore_timestamp};
+use crate::value::{Direction, QueryOp, QueryRef, QuerySource, Value};
 
 /// Compares a field of a document with a value.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,7 +76,7 @@ impl QueryFilter {
     /// Whether the filter selects a document with this `value` in the field.
     /// No filter selects a document without the field, and only `==` finds
     /// `nil`, as in Firestore.
-    pub(crate) fn accepts(&self, value: &Value) -> bool {
+    fn accepts(&self, value: &Value) -> bool {
         fn items(value: &Value) -> &[Value] {
             match value {
                 Value::Array(items) => items,
@@ -147,21 +148,105 @@ fn check_operand(field: &str, value: &Value) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+impl QueryRef {
+    /// Whether a document with this path is in the collection, or in one of
+    /// the collection group.
+    pub(crate) fn covers(&self, path: &DocumentPath) -> bool {
+        let (collection, _) = path.rsplit_once('/').expect("a document has a collection");
+        match &self.source {
+            QuerySource::Collection(source) => collection == source.as_str(),
+            QuerySource::CollectionGroup(id) => collection.rsplit('/').next() == Some(id),
+        }
+    }
+
+    /// Whether the filters select a document.
+    pub(crate) fn selects(&self, path: &DocumentPath, fields: &BTreeMap<String, Value>) -> bool {
+        self.filters.iter().all(|filter| {
+            if filter.field.is_document_id() {
+                return filter.accepts(&Value::Str(path.clone().into()));
+            }
+            let value = filter.field.lookup(fields);
+            value.is_some_and(|value| filter.accepts(value))
+        })
+    }
+
+    /// `order_by` also selects: a document without one of its fields has no
+    /// place in the order.
+    pub(crate) fn has_order_fields(&self, fields: &BTreeMap<String, Value>) -> bool {
+        self.order_by
+            .iter()
+            .all(|(field, _)| field.is_document_id() || field.lookup(fields).is_some())
+    }
+
+    /// Documents that are equal in every field of `order_by` are in the order
+    /// of their paths.
+    fn compare<P, D>(&self, (left_path, left): &(P, D), (right_path, right): &(P, D)) -> Ordering
+    where
+        P: Borrow<DocumentPath>,
+        D: Borrow<BTreeMap<String, Value>>,
+    {
+        let by_path = left_path.borrow().cmp(right_path.borrow());
+        for (field, direction) in &self.order_by {
+            let ordering = match (field.lookup(left.borrow()), field.lookup(right.borrow())) {
+                _ if field.is_document_id() => by_path,
+                (Some(left), Some(right)) => left.cmp_for_order(right),
+                _ => unreachable!("a document without the field was not dropped"),
+            };
+            match direction {
+                _ if ordering.is_eq() => {}
+                Direction::Asc => return ordering,
+                Direction::Desc => return ordering.reverse(),
+            }
+        }
+        by_path
+    }
+
+    /// How many of `matches` the script would get without `offset` and
+    /// `limit`.
+    pub(crate) fn count_in<'f>(
+        &self,
+        matches: impl IntoIterator<Item = &'f BTreeMap<String, Value>>,
+        max_results: usize,
+    ) -> Result<i64, Box<dyn Error>> {
+        within_budget(matches, max_results).try_fold(0, |count, fields| {
+            Ok(count + i64::from(self.has_order_fields(fields?)))
+        })
+    }
+
+    /// The documents of `matches` that the script gets.
+    pub(crate) fn page_of<P, D>(
+        &self,
+        matches: impl IntoIterator<Item = (P, D)>,
+        max_results: usize,
+    ) -> Result<Vec<(P, D)>, Box<dyn Error>>
+    where
+        P: Borrow<DocumentPath>,
+        D: Borrow<BTreeMap<String, Value>>,
+    {
+        let mut page = Page::new(self);
+        for matched in within_budget(matches, max_results) {
+            let (path, fields) = matched?;
+            page.push(path, fields);
+        }
+        Ok(page.finish())
+    }
+}
+
 /// Collects the documents that the script gets while the matches arrive.
 ///
 /// With `limit`, it holds less than twice the documents up to the end of the
 /// page: what is certain to come after that is dropped.
 pub(crate) struct Page<'a, P, D> {
-    query: &'a PreparedQuery<'a>,
+    query: &'a QueryRef,
     /// `offset` and `limit` together.
     end: usize,
     rows: Vec<(P, D)>,
 }
 
 impl<'a, P: Borrow<DocumentPath>, D: Borrow<BTreeMap<String, Value>>> Page<'a, P, D> {
-    pub(crate) fn new(query: &'a PreparedQuery<'a>) -> Self {
-        let offset = query.query.offset.unwrap_or(0);
-        let limit = query.query.limit.unwrap_or(usize::MAX);
+    pub(crate) fn new(query: &'a QueryRef) -> Self {
+        let offset = query.offset.unwrap_or(0);
+        let limit = query.limit.unwrap_or(usize::MAX);
         Self {
             query,
             end: offset.saturating_add(limit),
@@ -186,14 +271,14 @@ impl<'a, P: Borrow<DocumentPath>, D: Borrow<BTreeMap<String, Value>>> Page<'a, P
         let query = self.query;
         self.rows.sort_by(|left, right| query.compare(left, right));
         self.rows.truncate(self.end);
-        let offset = query.query.offset.unwrap_or(0);
+        let offset = query.offset.unwrap_or(0);
         self.rows.into_iter().skip(offset).collect()
     }
 }
 
 /// All of `matches`, unless there are more than `max_results`: the first one
 /// too many is an error, and none is asked for after it.
-pub(crate) fn within_budget<T>(
+fn within_budget<T>(
     matches: impl IntoIterator<Item = T>,
     max_results: usize,
 ) -> impl Iterator<Item = Result<T, Box<dyn Error>>> {
@@ -210,7 +295,7 @@ pub(crate) fn within_budget<T>(
 mod tests {
     use super::*;
     use crate::firestore::limits::MAX_TIMESTAMP_SECONDS;
-    use crate::value::{Direction, DocRef, QueryRef, QuerySource, Timestamp};
+    use crate::value::{DocRef, Timestamp};
 
     fn filter(field: &str, op: QueryOp, value: Value) -> Result<QueryFilter, String> {
         let filter = QueryFilter::new(field.parse().unwrap(), op, value);
@@ -360,8 +445,7 @@ mod tests {
             offset: Some(30),
             limit: Some(50),
         };
-        let prepared = PreparedQuery::new(&query);
-        let mut page = Page::new(&prepared);
+        let mut page = Page::new(&query);
         for n in (0..1000).map(|i| i * 617 % 1000) {
             let fields = BTreeMap::from([("n".into(), Value::Int(n))]);
             let path: DocumentPath = format!("c/{n}").parse().unwrap();
