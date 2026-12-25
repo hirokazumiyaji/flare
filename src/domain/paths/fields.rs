@@ -140,6 +140,20 @@ impl UpdateFieldPath {
     pub(crate) fn contains(&self, other: &Self) -> bool {
         other.0.starts_with(&self.0)
     }
+
+    pub(crate) fn lookup<'a>(&self, fields: &'a BTreeMap<String, Value>) -> Option<&'a Value> {
+        value_at(fields, &self.0)
+    }
+
+    /// Puts `value` in the field, or removes the field if there is none. The
+    /// Maps around a value are made if they are missing.
+    pub(crate) fn write(
+        &self,
+        fields: &mut BTreeMap<String, Value>,
+        value: Option<Value>,
+    ) -> Result<(), String> {
+        write_at(fields, &self.0, value)
+    }
 }
 
 impl FromStr for UpdateFieldPath {
@@ -178,6 +192,33 @@ fn value_at<'a>(fields: &'a BTreeMap<String, Value>, names: &[String]) -> Option
         (Value::Map(inner), rest) => value_at(inner, rest),
         _ => None,
     }
+}
+
+fn write_at(
+    fields: &mut BTreeMap<String, Value>,
+    names: &[String],
+    value: Option<Value>,
+) -> Result<(), String> {
+    let (name, rest) = names.split_first().expect("a path has a name");
+    match (rest, value) {
+        ([], Some(value)) => {
+            fields.insert(name.clone(), value);
+        }
+        ([], None) => {
+            fields.remove(name);
+        }
+        (_, None) if !fields.contains_key(name) => {}
+        (rest, value) => {
+            let empty = || Value::from(BTreeMap::new());
+            let Value::Map(inner) = fields.entry(name.clone()).or_insert_with(empty) else {
+                return Err(format!(
+                    "cannot update field path: field {name:?} is not a map"
+                ));
+            };
+            write_at(inner.make_mut(), rest, value)?;
+        }
+    }
+    Ok(())
 }
 
 /// Firestore refuses 1,500 bytes too, although it says "longer".
@@ -370,6 +411,52 @@ mod tests {
         assert_eq!(path.child("c"), "a.b.c".parse());
         let error = path.child("c.d").unwrap_err().to_string();
         assert!(error.starts_with("invalid field path: a.b.c.d (segment \"c.d\" "));
+    }
+
+    #[test]
+    fn a_field_is_written_in_maps_only() {
+        let map = |name: &str, value| BTreeMap::from([(name.to_string(), value)]);
+        let one = || Some(Value::Int(1));
+        let in_a = |inner: BTreeMap<_, _>| map("a", inner.into());
+        let no_map = |name| format!("cannot update field path: field {name:?} is not a map");
+        for (fields, path, value, expected) in [
+            (
+                BTreeMap::new(),
+                "a.b",
+                one(),
+                Ok(in_a(map("b", Value::Int(1)))),
+            ),
+            (
+                in_a(map("b", Value::Nil)),
+                "a.b",
+                one(),
+                Ok(in_a(map("b", Value::Int(1)))),
+            ),
+            (
+                in_a(map("b", Value::Nil)),
+                "a.b",
+                None,
+                Ok(in_a(BTreeMap::new())),
+            ),
+            (in_a(map("b", Value::Nil)), "a", None, Ok(BTreeMap::new())),
+            // Nothing is made to remove a field from it.
+            (BTreeMap::new(), "a.b", None, Ok(BTreeMap::new())),
+            (map("a", Value::Nil), "a.b", one(), Err(no_map("a"))),
+            (map("a", Value::Nil), "a.b", None, Err(no_map("a"))),
+            (in_a(map("b", Value::Nil)), "a.b.c", one(), Err(no_map("b"))),
+        ] {
+            let path: UpdateFieldPath = path.parse().unwrap();
+            let mut written = fields.clone();
+            let result = path.write(&mut written, value.clone());
+            assert_eq!(
+                result.map(|()| written.clone()),
+                expected,
+                "{path} in {fields:?}"
+            );
+            if expected.is_ok() {
+                assert_eq!(path.lookup(&written), value.as_ref());
+            }
+        }
     }
 
     proptest! {

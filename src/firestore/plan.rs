@@ -4,10 +4,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
-use super::{
-    check_fields, insert_at_field_path, remove_at_field_path, validate_firestore_document_depth,
-    validate_firestore_entity_size,
-};
+use super::{check_fields, validate_firestore_document_depth, validate_firestore_entity_size};
 use crate::domain::memory::{record_bytes, value_bytes};
 use crate::domain::paths::{DocumentPath, UpdateFieldPath};
 use crate::value::{Shared, Timestamp, Value};
@@ -140,15 +137,14 @@ impl WriteOp {
             },
         };
         for path in &values.deletes {
-            remove_at_field_path(&mut document, path.names())?;
+            path.write(&mut document, None)?;
         }
         for (path, value) in &values.plain {
-            insert_at_field_path(&mut document, path.names(), value.clone())?;
+            path.write(&mut document, Some(value.clone()))?;
         }
         for (path, transform) in &values.transforms {
-            let current = value_at(&document, path.names());
-            let value = transform.resolve(current, &mut request_time)?;
-            insert_at_field_path(&mut document, path.names(), value)?;
+            let value = transform.resolve(path.lookup(&document), &mut request_time)?;
+            path.write(&mut document, Some(value))?;
         }
         validate_firestore_entity_size(&document)?;
         validate_firestore_document_depth(&document)?;
@@ -254,15 +250,6 @@ impl Transform {
                 Value::from(items)
             }
         })
-    }
-}
-
-fn value_at<'a>(document: &'a BTreeMap<String, Value>, segments: &[String]) -> Option<&'a Value> {
-    let (first, rest) = segments.split_first()?;
-    match (document.get(first)?, rest) {
-        (value, []) => Some(value),
-        (Value::Map(fields), rest) => value_at(fields, rest),
-        _ => None,
     }
 }
 
