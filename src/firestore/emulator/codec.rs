@@ -84,18 +84,6 @@ pub fn encode_field_value_bounded(
     })
 }
 
-/// Encode the value of a filter that the server gets.
-pub(super) fn encode_query_value(v: &Value) -> Result<SdkValue, Box<dyn Error>> {
-    Ok(SdkValue {
-        value_type: Some(match v {
-            Value::Str(s) => value::ValueType::StringValue(s.to_string()),
-            Value::Int(i) => value::ValueType::IntegerValue(*i),
-            Value::Bool(b) => value::ValueType::BooleanValue(*b),
-            _ => return Err(format!("unsupported value in emulator query: {v:?}").into()),
-        }),
-    })
-}
-
 fn query_reference_name(project_id: &str, doc_ref: &DocRef) -> Result<String, Box<dyn Error>> {
     let segments: Vec<&str> = doc_ref.path.split('/').collect();
     if segments.iter().any(|segment| segment.is_empty()) || !segments.len().is_multiple_of(2) {
