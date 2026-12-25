@@ -542,38 +542,16 @@ impl Evaluator<'_> {
         Ok(text.into_string())
     }
 
-    /// Validate that a staged write carries only document-representable
-    /// values, then hand it to the active execution context.
-    ///
-    /// Auth sessions and their token projections are deliberately rejected
-    /// here rather than in a backend: they hold secrets, and letting the
-    /// in-memory backend accept what the emulator would refuse would persist
-    /// tokens into documents and split the backends' behavior.
-    pub(super) fn dispatch_write(&mut self, op: WriteOp) -> Result<(), Box<dyn Error>> {
-        let data = match &op {
-            WriteOp::Set { data, .. } | WriteOp::Update { data, .. } => Some(data),
-            WriteOp::Delete { .. } => None,
-        };
-        if let Some(data) = data {
-            for (field, value) in data {
-                reject_non_document_value(field, value)?;
-            }
+    /// Give a write to the open block, or to the backend if there is none.
+    pub(super) fn dispatch_write(&mut self, write: WriteOp) -> Result<(), Box<dyn Error>> {
+        if let Some(staged) = self.staging.writes_mut() {
+            return Ok(staged.push(write).map_err(BudgetError::from)?);
         }
-        match self.staging.writes_mut() {
-            None => {
-                self.check_wall_clock()?;
-                let result = self.services.firestore.apply(vec![op]).map_err(backend_err);
-                // A write that already persisted must not be turned into a
-                // timeout by a later re-check: the caller would retry and apply
-                // an `increment()` twice. The RPC itself is covered by the
-                // backend deadline configured in `with_limits`.
-                result
-            }
-            Some(staged) => {
-                staged.push(op).map_err(BudgetError::from)?;
-                Ok(())
-            }
-        }
+        self.check_wall_clock()?;
+        // The time is not checked again after the write: the caller would take
+        // the error for one that wrote nothing, and `increment()` twice.
+        let firestore = &mut self.services.firestore;
+        firestore.apply(vec![write]).map_err(backend_err)
     }
 
     /// Evaluate one expression and validate the resulting `Value` against the
