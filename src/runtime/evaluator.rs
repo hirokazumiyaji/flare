@@ -51,7 +51,6 @@ fn attach_stmt_span(err: Box<dyn Error>, span: Span) -> Box<dyn Error> {
 use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::domain::bindings::{Bindings, ScopeMark};
 use crate::domain::staging::{Backend, BlockKind, Operation, StagedWrites, Staging};
-use crate::firestore::QueryResultLimitExceeded;
 use crate::runtime::builtins::auth::auth_session_field;
 use crate::runtime::builtins::{
     is_builtin_name, lookup_global_builtin, lookup_module_builtin, BuiltinSpec,
@@ -615,11 +614,6 @@ impl Evaluator<'_> {
         outcome
     }
 
-    pub(super) fn is_budget_error(err: &(dyn Error + 'static)) -> bool {
-        err.downcast_ref::<BudgetError>().is_some()
-            || err.downcast_ref::<QueryResultLimitExceeded>().is_some()
-    }
-
     /// Dispatch one expression to its evaluator.
     ///
     /// The arms deliberately delegate to separate methods. Debug builds
@@ -947,7 +941,7 @@ impl Evaluator<'_> {
         match try_result {
             Ok(flow) => Ok(flow),
             Err(err) => {
-                if Self::is_budget_error(&*err) {
+                if err.is::<BudgetError>() {
                     return Err(err);
                 }
                 // Discard any staged Firestore writes buffered during the failed try body,
