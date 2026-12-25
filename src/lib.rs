@@ -33,7 +33,7 @@ pub use domain::paths::{
 };
 pub use error::{
     add_call_frame, BackendByteLimitExceeded, BackendCategory, BudgetError, CallFrame,
-    CapabilityError, ErrorKind, FlareError, ServiceId, Span, UserRaisedError,
+    CapabilityError, ErrorKind, FlareError, ServiceId, Span,
 };
 #[cfg(feature = "emulator")]
 pub use firestore::{

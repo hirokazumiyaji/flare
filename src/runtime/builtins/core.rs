@@ -2,7 +2,7 @@ use std::error::Error;
 use std::io::Write;
 
 use crate::ast::Block;
-use crate::error::{check_limit, UserRaisedError};
+use crate::error::{check_limit, FlareError};
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::{
     expect_array, expect_int, parse_timestamp_arg, BYTES_ELEMENT_ERR, BYTES_USAGE,
@@ -27,7 +27,7 @@ pub fn builtin_raise(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = &args[0];
-    Err(UserRaisedError::new(rt.display(val)?).into())
+    Err(FlareError::runtime(rt.display(val)?).into())
 }
 
 pub fn builtin_to_s(
