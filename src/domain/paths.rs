@@ -9,6 +9,10 @@ use std::str::FromStr;
 use crate::firestore::limits::{MAX_DOCUMENT_PATH_ELEMENTS, MAX_FIELD_NAME_BYTES};
 use crate::value::Text;
 
+mod fields;
+
+pub(crate) use fields::QueryFieldPath;
+
 /// Says why a text is not a path or an id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidPath(String);

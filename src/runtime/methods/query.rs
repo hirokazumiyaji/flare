@@ -1,9 +1,8 @@
 use std::error::Error;
 
+use crate::domain::paths::QueryFieldPath;
 use crate::error::BudgetError;
-use crate::firestore::{
-    normalize_query_field_path, validate_query_filter, QueryCandidates, QueryResultLimitExceeded,
-};
+use crate::firestore::{validate_query_filter, QueryCandidates, QueryResultLimitExceeded};
 use crate::runtime::contract::CallContract;
 use crate::runtime::evaluator::Evaluator;
 use crate::runtime::{backend_err, expect_int, expect_string, reject_non_document_value, wrap_doc};
@@ -31,7 +30,8 @@ pub fn eval_query_method(
             let value = args[2].clone();
             // Field path は正規化してから保存する。in-memory の lookup と
             // emulator の wire 表現が同じ spelling を共有する。
-            let field = normalize_query_field_path(expect_string(args.first())?)?;
+            let field: QueryFieldPath = expect_string(args.first())?.parse()?;
+            let field = field.as_str().to_string();
             let op = QueryOp::parse(expect_string(args.get(1))?)?;
             reject_non_document_value(&field, &value)?;
             validate_query_filter(&field, op, &value)?;
@@ -51,12 +51,12 @@ pub fn eval_query_method(
             Ok(Value::QueryRef(query.into()))
         }
         "order_by" => {
-            let field = normalize_query_field_path(expect_string(args.first())?)?;
+            let field: QueryFieldPath = expect_string(args.first())?.parse()?;
             let dir = match args.get(1) {
                 Some(val) => Direction::parse(expect_string(Some(val))?)?,
                 None => Direction::Asc,
             };
-            query.order_by.push((field, dir));
+            query.order_by.push((field.to_string(), dir));
             Ok(Value::QueryRef(query.into()))
         }
         "count" => {
