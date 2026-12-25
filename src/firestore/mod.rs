@@ -2,9 +2,7 @@
 
 #[cfg(feature = "emulator")]
 mod emulator;
-pub(crate) mod limits;
 mod memory;
-mod plan;
 mod unavailable;
 
 #[cfg(feature = "emulator")]
@@ -19,15 +17,14 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::domain::paths::{check_field_name, DocumentPath, InvalidPath, UpdateFieldPath};
-use crate::limits::ValueLimits;
-use crate::value::{QueryRef, Timestamp, Value};
-
-use limits::{
+use crate::domain::firestore_limits::{
     MAX_ENTITY_BYTES, MAX_MAP_NESTING_LEVELS, MAX_TIMESTAMP_SECONDS, MAX_VALUE_BYTES,
     MIN_TIMESTAMP_SECONDS,
 };
-pub use plan::WriteOp;
+use crate::domain::paths::{check_field_name, DocumentPath, InvalidPath, UpdateFieldPath};
+pub use crate::domain::writes::WriteOp;
+use crate::limits::ValueLimits;
+use crate::value::{QueryRef, Timestamp, Value};
 
 /// Refuses what Firestore does not store below a field of a document.
 ///
@@ -162,7 +159,7 @@ fn value_bytes(value: &Value) -> usize {
 }
 
 /// Refuses data that Firestore does not write. `parse` says what the keys are.
-fn check_fields(
+pub(crate) fn check_fields(
     data: BTreeMap<String, Value>,
     parse: fn(&str) -> Result<UpdateFieldPath, InvalidPath>,
 ) -> Result<BTreeMap<UpdateFieldPath, Value>, Box<dyn Error>> {

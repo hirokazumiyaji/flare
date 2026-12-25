@@ -5,8 +5,8 @@ use std::error::Error;
 use std::fmt;
 
 use super::memory::{MemoryShare, SharedByteBudget};
+use crate::domain::writes::WriteOp;
 use crate::error::BackendByteLimitExceeded;
-use crate::firestore::WriteOp;
 
 /// The block a script is in.
 pub(crate) enum Staging {

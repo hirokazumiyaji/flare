@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use super::paths::{DocumentPath, QueryFieldPath};
-use crate::firestore::limits::{
+use crate::domain::firestore_limits::{
     MAX_IN_FILTER_VALUES, MAX_NOT_IN_FILTER_VALUES, MAX_QUERY_STRING_BYTES,
 };
 use crate::firestore::{query_result_limit_error, validate_firestore_timestamp};
@@ -294,7 +294,7 @@ fn within_budget<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::firestore::limits::MAX_TIMESTAMP_SECONDS;
+    use crate::domain::firestore_limits::MAX_TIMESTAMP_SECONDS;
     use crate::value::{DocRef, Timestamp};
 
     fn filter(field: &str, op: QueryOp, value: Value) -> Result<QueryFilter, String> {

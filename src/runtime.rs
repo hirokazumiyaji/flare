@@ -294,7 +294,7 @@ pub(crate) fn parse_timestamp_arg(v: Option<&Value>) -> Result<i64, Box<dyn Erro
 }
 
 pub(crate) fn check_timestamp_range(seconds: i64) -> Result<(), Box<dyn Error>> {
-    use crate::firestore::limits::{MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS};
+    use crate::domain::firestore_limits::{MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS};
     if !(MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&seconds) {
         return Err("timestamp out of range (year 0001..=9999)".into());
     }

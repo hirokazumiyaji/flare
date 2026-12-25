@@ -11,7 +11,7 @@ use gcloud_sdk::tonic::{Code, Status};
 
 use super::codec::Codec;
 use crate::domain::paths::{DocumentPath, UpdateFieldPath};
-use crate::firestore::plan::{Change, Transform};
+use crate::domain::writes::{Change, Transform};
 use crate::firestore::WriteOp;
 use crate::value::{Timestamp, Value};
 
