@@ -2093,7 +2093,7 @@ fn fl_max_file_io_bytes_limits_execution() {
         .expect("spawn fl");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("max file io bytes (5)"));
+    assert!(stderr.contains("file size limit exceeded (max 5)"));
     let _ = std::fs::remove_file(temp_file);
 }
 

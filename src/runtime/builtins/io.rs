@@ -14,7 +14,7 @@ pub fn builtin_io_file(
     Ok(ExecFlow::Value(Value::Module(BuiltinModule::File)))
 }
 
-/// Promote a budget-origin error produced by `io/*` or `BoundedWriter` to a
+/// Promote a budget-origin error produced by `io/*` or [`LimitedWriter`] to a
 /// top-level [`BudgetError`] so `try/rescue` cannot swallow an engine budget
 /// breach. Any ordinary IO or codec error is returned unchanged. Classification
 /// is purely typed: the chain is walked with `Error::source` so a `BudgetError`
@@ -103,45 +103,4 @@ pub fn builtin_file_write(
         .write(path, bytes, max_bytes)
         .map_err(promote_resource_limit)?;
     Ok(ExecFlow::Value(Value::Int(bytes.len() as i64)))
-}
-
-pub struct BoundedWriter<W> {
-    inner: W,
-    written: usize,
-    max_bytes: Option<usize>,
-    limit_template: &'static str,
-}
-
-impl<W> BoundedWriter<W> {
-    pub fn new(inner: W, max_bytes: Option<usize>, limit_template: &'static str) -> Self {
-        Self {
-            inner,
-            written: 0,
-            max_bytes,
-            limit_template,
-        }
-    }
-
-    pub fn into_inner(self) -> W {
-        self.inner
-    }
-}
-
-impl<W: std::io::Write> std::io::Write for BoundedWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(limit) = self.max_bytes {
-            if self.written.saturating_add(buf.len()) > limit {
-                return Err(std::io::Error::other(BudgetError::new(
-                    self.limit_template.replace("{}", &limit.to_string()),
-                )));
-            }
-        }
-        let n = self.inner.write(buf)?;
-        self.written += n;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
 }

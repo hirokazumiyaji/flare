@@ -11,7 +11,7 @@ use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{file_io_budget_error, Io};
+use super::{check_file_size, Io};
 
 /// Prefix an operating-system error with the path the operation was issued
 /// against, e.g. `"/tmp/missing.txt: No such file or directory (os error 2)"`.
@@ -82,33 +82,20 @@ impl Io for StdIo {
         let opened = open_checked(OpenOptions::new().read(true), path, FileType::is_file);
         #[cfg(not(unix))]
         let opened = std::fs::File::open(path);
-        let mut file = opened.map_err(|e| error_with_path(path, e))?;
+        let file = opened.map_err(|e| error_with_path(path, e))?;
         if let Ok(metadata) = file.metadata() {
-            if let Some(limit) = max_bytes {
-                if metadata.len() > limit as u64 {
-                    return Err(file_io_budget_error(limit).into());
-                }
-            }
+            let bytes = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+            check_file_size(bytes, max_bytes)?;
         }
-        let mut buf = Vec::new();
-        match max_bytes {
-            Some(limit) => {
-                // `usize::MAX` is a valid explicit budget (notably on 64-bit
-                // hosts). Adding one must not overflow in debug builds or
-                // wrap to `take(0)` (silently reading nothing) in release.
-                let mut take = file.take((limit as u64).saturating_add(1));
-                take.read_to_end(&mut buf)
-                    .map_err(|e| error_with_path(path, e))?;
-                if buf.len() > limit {
-                    return Err(file_io_budget_error(limit).into());
-                }
-            }
-            None => {
-                file.read_to_end(&mut buf)
-                    .map_err(|e| error_with_path(path, e))?;
-            }
-        }
-        Ok(buf)
+        // The file can be larger than its metadata says, for example when
+        // something is still writing to it.
+        let readable = max_bytes.map_or(u64::MAX, |max| (max as u64).saturating_add(1));
+        let mut content = Vec::new();
+        file.take(readable)
+            .read_to_end(&mut content)
+            .map_err(|e| error_with_path(path, e))?;
+        check_file_size(content.len(), max_bytes)?;
+        Ok(content)
     }
 
     fn write(
@@ -119,11 +106,7 @@ impl Io for StdIo {
     ) -> Result<(), Box<dyn Error>> {
         // The budget must be checked before touching the filesystem so an
         // over-budget write never creates directories or replaces a file.
-        if let Some(limit) = max_bytes {
-            if content.len() > limit {
-                return Err(file_io_budget_error(limit).into());
-            }
-        }
+        check_file_size(content.len(), max_bytes)?;
         // Opened as a file, the end of a pipe would be refused, and a file that
         // the output is redirected to would be replaced.
         if let Some(mut stream) = standard_stream(path) {
@@ -307,6 +290,6 @@ mod tests {
         assert_eq!(io.read(&path, Some(usize::MAX - 1)).unwrap(), b"abc");
         assert_eq!(io.read(&path, Some(3)).unwrap(), b"abc");
         let err = io.read(&path, Some(2)).unwrap_err().to_string();
-        assert!(err.contains("max file io bytes (2)"), "{err}");
+        assert_eq!(err, "file size limit exceeded (max 2)");
     }
 }

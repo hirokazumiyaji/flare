@@ -442,7 +442,9 @@ fn max_file_io_bytes_budget_enforced() {
         limits,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (10)"));
+    assert!(err
+        .to_string()
+        .contains("file size limit exceeded (max 10)"));
 
     let err = run_script_with_services_and_limits(
         &format!("File.write(\"{file}\", \"12345678901\")"),
@@ -450,7 +452,9 @@ fn max_file_io_bytes_budget_enforced() {
         limits,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (10)"));
+    assert!(err
+        .to_string()
+        .contains("file size limit exceeded (max 10)"));
     // The budget must be enforced before any filesystem mutation.
     assert_eq!(fs::read_to_string(&file).unwrap(), "123456789012345");
 
@@ -460,7 +464,9 @@ fn max_file_io_bytes_budget_enforced() {
     let err = std_io
         .write(std::path::Path::new(&file), b"12345678901", Some(10))
         .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (10)"));
+    assert!(err
+        .to_string()
+        .contains("file size limit exceeded (max 10)"));
     assert_eq!(fs::read_to_string(&file).unwrap(), "123456789012345");
 }
 
@@ -790,7 +796,7 @@ fn codec_generate_size_limits_are_uncatchable_budget_errors() {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("resource limit exceeded: string size limit exceeded"),
+        err.contains("string size limit exceeded (max 32)"),
         "JSON.generate overflow must bypass rescue: {err}",
     );
 
@@ -802,7 +808,7 @@ fn codec_generate_size_limits_are_uncatchable_budget_errors() {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("resource limit exceeded: string size limit exceeded"),
+        err.contains("string size limit exceeded (max 32)"),
         "YAML.generate overflow must bypass rescue: {err}",
     );
 
@@ -816,7 +822,7 @@ fn codec_generate_size_limits_are_uncatchable_budget_errors() {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("resource limit exceeded: string size limit exceeded"),
+        err.contains("string size limit exceeded (max 32)"),
         "CSV.generate overflow must bypass rescue: {err}",
     );
 }
