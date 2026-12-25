@@ -1334,8 +1334,6 @@ fn backend_code(backend: Option<BackendCategory>) -> Option<String> {
             AuthErrorKind::MemoryLimit => "auth/memory-limit",
             AuthErrorKind::Network => "auth/network",
             AuthErrorKind::InvalidResponse => "auth/invalid-response",
-            AuthErrorKind::NotSignedIn => "auth/not-signed-in",
-            AuthErrorKind::SessionExpired => "auth/session-expired",
         },
         BackendCategory::Storage(kind) => match kind {
             StorageErrorKind::InvalidPath => "storage/invalid-path",

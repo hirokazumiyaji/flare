@@ -42,8 +42,6 @@ pub enum AuthErrorKind {
     MemoryLimit,
     Network,
     InvalidResponse,
-    NotSignedIn,
-    SessionExpired,
 }
 
 /// Errors returned by an authentication backend.
@@ -65,8 +63,6 @@ pub enum AuthError {
     MemoryLimit(BackendByteLimitExceeded),
     Network(String),
     InvalidResponse(String),
-    NotSignedIn,
-    SessionExpired,
 }
 
 impl AuthError {
@@ -82,8 +78,6 @@ impl AuthError {
             Self::MemoryLimit(_) => AuthErrorKind::MemoryLimit,
             Self::Network(_) => AuthErrorKind::Network,
             Self::InvalidResponse(_) => AuthErrorKind::InvalidResponse,
-            Self::NotSignedIn => AuthErrorKind::NotSignedIn,
-            Self::SessionExpired => AuthErrorKind::SessionExpired,
         }
     }
 
@@ -111,8 +105,6 @@ impl fmt::Display for AuthError {
             Self::MemoryLimit(limit) => limit.fmt(f),
             Self::Network(message) => write!(f, "auth network error: {message}"),
             Self::InvalidResponse(message) => write!(f, "invalid auth response: {message}"),
-            Self::NotSignedIn => write!(f, "auth user is not signed in"),
-            Self::SessionExpired => write!(f, "auth session has expired"),
         }
     }
 }
