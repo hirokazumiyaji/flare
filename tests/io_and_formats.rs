@@ -6,6 +6,7 @@ use flare::{
     run_script, run_script_with_services, run_script_with_services_and_limits, CapabilityError,
     InMemoryIo, ProjectConfig, RuntimeLimits, ServiceId, Services, Value,
 };
+use serde_json::json;
 
 struct TempDirGuard {
     path: PathBuf,
@@ -866,6 +867,107 @@ fn json_and_yaml_generate_outputs_are_byte_identical_to_the_previous_dom() {
         };
         assert_eq!(&actual, expected, "{label}: output drifted");
     }
+}
+
+fn yaml_generate(value: serde_json::Value) -> String {
+    let io = InMemoryIo::new();
+    io.insert("value", value.to_string());
+    let script = "YAML.generate(JSON.parse(File.read(\"value\")))";
+    let text = run_script_with_services(script, Services::in_memory().with_io(io)).unwrap();
+    let Value::Str(text) = text else {
+        panic!("{text:?}");
+    };
+    text.to_string()
+}
+
+/// Exported files are compared between versions, so the style has to stay.
+#[test]
+fn yaml_generate_quotes_a_string_only_where_a_reader_needs_it() {
+    for (string, expected) in [
+        ("plain text", "plain text"),
+        ("it's \"é\" 😀", "it's \"é\" 😀"),
+        ("a:b#c,[d]", "a:b#c,[d]"),
+        ("-a", "-a"),
+        ("?a", "?a"),
+        ("yes", "yes"),
+        ("1_000", "1_000"),
+        ("2026-12-25", "2026-12-25"),
+        ("", "''"),
+        (" a", "' a'"),
+        ("a ", "'a '"),
+        ("a:", "'a:'"),
+        ("a: b", "'a: b'"),
+        ("a #b", "'a #b'"),
+        ("-", "'-'"),
+        ("- a", "'- a'"),
+        ("? a", "'? a'"),
+        ("---a", "'---a'"),
+        ("'a", "'''a'"),
+        ("null", "'null'"),
+        ("true", "'true'"),
+        ("-1", "'-1'"),
+        ("0x1F", "'0x1F'"),
+        ("1.5", "'1.5'"),
+        ("017", "'017'"),
+        ("a\tb", r#""a\tb""#),
+        ("\u{1}\"\\\r", r#""\x01\"\\\r""#),
+        ("\u{85}\u{2029}\u{feff}\u{ffff}", r#""\N\P\uFEFF\uFFFF""#),
+        ("a\nb", "|-\n  a\n  b"),
+        ("a\n\n b\n", "|\n  a\n\n   b"),
+        ("a\n\n", "|+\n  a\n"),
+        ("\n", "|2+\n"),
+        (" a\nb", "|2-\n   a\n  b"),
+        ("a \nb", r#""a \nb""#),
+        ("a\nb ", r#""a\nb ""#),
+    ] {
+        assert_eq!(yaml_generate(string.into()), format!("{expected}\n"));
+    }
+    for indicator in ",[]{}#&*!|>'\"%@`".chars() {
+        let text = yaml_generate(format!("{indicator}a").into());
+        assert!(text.starts_with('\''), "{text}");
+    }
+}
+
+#[test]
+fn yaml_generate_nests_in_block_style() {
+    let short = "k".repeat(128);
+    let long = "é".repeat(65);
+    let value = json!({
+        "empty": [[], {}],
+        "items": [1, [2, [3]], {"a": 4, "b": [5], "c": {"d": null}}],
+        "names": {(short.as_str()): 1, (long.as_str()): 2},
+        "x\ny": [1, 2],
+        "x\rz": {"a": 1, "b": [true]},
+    });
+    let expected = format!(
+        r#"empty:
+- []
+- {{}}
+items:
+- 1
+- - 2
+  - - 3
+- a: 4
+  b:
+  - 5
+  c:
+    d: null
+names:
+  {short}: 1
+  ? {long}
+  : 2
+? |-
+  x
+  y
+: - 1
+  - 2
+? "x\rz"
+: a: 1
+  b:
+  - true
+"#
+    );
+    assert_eq!(yaml_generate(value), expected);
 }
 
 /// Over-budget `JSON.generate` / `YAML.generate` on a Bytes payload must
