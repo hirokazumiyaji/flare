@@ -21,7 +21,7 @@ use gcloud_sdk::tonic::{Code, Request};
 use super::{Firestore, QueryCandidates, WriteOp};
 use crate::domain::accounting::TreeBudget;
 use crate::domain::paths::DocumentPath;
-use crate::domain::query::Page;
+use crate::domain::query::{Page, QueryResultLimitExceeded};
 use crate::limits::{RuntimeLimits, ValueLimits};
 use crate::value::{QueryFilter, QueryOp, QueryRef, QuerySource, Shared, Timestamp, Value};
 use codec::Codec;
@@ -483,7 +483,10 @@ impl Firestore for FirestoreEmulator {
         // `order_by`.
         if query.order_by.is_empty() && server_selects_exactly(&query.filters) {
             if let Some(count) = run_count_aggregation(self, server_query.clone())? {
-                return super::bounded_count_result(count, max_results);
+                return match usize::try_from(count)? <= max_results {
+                    true => Ok(count),
+                    false => Err(QueryResultLimitExceeded { max_results }.into()),
+                };
             }
         }
         let mut count = 0;
@@ -824,7 +827,7 @@ impl FirestoreEmulator {
                     }
                     remaining = remaining
                         .checked_sub(1)
-                        .ok_or_else(|| super::query_result_limit_error(max_results))?;
+                        .ok_or(QueryResultLimitExceeded { max_results })?;
                     visit(path, fields)?;
                 }
                 Ok::<_, Box<dyn Error>>(())

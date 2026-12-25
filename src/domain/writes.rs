@@ -1,12 +1,15 @@
 //! What a write does to a document. Both backends use this, so that they
 //! cannot disagree.
 
+pub(super) mod values;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 
+use values::{check_document_size, check_fields};
+
 use crate::domain::memory::{record_bytes, value_bytes};
 use crate::domain::paths::{DocumentPath, UpdateFieldPath};
-use crate::firestore::{check_fields, validate_firestore_entity_size};
 use crate::value::{Shared, Timestamp, Value};
 
 /// A write to one document. It is checked when it is made, so a backend that
@@ -146,7 +149,7 @@ impl WriteOp {
             let value = transform.resolve(path.lookup(&document), &mut request_time)?;
             path.write(&mut document, Some(value))?;
         }
-        validate_firestore_entity_size(&document)?;
+        check_document_size(&document)?;
         Ok(Some(document))
     }
 }

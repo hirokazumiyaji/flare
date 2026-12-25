@@ -15,217 +15,17 @@ pub use unavailable::UnavailableFirestore;
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fmt;
 
-use crate::domain::firestore_limits::{
-    MAX_ENTITY_BYTES, MAX_MAP_NESTING_LEVELS, MAX_TIMESTAMP_SECONDS, MAX_VALUE_BYTES,
-    MIN_TIMESTAMP_SECONDS,
-};
-use crate::domain::paths::{check_field_name, DocumentPath, InvalidPath, UpdateFieldPath};
+use crate::domain::paths::DocumentPath;
 pub use crate::domain::writes::WriteOp;
 use crate::limits::ValueLimits;
-use crate::value::{QueryRef, Timestamp, Value};
-
-/// Refuses what Firestore does not store below a field of a document.
-///
-/// `map_depth` is how many Maps the value is in, `root` the field of the
-/// document, and `path` leads to the value. The path is one text that grows and
-/// shrinks, because most values are fine and need none.
-fn check_value(
-    value: &Value,
-    in_array: bool,
-    map_depth: usize,
-    root: &str,
-    path: &mut String,
-) -> Result<(), Box<dyn Error>> {
-    match value {
-        // The emulator would refuse a value of any other type only while it
-        // encodes it, and the in-memory backend would store it.
-        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::DocRef(_) => Ok(()),
-        Value::Str(text) => validate_value_size(path, text.len()),
-        Value::Bytes(bytes) => validate_value_size(path, bytes.len()),
-        Value::Timestamp(time) => validate_firestore_timestamp(time, path),
-        Value::Array(_) if in_array => Err("Nested arrays are not allowed".into()),
-        Value::Array(items) => check_items(items, map_depth, root, path),
-        // Firestore names the field of the document here, not the path.
-        Value::Map(_) if map_depth >= MAX_MAP_NESTING_LEVELS => {
-            Err(format!("Property {root} contains an invalid nested entity.").into())
-        }
-        Value::Map(fields) => {
-            for (name, value) in fields {
-                check_field_name(name)?;
-                let length = path.len();
-                path.push('.');
-                path.push_str(name);
-                // An array in a Map may be in another array.
-                check_value(value, false, map_depth + 1, root, path)?;
-                path.truncate(length);
-            }
-            Ok(())
-        }
-        Value::ServerTimestamp
-        | Value::Increment(_)
-        | Value::ArrayUnion(_)
-        | Value::ArrayRemove(_)
-        | Value::DeleteField => Err("field transforms cannot be nested".into()),
-        _ => Err(format!("unsupported value in write: {}", value.inspect()).into()),
-    }
-}
-
-fn check_items(
-    items: &[Value],
-    map_depth: usize,
-    root: &str,
-    path: &mut String,
-) -> Result<(), Box<dyn Error>> {
-    let length = path.len();
-    path.push_str("[]");
-    for item in items {
-        check_value(item, true, map_depth, root, path)?;
-    }
-    path.truncate(length);
-    Ok(())
-}
-
-/// 1 値のサイズ上限。Firestore は文字数ではなく UTF-8 バイト数で判定する。
-fn validate_value_size(path: &str, bytes: usize) -> Result<(), Box<dyn Error>> {
-    if bytes > MAX_VALUE_BYTES {
-        return Err(format!(
-            "The value of property {path:?} is longer than {MAX_VALUE_BYTES} bytes."
-        )
-        .into());
-    }
-    Ok(())
-}
-
-/// Firestore の Timestamp 範囲(0001-01-01〜9999-12-31 UTC)を検証する。
-///
-/// `Timestamp::to_rfc3339` は出力時に同じ範囲を検査するが、write 境界では
-/// それより前に拒否する必要がある。in-memory は秒をそのまま保存できて
-/// しまう一方、emulator は server が `Timestamp seconds exceeds limit for
-/// field.` で拒否するため、両 backend で同じ位置のエラーにする。
-pub(crate) fn validate_firestore_timestamp(
-    timestamp: &Timestamp,
-    field: &str,
-) -> Result<(), Box<dyn Error>> {
-    if !(MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&timestamp.seconds) {
-        return Err(format!("Timestamp seconds exceeds limit for field {field:?}.").into());
-    }
-    Ok(())
-}
-
-/// 1 entity(document)のサイズ上限を検証する。
-///
-/// 数え方はフィールド名の UTF-8 バイト数と、値の再帰的なバイト数の合計:
-/// `Str` / `Bytes` はその長さ、`Int` / `Timestamp` などのスカラーは 8、
-/// `Bool` は 1、`Nil` は 0、`Map` は子の名前と値、`Array` は要素の合計、
-/// `DocRef` は path の長さ。Firestore 内部の encoding そのものではなく、
-/// 「明らかに 1 MiB を超える書き込み」を両 backend で同じ判定にするための
-/// 予算である。
-pub(crate) fn validate_firestore_entity_size(
-    fields: &BTreeMap<String, Value>,
-) -> Result<(), Box<dyn Error>> {
-    if entity_bytes(fields) > MAX_ENTITY_BYTES {
-        return Err(format!("maximum entity size is {MAX_ENTITY_BYTES} bytes").into());
-    }
-    Ok(())
-}
-
-fn entity_bytes(fields: &BTreeMap<String, Value>) -> usize {
-    fields.iter().fold(0usize, |total, (name, value)| {
-        total
-            .saturating_add(name.len())
-            .saturating_add(value_bytes(value))
-    })
-}
-
-fn value_bytes(value: &Value) -> usize {
-    match value {
-        Value::Str(s) => s.len(),
-        Value::Bytes(b) => b.len(),
-        Value::Map(fields) => entity_bytes(fields),
-        Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
-            items.iter().fold(0usize, |total, item| {
-                total.saturating_add(value_bytes(item))
-            })
-        }
-        Value::DocRef(reference) => reference.path.len(),
-        Value::Int(_) | Value::Timestamp(_) | Value::Increment(_) | Value::ServerTimestamp => 8,
-        Value::Bool(_) => 1,
-        Value::Nil | Value::DeleteField => 0,
-        // `Opaque`, which only the emulator has. Most of them are doubles.
-        _ => 8,
-    }
-}
-
-/// Refuses data that Firestore does not write. `parse` says what the keys are.
-pub(crate) fn check_fields(
-    data: BTreeMap<String, Value>,
-    parse: fn(&str) -> Result<UpdateFieldPath, InvalidPath>,
-) -> Result<BTreeMap<UpdateFieldPath, Value>, Box<dyn Error>> {
-    let size = validate_firestore_entity_size(&data);
-    let mut fields = BTreeMap::new();
-    for (mut key, value) in data {
-        let path = parse(&key)?;
-        let (root, map_depth) = (&path.names()[0], path.names().len() - 1);
-        match &value {
-            Value::ServerTimestamp | Value::Increment(_) | Value::DeleteField => {}
-            Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
-                check_items(items, map_depth, root, &mut key)?;
-            }
-            value => check_value(value, false, map_depth, root, &mut key)?,
-        }
-        fields.insert(path, value);
-    }
-    size?;
-    Ok(fields)
-}
+use crate::value::{QueryRef, Value};
 
 /// クエリ候補: フィルタに一致した (相対ドキュメントパス, フィールド) の列。
 /// 順序・offset/limit と結果行への `__name__` 付与は未適用(runtime が行う)。
 /// `run_query` は順序付けしない互換パスでもある。ただし `__name__` を対象と
 /// する filter 自体は backend の共有 matcher が相対パスに対して評価する。
 pub type QueryCandidates = Vec<(DocumentPath, BTreeMap<String, Value>)>;
-
-/// Marker error used when a backend would materialize more query candidates
-/// than the runtime's query budget permits.
-///
-/// A distinct type (rather than a formatted `String`) lets the runtime tell a
-/// budget failure apart from a genuine backend failure, so it can record the
-/// budget that was hit and still report the failure as a *runtime* error with a
-/// source position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct QueryResultLimitExceeded {
-    pub(crate) max_results: usize,
-}
-
-impl fmt::Display for QueryResultLimitExceeded {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "query result limit exceeded (max {})", self.max_results)
-    }
-}
-
-impl Error for QueryResultLimitExceeded {}
-
-/// Error used when a backend would materialize more query candidates than
-/// the runtime's query budget permits.
-pub(crate) fn query_result_limit_error(max_results: usize) -> Box<dyn Error> {
-    Box::new(QueryResultLimitExceeded { max_results })
-}
-
-/// Reject a count that exceeds the query-result budget.
-///
-/// Used by the emulator's aggregation path: when no `order_by` is set and
-/// every filter is server-safe, the server returns the filter-match count
-/// and this helper applies the budget to it (spec §7 / §13).
-#[cfg(feature = "emulator")]
-pub(crate) fn bounded_count_result(count: i64, max_results: usize) -> Result<i64, Box<dyn Error>> {
-    let scanned = usize::try_from(count).map_err(|_| "query count overflow")?;
-    if scanned > max_results {
-        return Err(query_result_limit_error(max_results));
-    }
-    Ok(count)
-}
 
 pub trait Firestore {
     fn is_available(&self) -> bool {
@@ -435,8 +235,12 @@ forward!(&mut T);
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use crate::value::{Direction, QuerySource};
+    use crate::domain::firestore_limits::{
+        MAX_ENTITY_BYTES, MAX_MAP_NESTING_LEVELS, MAX_TIMESTAMP_SECONDS, MAX_VALUE_BYTES,
+        MIN_TIMESTAMP_SECONDS,
+    };
+    use crate::domain::query::QueryResultLimitExceeded;
+    use crate::value::{Direction, QuerySource, Timestamp};
 
     struct FallbackFirestore;
 

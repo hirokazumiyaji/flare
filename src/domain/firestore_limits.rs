@@ -14,8 +14,8 @@ pub(crate) const MAX_VALUE_BYTES: usize = 1_048_487;
 
 /// 1 entity(document)の最大バイト数(1 MiB)。
 ///
-/// この validator はフィールド名と値の UTF-8 バイト数の合計で数える
-/// (詳細は [`crate::firestore::validate_firestore_entity_size`])。
+/// フィールド名と値の UTF-8 バイト数の合計で数える
+/// (詳細は `domain::writes::values::check_document_size`)。
 pub(crate) const MAX_ENTITY_BYTES: usize = 1_048_576;
 
 /// Map の最大ネスト段数。
