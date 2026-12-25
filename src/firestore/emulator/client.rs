@@ -31,43 +31,53 @@ pub enum EmulatorAuth {
 pub(super) struct EmulatorClient {
     pub(super) db: FirestoreDb,
     pub(super) operation_timeout: Option<Duration>,
-    pub(super) runtime: Runtime,
+    runtime: Runtime,
 }
 
-/// The SDK also connects to a server that is no emulator, or that never
-/// answers. So this asks for a document before it returns.
-pub(super) fn connect(config: &EmulatorConfig) -> Result<EmulatorClient, Box<dyn Error>> {
-    // Tokio panics if a runtime is dropped inside of another one.
-    refuse_active_runtime()?;
-    let runtime = RuntimeBuilder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("create tokio runtime for Firestore SDK");
-    let timeout = config.operation_timeout.unwrap_or(CONNECT_TIMEOUT);
-    let timeout = Some(timeout.min(CONNECT_TIMEOUT));
-    let db = run_operation(&runtime, timeout, "connect", async {
-        let options = sdk_options(&config.host, &config.project_id);
-        let auth = emulator_auth_headers(config.auth);
-        let db = FirestoreDb::with_options_auth(options, auth).await?;
-        // The emulator refuses a reserved name, such as `__probe__`.
-        let name = format!("{}/_flare_connection_probe/probe", db.get_documents_path());
-        let request = GetDocumentRequest {
-            name,
-            ..GetDocumentRequest::default()
-        };
-        match db.client().get().get_document(Request::new(request)).await {
-            Err(status) if !is_answer_of_firestore(status.code()) => {
-                let message = format!("Firestore emulator connection probe failed: {status}");
-                Err(FlareError::backend(message).into())
+impl EmulatorClient {
+    /// The SDK also connects to a server that is no emulator, or that never
+    /// answers. So this asks for a document before it returns.
+    pub(super) fn connect(config: &EmulatorConfig) -> Result<Self, Box<dyn Error>> {
+        // Tokio panics if a runtime is dropped inside of another one.
+        refuse_active_runtime()?;
+        let runtime = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create tokio runtime for Firestore SDK");
+        let timeout = config.operation_timeout.unwrap_or(CONNECT_TIMEOUT);
+        let timeout = Some(timeout.min(CONNECT_TIMEOUT));
+        let db = run_operation(&runtime, timeout, "connect", async {
+            let options = sdk_options(&config.host, &config.project_id);
+            let auth = emulator_auth_headers(config.auth);
+            let db = FirestoreDb::with_options_auth(options, auth).await?;
+            // The emulator refuses a reserved name, such as `__probe__`.
+            let name = format!("{}/_flare_connection_probe/probe", db.get_documents_path());
+            let request = GetDocumentRequest {
+                name,
+                ..GetDocumentRequest::default()
+            };
+            match db.client().get().get_document(Request::new(request)).await {
+                Err(status) if !is_answer_of_firestore(status.code()) => {
+                    let message = format!("Firestore emulator connection probe failed: {status}");
+                    Err(FlareError::backend(message).into())
+                }
+                _ => Ok::<_, Box<dyn Error>>(db),
             }
-            _ => Ok::<_, Box<dyn Error>>(db),
-        }
-    })?;
-    Ok(EmulatorClient {
-        db,
-        operation_timeout: config.operation_timeout,
-        runtime,
-    })
+        })?;
+        Ok(Self {
+            db,
+            operation_timeout: config.operation_timeout,
+            runtime,
+        })
+    }
+
+    pub(super) fn run<T, E: Into<Box<dyn Error>>>(
+        &self,
+        operation: &str,
+        future: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, Box<dyn Error>> {
+        run_operation(&self.runtime, self.operation_timeout, operation, future)
+    }
 }
 
 fn refuse_active_runtime() -> Result<(), Box<dyn Error>> {
@@ -83,7 +93,7 @@ fn refuse_active_runtime() -> Result<(), Box<dyn Error>> {
 /// the future is dropped, which cancels the request/stream before the runtime
 /// is returned to the caller.  The runtime is intentionally kept on the
 /// client and reused for the next operation.
-pub(super) fn run_operation<T, E: Into<Box<dyn Error>>>(
+fn run_operation<T, E: Into<Box<dyn Error>>>(
     runtime: &Runtime,
     timeout: Option<Duration>,
     operation: &str,
@@ -232,7 +242,7 @@ mod tests {
             .build()
             .unwrap();
         let error = outer.block_on(async {
-            match connect(&EmulatorConfig::new("127.0.0.1:1", "project")) {
+            match EmulatorClient::connect(&EmulatorConfig::new("127.0.0.1:1", "project")) {
                 Err(error) => error.to_string(),
                 Ok(_) => panic!("construction inside Tokio should fail"),
             }
@@ -249,7 +259,8 @@ mod tests {
             let _listener = listener;
             let config = EmulatorConfig::new(host, "p");
             assert!(config.operation_timeout.unwrap() > CONNECT_TIMEOUT);
-            tx.send(connect(&config).is_err()).expect("send result");
+            tx.send(EmulatorClient::connect(&config).is_err())
+                .expect("send result");
         });
         assert!(rx
             .recv_timeout(CONNECT_TIMEOUT + Duration::from_secs(2))
