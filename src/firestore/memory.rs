@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::plan::WritePlan;
-use super::{Firestore, PreparedQuery, QueryCandidates, WriteOp};
+use super::{Firestore, QueryCandidates, WriteOp};
 use crate::domain::memory::{document_bytes, MemoryShare, SharedByteBudget};
 use crate::domain::paths::DocumentPath;
 use crate::value::{QueryRef, Timestamp, Value};
@@ -119,9 +119,8 @@ impl Firestore for InMemoryFirestore {
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query);
-        let matches = self.matches(&prepared);
-        Ok(matches
+        Ok(self
+            .matches(query)
             .map(|(path, doc)| (path.clone(), doc.clone()))
             .collect())
     }
@@ -132,11 +131,10 @@ impl Firestore for InMemoryFirestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query);
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
-        let page = prepared.page(self.matches(&prepared), max_results)?;
+        let page = query.page_of(self.matches(query), max_results)?;
         Ok(page
             .into_iter()
             .map(|(path, doc)| (path.clone(), doc.clone()))
@@ -148,9 +146,7 @@ impl Firestore for InMemoryFirestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query);
-        let matches = self.matches(&prepared);
-        prepared.count(matches.map(|(_, doc)| doc), max_results)
+        query.count_in(self.matches(query).map(|(_, doc)| doc), max_results)
     }
 
     fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
@@ -202,12 +198,12 @@ impl Firestore for InMemoryFirestore {
 impl InMemoryFirestore {
     fn matches<'a>(
         &'a self,
-        query: &'a PreparedQuery,
+        query: &'a QueryRef,
     ) -> impl Iterator<Item = (&'a DocumentPath, &'a DocMap)> {
         self.docs
             .iter()
             .map(|(path, doc)| (path, doc.as_ref()))
-            .filter(|(path, doc)| query.covers(path) && query.matches(path, doc))
+            .filter(|(path, doc)| query.covers(path) && query.selects(path, doc))
     }
 }
 
@@ -535,9 +531,8 @@ mod tests {
             offset: None,
             limit: None,
         };
-        let prepared = PreparedQuery::new(&query);
-        let matches = fs.matches(&prepared).inspect(|_| polls += 1);
-        let err = prepared.count(matches.map(|(_, doc)| doc), 2).unwrap_err();
+        let matches = fs.matches(&query).inspect(|_| polls += 1);
+        let err = query.count_in(matches.map(|(_, doc)| doc), 2).unwrap_err();
         assert!(
             err.to_string()
                 .contains("query result limit exceeded (max 2)"),
