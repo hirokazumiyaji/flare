@@ -481,7 +481,8 @@ fn fl_option_terminator_runs_ordinary_script_path() {
 
 #[test]
 fn fl_no_args_with_piped_stdin_reads_stdin() {
-    let out = run_fl_with_piped_stdin(&[], "[1, 2].len()");
+    // The REPL would show both values.
+    let out = run_fl_with_piped_stdin(&[], "[1, 2]\n[1, 2].len()");
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -2306,6 +2307,198 @@ fn fl_history_file_flag_is_accepted() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("=> 200"));
+}
+
+/// `fl` in a terminal of its own. With a pipe as its input, it has neither a
+/// prompt nor a history.
+#[cfg(unix)]
+struct InteractiveRepl {
+    fl: std::process::Child,
+    terminal: std::fs::File,
+    chunks: std::sync::mpsc::Receiver<Vec<u8>>,
+    output: Vec<u8>,
+    /// The end of the text that a test has waited for.
+    position: usize,
+}
+
+#[cfg(unix)]
+impl InteractiveRepl {
+    fn start(history: &std::path::Path, options: &[&str]) -> Self {
+        use std::fs::File;
+        use std::io::Read as _;
+        use std::os::unix::io::FromRawFd;
+        use std::ptr::null_mut;
+
+        let (mut master, mut slave) = (0, 0);
+        let opened =
+            unsafe { libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()) };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        // Unlike the original, a clone is not passed on to other processes. One
+        // that holds the terminal would keep it open.
+        let [terminal, stdin] = [master, slave].map(|descriptor| {
+            unsafe { File::from_raw_fd(descriptor) }
+                .try_clone()
+                .unwrap()
+        });
+        let fl = Command::new(FL_EXE)
+            .args(options)
+            .arg("--history-file")
+            .arg(history)
+            .env("TERM", "xterm")
+            .stdout(stdin.try_clone().unwrap())
+            .stderr(stdin.try_clone().unwrap())
+            .stdin(stdin)
+            .spawn()
+            .expect("spawn fl");
+        let mut reader = terminal.try_clone().unwrap();
+        let (sender, chunks) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            // Linux reports the end as an error.
+            while let Ok(count @ 1..) = reader.read(&mut chunk) {
+                if sender.send(chunk[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            fl,
+            terminal,
+            chunks,
+            output: Vec::new(),
+            position: 0,
+        }
+    }
+
+    /// Read what `fl` shows next. Returns `false` when it has ended.
+    fn read_more(&mut self) -> bool {
+        use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+
+        match self.chunks.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(chunk) => self.output.extend(chunk),
+            Err(Disconnected) => return false,
+            Err(Timeout) => panic!("fl is stuck: {}", self.shown()),
+        }
+        true
+    }
+
+    fn shown(&self) -> String {
+        String::from_utf8_lossy(&self.output).into_owned()
+    }
+
+    fn wait_for(&mut self, text: &str) {
+        loop {
+            let mut windows = self.output[self.position..].windows(text.len());
+            if let Some(index) = windows.position(|window| window == text.as_bytes()) {
+                self.position += index + text.len();
+                return;
+            }
+            assert!(self.read_more(), "no {text:?} in {}", self.shown());
+        }
+    }
+
+    /// Type a line as soon as `fl` reads the next one. What comes before that is
+    /// lost.
+    fn type_line(&mut self, line: &str) {
+        use std::io::Write as _;
+
+        // rustyline asks the terminal to mark what is pasted.
+        self.wait_for("\x1b[?2004h");
+        self.terminal
+            .write_all(format!("{line}\r").as_bytes())
+            .unwrap();
+    }
+
+    /// Leave the REPL. Returns everything that it has shown.
+    fn leave(mut self) -> String {
+        self.type_line("exit");
+        while self.read_more() {}
+        assert!(self.fl.wait().unwrap().success(), "{}", self.shown());
+        self.shown()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_interactive_repl_saves_its_history_in_a_private_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let history = dir.path().join("history");
+    let mut repl = InteractiveRepl::start(&history, &[]);
+    repl.type_line("price = 10 * 20");
+    repl.wait_for("=> 200");
+    // The tab completes the name of the variable.
+    repl.type_line("pri\t + 1");
+    repl.wait_for("=> 201");
+    let output = repl.leave();
+    let welcome = "Flare interactive console (type exit or quit to leave)";
+    assert!(output.starts_with(welcome), "{output}");
+    assert!(!output.contains("warning:"), "{output}");
+
+    let saved = std::fs::read_to_string(&history).unwrap();
+    assert!(saved.ends_with("\nprice = 10 * 20\nprice + 1\n"), "{saved}");
+    let mode = std::fs::metadata(&history).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_interactive_repl_works_without_a_history_and_leaves_the_file_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["directory", "target", "link", "not-utf-8"].map(|name| dir.path().join(name));
+    let [directory, target, link, not_utf_8] = &paths;
+    std::fs::create_dir(directory).unwrap();
+    std::fs::write(target, "not a history\n").unwrap();
+    std::fs::write(not_utf_8, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+    for (path, mode) in [(directory, 0o755), (target, 0o644), (not_utf_8, 0o600)] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    std::os::unix::fs::symlink(target, link).unwrap();
+    let state = || {
+        paths.each_ref().map(|path| {
+            let metadata = std::fs::symlink_metadata(path).unwrap();
+            (
+                metadata.file_type(),
+                metadata.permissions(),
+                std::fs::read(path).ok(),
+            )
+        })
+    };
+
+    let before = state();
+    for (history, reason) in [
+        (directory, "is a directory"),
+        (link, "is a symbolic link"),
+        (not_utf_8, "cannot load command history"),
+    ] {
+        let mut repl = InteractiveRepl::start(history, &[]);
+        repl.wait_for("warning: ");
+        repl.wait_for(reason);
+        repl.type_line("1 + 1");
+        repl.wait_for("=> 2");
+        repl.leave();
+    }
+    assert_eq!(state(), before);
+}
+
+/// `fl` looks at the file again before it saves the history.
+#[cfg(unix)]
+#[test]
+fn the_interactive_repl_does_not_save_its_history_in_what_replaced_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = dir.path().join("history");
+    let mut repl = InteractiveRepl::start(&history, &["--quiet"]);
+    repl.type_line("puts(6 * 7)");
+    repl.wait_for("42");
+    std::fs::remove_file(&history).unwrap();
+    std::fs::create_dir(&history).unwrap();
+    let output = repl.leave();
+    assert!(output.contains("command history not saved"), "{output}");
+    assert!(!output.contains("=> "), "{output}");
+    assert!(history.is_dir());
 }
 
 #[test]
