@@ -1212,17 +1212,14 @@ impl Callee {
         }
     }
 
-    /// What the call does that not every block allows.
+    /// What the call does that not every block allows. The functions that open a
+    /// block check that themselves.
     fn operation(&self, name: &str) -> Option<Operation> {
         let Self::Builtin(spec) = self else {
             return self.runs_query(name).then_some(Operation::Query);
         };
         match (spec.module?, spec.method) {
             (BuiltinModule::Storage, _) => Some(Operation::Storage),
-            (BuiltinModule::Firestore, "batch") => Some(Operation::Open(BlockKind::Batch)),
-            (BuiltinModule::Firestore, "transaction") => {
-                Some(Operation::Open(BlockKind::Transaction))
-            }
             (BuiltinModule::Firestore, "get") => Some(Operation::Get),
             _ => None,
         }

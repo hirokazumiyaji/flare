@@ -126,6 +126,8 @@ pub fn builtin_transaction(
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let block = block.expect("the contract requires a block");
+    // Before the backend begins a transaction that nothing would end.
+    rt.staging.check(Operation::Open(BlockKind::Transaction))?;
     // An earlier block may have failed to roll back.
     rt.roll_back_open_transaction();
     rt.check_wall_clock()?;
