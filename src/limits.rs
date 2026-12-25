@@ -65,6 +65,19 @@ pub const DEFAULT_MAX_EVAL_DEPTH: usize = 160;
 /// recursion budgets (`RuntimeLimits::unlimited`) also disables this guard,
 /// matching the documented trusted-script opt-in.
 pub const NATIVE_STACK_RED_ZONE_BYTES: usize = 512 * 1024;
+
+/// How deeply a parsed document may nest on the current thread.
+///
+/// Parsing recurses, and so does whatever happens to the value later: copying,
+/// comparing, printing, and dropping it. None of them needs more than 4 KiB for
+/// one level, even in a debug build.
+pub(crate) fn native_stack_levels() -> usize {
+    const WHEN_UNKNOWN: usize = 128;
+    stacker::remaining_stack().map_or(WHEN_UNKNOWN, |left| {
+        left.saturating_sub(NATIVE_STACK_RED_ZONE_BYTES) / (4 * 1024)
+    })
+}
+
 pub const DEFAULT_MAX_STEPS: u64 = 1_000_000;
 pub const DEFAULT_MAX_LOOP_ITERATIONS: u64 = 100_000;
 pub const DEFAULT_MAX_WALL_CLOCK_MS: u64 = 5_000;
