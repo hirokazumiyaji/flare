@@ -277,6 +277,8 @@ mod tests {
 
     use super::*;
 
+    const CHUNKED: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+
     #[test]
     fn the_body_ends_where_the_headers_say() {
         let accepted = [
@@ -303,6 +305,86 @@ mod tests {
                 assert_eq!(response.body, body.as_bytes(), "{raw:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_response_that_ends_too_early_is_incomplete() {
+        for raw in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n",
+        ] {
+            for end in 0..raw.len() {
+                let error = read_response(&raw.as_bytes()[..end], None).unwrap_err();
+                assert!(error.message.ends_with("it is incomplete"), "{end} {error}");
+            }
+            read_response(raw.as_bytes(), None).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_malformed_response_is_an_error() {
+        let long = format!("HTTP/1.1 200 OK\r\nX: {}", "x".repeat(64 * 1024));
+        for (raw, message) in [
+            (
+                "SSH-2.0-OpenSSH\r\n\r\n",
+                r#"status line "SSH-2.0-OpenSSH""#,
+            ),
+            ("HTTP/1.1 OK\r\n\r\n", r#"status line "HTTP/1.1 OK""#),
+            ("HTTP/1.1 200 OK\n\n", "a line does not end with CRLF"),
+            ("HTTP/1.1 200 OK\r\nX\r\n\r\n", r#"header "X""#),
+            (&long, "more than 65536 bytes of headers"),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n",
+                r#"Content-Length "x": invalid digit found in string"#,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\ncontent-length: 2\r\n\r\nab",
+                "more than one Content-Length header",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+                r#"unsupported Transfer-Encoding "gzip, chunked""#,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n",
+                r#"unsupported Transfer-Encoding "gzip, chunked""#,
+            ),
+            (
+                &format!("{CHUNKED}x\r\n"),
+                r#"chunk size "x": invalid digit found in string"#,
+            ),
+            (
+                &format!("{CHUNKED}3\r\nabcd\r\n"),
+                "a chunk is longer than its size",
+            ),
+        ] {
+            let error = read_response(raw.as_bytes(), None).unwrap_err();
+            let expected = format!("invalid storage emulator response: {message}");
+            assert_eq!(error.message, expected);
+        }
+        let error = read_response(&b"HTTP/1.1 200 \xff\r\n\r\n"[..], None).unwrap_err();
+        assert!(error.message.contains("invalid utf-8"), "{error}");
+    }
+
+    #[test]
+    fn a_body_over_the_limit_is_refused() {
+        for raw in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd",
+            "HTTP/1.1 200 OK\r\n\r\nabcd",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n1\r\nd\r\n0\r\n",
+        ] {
+            let read = |limit| read_response(raw.as_bytes(), limit).map(|response| response.body);
+            assert_eq!(read(None).unwrap(), b"abcd");
+            assert_eq!(read(Some(4)).unwrap(), b"abcd");
+            assert_eq!(read(Some(usize::MAX)).unwrap(), b"abcd");
+            assert_eq!(
+                read(Some(3)).unwrap_err(),
+                check_body_size(4, Some(3)).unwrap_err()
+            );
+        }
+        let huge = format!("{CHUNKED}1\r\na\r\n{:x}\r\n", usize::MAX);
+        read_response(huge.as_bytes(), Some(3)).unwrap_err();
+        read_response(huge.as_bytes(), None).unwrap_err();
     }
 
     /// A server that hands its only connection to `answer`.
