@@ -51,6 +51,7 @@ fn attach_stmt_span(err: Box<dyn Error>, span: Span) -> Box<dyn Error> {
 use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::domain::bindings::{Bindings, ScopeMark};
 use crate::domain::staging::{Backend, BlockKind, Operation, StagedWrites, Staging};
+use crate::limits::native_stack_left;
 use crate::runtime::builtins::auth::auth_session_field;
 use crate::runtime::builtins::{
     is_builtin_name, lookup_global_builtin, lookup_module_builtin, BuiltinSpec,
@@ -393,12 +394,9 @@ impl Evaluator<'_> {
     /// documented meaning (a stack overflow is then the caller's risk). Any
     /// finite call- or evaluation-depth budget keeps the guard active.
     fn check_native_stack(&self) -> Result<(), Box<dyn Error>> {
-        if self.limits.max_call_depth.is_none() && self.limits.max_eval_depth.is_none() {
-            return Ok(());
-        }
-        if stacker::remaining_stack()
-            .is_some_and(|remaining| remaining < crate::limits::NATIVE_STACK_RED_ZONE_BYTES)
-        {
+        let is_limited =
+            self.limits.max_call_depth.is_some() || self.limits.max_eval_depth.is_some();
+        if is_limited && native_stack_left() == Some(0) {
             return Err(BudgetError::new("native stack limit exceeded").into());
         }
         Ok(())
