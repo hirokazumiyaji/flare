@@ -42,7 +42,7 @@ pub(crate) fn test_collection(test_name: &str) -> String {
 #[macro_export]
 macro_rules! map {
     ($($k:expr => $v:expr),* $(,)?) => {
-        Value::Map(
+        Value::from(
             [$( ( ($k).to_string(), ($v)) ),*]
                 .into_iter()
                 .collect::<std::collections::BTreeMap<String, Value>>(),
@@ -80,7 +80,7 @@ pub(crate) fn nested_map_literal(levels: usize) -> String {
 pub(crate) fn nested_map_value(levels: usize) -> Value {
     let mut value = Value::Int(1);
     for _ in 0..levels {
-        value = Value::Map(BTreeMap::from([("a".to_string(), value)]));
+        value = Value::from(BTreeMap::from([("a".to_string(), value)]));
     }
     value
 }

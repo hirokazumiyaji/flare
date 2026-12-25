@@ -88,7 +88,7 @@ impl Firestore for InMemoryFirestore {
         Ok(self
             .docs
             .get(path)
-            .map(|doc| Value::Map(doc.as_ref().clone())))
+            .map(|doc| Value::from(doc.as_ref().clone())))
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -256,7 +256,7 @@ impl Firestore for InMemoryFirestore {
         Ok(self
             .docs
             .get(path)
-            .map(|doc| Value::Map(doc.as_ref().clone())))
+            .map(|doc| Value::from(doc.as_ref().clone())))
     }
 
     fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -501,7 +501,7 @@ fn apply_update_map(
                         arr.push(item);
                     }
                 }
-                Value::Array(arr)
+                Value::from(arr)
             }
             Value::ArrayRemove(values) => {
                 let arr = match base {
@@ -549,7 +549,7 @@ fn resolve_sentinel_map(
                         arr.push(item);
                     }
                 }
-                Value::Array(arr)
+                Value::from(arr)
             }
             Value::ArrayRemove(values) => {
                 let arr = match base() {
@@ -866,7 +866,7 @@ mod tests {
         assert!(err.to_string().contains("document not found"));
         assert_eq!(
             fs.get("users/a").unwrap(),
-            Some(Value::Map(BTreeMap::from([("n".into(), Value::Int(1))])))
+            Some(Value::from(BTreeMap::from([("n".into(), Value::Int(1))])))
         );
     }
 
@@ -979,18 +979,21 @@ mod tests {
         let expected = Value::Timestamp(Timestamp { seconds: 42 });
         assert_eq!(
             fs.get("users/a").unwrap(),
-            Some(Value::Map(BTreeMap::from([("t".into(), expected.clone())])))
+            Some(Value::from(BTreeMap::from([(
+                "t".into(),
+                expected.clone()
+            )])))
         );
         assert_eq!(
             fs.get("users/b").unwrap(),
-            Some(Value::Map(BTreeMap::from([("t".into(), expected)])))
+            Some(Value::from(BTreeMap::from([("t".into(), expected)])))
         );
     }
 
     fn nested_map(levels: usize) -> Value {
         let mut value = Value::Int(1);
         for _ in 0..levels {
-            value = Value::Map(BTreeMap::from([("a".to_string(), value)]));
+            value = Value::from(BTreeMap::from([("a".to_string(), value)]));
         }
         value
     }

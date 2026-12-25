@@ -387,7 +387,7 @@ mod tests {
         /// nothing more.
         #[test]
         fn a_budget_adds_up_and_a_refusal_changes_nothing(items in vec(arb_value(), 0..8)) {
-            let whole = cost_of(&Value::Array(items.clone()));
+            let whole = cost_of(&Value::from(items.clone()));
             let mut budget = TreeBudget::container(CostLimits {
                 name: "value",
                 nodes: Some(whole.nodes),

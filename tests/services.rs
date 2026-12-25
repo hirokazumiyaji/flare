@@ -137,7 +137,7 @@ storage_upload("avatars/alice", bytes([1, 2]))
 
     assert_eq!(
         result,
-        Value::Array(vec![Value::Str("Alice".into()), Value::Bytes(vec![1, 2])])
+        Value::from(vec![Value::Str("Alice".into()), Value::Bytes(vec![1, 2])])
     );
     assert_eq!(
         runtime.auth().current_user().unwrap().unwrap().email,

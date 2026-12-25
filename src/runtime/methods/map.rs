@@ -41,7 +41,7 @@ pub fn eval_map_method(
         "entries" => {
             let entries = map
                 .iter()
-                .map(|(k, v)| Value::Array(vec![Value::Str(k.clone()), v.clone()]))
+                .map(|(k, v)| Value::from(vec![Value::Str(k.clone()), v.clone()]))
                 .collect();
             Ok(ExecFlow::Value(Value::Array(entries)))
         }
@@ -52,7 +52,7 @@ pub fn eval_map_method(
             };
             let mut new_map = map.clone();
             new_map.remove(key);
-            Ok(ExecFlow::Value(Value::Map(new_map)))
+            Ok(ExecFlow::Value(Value::from(new_map)))
         }
         "merge" => {
             let other = match args.first() {
@@ -61,7 +61,7 @@ pub fn eval_map_method(
             };
             let mut new_map = map.clone();
             new_map.extend(other.clone());
-            Ok(ExecFlow::Value(Value::Map(new_map)))
+            Ok(ExecFlow::Value(Value::from(new_map)))
         }
         _ => Err(RuntimeError::UnknownMethod {
             receiver: "map".to_string(),

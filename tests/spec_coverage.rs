@@ -112,7 +112,7 @@ fn large_collection_variable_reads_round_trip() {
     let out = run_script(&src2).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(100),
             Value::Int(0),
             Value::Int(50),

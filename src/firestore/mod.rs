@@ -1222,7 +1222,7 @@ pub(crate) fn insert_at_field_path(
     let mut current = map;
     for segment in parents {
         if !current.contains_key(*segment) {
-            current.insert((*segment).to_string(), Value::Map(BTreeMap::new()));
+            current.insert((*segment).to_string(), Value::from(BTreeMap::new()));
         }
         current = match current.get_mut(*segment).expect("just inserted or present") {
             Value::Map(inner) => inner,
@@ -1739,7 +1739,7 @@ mod tests {
             QueryFilter {
                 field: "__name__".to_string(),
                 op: QueryOp::In,
-                value: Value::Array(vec![Value::Str("users/a".to_string()), bad.clone()]),
+                value: Value::from(vec![Value::Str("users/a".to_string()), bad.clone()]),
             },
             QueryFilter {
                 field: "__name__".to_string(),
@@ -1879,14 +1879,14 @@ mod tests {
 
     #[test]
     fn value_validator_rejects_only_directly_nested_arrays() {
-        let direct = Value::Array(vec![Value::Array(vec![Value::Int(1)])]);
+        let direct = Value::from(vec![Value::from(vec![Value::Int(1)])]);
         let err = validate_firestore_value(&direct).unwrap_err();
         assert!(format!("{err}").contains("Nested arrays"));
 
         // A map between two arrays makes the second array an indirect child.
-        let indirect = Value::Array(vec![Value::Map(BTreeMap::from([(
+        let indirect = Value::from(vec![Value::from(BTreeMap::from([(
             "values".to_string(),
-            Value::Array(vec![Value::Int(1), Value::Int(2)]),
+            Value::from(vec![Value::Int(1), Value::Int(2)]),
         )]))]);
         assert!(validate_firestore_value(&indirect).is_ok());
     }
@@ -1898,14 +1898,14 @@ mod tests {
             ("__name__", "reserved"),
             ("__reserved__", "reserved"),
         ] {
-            let value = Value::Map(BTreeMap::from([(name.to_string(), Value::Int(1))]));
+            let value = Value::from(BTreeMap::from([(name.to_string(), Value::Int(1))]));
             let err = validate_firestore_value(&value).unwrap_err();
             assert!(format!("{err}").contains(expected), "{err}");
         }
 
-        let nested = Value::Map(BTreeMap::from([(
+        let nested = Value::from(BTreeMap::from([(
             "outer".to_string(),
-            Value::Array(vec![Value::Map(BTreeMap::from([(
+            Value::from(vec![Value::from(BTreeMap::from([(
                 "__name__".to_string(),
                 Value::Int(1),
             )]))]),
@@ -1913,11 +1913,11 @@ mod tests {
         let err = validate_firestore_value(&nested).unwrap_err();
         assert!(format!("{err}").contains("reserved"), "{err}");
 
-        let valid_nested = Value::Map(BTreeMap::from([(
+        let valid_nested = Value::from(BTreeMap::from([(
             "outer".to_string(),
-            Value::Array(vec![Value::Map(BTreeMap::from([(
+            Value::from(vec![Value::from(BTreeMap::from([(
                 "values".to_string(),
-                Value::Array(vec![Value::Int(1)]),
+                Value::from(vec![Value::Int(1)]),
             )]))]),
         )]));
         assert!(validate_firestore_value(&valid_nested).is_ok());
@@ -1966,16 +1966,16 @@ mod tests {
     fn transform_arguments_use_array_aware_validation() {
         let fields = BTreeMap::from([(
             "values".to_string(),
-            Value::ArrayUnion(vec![Value::Array(vec![Value::Int(1)])]),
+            Value::ArrayUnion(vec![Value::from(vec![Value::Int(1)])]),
         )]);
         let err = validate_firestore_fields(&fields).unwrap_err();
         assert!(format!("{err}").contains("Nested arrays"), "{err}");
 
         let valid = BTreeMap::from([(
             "values".to_string(),
-            Value::ArrayUnion(vec![Value::Map(BTreeMap::from([(
+            Value::ArrayUnion(vec![Value::from(BTreeMap::from([(
                 "items".to_string(),
-                Value::Array(vec![Value::Int(1)]),
+                Value::from(vec![Value::Int(1)]),
             )]))]),
         )]);
         assert!(validate_firestore_fields(&valid).is_ok());
@@ -1984,7 +1984,7 @@ mod tests {
     fn nested_map(levels: usize) -> Value {
         let mut value = Value::Int(1);
         for _ in 0..levels {
-            value = Value::Map(BTreeMap::from([("a".to_string(), value)]));
+            value = Value::from(BTreeMap::from([("a".to_string(), value)]));
         }
         value
     }
@@ -2056,7 +2056,7 @@ mod tests {
         );
 
         // Array は Map のネスト段数に数えない(Array -> Map 1 段目)。
-        let through_array = Value::Array(vec![nested_map(MAX_MAP_NESTING_LEVELS)]);
+        let through_array = Value::from(vec![nested_map(MAX_MAP_NESTING_LEVELS)]);
         assert!(validate_firestore_value(&through_array).is_ok());
     }
 
@@ -2217,9 +2217,9 @@ mod tests {
     }
 
     fn map_array(value: &str) -> Value {
-        Value::Map(BTreeMap::from([(
+        Value::from(BTreeMap::from([(
             "outer".to_string(),
-            Value::Array(vec![Value::Map(BTreeMap::from([(
+            Value::from(vec![Value::from(BTreeMap::from([(
                 "inner".to_string(),
                 Value::Str(value.to_string()),
             )]))]),
@@ -2227,9 +2227,9 @@ mod tests {
     }
 
     fn array_map(value: &str) -> Value {
-        Value::Array(vec![Value::Map(BTreeMap::from([(
+        Value::from(vec![Value::from(BTreeMap::from([(
             "outer".to_string(),
-            Value::Map(BTreeMap::from([(
+            Value::from(BTreeMap::from([(
                 "inner".to_string(),
                 Value::Str(value.to_string()),
             )])),
@@ -2396,7 +2396,7 @@ mod tests {
     #[test]
     fn element_size_check_applies_inside_in_operands() {
         // `in` の配列要素も同じ上限の対象になる。
-        let operand = Value::Array(vec![
+        let operand = Value::from(vec![
             Value::Int(1),
             Value::Bytes(vec![0u8; MAX_QUERY_STRING_BYTES]),
         ]);
@@ -2421,25 +2421,25 @@ mod tests {
         let input = BTreeMap::from([
             (
                 "p".to_string(),
-                Value::Map(BTreeMap::from([
+                Value::from(BTreeMap::from([
                     ("x".to_string(), Value::Int(9)),
                     (
                         "deep".to_string(),
-                        Value::Map(BTreeMap::from([("y".to_string(), Value::Int(1))])),
+                        Value::from(BTreeMap::from([("y".to_string(), Value::Int(1))])),
                     ),
                 ])),
             ),
-            ("z".to_string(), Value::Map(BTreeMap::new())),
+            ("z".to_string(), Value::from(BTreeMap::new())),
             ("n".to_string(), Value::Int(0)),
-            ("arr".to_string(), Value::Array(vec![Value::Int(1)])),
+            ("arr".to_string(), Value::from(vec![Value::Int(1)])),
             ("t".to_string(), Value::Increment(3)),
         ]);
         let out = expand_merge_set_leaves(input).unwrap();
         assert_eq!(out.get("p.x"), Some(&Value::Int(9)));
         assert_eq!(out.get("p.deep.y"), Some(&Value::Int(1)));
-        assert_eq!(out.get("z"), Some(&Value::Map(BTreeMap::new())));
+        assert_eq!(out.get("z"), Some(&Value::from(BTreeMap::new())));
         assert_eq!(out.get("n"), Some(&Value::Int(0)));
-        assert_eq!(out.get("arr"), Some(&Value::Array(vec![Value::Int(1)])));
+        assert_eq!(out.get("arr"), Some(&Value::from(vec![Value::Int(1)])));
         assert_eq!(out.get("t"), Some(&Value::Increment(3)));
         assert!(!out.contains_key("p"));
     }
@@ -2448,7 +2448,7 @@ mod tests {
     fn expand_merge_set_leaves_rejects_non_simple_child_key() {
         let input = BTreeMap::from([(
             "p".to_string(),
-            Value::Map(BTreeMap::from([("a-b".to_string(), Value::Int(1))])),
+            Value::from(BTreeMap::from([("a-b".to_string(), Value::Int(1))])),
         )]);
         let err = expand_merge_set_leaves(input).unwrap_err();
         assert!(

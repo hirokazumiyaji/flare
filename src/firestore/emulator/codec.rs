@@ -151,7 +151,7 @@ pub(super) fn decode_document_bounded(
             decode_field_value_bounded(fv, resource_root, 0, max_depth)?,
         );
     }
-    Ok(Value::Map(out))
+    Ok(Value::from(out))
 }
 
 /// Decode one stored value, refusing to recurse past `max_depth`.
@@ -191,7 +191,7 @@ pub fn decode_field_value_bounded(
                     max_depth,
                 )?);
             }
-            Ok(Value::Array(out))
+            Ok(Value::from(out))
         }
         value::ValueType::MapValue(map) => {
             let mut out = BTreeMap::new();
@@ -201,7 +201,7 @@ pub fn decode_field_value_bounded(
                     decode_field_value_bounded(fv, resource_root, depth + 1, max_depth)?,
                 );
             }
-            Ok(Value::Map(out))
+            Ok(Value::from(out))
         }
         // flare が持たない型は読めることだけを目標にする。double・
         // geo_point は表示専用の Opaque にし、bytes は第一級値として
@@ -264,7 +264,7 @@ mod tests {
     fn nested(depth: usize) -> Value {
         let mut v = Value::Int(0);
         for _ in 0..depth {
-            v = Value::Array(vec![v]);
+            v = Value::from(vec![v]);
         }
         v
     }
@@ -465,7 +465,7 @@ mod tests {
 
         assert_eq!(
             decode_field_value(&nested, RESOURCE_ROOT).unwrap(),
-            Value::Array(vec![Value::Map(BTreeMap::from([
+            Value::from(vec![Value::from(BTreeMap::from([
                 (
                     "local".to_string(),
                     Value::DocRef(DocRef {
@@ -481,7 +481,7 @@ mod tests {
                 ),
                 (
                     "nested".to_string(),
-                    Value::Array(vec![Value::Opaque(
+                    Value::from(vec![Value::Opaque(
                         "Reference(projects/p/databases/other-database/documents/users/3)"
                             .to_string()
                     )])
@@ -536,7 +536,7 @@ mod tests {
 
     #[test]
     fn bytes_encode_and_decode_losslessly_when_nested() {
-        let value = Value::Array(vec![Value::Map(BTreeMap::from([(
+        let value = Value::from(vec![Value::from(BTreeMap::from([(
             "payload".to_string(),
             Value::Bytes(vec![0x00, 0x7f, 0x80, 0xff]),
         )]))]);
@@ -548,12 +548,12 @@ mod tests {
     fn shared_validation_rejects_nested_arrays_but_allows_map_boundaries() {
         use crate::firestore::{validate_firestore_fields, validate_firestore_value};
 
-        let nested = Value::Array(vec![Value::Array(vec![Value::Int(1)])]);
+        let nested = Value::from(vec![Value::from(vec![Value::Int(1)])]);
         assert!(validate_firestore_value(&nested).is_err());
 
-        let indirect = Value::Array(vec![Value::Map(BTreeMap::from([(
+        let indirect = Value::from(vec![Value::from(BTreeMap::from([(
             "inner".to_string(),
-            Value::Array(vec![Value::Int(1)]),
+            Value::from(vec![Value::Int(1)]),
         )]))]);
         assert!(validate_firestore_value(&indirect).is_ok());
         assert!(validate_firestore_fields(&BTreeMap::from([(
@@ -591,7 +591,7 @@ mod tests {
 
     #[test]
     fn query_encoder_recurses_through_arrays_and_maps() {
-        let value = Value::Map(BTreeMap::from([
+        let value = Value::from(BTreeMap::from([
             (
                 "owner".to_string(),
                 Value::DocRef(DocRef {
@@ -600,11 +600,11 @@ mod tests {
             ),
             (
                 "nested".to_string(),
-                Value::Array(vec![
+                Value::from(vec![
                     Value::Int(7),
-                    Value::Map(BTreeMap::from([(
+                    Value::from(BTreeMap::from([(
                         "watchers".to_string(),
-                        Value::Array(vec![Value::DocRef(DocRef {
+                        Value::from(vec![Value::DocRef(DocRef {
                             path: "users/watcher".to_string(),
                         })]),
                     )])),

@@ -270,7 +270,7 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
             items.push(item);
         }
         self.budget.depth -= 1;
-        Ok(Value::Array(items))
+        Ok(Value::from(items))
     }
 
     fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
@@ -313,7 +313,7 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
             merged.insert(k, v);
         }
         self.budget.depth -= 1;
-        Ok(Value::Map(merged))
+        Ok(Value::from(merged))
     }
 }
 
@@ -693,11 +693,11 @@ fn parse_csv(text: &str, headers: bool, limits: CostLimits) -> Result<Value, Box
         rows.push(if headers {
             Value::Map(names.iter().cloned().zip(cells).collect())
         } else {
-            Value::Array(cells)
+            Value::from(cells)
         });
         start = fields.position;
     }
-    Ok(Value::Array(rows))
+    Ok(Value::from(rows))
 }
 
 pub fn builtin_csv_parse(
@@ -1079,7 +1079,7 @@ mod tests {
     fn a_csv_field_may_be_longer_than_the_initial_buffer() {
         let field = "\u{3042}".repeat(10_000);
         let rows = parse_csv_within(&format!("a,{field}"), false, None, None).unwrap();
-        let row = Value::Array(vec![Value::Str("a".into()), Value::Str(field)]);
-        assert_eq!(rows, Value::Array(vec![row]));
+        let row = Value::from(vec![Value::Str("a".into()), Value::Str(field)]);
+        assert_eq!(rows, Value::from(vec![row]));
     }
 }

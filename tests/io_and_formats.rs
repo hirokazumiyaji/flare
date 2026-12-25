@@ -59,7 +59,7 @@ content3 = IO.read("{file3}")
     let res = run_script(&script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("hello from IO.File".into()),
             Value::Str("hello from File".into()),
             Value::Str("hello from IO".into()),
@@ -85,7 +85,7 @@ second = File.read("{file}")
     let res = run_script(&script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("first content".into()),
             Value::Str("overwritten content".into()),
         ])
@@ -107,7 +107,7 @@ written = File.write("{file}", "atomic content")
     let res = run_script(&script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int("atomic content".len() as i64),
             Value::Str("atomic content".into()),
         ])
@@ -336,7 +336,7 @@ read_bytes = File.read("{file}")
     let res = run_script(&script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![Value::Int(4), Value::Bytes(vec![0, 255, 128, 65]),])
+        Value::from(vec![Value::Int(4), Value::Bytes(vec![0, 255, 128, 65]),])
     );
 }
 
@@ -483,11 +483,11 @@ re_parsed = JSON.parse(generated)
     let res = run_script(script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("Alice".into()),
             Value::Int(30),
             Value::Bool(true),
-            Value::Array(vec![Value::Str("admin".into()), Value::Str("dev".into())]),
+            Value::from(vec![Value::Str("admin".into()), Value::Str("dev".into())]),
             Value::Nil,
             Value::Str("Alice".into()),
             Value::Int(30),
@@ -918,7 +918,7 @@ without_headers = CSV.parse(csv_text)
     let res = run_script(script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Str("Alice".into()),
             Value::Str("Engineer".into()),
@@ -945,9 +945,9 @@ fn csv_parse_headerless_keeps_duplicate_values() {
     let res = run_script(r#"CSV.parse("Ada,Ada\nBob,Bob")"#).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
-            Value::Array(vec![Value::Str("Ada".into()), Value::Str("Ada".into())]),
-            Value::Array(vec![Value::Str("Bob".into()), Value::Str("Bob".into())]),
+        Value::from(vec![
+            Value::from(vec![Value::Str("Ada".into()), Value::Str("Ada".into())]),
+            Value::from(vec![Value::Str("Bob".into()), Value::Str("Bob".into())]),
         ])
     );
 }
@@ -1112,7 +1112,7 @@ data = YAML.parse(src)
 again = YAML.parse(YAML.generate(data))
 [data, again]
 "#;
-    let expected = Value::Map(BTreeMap::from([
+    let expected = Value::from(BTreeMap::from([
         ("null".to_string(), Value::Str("one".into())),
         ("true".to_string(), Value::Str("two".into())),
         ("3".to_string(), Value::Str("three".into())),
@@ -1120,7 +1120,7 @@ again = YAML.parse(YAML.generate(data))
         ("plain".to_string(), Value::Str("five".into())),
     ]));
     let res = run_script(script).unwrap();
-    assert_eq!(res, Value::Array(vec![expected.clone(), expected]));
+    assert_eq!(res, Value::from(vec![expected.clone(), expected]));
 }
 
 #[test]
@@ -1134,7 +1134,7 @@ data = YAML.parse("base: &b {a: 1, b: 2}\nchild:\n  <<: *b\n  z: 9\ninline:\n  <
     let Value::Array(items) = res else { panic!() };
     assert_eq!(
         items[0],
-        Value::Map(BTreeMap::from([
+        Value::from(BTreeMap::from([
             ("a".to_string(), Value::Int(1)),
             ("b".to_string(), Value::Int(2)),
             ("z".to_string(), Value::Int(9)),
@@ -1143,7 +1143,7 @@ data = YAML.parse("base: &b {a: 1, b: 2}\nchild:\n  <<: *b\n  z: 9\ninline:\n  <
     );
     assert_eq!(
         items[1],
-        Value::Map(BTreeMap::from([
+        Value::from(BTreeMap::from([
             ("a".to_string(), Value::Int(10)),
             ("b".to_string(), Value::Int(20)),
             ("c".to_string(), Value::Int(3)),
@@ -1159,7 +1159,7 @@ data["merged"]
     let seq = run_script(seq_script).unwrap();
     assert_eq!(
         seq,
-        Value::Map(BTreeMap::from([
+        Value::from(BTreeMap::from([
             ("a".to_string(), Value::Int(1)),
             ("b".to_string(), Value::Int(2)),
             ("c".to_string(), Value::Int(3)),
@@ -1221,10 +1221,10 @@ re_parsed = YAML.parse(generated)
     let res = run_script(script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("Alice".into()),
             Value::Int(30),
-            Value::Array(vec![Value::Str("rust".into()), Value::Str("flare".into())]),
+            Value::from(vec![Value::Str("rust".into()), Value::Str("flare".into())]),
             Value::Bool(true),
             Value::Str("Alice".into()),
         ])
@@ -1274,11 +1274,11 @@ fn yaml_parse_rejects_float_and_out_of_range_numbers() {
 
 #[test]
 fn codec_parse_keeps_integers_as_int() {
-    let ints = Value::Array(vec![Value::Int(0), Value::Int(-1), Value::Int(i64::MAX)]);
+    let ints = Value::from(vec![Value::Int(0), Value::Int(-1), Value::Int(i64::MAX)]);
     assert_eq!(
         run_script(r#"[JSON.parse("[0, -1, 9223372036854775807]"), YAML.parse("[0, -1, 9223372036854775807]")]"#)
             .unwrap(),
-        Value::Array(vec![ints.clone(), ints])
+        Value::from(vec![ints.clone(), ints])
     );
 
     // `-0` is an integer (not a float), and the i64 boundaries are accepted.
@@ -1287,7 +1287,7 @@ fn codec_parse_keeps_integers_as_int() {
             r#"[JSON.parse("-0"), YAML.parse("-0"), JSON.parse("-9223372036854775808"), YAML.parse("-9223372036854775808")]"#
         )
         .unwrap(),
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(0),
             Value::Int(0),
             Value::Int(i64::MIN),
@@ -1300,7 +1300,7 @@ fn codec_parse_keeps_integers_as_int() {
             r#"[JSON.parse("42").type_of(), JSON.parse("{\"n\": 42}")["n"].type_of(), YAML.parse("42").type_of(), YAML.parse("n: 42\n")["n"].type_of()]"#
         )
         .unwrap(),
-        Value::Array(vec![Value::Str("Int".into()); 4])
+        Value::from(vec![Value::Str("Int".into()); 4])
     );
 }
 
@@ -1340,15 +1340,15 @@ ts_text = YAML.generate(timestamp(0))
     let res = run_script(script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
-            Value::Map(Default::default()),
-            Value::Array(vec![]),
+        Value::from(vec![
+            Value::from(BTreeMap::new()),
+            Value::from(vec![]),
             Value::Nil,
             Value::Bool(true),
             Value::Int(0),
             Value::Str("hi".into()),
-            Value::Map(Default::default()),
-            Value::Array(vec![]),
+            Value::from(BTreeMap::new()),
+            Value::from(vec![]),
             Value::Nil,
             Value::Str("hi".into()),
             Value::Str("1970-01-01T00:00:00+00:00\n".into()),
@@ -1417,7 +1417,7 @@ backup_rows = JSON.parse(backup_content)
     let res = run_script(&script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("Alice".into()),
             Value::Str("Book".into()),
             Value::Int(2),
@@ -1531,7 +1531,7 @@ YAML.generate(data)
         header_node_limits,
     )
     .unwrap();
-    assert_eq!(out, Value::Array(Vec::new()));
+    assert_eq!(out, Value::from(Vec::new()));
 
     // JSON parse exceeding max_value_depth during decoding
     let depth_limits = RuntimeLimits::default().with_max_value_depth(2);

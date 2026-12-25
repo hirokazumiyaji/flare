@@ -142,7 +142,7 @@ impl StorageMetadata {
                     .collect(),
             ),
         );
-        Value::Map(out)
+        Value::from(out)
     }
 }
 
