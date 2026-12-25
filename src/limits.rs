@@ -68,6 +68,11 @@ pub const DEFAULT_MAX_EVAL_DEPTH: usize = 160;
 /// matching the documented trusted-script opt-in.
 pub const NATIVE_STACK_RED_ZONE_BYTES: usize = 512 * 1024;
 
+/// The native stack that is left without the reserve, if the platform can tell.
+pub(crate) fn native_stack_left() -> Option<usize> {
+    stacker::remaining_stack().map(|left| left.saturating_sub(NATIVE_STACK_RED_ZONE_BYTES))
+}
+
 /// How deeply a parsed document may nest on the current thread.
 ///
 /// Parsing recurses, and so does whatever happens to the value later: copying,
@@ -75,9 +80,7 @@ pub const NATIVE_STACK_RED_ZONE_BYTES: usize = 512 * 1024;
 /// one level, even in a debug build.
 pub(crate) fn native_stack_levels() -> usize {
     const WHEN_UNKNOWN: usize = 128;
-    stacker::remaining_stack().map_or(WHEN_UNKNOWN, |left| {
-        left.saturating_sub(NATIVE_STACK_RED_ZONE_BYTES) / 4096
-    })
+    native_stack_left().map_or(WHEN_UNKNOWN, |left| left / 4096)
 }
 
 pub const DEFAULT_MAX_STEPS: u64 = 1_000_000;

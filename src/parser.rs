@@ -4,7 +4,7 @@ use std::error::Error;
 use crate::ast::{BinOp, Block, CallArg, Expr, ExprKind, FuncParam, Stmt, StrPiece, UnOp};
 use crate::error::{FlareError, Span};
 use crate::lexer::{SpannedToken, StrPart, Token};
-use crate::limits::ParserLimits;
+use crate::limits::{native_stack_left, ParserLimits};
 
 type ParsedArgs = Vec<CallArg>;
 
@@ -945,11 +945,9 @@ impl Parser {
         // extra headroom above the evaluator's red zone: one level uses
         // ~24 KiB of native stack in a debug build, and the check only fires
         // at delimiter boundaries.
-        if self.limits.max_depth.is_some() {
-            let needed = crate::limits::NATIVE_STACK_RED_ZONE_BYTES + 256 * 1024;
-            if stacker::remaining_stack().is_some_and(|remaining| remaining < needed) {
-                return Err(self.parse_err("native stack limit exceeded"));
-            }
+        let is_low = |left| left < 256 * 1024;
+        if self.limits.max_depth.is_some() && native_stack_left().is_some_and(is_low) {
+            return Err(self.parse_err("native stack limit exceeded"));
         }
         self.nesting = self.nesting.saturating_add(1);
         Ok(())

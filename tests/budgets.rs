@@ -642,19 +642,25 @@ fn expression_nesting_inside_a_call_is_a_controlled_error_on_a_small_stack() {
 }
 
 /// Recurse on a 2 MiB thread with depth budgets that stack cannot hold, so
-/// only the direct remaining-stack check can stop the script.
+/// only the direct remaining-stack check can stop the script. It does as long
+/// as there is one of the two budgets.
 fn assert_native_stack_check_stops(src: &str) {
     let src = src.to_string();
     on_two_mib_stack(move || {
-        let limits = RuntimeLimits::default()
+        let both = RuntimeLimits::default()
             .with_max_call_depth(1_000_000)
             .with_max_eval_depth(1_000_000);
-        let err = runtime_with(limits).run(&src).unwrap_err();
-        assert!(
-            err.to_string().starts_with("1:"),
-            "error must carry a position: {err}"
-        );
-        assert_budget_error(err, "native stack limit exceeded");
+        let [mut calls, mut expressions] = [both; 2];
+        calls.max_eval_depth = None;
+        expressions.max_call_depth = None;
+        for limits in [both, calls, expressions] {
+            let err = runtime_with(limits).run(&src).unwrap_err();
+            assert!(
+                err.to_string().starts_with("1:"),
+                "error must carry a position: {err}"
+            );
+            assert_budget_error(err, "native stack limit exceeded");
+        }
     });
 }
 
