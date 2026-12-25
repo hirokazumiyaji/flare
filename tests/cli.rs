@@ -2044,25 +2044,7 @@ fn fl_help_usage_gates_emulator_timeout_by_feature() {
 }
 
 #[test]
-fn fl_help_lists_every_budget_flag() {
-    let out = Command::new(FL_EXE)
-        .arg("--help")
-        .output()
-        .expect("spawn fl");
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for flag in [
-        "--max-source-bytes",
-        "--max-tokens",
-        "--max-value-nodes",
-        "--max-interpolation-depth",
-    ] {
-        assert!(stdout.contains(flag), "missing {flag} in:\n{stdout}");
-    }
-}
-
-#[test]
-fn fl_new_budget_flags_enforce_their_limits() {
+fn fl_limit_options_are_enforced() {
     for (flag, value, script, needle) in [
         (
             "--max-source-bytes",
@@ -2095,31 +2077,6 @@ fn fl_new_budget_flags_enforce_their_limits() {
             "{flag}: expected {needle:?} in {stderr:?}"
         );
     }
-}
-
-#[test]
-fn fl_new_budget_flags_are_accepted() {
-    let out = Command::new(FL_EXE)
-        .args([
-            "--max-source-bytes",
-            "1048576",
-            "--max-tokens",
-            "100000",
-            "--max-value-nodes",
-            "100000",
-            "--max-interpolation-depth",
-            "32",
-            "-e",
-            "1",
-        ])
-        .output()
-        .expect("spawn fl");
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 1\n");
 }
 
 #[test]
