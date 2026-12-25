@@ -51,7 +51,7 @@ pub(super) fn encode_fields_bounded(
 /// `DocRef` values are encoded as fully qualified `ReferenceValue`s so both
 /// backends can round-trip documents that store references. The shared
 /// write validator already lists them as writable values (spec §6).
-pub fn encode_field_value_bounded(
+fn encode_field_value_bounded(
     project_id: &str,
     v: &Value,
     depth: usize,
@@ -108,7 +108,7 @@ pub(super) fn decode_document_bounded(
 /// A stored document can be nested far deeper than the runtime's own budget
 /// allows, so the decoder has to stop with an error instead of overflowing the
 /// native stack before any later validation could run.
-pub fn decode_field_value_bounded(
+fn decode_field_value_bounded(
     v: &SdkValue,
     resource_root: &str,
     depth: usize,
@@ -180,309 +180,172 @@ fn local_reference_path(name: &str, resource_root: &str) -> Option<DocumentPath>
 
 #[cfg(test)]
 mod tests {
+    use gcloud_sdk::google::r#type::LatLng;
+    use proptest::collection::{btree_map, vec};
+    use proptest::prelude::*;
+    use value::ValueType;
+
     use super::*;
-    use crate::limits::DEFAULT_MAX_VALUE_DEPTH;
 
-    const RESOURCE_ROOT: &str = "projects/p/databases/(default)/documents";
+    const ROOT: &str = "projects/p/databases/(default)/documents";
 
-    /// Convenience wrappers at the shipped default depth so the codec's
-    /// behaviour tests stay focused on shape rather than on the budget.
-    fn decode_document(doc: &Document, resource_root: &str) -> Result<Value, Box<dyn Error>> {
-        decode_document_bounded(doc, resource_root, DEFAULT_MAX_VALUE_DEPTH)
+    fn encode(value: &Value, max_depth: usize) -> Result<SdkValue, String> {
+        let encoded = encode_field_value_bounded("p", value, 0, max_depth);
+        encoded.map_err(|error| error.to_string())
     }
 
-    fn decode_field_value(v: &SdkValue, resource_root: &str) -> Result<Value, Box<dyn Error>> {
-        decode_field_value_bounded(v, resource_root, 0, DEFAULT_MAX_VALUE_DEPTH)
+    fn decode(stored: &SdkValue, max_depth: usize) -> Result<Value, String> {
+        let decoded = decode_field_value_bounded(stored, ROOT, 0, max_depth);
+        decoded.map_err(|error| error.to_string())
     }
 
-    fn encode_field_value(v: &Value) -> Result<SdkValue, Box<dyn Error>> {
-        encode_field_value_bounded("p", v, 0, DEFAULT_MAX_VALUE_DEPTH)
-    }
-
-    /// Build a value nested `depth` levels: `0` at the root, then `depth - 1`
-    /// further array wrappers.
-    fn nested(depth: usize) -> Value {
-        let mut v = Value::Int(0);
-        for _ in 0..depth {
-            v = Value::from(vec![v]);
-        }
-        v
-    }
-
-    #[test]
-    fn encode_rejects_values_deeper_than_the_budget() {
-        // The root is depth 0, so a 4-deep value is legal at max 4.
-        assert!(encode_field_value_bounded("p", &nested(4), 0, 4).is_ok());
-        let err = encode_field_value_bounded("p", &nested(5), 0, 4).unwrap_err();
-        assert!(
-            format!("{err}").contains("value nesting limit exceeded"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn decode_rejects_documents_deeper_than_the_budget() {
-        // A 2000-deep stored document must be a controlled error, not a stack
-        // overflow. Only the bounded entry point is allowed to see it.
-        let mut sdk = SdkValue {
-            value_type: Some(value::ValueType::IntegerValue(0)),
-        };
-        for _ in 0..2_000 {
-            sdk = SdkValue {
-                value_type: Some(value::ValueType::ArrayValue(ArrayValue {
-                    values: vec![sdk],
-                })),
-            };
-        }
-        let err = decode_field_value_bounded(&sdk, RESOURCE_ROOT, 0, 64).unwrap_err();
-        assert!(
-            format!("{err}").contains("value nesting limit exceeded"),
-            "{err}"
-        );
-    }
-
-    fn sdk(value_type: value::ValueType) -> SdkValue {
+    fn sdk(value_type: ValueType) -> SdkValue {
         SdkValue {
             value_type: Some(value_type),
         }
     }
 
-    fn reference(path: &str) -> SdkValue {
-        sdk(value::ValueType::ReferenceValue(format!(
-            "{RESOURCE_ROOT}/{path}"
-        )))
+    fn array(values: Vec<SdkValue>) -> ValueType {
+        ValueType::ArrayValue(ArrayValue { values })
+    }
+
+    fn map(name: &str, value: SdkValue) -> ValueType {
+        let fields = HashMap::from([(name.to_string(), value)]);
+        ValueType::MapValue(MapValue { fields })
+    }
+
+    fn user() -> Value {
+        let path = "users/1".parse().unwrap();
+        Value::DocRef(DocRef { path })
     }
 
     #[test]
-    fn decode_document_has_no_name_field() {
-        // `__name__` の付与は runtime が行う。decode はフィールドのみ返す。
-        let doc = Document {
-            name: format!("{RESOURCE_ROOT}/users/x"),
-            fields: HashMap::new(),
-            create_time: None,
-            update_time: None,
-        };
-        let Value::Map(m) = decode_document(&doc, RESOURCE_ROOT).unwrap() else {
-            panic!();
-        };
-        assert!(!m.contains_key("__name__"));
-        assert!(m.is_empty());
-    }
-
-    #[test]
-    fn decode_document_returns_fields_without_name() {
-        let doc = Document {
-            name: format!("{RESOURCE_ROOT}/users/x"),
-            fields: HashMap::from([(
-                "a".to_string(),
-                sdk(value::ValueType::StringValue("v".to_string())),
-            )]),
-            create_time: None,
-            update_time: None,
-        };
-        let Value::Map(m) = decode_document(&doc, RESOURCE_ROOT).unwrap() else {
-            panic!();
-        };
-        assert_eq!(m.get("a"), Some(&Value::from("v")));
-        assert!(!m.contains_key("__name__"));
-    }
-
-    #[test]
-    fn decode_exotic_field_values_as_first_class_or_opaque_values() {
-        let sdk = |t| SdkValue {
-            value_type: Some(t),
-        };
-
-        assert_eq!(
-            decode_field_value(&sdk(value::ValueType::DoubleValue(1.5)), RESOURCE_ROOT,).unwrap(),
-            Value::Opaque("Double(1.5)".to_string())
-        );
-        assert_eq!(
-            decode_field_value(
-                &sdk(value::ValueType::BytesValue(vec![0x00, 0xff])),
-                RESOURCE_ROOT,
-            )
-            .unwrap(),
-            Value::Bytes(vec![0x00, 0xff].into())
-        );
-        assert_eq!(
-            decode_field_value(
-                &sdk(value::ValueType::GeoPointValue(
-                    gcloud_sdk::google::r#type::LatLng {
-                        latitude: 35.7,
-                        longitude: 139.7,
-                    },
-                )),
-                RESOURCE_ROOT,
-            )
-            .unwrap(),
-            Value::Opaque("GeoPoint(35.7, 139.7)".to_string())
-        );
-        assert_eq!(
-            decode_field_value(&reference("users/1"), RESOURCE_ROOT).unwrap(),
-            Value::DocRef(DocRef {
-                path: "users/1".parse().unwrap()
-            })
-        );
-        assert_eq!(
-            decode_field_value(
-                &sdk(value::ValueType::ReferenceValue(
-                    "projects/other/databases/(default)/documents/users/1".to_string(),
-                )),
-                RESOURCE_ROOT,
-            )
-            .unwrap(),
-            Value::Opaque(
-                "Reference(projects/other/databases/(default)/documents/users/1)".to_string()
-            )
-        );
-    }
-
-    #[test]
-    fn references_outside_the_current_resource_root_stay_opaque() {
-        let cases = [
-            "projects/other-project/databases/(default)/documents/users/1",
-            "projects/p/databases/other-database/documents/users/1",
-            "projects/p/databases/(default)/documents-archive/users/1",
-        ];
-        for name in cases {
-            assert_eq!(
-                decode_field_value(
-                    &sdk(value::ValueType::ReferenceValue(name.to_string())),
-                    RESOURCE_ROOT,
-                )
-                .unwrap(),
-                Value::Opaque(format!("Reference({name})"))
-            );
+    fn a_value_has_a_counterpart_on_the_server() {
+        let one = || sdk(ValueType::IntegerValue(1));
+        for (value, stored) in [
+            (
+                Value::Nil,
+                ValueType::NullValue(NullValue::NullValue.into()),
+            ),
+            (Value::Bool(true), ValueType::BooleanValue(true)),
+            (Value::Int(-1), ValueType::IntegerValue(-1)),
+            (Value::from("é"), ValueType::StringValue("é".to_string())),
+            (
+                Value::Bytes(vec![0, 0xff].into()),
+                ValueType::BytesValue(vec![0, 0xff]),
+            ),
+            (
+                Value::Timestamp(Timestamp { seconds: -5 }),
+                ValueType::TimestampValue(ProtoTimestamp {
+                    seconds: -5,
+                    nanos: 0,
+                }),
+            ),
+            (user(), ValueType::ReferenceValue(format!("{ROOT}/users/1"))),
+            (Value::from(vec![Value::Int(1)]), array(vec![one()])),
+            (
+                BTreeMap::from([("a.b".to_string(), Value::Int(1))]).into(),
+                map("a.b", one()),
+            ),
+        ] {
+            let stored = sdk(stored);
+            assert_eq!(encode(&value, 1).as_ref(), Ok(&stored));
+            assert_eq!(decode(&stored, 1), Ok(value));
         }
     }
 
     #[test]
-    fn nested_arrays_and_maps_propagate_the_resource_root() {
-        let nested = sdk(value::ValueType::ArrayValue(ArrayValue {
-            values: vec![sdk(value::ValueType::MapValue(MapValue {
-                fields: HashMap::from([
-                    ("local".to_string(), reference("users/1")),
-                    (
-                        "external_project".to_string(),
-                        sdk(value::ValueType::ReferenceValue(
-                            "projects/other-project/databases/(default)/documents/users/2"
-                                .to_string(),
-                        )),
-                    ),
-                    (
-                        "nested".to_string(),
-                        sdk(value::ValueType::ArrayValue(ArrayValue {
-                            values: vec![sdk(value::ValueType::ReferenceValue(
-                                "projects/p/databases/other-database/documents/users/3".to_string(),
-                            ))],
-                        })),
-                    ),
-                ]),
-            }))],
-        }));
-
-        assert_eq!(
-            decode_field_value(&nested, RESOURCE_ROOT).unwrap(),
-            Value::from(vec![Value::from(BTreeMap::from([
-                (
-                    "local".to_string(),
-                    Value::DocRef(DocRef {
-                        path: "users/1".parse().unwrap()
-                    })
-                ),
-                (
-                    "external_project".to_string(),
-                    Value::Opaque(
-                        "Reference(projects/other-project/databases/(default)/documents/users/2)"
-                            .to_string()
-                    )
-                ),
-                (
-                    "nested".to_string(),
-                    Value::from(vec![Value::Opaque(
-                        "Reference(projects/p/databases/other-database/documents/users/3)"
-                            .to_string()
-                    )])
-                ),
-            ]))])
-        );
-    }
-
-    #[test]
-    fn decode_document_with_exotic_fields_does_not_fail() {
-        let doc = Document {
-            name: format!("{RESOURCE_ROOT}/users/x"),
-            fields: HashMap::from([
-                (
-                    "name".to_string(),
-                    sdk(value::ValueType::StringValue("a".to_string())),
-                ),
-                ("score".to_string(), sdk(value::ValueType::DoubleValue(4.5))),
-                ("ref".to_string(), reference("users/1")),
-                (
-                    "external".to_string(),
-                    sdk(value::ValueType::ReferenceValue(
-                        "projects/other-project/databases/(default)/documents/users/2".to_string(),
-                    )),
-                ),
-            ]),
-            create_time: None,
-            update_time: None,
+    fn a_value_that_scripts_do_not_have_is_opaque() {
+        let reference = |name: &str| {
+            let stored = ValueType::ReferenceValue(name.to_string());
+            (stored, format!("Reference({name})"))
         };
-        let Value::Map(m) = decode_document(&doc, RESOURCE_ROOT).unwrap() else {
-            panic!();
+        for (stored, shown) in [
+            (ValueType::DoubleValue(1.5), "Double(1.5)".to_string()),
+            (
+                ValueType::GeoPointValue(LatLng {
+                    latitude: 35.7,
+                    longitude: 139.7,
+                }),
+                "GeoPoint(35.7, 139.7)".to_string(),
+            ),
+            // A path is only enough for the documents of this database.
+            reference("projects/other/databases/(default)/documents/users/1"),
+            reference("projects/p/databases/other/documents/users/1"),
+            reference("projects/p/databases/(default)/documents-archive/1"),
+        ] {
+            let opaque = Value::Opaque(shown);
+            let nested = sdk(array(vec![sdk(map("f", sdk(stored)))]));
+            let fields = BTreeMap::from([("f".to_string(), opaque.clone())]);
+            assert_eq!(decode(&nested, 2), Ok(vec![fields.into()].into()));
+            let error = encode(&opaque, 2).unwrap_err();
+            assert!(error.contains("unsupported value in emulator write"));
+        }
+    }
+
+    #[test]
+    fn a_value_is_nested_as_deep_as_the_budget_allows() {
+        let nested = |depth| {
+            (0..depth).fold(Value::Nil, |value, level| match level % 2 {
+                0 => vec![value].into(),
+                _ => BTreeMap::from([("f".to_string(), value)]).into(),
+            })
         };
-        assert_eq!(m.get("name"), Some(&Value::from("a")));
-        assert_eq!(
-            m.get("score"),
-            Some(&Value::Opaque("Double(4.5)".to_string()))
-        );
-        assert_eq!(
-            m.get("ref"),
-            Some(&Value::DocRef(DocRef {
-                path: "users/1".parse().unwrap()
-            }))
-        );
-        assert_eq!(
-            m.get("external"),
-            Some(&Value::Opaque(
-                "Reference(projects/other-project/databases/(default)/documents/users/2)"
-                    .to_string()
-            ))
-        );
+        let stored = |depth| {
+            let nil = sdk(ValueType::NullValue(NullValue::NullValue.into()));
+            (0..depth).fold(nil, |value, level| match level % 2 {
+                0 => sdk(array(vec![value])),
+                _ => sdk(map("f", value)),
+            })
+        };
+        assert_eq!(encode(&nested(4), 4), Ok(stored(4)));
+        assert_eq!(decode(&stored(4), 4), Ok(nested(4)));
+        for error in [
+            encode(&nested(5), 4).unwrap_err(),
+            decode(&stored(5), 4).unwrap_err(),
+            // No script made this one. The native stack must hold.
+            decode(&stored(2_000), 4).unwrap_err(),
+        ] {
+            assert!(error.contains("value nesting limit exceeded"), "{error}");
+        }
     }
 
     #[test]
-    fn bytes_encode_and_decode_losslessly_when_nested() {
-        let value = Value::from(vec![Value::from(BTreeMap::from([(
-            "payload".to_string(),
-            Value::Bytes(vec![0x00, 0x7f, 0x80, 0xff].into()),
-        )]))]);
-        let encoded = encode_field_value(&value).unwrap();
-        assert_eq!(decode_field_value(&encoded, RESOURCE_ROOT).unwrap(), value);
+    fn a_document_is_its_fields() {
+        let one = sdk(ValueType::IntegerValue(1));
+        let document = Document {
+            name: format!("{ROOT}/users/1"),
+            fields: HashMap::from([("a".to_string(), one)]),
+            ..Document::default()
+        };
+        let fields = BTreeMap::from([("a".to_string(), Value::Int(1))]);
+        let decoded = decode_document_bounded(&document, ROOT, 0).unwrap();
+        assert_eq!(decoded, Value::from(fields));
     }
 
-    #[test]
-    fn encode_opaque_value_is_rejected_on_write() {
-        let err = encode_field_value(&Value::Opaque("Double(1.5)".to_string())).unwrap_err();
-        assert!(
-            format!("{err}").contains("unsupported value in emulator write"),
-            "{err}"
-        );
+    fn arb_value() -> impl Strategy<Value = Value> {
+        let scalar = prop_oneof![
+            Just(Value::Nil),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(Value::Int),
+            any::<String>().prop_map(Value::from),
+            vec(any::<u8>(), 0..8).prop_map(|bytes| Value::Bytes(bytes.into())),
+            any::<i64>().prop_map(|seconds| Value::Timestamp(Timestamp { seconds })),
+            Just(user()),
+        ];
+        scalar.prop_recursive(4, 64, 8, |inner| {
+            prop_oneof![
+                vec(inner.clone(), 0..8).prop_map(Value::from),
+                btree_map(any::<String>(), inner, 0..8).prop_map(Value::from),
+            ]
+        })
     }
 
-    #[test]
-    fn write_encoder_emits_fully_qualified_reference_for_doc_ref() {
-        let encoded = encode_field_value(&Value::DocRef(DocRef {
-            path: "users/1".parse().unwrap(),
-        }))
-        .unwrap();
-        assert_eq!(
-            encoded.value_type,
-            Some(value::ValueType::ReferenceValue(
-                "projects/p/databases/(default)/documents/users/1".to_string()
-            ))
-        );
+    proptest! {
+        #[test]
+        fn a_value_comes_back_as_it_was(value in arb_value()) {
+            let stored = encode(&value, 4).unwrap();
+            prop_assert_eq!(decode(&stored, 4), Ok(value));
+        }
     }
 }
