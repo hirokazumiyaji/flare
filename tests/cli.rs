@@ -2971,37 +2971,41 @@ fn fl_final_result_respects_max_string_bytes_and_quiet_skips_formatting() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
 }
 
+/// Like the first command in `fl ... | head -1`.
 #[test]
-fn fl_broken_stdout_pipe_exits_cleanly() {
-    use std::io::Read as _;
-    // Child writes many lines of output; we close stdin on our side after
-    // reading the first line, simulating `| head -1`.
-    for args in [
-        &["--help"][..],
-        &["-e", "1"][..],
-        &["-e", "range(20000).each { |i| puts i }"][..],
+fn fl_ends_quietly_when_nobody_reads_its_output() {
+    use std::io::Write as _;
+
+    for (args, input) in [
+        (&["--help"][..], ""),
+        (&["--version"], ""),
+        (&["-e", "1"], ""),
+        (&["-e", "puts(1)"], ""),
+        (&["-e", r#"File.write("/dev/stdout", "1")"#], ""),
+        (&["--repl"], "1"),
+        (&["--repl"], "puts(1)\nputs(2)"),
     ] {
-        let mut child = Command::new(FL_EXE)
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut fl = Command::new(FL_EXE)
             .args(args)
-            .stdout(Stdio::piped())
+            .stdin(Stdio::piped())
+            .stdout(writer)
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn fl");
-        let mut stdout = child.stdout.take().expect("stdout");
-        let mut buf = [0u8; 1];
-        let _ = stdout.read(&mut buf);
-        drop(stdout);
-        let out = child.wait_with_output().expect("wait fl");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !stderr.contains("panicked"),
-            "{args:?}: stderr should not contain a Rust panic: {stderr:?}"
+        fl.stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = fl.wait_with_output().expect("wait fl");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "",
+            "{args:?} {input:?}"
         );
-        assert_ne!(
-            out.status.code(),
-            Some(101),
-            "{args:?}: must not exit with Rust's panic code 101"
-        );
+        assert!(out.status.success(), "{args:?} {input:?}: {}", out.status);
     }
 }
 

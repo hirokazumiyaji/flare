@@ -12,7 +12,7 @@ use rustyline::validate::Validator;
 use rustyline::{Config, Context, Editor, Helper};
 
 use crate::auth::mentions_sign_in;
-use crate::error::{FlareError, Span};
+use crate::error::{is_output_closed, FlareError, Span};
 use crate::firestore::Firestore;
 use crate::lexer::{lex_spanned_with_limits, Token};
 use crate::limits::ParserLimits;
@@ -541,7 +541,7 @@ fn take_line<F: Firestore, S: Storage>(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     quiet: bool,
-) -> std::io::Result<bool> {
+) -> Result<bool, Box<dyn Error>> {
     if !buffer.is_empty() {
         buffer.push('\n');
     }
@@ -573,6 +573,7 @@ fn take_line<F: Firestore, S: Storage>(
             Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
             Err(err) => writeln!(stderr, "error: {err}")?,
         },
+        Err(err) if is_output_closed(&*err) => return Err(err),
         Err(err) => {
             writeln!(stderr, "error: {err}")?;
             if let Some(hint) = follow_up_hint(&input) {
