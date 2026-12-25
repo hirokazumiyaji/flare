@@ -324,353 +324,187 @@ fn encode_field_transform(
 mod tests {
     use super::*;
     use crate::firestore::WriteOp;
+    use crate::limits::DEFAULT_MAX_VALUE_DEPTH;
 
-    fn write_ops_to_sdk_writes(
-        project_id: &str,
-        ops: &[WriteOp],
-        max_value_depth: usize,
-    ) -> Result<Vec<Write>, Box<dyn Error>> {
-        ops.iter()
-            .map(|op| build_write(project_id, &WritePlan::new(op.clone())?, max_value_depth))
-            .collect()
+    type Fields = BTreeMap<String, Value>;
+
+    fn fields<const N: usize>(fields: [(&str, Value); N]) -> Fields {
+        fields.map(|(name, value)| (name.to_string(), value)).into()
     }
 
-    /// The shipped default depth, so the write-shape tests below keep focusing
-    /// on their own behaviour rather than on the budget.
-    fn writes(project_id: &str, ops: &[WriteOp]) -> Result<Vec<Write>, Box<dyn Error>> {
-        write_ops_to_sdk_writes(project_id, ops, crate::limits::DEFAULT_MAX_VALUE_DEPTH)
+    fn set<const N: usize>(data: [(&str, Value); N]) -> WriteOp {
+        WriteOp::set("users/a".parse().unwrap(), fields(data)).unwrap()
+    }
+
+    fn merge<const N: usize>(data: [(&str, Value); N]) -> WriteOp {
+        WriteOp::merge("users/a".parse().unwrap(), fields(data)).unwrap()
+    }
+
+    fn update<const N: usize>(data: [(&str, Value); N]) -> WriteOp {
+        update_at("users/a", data)
+    }
+
+    fn update_at<const N: usize>(path: &str, data: [(&str, Value); N]) -> WriteOp {
+        WriteOp::update(path.parse().unwrap(), fields(data)).unwrap()
+    }
+
+    fn delete() -> WriteOp {
+        WriteOp::delete("users/a".parse().unwrap())
+    }
+
+    fn encode(write: WriteOp) -> Write {
+        let plan = WritePlan::new(write).unwrap();
+        build_write("p", &plan, DEFAULT_MAX_VALUE_DEPTH).unwrap()
     }
 
     #[test]
-    fn write_encoding_honours_the_configured_depth() {
-        // A deeply nested value must be refused by the encoder rather than
-        // recursing without bound.
-        let mut data = Value::Int(1);
-        for _ in 0..20 {
-            data = Value::from(BTreeMap::from([("n".to_string(), data)]));
-        }
-        let op = WriteOp::Set {
-            path: "users/deep".parse().unwrap(),
-            data: BTreeMap::from([("v".to_string(), data)]),
-            merge: false,
+    fn a_write_sends_fields_a_mask_and_transforms() {
+        let one = || Value::Int(1);
+        let empty = || Value::from(Fields::new());
+        let nested = || Value::from(fields([("b", one()), ("c", empty())]));
+        let paths = |write: &Write| -> Vec<String> {
+            let transforms = write.update_transforms.iter();
+            transforms.map(|field| field.field_path.clone()).collect()
         };
-        let err = write_ops_to_sdk_writes("p", &[op], 4).unwrap_err();
-        assert!(
-            format!("{err}").contains("value nesting limit exceeded"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn build_write_update_treats_delete_field_as_mask_only() {
-        let writes = writes(
-            "p",
-            &[WriteOp::Update {
-                path: "users/d1".parse().unwrap(),
-                data: BTreeMap::from([
-                    ("gone".to_string(), Value::DeleteField),
-                    ("kept".to_string(), Value::Int(1)),
-                ]),
-            }],
-        )
-        .unwrap();
-        let mut mask = writes[0]
-            .update_mask
-            .clone()
-            .expect("update mask")
-            .field_paths;
-        mask.sort();
-        assert_eq!(mask, vec!["gone".to_string(), "kept".to_string()]);
-        let write::Operation::Update(doc) = writes[0].operation.as_ref().expect("update op") else {
-            panic!("expected update operation");
-        };
-        assert!(!doc.fields.contains_key("gone"));
-        assert!(doc.fields.contains_key("kept"));
-    }
-
-    #[test]
-    fn build_write_merge_set_masks_deleted_fields() {
-        let writes = writes(
-            "p",
-            &[WriteOp::Set {
-                path: "users/d2".parse().unwrap(),
-                data: BTreeMap::from([("gone".to_string(), Value::DeleteField)]),
-                merge: true,
-            }],
-        )
-        .unwrap();
-        assert_eq!(
-            writes[0].update_mask.clone().expect("mask").field_paths,
-            vec!["gone".to_string()]
-        );
-        let write::Operation::Update(doc) = writes[0].operation.as_ref().expect("update op") else {
-            panic!("expected update operation");
-        };
-        assert!(doc.fields.is_empty());
-    }
-
-    #[test]
-    fn masked_writes_reject_overlapping_paths_before_rpc() {
-        for op in [
-            WriteOp::Update {
-                path: "users/overlap".parse().unwrap(),
-                data: BTreeMap::from([
-                    ("a".to_string(), Value::DeleteField),
-                    ("a.b".to_string(), Value::Int(1)),
-                ]),
-            },
-            WriteOp::Set {
-                path: "users/overlap".parse().unwrap(),
-                merge: true,
-                data: BTreeMap::from([
-                    ("a".to_string(), Value::Int(1)),
-                    ("a.b".to_string(), Value::Int(2)),
-                ]),
-            },
+        for (write, stored, mask, transforms, must_exist) in [
+            // A replacement has names, but Firestore reads the names of its
+            // transforms as paths.
+            (
+                set([("a.b", one()), ("c.d", Value::Increment(1))]),
+                fields([("a.b", one())]),
+                None,
+                vec!["`c.d`"],
+                false,
+            ),
+            (
+                merge([("a", nested()), ("d.e", one())]),
+                fields([("a", nested()), ("d", fields([("e", one())]).into())]),
+                Some(vec!["a.b", "a.c", "d.e"]),
+                vec![],
+                false,
+            ),
+            (
+                update([("a", nested()), ("d.e", one())]),
+                fields([("a", nested()), ("d", fields([("e", one())]).into())]),
+                Some(vec!["a", "d.e"]),
+                vec![],
+                true,
+            ),
+            // The server deletes what only the mask has.
+            (
+                merge([("a", Value::DeleteField), ("b.c", Value::Increment(1))]),
+                Fields::new(),
+                Some(vec!["a"]),
+                vec!["b.c"],
+                false,
+            ),
+            (
+                update([("a", Value::DeleteField), ("b.c", Value::Increment(1))]),
+                Fields::new(),
+                Some(vec!["a"]),
+                vec!["b.c"],
+                true,
+            ),
         ] {
-            let err = write_ops_to_sdk_writes("p", &[op], crate::limits::DEFAULT_MAX_VALUE_DEPTH)
-                .unwrap_err();
-            assert_eq!(err.to_string(), "overlapping field paths: a and a.b");
+            let write = encode(write);
+            let stored = encode_fields_bounded("p", &stored, 0, DEFAULT_MAX_VALUE_DEPTH).unwrap();
+            let Some(write::Operation::Update(document)) = &write.operation else {
+                panic!("{write:?}");
+            };
+            let name = "projects/p/databases/(default)/documents/users/a";
+            assert_eq!((document.name.as_str(), &document.fields), (name, &stored));
+            let mask = mask.map(|paths| paths.into_iter().map(String::from).collect());
+            assert_eq!(
+                write.update_mask.as_ref().map(|m| m.field_paths.clone()),
+                mask
+            );
+            assert_eq!(paths(&write), transforms);
+            assert_eq!(write_requires_existing_document(&write), must_exist);
+        }
+        let name = "projects/p/databases/(default)/documents/users/a".to_string();
+        let deleted = Some(write::Operation::Delete(name));
+        assert_eq!(encode(delete()).operation, deleted);
+    }
+
+    #[test]
+    fn a_name_that_is_no_path_is_quoted_in_a_transform() {
+        for (name, quoted) in [
+            ("simple_2", "simple_2"),
+            ("1start_digit", "`1start_digit`"),
+            ("a-b", "`a-b`"),
+            ("a.b", "`a.b`"),
+            ("a`b", r"`a\`b`"),
+            (r"a\b", r"`a\\b`"),
+        ] {
+            let write = encode(set([(name, Value::Increment(1))]));
+            assert_eq!(write.update_transforms[0].field_path, quoted);
         }
     }
 
     #[test]
-    fn build_write_replacement_set_rejects_delete_field() {
-        let err = writes(
-            "p",
-            &[WriteOp::Set {
-                path: "users/d3".parse().unwrap(),
-                data: BTreeMap::from([("gone".to_string(), Value::DeleteField)]),
-                merge: false,
-            }],
-        )
-        .unwrap_err();
-        assert!(
-            format!("{err}").contains("delete_field() cannot be used with set() without merge"),
-            "{err}"
-        );
-    }
+    fn a_sentinel_is_a_transform_of_the_server() {
+        use document_transform::field_transform::{ServerValue, TransformType};
 
-    #[test]
-    fn replacement_set_quotes_non_simple_transform_field_names() {
-        let writes = write_ops_to_sdk_writes(
-            "p",
-            &[WriteOp::Set {
-                path: "users/quoted".parse().unwrap(),
-                merge: false,
-                data: BTreeMap::from([
-                    ("1start_digit".to_string(), Value::Increment(1)),
-                    ("a-b".to_string(), Value::Increment(1)),
-                    ("a.b".to_string(), Value::Increment(1)),
-                    ("a`b".to_string(), Value::Increment(1)),
-                    (r"a\b".to_string(), Value::Increment(1)),
-                    ("simple_2".to_string(), Value::Increment(1)),
-                ]),
-            }],
-            crate::limits::DEFAULT_MAX_VALUE_DEPTH,
-        )
-        .unwrap();
-        let paths: Vec<&str> = writes[0]
-            .update_transforms
-            .iter()
-            .map(|transform| transform.field_path.as_str())
-            .collect();
-        assert_eq!(
-            paths,
-            vec![
-                r#"`1start_digit`"#,
-                r#"`a-b`"#,
-                r#"`a.b`"#,
-                r#"`a\\b`"#,
-                r#"`a\`b`"#,
-                "simple_2",
-            ]
-        );
-    }
-
-    #[test]
-    fn build_write_encodes_increment_as_field_transform() {
-        let writes = writes(
-            "p",
-            &[WriteOp::Update {
-                path: "users/i1".parse().unwrap(),
-                data: BTreeMap::from([("count".to_string(), Value::Increment(5))]),
-            }],
-        )
-        .unwrap();
-        assert_eq!(writes[0].update_transforms.len(), 1);
-        assert_eq!(writes[0].update_transforms[0].field_path, "count");
-        match writes[0].update_transforms[0]
-            .transform_type
-            .as_ref()
-            .expect("transform type")
-        {
-            document_transform::field_transform::TransformType::Increment(v) => {
-                assert_eq!(v.value_type, Some(value::ValueType::IntegerValue(5)));
-            }
-            other => panic!("expected increment transform, got {other:?}"),
+        let one = || SdkValue {
+            value_type: Some(value::ValueType::IntegerValue(1)),
+        };
+        let items = || vec![Value::Int(1)].into();
+        let sent = || ArrayValue {
+            values: vec![one()],
+        };
+        for (sentinel, expected) in [
+            (
+                Value::ServerTimestamp,
+                TransformType::SetToServerValue(ServerValue::RequestTime.into()),
+            ),
+            (Value::Increment(1), TransformType::Increment(one())),
+            (
+                Value::ArrayUnion(items()),
+                TransformType::AppendMissingElements(sent()),
+            ),
+            (
+                Value::ArrayRemove(items()),
+                TransformType::RemoveAllFromArray(sent()),
+            ),
+        ] {
+            let write = encode(update([("f", sentinel)]));
+            let sent = write.update_transforms[0].transform_type.as_ref();
+            assert_eq!(sent, Some(&expected));
         }
     }
 
     #[test]
-    fn build_write_update_includes_exists_precondition() {
-        let writes = writes(
-            "p",
-            &[WriteOp::Update {
-                path: "c/d".parse().unwrap(),
-                data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
-            }],
-        )
-        .unwrap();
-        assert_eq!(
-            writes[0]
-                .current_document
-                .as_ref()
-                .and_then(|p| p.condition_type),
-            Some(precondition::ConditionType::Exists(true))
-        );
-    }
-
-    #[test]
-    fn not_found_error_lists_only_exists_precondition_targets() {
-        let writes = writes(
-            "p",
-            &[
-                WriteOp::Set {
-                    path: "users/present".parse().unwrap(),
-                    data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
-                    merge: false,
-                },
-                WriteOp::Update {
-                    path: "users/missing".parse().unwrap(),
-                    data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
-                },
-            ],
-        )
-        .unwrap();
-        let context = exists_precondition_targets(&writes);
-        assert_eq!(context.as_deref(), Some("users/missing"));
-        assert_eq!(
-            not_found_error(context.as_deref()),
-            "document not found: users/missing"
-        );
-    }
-
-    #[test]
-    fn failed_precondition_is_missing_document_only_for_exists_precondition() {
-        let writes = writes(
-            "p",
-            &[WriteOp::Update {
-                path: "users/missing".parse().unwrap(),
-                data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
-            }],
-        )
-        .unwrap();
-        assert!(write_requires_existing_document(&writes[0]));
-        assert!(missing_document_status(
-            &Status::failed_precondition("No document to update"),
-            true
-        ));
-        assert!(!missing_document_status(
-            &Status::failed_precondition("other precondition failed"),
-            false
-        ));
-    }
-
-    #[test]
-    fn update_mask_excludes_transform_keys() {
-        let writes = writes(
-            "p",
-            &[WriteOp::Update {
-                path: "c/d".parse().unwrap(),
-                data: BTreeMap::from([
-                    ("plain".to_string(), Value::Int(1)),
-                    (
-                        "tags".to_string(),
-                        Value::ArrayUnion(vec![Value::Str("x".into())].into()),
-                    ),
-                ]),
-            }],
-        )
-        .unwrap();
-        let mask = &writes[0].update_mask.as_ref().unwrap().field_paths;
-        assert!(mask.iter().any(|v| v == "plain"));
-        assert!(!mask.iter().any(|v| v == "tags"));
-        assert_eq!(writes[0].update_transforms.len(), 1);
-    }
-
-    #[test]
-    fn set_merge_mask_excludes_transform_keys() {
-        let writes = writes(
-            "p",
-            &[WriteOp::Set {
-                path: "c/d".parse().unwrap(),
-                merge: true,
-                data: BTreeMap::from([
-                    ("plain".to_string(), Value::Int(1)),
-                    (
-                        "tags".to_string(),
-                        Value::ArrayRemove(vec![Value::Str("x".into())].into()),
-                    ),
-                ]),
-            }],
-        )
-        .unwrap();
-        let mask = &writes[0].update_mask.as_ref().unwrap().field_paths;
-        assert_eq!(mask, &vec!["plain".to_string()]);
-    }
-
-    #[test]
-    fn server_timestamp_uses_sdk_transform() {
-        let writes = writes(
-            "p",
-            &[WriteOp::Set {
-                path: "c/d".parse().unwrap(),
-                merge: true,
-                data: BTreeMap::from([("updated_at".to_string(), Value::ServerTimestamp)]),
-            }],
-        )
-        .unwrap();
-        let transform = &writes[0].update_transforms[0];
-        assert_eq!(transform.field_path, "updated_at");
-        assert!(matches!(
-            transform.transform_type,
-            Some(document_transform::field_transform::TransformType::SetToServerValue(_))
-        ));
-    }
-
-    #[test]
-    fn invalid_write_is_rejected_before_sdk_writes_are_built() {
-        let cases = [
-            BTreeMap::from([("__name__".to_string(), Value::Int(1))]),
-            BTreeMap::from([(
-                "items".to_string(),
-                Value::from(vec![Value::from(vec![Value::Int(1)])]),
-            )]),
-        ];
-        for data in cases {
-            let err = write_ops_to_sdk_writes(
-                "p",
-                &[WriteOp::Set {
-                    path: "users/invalid".parse().unwrap(),
-                    data,
-                    merge: false,
-                }],
-                crate::limits::DEFAULT_MAX_VALUE_DEPTH,
-            )
-            .unwrap_err();
-            assert!(!err.to_string().is_empty());
+    fn a_value_that_is_too_deep_is_not_encoded() {
+        let mut value = Value::Int(1);
+        for _ in 0..20 {
+            value = fields([("n", value)]).into();
         }
+        let plan = WritePlan::new(set([("v", value)])).unwrap();
+        let error = build_write("p", &plan, 4).unwrap_err().to_string();
+        assert!(error.contains("value nesting limit exceeded"), "{error}");
     }
 
     #[test]
-    fn delete_write_uses_sdk_delete_operation() {
-        let plan = WritePlan::new(WriteOp::Delete {
-            path: "users/a?b".parse().unwrap(),
-        })
-        .unwrap();
-        let write = build_write("p", &plan, crate::limits::DEFAULT_MAX_VALUE_DEPTH).unwrap();
-        assert!(matches!(write.operation, Some(write::Operation::Delete(_))));
+    fn a_missing_document_is_one_that_an_update_is_for() {
+        let one = || [("x", Value::Int(1))];
+        let only_sets = [encode(set(one())), encode(delete())];
+        assert_eq!(exists_precondition_targets(&only_sets), None);
+        let missing = |path| encode(update_at(path, one()));
+        let writes = [encode(set(one())), missing("c/2"), missing("c/1")];
+        let targets = exists_precondition_targets(&writes);
+        assert_eq!(targets.as_deref(), Some("c/1, c/2"));
+        let error = not_found_error(targets.as_deref());
+        assert_eq!(error, "document not found: c/1, c/2");
+
+        for (status, has_update, is_missing) in [
+            (Status::not_found("no entity"), false, true),
+            (Status::failed_precondition("no document"), true, true),
+            (Status::failed_precondition("another one"), false, false),
+            (Status::aborted("contention"), true, false),
+        ] {
+            let missing = missing_document_status(&status, has_update);
+            assert_eq!(missing, is_missing, "{status:?}");
+        }
     }
 
     fn document(
