@@ -1021,43 +1021,20 @@ fn batch_with_failing_update_persists_nothing() {
 }
 
 #[test]
-fn nested_batch_is_rejected() {
-    let err = run_script("batch { batch { set(\"users/n\", {x: 1}) } }").unwrap_err();
-    assert_eq!(
-        format!("{err}"),
-        "1:9: nested batch is not allowed",
-        "{err}"
-    );
-}
-
-#[test]
-fn nested_transaction_is_rejected() {
-    let err = run_script("transaction { transaction { set(\"users/n\", {x: 1}) } }").unwrap_err();
-    assert_eq!(
-        format!("{err}"),
-        "1:15: nested transaction is not allowed",
-        "{err}"
-    );
-}
-
-#[test]
-fn batch_inside_transaction_is_rejected() {
-    let err = run_script("transaction { batch { set(\"users/n\", {x: 1}) } }").unwrap_err();
-    assert_eq!(
-        format!("{err}"),
-        "1:15: nested batch is not allowed",
-        "{err}"
-    );
-}
-
-#[test]
-fn transaction_inside_batch_is_rejected() {
-    let err = run_script("batch { transaction { set(\"users/n\", {x: 1}) } }").unwrap_err();
-    assert_eq!(
-        format!("{err}"),
-        "1:9: nested transaction is not allowed",
-        "{err}"
-    );
+fn a_block_cannot_open_another_one() {
+    for outer in ["batch", "transaction"] {
+        for inner in ["batch", "transaction"] {
+            let mut runtime = Runtime::new(InMemoryFirestore::default());
+            let script = format!("{outer} {{ {inner} {{ set(\"users/n\", {{x: 1}}) }} }}");
+            let column = outer.len() + 4;
+            assert_eq!(
+                run_in(&mut runtime, &script).unwrap_err().to_string(),
+                format!("1:{column}: nested {inner} is not allowed")
+            );
+            // The backend is ready for the next one.
+            run_in(&mut runtime, "transaction { }").unwrap();
+        }
+    }
 }
 
 #[test]
