@@ -20,9 +20,10 @@ use gcloud_sdk::google::firestore::v1::{
 use gcloud_sdk::tonic::{Code, Request};
 
 use super::plan::WritePlan;
-use super::{Firestore, Page, PreparedQuery, QueryCandidates, WriteOp};
+use super::{Firestore, PreparedQuery, QueryCandidates, WriteOp};
 use crate::domain::accounting::TreeBudget;
 use crate::domain::paths::DocumentPath;
+use crate::domain::query::Page;
 use crate::limits::{RuntimeLimits, ValueLimits};
 use crate::value::{QueryFilter, QueryOp, QueryRef, QuerySource, Shared, Timestamp, Value};
 

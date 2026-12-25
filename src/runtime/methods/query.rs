@@ -1,8 +1,9 @@
 use std::error::Error;
 
 use crate::domain::paths::QueryFieldPath;
+use crate::domain::query::validate_query_filter;
 use crate::error::BudgetError;
-use crate::firestore::{validate_query_filter, QueryCandidates, QueryResultLimitExceeded};
+use crate::firestore::{QueryCandidates, QueryResultLimitExceeded};
 use crate::runtime::contract::CallContract;
 use crate::runtime::evaluator::Evaluator;
 use crate::runtime::{backend_err, expect_int, expect_string, reject_non_document_value, wrap_doc};
