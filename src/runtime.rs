@@ -244,10 +244,9 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         self.state.repl_mode
     }
 
-    /// Returns `true` if the last `run` invoked a sensitive auth builtin
-    /// (`auth_sign_in`, `auth_sign_up`, or their `Auth.*` method dispatch) —
-    /// used by the REPL to skip persisting that input to history after a
-    /// wrapper function hid the literal method name.
+    /// Whether the last `run` called `auth_sign_in`, `auth_sign_up`, or a
+    /// function or method named `sign_in` or `sign_up`. The REPL then leaves
+    /// its input out of the history, because a function can hide such a call.
     pub fn took_sensitive_auth_call(&self) -> bool {
         self.state.sensitive_auth_called
     }
@@ -711,8 +710,6 @@ pub(crate) fn backend_err(e: Box<dyn Error>) -> Box<dyn Error> {
     FlareError::backend(e.to_string()).into()
 }
 
-/// eval 失敗時にトップレベル文の位置を付与する。既に span を持つ
-/// FlareError (lex/parse/backendで付与済み)はそのまま通し、
 /// eval 失敗時にトップレベル文の位置を付与する。既に span を持つ
 /// FlareError (lex/parse/backendで付与済み)はそのまま通し、
 /// span なしの FlareError と String 系エラーは Runtime として包む。

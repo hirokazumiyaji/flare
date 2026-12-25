@@ -57,13 +57,11 @@ use crate::runtime::builtins::{
     is_builtin_name, lookup_global_builtin, lookup_module_builtin, BuiltinSpec,
 };
 use crate::runtime::contract::{
-    keyword_names, positional_arg_count, validate_call_contract, validate_func_params,
-    validate_unique_keywords, validate_user_call_contract,
+    validate_call_contract, validate_func_params, validate_unique_keywords,
+    validate_user_call_contract,
 };
 use crate::runtime::error::RuntimeError;
-use crate::runtime::methods::{
-    eval_method_call, required_service_for_method, validate_method_call,
-};
+use crate::runtime::methods::{eval_method_call, method_call_label, method_contract};
 use crate::services::ServiceAccess;
 use crate::value::{self, BuiltinModule, UserFunc};
 
@@ -1069,115 +1067,72 @@ impl Evaluator<'_> {
         block: Option<&Block>,
         call_span: Span,
     ) -> Result<ExecFlow, Box<dyn Error>> {
-        {
-            // The runtime history filter must observe every attempt to dispatch
-            // a credential-bearing auth builtin, before keyword/contract,
-            // type, validation, or service checks can fail.
-            if receiver.is_none()
-                && lookup_global_builtin(name).is_some_and(is_sensitive_auth_builtin)
-            {
-                self.sensitive_auth_called = true;
+        // Before anything can fail: the REPL must not keep a line with a password.
+        self.sensitive_auth_called |= is_sensitive_auth_call(name);
+
+        // Everything that does not depend on the values of the arguments is
+        // checked before they are evaluated: a call that cannot run must not
+        // have their side effects.
+        validate_unique_keywords(args)?;
+        let receiver = match receiver {
+            Some(expr) => match self.eval_expr(expr)? {
+                ExecFlow::Value(value) => Some(value),
+                flow @ ExecFlow::Return(_) => return Ok(flow),
+            },
+            None => None,
+        };
+        let builtin = match &receiver {
+            Some(Value::Module(module)) => lookup_module_builtin(*module, name),
+            Some(_) => None,
+            None => lookup_global_builtin(name),
+        };
+        let callee = match (receiver, builtin) {
+            (receiver, Some(spec)) => {
+                let label = || match &receiver {
+                    Some(module) => method_call_label(module, name),
+                    None => name.to_string(),
+                };
+                validate_call_contract(label, &spec.contract, args, block)?;
+                Callee::Builtin(spec)
             }
-            // Validate the call shape before evaluating argument
-            // expressions.  Invalid calls must not be able to perform
-            // writes (or other side effects) before their contract error
-            // is reported.  Keyword values are irrelevant for this
-            // pre-check; only their names and arity are needed.
-            // A receiver is the first expression in a method call.  Keep
-            // this evaluation here (rather than in `eval_call`) so a
-            // receiver failure is returned before any argument expression
-            // can run.
-            validate_unique_keywords(args)?;
-            let receiver_value = match receiver {
-                Some(expr) => match self.eval_expr(expr)? {
-                    ExecFlow::Value(value) => Some(value),
-                    flow @ ExecFlow::Return(_) => return Ok(flow),
-                },
-                None => None,
-            };
-            let has_keywords = args.iter().any(|a| matches!(a, CallArg::Keyword { .. }));
-            let keyword_names = if has_keywords {
-                keyword_names(args)
-            } else {
-                BTreeMap::new()
-            };
-            let spec = if let Some(rec @ Value::Module(module)) = receiver_value.as_ref() {
-                match lookup_module_builtin(*module, name) {
-                    Some(spec) => {
-                        if is_sensitive_auth_builtin(spec) {
-                            self.sensitive_auth_called = true;
-                        }
-                        let label = format!("{}.{name}", module.name());
-                        validate_call_contract(
-                            &label,
-                            positional_arg_count(args),
-                            &keyword_names,
-                            block,
-                            spec.contract,
-                        )?;
-                        Some(spec)
-                    }
-                    None => {
-                        validate_method_call(
-                            rec,
-                            name,
-                            positional_arg_count(args),
-                            &keyword_names,
-                            block,
-                        )?;
-                        None
-                    }
-                }
-            } else if let Some(rec) = receiver_value.as_ref() {
-                validate_method_call(rec, name, positional_arg_count(args), &keyword_names, block)?;
-                None
-            } else if let Some(spec) = lookup_global_builtin(name) {
-                if is_sensitive_auth_builtin(spec) {
-                    self.sensitive_auth_called = true;
-                }
-                validate_call_contract(
-                    name,
-                    positional_arg_count(args),
-                    &keyword_names,
-                    block,
-                    spec.contract,
-                )?;
-                Some(spec)
-            } else {
-                let Some(var) = self.get_var(name) else {
-                    return Err(RuntimeError::UndefinedFunction(name.to_string()).into());
-                };
-                let Value::Func(func) = var else {
-                    return Err(
-                        RuntimeError::CannotCallNonFunction(var.type_name().to_string()).into(),
-                    );
-                };
+            (Some(receiver), None) => {
+                let label = || method_call_label(&receiver, name);
+                validate_call_contract(label, method_contract(&receiver, name)?, args, block)?;
+                Callee::Method(receiver)
+            }
+            (None, None) => {
+                let func = self.function(name)?;
                 validate_user_call_contract(name, &func.params, args, block)?;
-                None
-            };
-
-            let required_service = spec.and_then(|spec| spec.required_service).or_else(|| {
-                receiver_value
-                    .as_ref()
-                    .and_then(|receiver| required_service_for_method(receiver, name))
-            });
-            if let Some(service) = required_service {
-                self.require_service(service)?;
+                Callee::Function(func)
             }
-            // Before the arguments are evaluated: a call that the open block
-            // does not allow must not have their side effects.
-            if let Some(operation) = staging_operation(receiver_value.as_ref(), name, spec) {
-                self.staging.check(operation)?;
-            }
+        };
+        if let Some(service) = callee.service(name) {
+            self.require_service(service)?;
+        }
+        if let Some(operation) = callee.operation(name) {
+            self.staging.check(operation)?;
+        }
 
-            // `args` is one ordered sequence; splitting it into
-            // positional/keyword collections for binding must not change
-            // the order in which the expressions above are evaluated.
-            let call_args = match self.eval_call_args(args)? {
-                ControlFlow::Continue(pair) => pair,
-                ControlFlow::Break(flow) => return Ok(flow),
-            };
-            self.eval_call(receiver_value, name, spec, call_args, block, call_span)
+        let (args, kwargs) = match self.eval_call_args(args)? {
+            ControlFlow::Continue(values) => values,
+            ControlFlow::Break(flow) => return Ok(flow),
+        };
+        match callee {
+            Callee::Builtin(spec) => (spec.handler)(self, args, kwargs, block),
+            Callee::Method(receiver) => eval_method_call(self, receiver, name, args, block),
+            Callee::Function(func) => self
+                .call_user_func(&func, args, kwargs)
+                .map_err(|e| add_call_frame(e, name, call_span)),
+        }
+    }
+
+    fn function(&self, name: &str) -> Result<Arc<UserFunc>, RuntimeError> {
+        match self.get_var(name) {
+            Some(Value::Func(func)) => Ok(Arc::clone(func)),
+            Some(other) => Err(RuntimeError::CannotCallNonFunction(
+                other.type_name().to_string(),
+            )),
+            None => Err(RuntimeError::UndefinedFunction(name.to_string())),
         }
     }
 
@@ -1246,38 +1201,6 @@ impl Evaluator<'_> {
         Ok(ControlFlow::Continue((argv, kw)))
     }
 
-    pub(super) fn eval_call(
-        &mut self,
-        receiver: Option<Value>,
-        name: &str,
-        spec: Option<&BuiltinSpec>,
-        (args, kwargs): CallArgValues,
-        block: Option<&Block>,
-        call_span: Span,
-    ) -> Result<ExecFlow, Box<dyn Error>> {
-        if let Some(rec) = receiver {
-            if let (Value::Module(_), Some(spec)) = (&rec, spec) {
-                return (spec.handler)(self, args, kwargs, block);
-            }
-            return eval_method_call(self, rec, name, args, block);
-        }
-
-        // ビルトインはテーブル駆動で引く。ユーザー定義より優先されるため、
-        // 同名の fn 定義は `Stmt::Def` 側でエラーにする(is_builtin_name)。
-        if let Some(spec) = spec.or_else(|| lookup_global_builtin(name)) {
-            return (spec.handler)(self, args, kwargs, block);
-        }
-
-        let Some(var) = self.get_var(name).cloned() else {
-            return Err(RuntimeError::UndefinedFunction(name.to_string()).into());
-        };
-        let Value::Func(func) = var else {
-            return Err(RuntimeError::CannotCallNonFunction(var.type_name().to_string()).into());
-        };
-        self.call_user_func(&func, args, kwargs)
-            .map_err(|e| add_call_frame(e, name, call_span))
-    }
-
     pub(super) fn call_user_func(
         &mut self,
         func: &UserFunc,
@@ -1335,8 +1258,8 @@ impl Evaluator<'_> {
         for (param, value) in block.params.iter().zip(args) {
             scope.runtime.set_var(param, value)?;
         }
-        // `call_block` propagates Return to its caller (unlike `eval_call`,
-        // which consumes it): the `each`/`map` dispatch decides per item.
+        // `call_block` propagates Return to its caller (unlike a call of a
+        // function, which consumes it): the `each`/`map` dispatch decides per item.
         let result = scope.runtime.eval_block(&block.body);
         drop(scope);
         result
@@ -1375,29 +1298,54 @@ impl Evaluator<'_> {
     }
 }
 
-fn is_sensitive_auth_builtin(spec: &BuiltinSpec) -> bool {
-    spec.module == Some(BuiltinModule::Auth) && matches!(spec.method, "sign_in" | "sign_up")
+/// Whether a function or a method of this name takes a password.
+fn is_sensitive_auth_call(name: &str) -> bool {
+    matches!(
+        name,
+        "auth_sign_in" | "auth_sign_up" | "sign_in" | "sign_up"
+    )
 }
 
-/// What a call does that not every block allows.
-fn staging_operation(
-    receiver: Option<&Value>,
-    name: &str,
-    spec: Option<&BuiltinSpec>,
-) -> Option<Operation> {
-    let Some(spec) = spec else {
-        let is_query = matches!(
-            receiver,
-            Some(Value::CollectionRef(_) | Value::CollectionGroupRef(_) | Value::QueryRef(_))
-        );
-        return (is_query && matches!(name, "get" | "count")).then_some(Operation::Query);
-    };
-    match (spec.module?, spec.method) {
-        (BuiltinModule::Storage, _) => Some(Operation::Storage),
-        (BuiltinModule::Firestore, "batch") => Some(Operation::Open(BlockKind::Batch)),
-        (BuiltinModule::Firestore, "transaction") => Some(Operation::Open(BlockKind::Transaction)),
-        (BuiltinModule::Firestore, "get") => Some(Operation::Get),
-        _ => None,
+/// What a call runs.
+enum Callee {
+    Builtin(&'static BuiltinSpec),
+    /// A method of this receiver.
+    Method(Value),
+    Function(Arc<UserFunc>),
+}
+
+impl Callee {
+    /// The service without which the call cannot run.
+    fn service(&self, name: &str) -> Option<ServiceId> {
+        match self {
+            Self::Builtin(spec) => spec.required_service,
+            _ => self.runs_query(name).then_some(ServiceId::Firestore),
+        }
+    }
+
+    /// What the call does that not every block allows.
+    fn operation(&self, name: &str) -> Option<Operation> {
+        let Self::Builtin(spec) = self else {
+            return self.runs_query(name).then_some(Operation::Query);
+        };
+        match (spec.module?, spec.method) {
+            (BuiltinModule::Storage, _) => Some(Operation::Storage),
+            (BuiltinModule::Firestore, "batch") => Some(Operation::Open(BlockKind::Batch)),
+            (BuiltinModule::Firestore, "transaction") => {
+                Some(Operation::Open(BlockKind::Transaction))
+            }
+            (BuiltinModule::Firestore, "get") => Some(Operation::Get),
+            _ => None,
+        }
+    }
+
+    fn runs_query(&self, name: &str) -> bool {
+        matches!(
+            self,
+            Self::Method(
+                Value::CollectionRef(_) | Value::CollectionGroupRef(_) | Value::QueryRef(_)
+            )
+        ) && matches!(name, "get" | "count")
     }
 }
 
