@@ -9,6 +9,7 @@ use serde::de::{
 use serde::ser::{Error as _SerError, Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use crate::ast::Block;
+use crate::domain::accounting::{CostLimits, TreeBudget, ValueCost};
 use crate::error::BudgetError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::expect_string;
@@ -93,65 +94,6 @@ impl ParseBudget {
         if let Some(limit) = self.max_bytes {
             if self.bytes > limit {
                 return Err(self.exceed(format!("value byte limit exceeded (max {limit})")));
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Incremental limits for `CSV.parse`: the root array exists from the start,
-/// and every cloned header key / cell string is charged before it is built so
-/// repeated headers cannot amplify a small input past `max_value_bytes`.
-struct CsvParseBudget {
-    nodes: usize,
-    bytes: usize,
-    max_nodes: Option<usize>,
-    max_string_bytes: Option<usize>,
-    max_value_bytes: Option<usize>,
-}
-
-impl CsvParseBudget {
-    fn new(rt: &Evaluator<'_>) -> Self {
-        Self {
-            nodes: 1,
-            bytes: 0,
-            max_nodes: rt.state.limits.max_value_nodes,
-            max_string_bytes: rt.state.limits.max_string_bytes,
-            max_value_bytes: rt.state.limits.max_value_bytes,
-        }
-    }
-
-    fn charge_node(&mut self) -> Result<(), Box<dyn Error>> {
-        self.nodes = self.nodes.saturating_add(1);
-        if let Some(limit) = self.max_nodes {
-            if self.nodes > limit {
-                return Err(BudgetError::new(format!(
-                    "resource limit exceeded: max value nodes ({limit})"
-                ))
-                .into());
-            }
-        }
-        Ok(())
-    }
-
-    fn check_string(&self, len: usize) -> Result<(), Box<dyn Error>> {
-        if let Some(limit) = self.max_string_bytes {
-            if len > limit {
-                return Err(
-                    BudgetError::new(format!("string size limit exceeded (max {limit})")).into(),
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn charge_bytes(&mut self, added: usize) -> Result<(), Box<dyn Error>> {
-        self.bytes = self.bytes.saturating_add(added);
-        if let Some(limit) = self.max_value_bytes {
-            if self.bytes > limit {
-                return Err(
-                    BudgetError::new(format!("value byte limit exceeded (max {limit})")).into(),
-                );
             }
         }
         Ok(())
@@ -642,6 +584,129 @@ fn map_json_generate_error(e: serde_json::Error) -> Box<dyn Error> {
     }
 }
 
+/// Reads a CSV text field by field, so that a limit can stop it in the middle
+/// of a record with millions of fields.
+struct CsvFields<'a> {
+    text: &'a str,
+    position: usize,
+    reader: csv_core::Reader,
+    field: Vec<u8>,
+}
+
+impl<'a> CsvFields<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            position: 0,
+            reader: csv_core::Reader::new(),
+            field: vec![0; 4096],
+        }
+    }
+
+    /// The next field, and whether it is the last one of its record.
+    fn next(&mut self) -> Option<(&str, bool)> {
+        use csv_core::ReadFieldResult::{End, Field, InputEmpty, OutputFull};
+        let mut len = 0;
+        loop {
+            let input = &self.text.as_bytes()[self.position..];
+            let (result, read, written) = self.reader.read_field(input, &mut self.field[len..]);
+            self.position += read;
+            len += written;
+            match result {
+                InputEmpty => {}
+                OutputFull => self.field.resize(self.field.len() * 2, 0),
+                Field { record_end } => {
+                    let field = std::str::from_utf8(&self.field[..len])
+                        .expect("only ASCII characters are cut out of the text");
+                    return Some((field, record_end));
+                }
+                End => return None,
+            }
+        }
+    }
+
+    /// The line of the first record at or after `position`.
+    fn line_of_record(&self, position: usize) -> usize {
+        let record = self.text[position..].trim_start_matches(['\r', '\n']);
+        let before = &self.text[..self.text.len() - record.len()];
+        before.matches('\n').count() + 1
+    }
+}
+
+/// Read the header row: its names, of which at most `max_names` are kept, and
+/// how many there are.
+fn read_csv_header(
+    fields: &mut CsvFields<'_>,
+    max_names: Option<usize>,
+) -> Result<(Vec<String>, usize), Box<dyn Error>> {
+    let mut names = Vec::new();
+    let mut columns: BTreeMap<String, usize> = BTreeMap::new();
+    let mut width = 0;
+    while let Some((name, last)) = fields.next() {
+        if let Some(first) = columns.get(name) {
+            return Err(format!(
+                "CSV.parse error: duplicate header key \"{name}\" at columns {first} and {width}"
+            )
+            .into());
+        }
+        if max_names.is_none_or(|max| width < max) {
+            columns.insert(name.to_string(), width);
+            names.push(name.to_string());
+        }
+        width += 1;
+        if last {
+            break;
+        }
+    }
+    Ok((names, width))
+}
+
+/// Parse a CSV text into an array of maps (with `headers`) or arrays, charging
+/// every field before it is stored.
+fn parse_csv(text: &str, headers: bool, limits: CostLimits) -> Result<Value, Box<dyn Error>> {
+    let mut fields = CsvFields::new(text);
+    let mut budget = TreeBudget::container(limits);
+    let (names, mut width) = if headers {
+        // A row with more fields than this is over the limit in any case.
+        let (names, width) = read_csv_header(&mut fields, limits.nodes)?;
+        (names, Some(width))
+    } else {
+        (Vec::new(), None)
+    };
+
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut start = fields.position;
+    while let Some((field, last)) = fields.next() {
+        budget.charge(ValueCost {
+            nodes: 1 + usize::from(row.is_empty()),
+            bytes: names.get(row.len()).map_or(0, String::len) + field.len(),
+        })?;
+        row.push(Value::Str(field.to_string()));
+        if !last {
+            continue;
+        }
+        let expected = *width.get_or_insert(row.len());
+        if row.len() != expected {
+            return Err(format!(
+                "CSV.parse error: record {} (line {}): expected {expected} fields, found {}",
+                rows.len() + 1 + usize::from(headers),
+                fields.line_of_record(start),
+                row.len(),
+            )
+            .into());
+        }
+        let cells = std::mem::take(&mut row);
+        rows.push(if headers {
+            Value::Map(names.iter().cloned().zip(cells).collect())
+        } else {
+            Value::Array(cells)
+        });
+        start = fields.position;
+    }
+    Ok(Value::Array(rows))
+}
+
 pub fn builtin_csv_parse(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
@@ -649,7 +714,7 @@ pub fn builtin_csv_parse(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let text = expect_string(args.first())?;
-    let headers_enabled = if let Some(h) = kwargs.get("headers") {
+    let headers = if let Some(h) = kwargs.get("headers") {
         h.truthy()
     } else if let Some(h) = args.get(1) {
         h.truthy()
@@ -657,63 +722,7 @@ pub fn builtin_csv_parse(
         false
     };
 
-    let mut reader = csv::ReaderBuilder::new()
-        .has_headers(headers_enabled)
-        .from_reader(text.as_bytes());
-
-    let mut budget = CsvParseBudget::new(rt);
-
-    let val = if headers_enabled {
-        let raw_headers = reader
-            .headers()
-            .map_err(|e| format!("CSV.parse headers error: {e}"))?;
-        let mut headers = Vec::new();
-        let mut seen_headers = BTreeMap::new();
-        for (col, h) in raw_headers.iter().enumerate() {
-            budget.charge_node()?;
-            budget.check_string(h.len())?;
-            let header = h.to_string();
-            if let Some(first_col) = seen_headers.get(&header) {
-                return Err(format!(
-                    "CSV.parse error: duplicate header key \"{header}\" at columns {first_col} and {col}"
-                )
-                .into());
-            }
-            seen_headers.insert(header.clone(), col);
-            headers.push(header);
-        }
-        let mut rows = Vec::new();
-        for record_res in reader.records() {
-            let record = record_res.map_err(|e| format!("CSV.parse record error: {e}"))?;
-            budget.charge_node()?;
-            let mut map = BTreeMap::new();
-            for (i, header) in headers.iter().enumerate() {
-                let field_str = record.get(i).unwrap_or("");
-                budget.charge_node()?;
-                budget.check_string(field_str.len())?;
-                budget.charge_bytes(header.len().saturating_add(field_str.len()))?;
-                map.insert(header.clone(), Value::Str(field_str.to_string()));
-            }
-            rows.push(Value::Map(map));
-        }
-        Value::Array(rows)
-    } else {
-        let mut rows = Vec::new();
-        for record_res in reader.records() {
-            let record = record_res.map_err(|e| format!("CSV.parse record error: {e}"))?;
-            budget.charge_node()?;
-            let mut row = Vec::new();
-            for f in record.iter() {
-                budget.charge_node()?;
-                budget.check_string(f.len())?;
-                budget.charge_bytes(f.len())?;
-                row.push(Value::Str(f.to_string()));
-            }
-            rows.push(Value::Array(row));
-        }
-        Value::Array(rows)
-    };
-
+    let val = parse_csv(text, headers, rt.limits.value_cost())?;
     validate_value_budget(rt, &val)?;
     Ok(ExecFlow::Value(val))
 }
@@ -1021,5 +1030,63 @@ struct FormattedValue<'a> {
 impl Serialize for FormattedValue<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serialize_value(self.value, serializer, self.format)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::accounting::cost_of;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
+    fn parse_csv_within(
+        text: &str,
+        headers: bool,
+        nodes: Option<usize>,
+        bytes: Option<usize>,
+    ) -> Result<Value, String> {
+        let limits = CostLimits {
+            name: "value",
+            nodes,
+            bytes,
+        };
+        parse_csv(text, headers, limits).map_err(|error| error.to_string())
+    }
+
+    proptest! {
+        #[test]
+        fn csv_is_charged_exactly_what_the_result_costs(
+            table in (1usize..6).prop_flat_map(|width| vec(vec("[a-c\u{3042}]{0,3}", width), 0..5)),
+            headers: bool,
+        ) {
+            // The numbers keep the header names distinct.
+            let line = |cells: Vec<String>| {
+                let cells = cells.iter().zip(0..).map(|(cell, i)| format!("{i}{cell}"));
+                cells.collect::<Vec<_>>().join(",")
+            };
+            let text = table.into_iter().map(line).collect::<Vec<_>>().join("\n");
+            let rows = parse_csv_within(&text, headers, None, None).unwrap();
+            let ValueCost { nodes, bytes } = cost_of(&rows);
+            let exact = parse_csv_within(&text, headers, Some(nodes), Some(bytes));
+            prop_assert_eq!(exact, Ok(rows));
+            // The empty result is one node, which the caller checks.
+            if nodes > 1 {
+                let error = parse_csv_within(&text, headers, Some(nodes - 1), None);
+                prop_assert_eq!(error, Err(format!("value node limit exceeded (max {})", nodes - 1)));
+            }
+            if bytes > 0 {
+                let error = parse_csv_within(&text, headers, None, Some(bytes - 1));
+                prop_assert_eq!(error, Err(format!("value byte limit exceeded (max {})", bytes - 1)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_csv_field_may_be_longer_than_the_initial_buffer() {
+        let field = "\u{3042}".repeat(10_000);
+        let rows = parse_csv_within(&format!("a,{field}"), false, None, None).unwrap();
+        let row = Value::Array(vec![Value::Str("a".into()), Value::Str(field)]);
+        assert_eq!(rows, Value::Array(vec![row]));
     }
 }
