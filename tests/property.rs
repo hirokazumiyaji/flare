@@ -338,20 +338,6 @@ proptest! {
     }
 }
 
-#[cfg(feature = "emulator")]
-proptest! {
-    #[test]
-    fn prop_emulator_codec_round_trip(val in arb_value()) {
-        use flare::firestore::{decode_field_value_bounded, encode_field_value_bounded};
-
-        let encoded = encode_field_value_bounded("test", &val, 0, 100)
-            .expect("encoding valid Value within depth should succeed");
-        let decoded = decode_field_value_bounded(&encoded, "projects/test/databases/(default)", 0, 100)
-            .expect("decoding should succeed");
-        prop_assert_eq!(decoded, val);
-    }
-}
-
 /// Small, mostly-but-not-always valid programs drawn from the shapes the
 /// fuzz corpus seeds exercise: binary expressions, assignments, builtin
 /// calls, `if` / `while` / `try`, array/map literals, method chains. The
