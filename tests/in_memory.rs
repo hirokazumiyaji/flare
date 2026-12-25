@@ -4601,22 +4601,19 @@ test_find_return()
 #[test]
 fn string_extended_methods_and_indexing_work() {
     // split
-    let out = run_script("\"a,b,c\".split(\",\")").unwrap();
-    assert_eq!(
-        out,
-        Value::from(vec![Value::from("a"), Value::from("b"), Value::from("c"),])
-    );
-    let out = run_script("\"hello\".split(\"\")").unwrap();
-    assert_eq!(
-        out,
-        Value::from(vec![
-            Value::from("h"),
-            Value::from("e"),
-            Value::from("l"),
-            Value::from("l"),
-            Value::from("o"),
-        ])
-    );
+    for (script, expected) in [
+        (r#""a,b,c".split(",")"#, &["a", "b", "c"][..]),
+        (r#""a,,b,".split(",")"#, &["a", "", "b", ""]),
+        (r#""".split(",")"#, &[""]),
+        (
+            "\"\u{65e5}\u{672c}\".split(\"\")",
+            &["\u{65e5}", "\u{672c}"],
+        ),
+        (r#""".split("")"#, &[]),
+    ] {
+        let expected: Vec<Value> = expected.iter().copied().map(Value::from).collect();
+        assert_eq!(run_script(script).unwrap(), Value::from(expected));
+    }
 
     // starts_with & ends_with
     let out = run_script("[\"hello\".starts_with(\"he\"), \"hello\".starts_with(\"wo\")]").unwrap();
@@ -6082,6 +6079,10 @@ fn str_extended_methods_issue_182() {
     assert_eq!(
         run_script(r#""hello".replace("xyz", "abc")"#).unwrap(),
         Value::from("hello")
+    );
+    assert_eq!(
+        run_script(r#""ab".replace("", "-")"#).unwrap(),
+        Value::from("-a-b-")
     );
 
     // slice
