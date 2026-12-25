@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::error::Error;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::path::PathBuf;
 
 use rustyline::completion::{Completer, Pair};
@@ -731,143 +731,42 @@ pub fn run_interactive_with_options<F: Firestore, S: Storage>(
     res
 }
 
-enum StreamLine {
-    Line(String),
-    TooLong,
-    Eof,
-}
-
-/// Read physical lines without letting a single over-budget line grow the
-/// process memory past the source budget.
-///
-/// `next_line` returns [`StreamLine::TooLong`] as soon as more than the
-/// allowed number of bytes has arrived, without waiting for a newline or EOF.
-/// The unread remainder of that physical line is drained in constant memory
-/// before another line is returned. With no source limit (`--unlimited`) this
-/// delegates to `BufRead::read_line` and keeps the historical unbounded read.
-struct BoundedStreamLines<R> {
+/// The lines of a stream. A line can be longer than a source may be.
+struct StreamLines<R> {
     reader: R,
-    discard_until_newline: bool,
+    /// The last line was too long, and the reader is still in the middle of it.
+    in_long_line: bool,
 }
 
-impl<R: BufRead> BoundedStreamLines<R> {
-    fn new(reader: R) -> Self {
-        Self {
-            reader,
-            discard_until_newline: false,
+impl<R: BufRead> StreamLines<R> {
+    /// The next line without its end.
+    ///
+    /// Of a line that is longer than `max`, this is only the beginning, which is
+    /// longer than `max` too. The memory must not grow with such a line, and
+    /// nobody should have to wait for its end to get the error.
+    fn next_line(&mut self, max: Option<usize>) -> std::io::Result<Option<String>> {
+        if std::mem::take(&mut self.in_long_line) {
+            self.reader.skip_until(b'\n')?;
         }
+        // The longest line that is allowed may end with "\r\n".
+        let most = max.map_or(u64::MAX, |max| (max as u64).saturating_add(2));
+        let mut line = Vec::new();
+        if (&mut self.reader).take(most).read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
+        }
+        let has_end = line.pop_if(|byte| *byte == b'\n').is_some();
+        if has_end {
+            line.pop_if(|byte| *byte == b'\r');
+        }
+        if max.is_some_and(|max| line.len() > max) {
+            self.in_long_line = !has_end;
+            // The cut can be in the middle of a character.
+            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+        }
+        let invalid =
+            |_| std::io::Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8");
+        String::from_utf8(line).map(Some).map_err(invalid)
     }
-
-    fn next_line(&mut self, max_source_bytes: Option<usize>) -> std::io::Result<StreamLine> {
-        if self.discard_until_newline {
-            self.drain_physical_line()?;
-            self.discard_until_newline = false;
-        }
-        match max_source_bytes {
-            Some(max) => self.read_bounded_line(max),
-            None => self.read_unlimited_line(),
-        }
-    }
-
-    /// Consume the rest of an over-budget physical line, including its newline,
-    /// using only `BufRead`'s own fixed-size buffer.
-    fn drain_physical_line(&mut self) -> std::io::Result<()> {
-        loop {
-            let available = self.reader.fill_buf()?;
-            if available.is_empty() {
-                return Ok(());
-            }
-            if let Some(newline) = available.iter().position(|&byte| byte == b'\n') {
-                self.reader.consume(newline + 1);
-                return Ok(());
-            }
-            let consumed = available.len();
-            self.reader.consume(consumed);
-        }
-    }
-
-    fn read_unlimited_line(&mut self) -> std::io::Result<StreamLine> {
-        let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            return Ok(StreamLine::Eof);
-        }
-        if line.ends_with('\n') {
-            line.pop();
-            if line.ends_with('\r') {
-                line.pop();
-            }
-        }
-        Ok(StreamLine::Line(line))
-    }
-
-    fn read_bounded_line(&mut self, max_source_bytes: usize) -> std::io::Result<StreamLine> {
-        // One extra byte is kept to recognize a trailing `\r` that may be part
-        // of a CRLF terminator rather than content. The budget counts the
-        // decoded line bytes excluding the terminator, matching `lines()`.
-        let max_raw_bytes = max_source_bytes.saturating_add(1);
-        let mut bytes = Vec::new();
-        loop {
-            let available = self.reader.fill_buf()?;
-            if available.is_empty() {
-                if bytes.is_empty() {
-                    return Ok(StreamLine::Eof);
-                }
-                if bytes.len() > max_source_bytes {
-                    return Ok(StreamLine::TooLong);
-                }
-                return stream_line_from_bytes(bytes);
-            }
-
-            if let Some(newline) = available.iter().position(|&byte| byte == b'\n') {
-                let raw_len = bytes.len().saturating_add(newline);
-                let trailing_cr = if newline > 0 {
-                    available[newline - 1] == b'\r'
-                } else {
-                    bytes.last() == Some(&b'\r')
-                };
-                let content_len = raw_len.saturating_sub(usize::from(trailing_cr));
-                if content_len > max_source_bytes {
-                    self.reader.consume(newline + 1);
-                    return Ok(StreamLine::TooLong);
-                }
-                bytes.extend_from_slice(&available[..newline]);
-                if trailing_cr {
-                    bytes.pop();
-                }
-                self.reader.consume(newline + 1);
-                return stream_line_from_bytes(bytes);
-            }
-
-            let allowance = max_raw_bytes.saturating_sub(bytes.len());
-            if available.len() <= allowance {
-                bytes.extend_from_slice(available);
-                let consumed = available.len();
-                self.reader.consume(consumed);
-                if bytes.len() == max_raw_bytes && bytes.last() != Some(&b'\r') {
-                    self.discard_until_newline = true;
-                    return Ok(StreamLine::TooLong);
-                }
-                continue;
-            }
-
-            // There is no newline in this buffer and it contains more bytes
-            // than the line may still hold. Retain at most the budget (+ one
-            // lookahead byte) and discard the remainder on the next call.
-            bytes.extend_from_slice(&available[..allowance]);
-            self.reader.consume(allowance);
-            self.discard_until_newline = true;
-            return Ok(StreamLine::TooLong);
-        }
-    }
-}
-
-fn stream_line_from_bytes(bytes: Vec<u8>) -> std::io::Result<StreamLine> {
-    String::from_utf8(bytes).map(StreamLine::Line).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "stream did not contain valid UTF-8",
-        )
-    })
 }
 
 /// Run REPL over a plain input reader and separate output writers (e.g., piped
@@ -882,21 +781,11 @@ pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write, E: Write>(
 ) -> Result<(), Box<dyn Error>> {
     rt.set_repl_mode(true);
     let mut buffer = String::new();
-    let mut lines = BoundedStreamLines::new(reader);
-    loop {
-        let limits = rt.limits().parser_limits();
-        let line = match lines.next_line(limits.max_source_bytes)? {
-            StreamLine::Line(line) => line,
-            StreamLine::TooLong => {
-                let max = limits
-                    .max_source_bytes
-                    .expect("a source limit is present when a line is too long");
-                writeln!(stderr, "error: source size limit exceeded (max {max})")?;
-                buffer.clear();
-                continue;
-            }
-            StreamLine::Eof => break,
-        };
+    let mut lines = StreamLines {
+        reader,
+        in_long_line: false,
+    };
+    while let Some(line) = lines.next_line(rt.limits().max_source_bytes)? {
         let (out, err) = (&mut stdout, &mut stderr);
         if !take_line(rt, &mut buffer, &line, |_| {}, out, err, quiet)? {
             return Ok(());
@@ -961,95 +850,45 @@ mod tests {
     }
 
     #[test]
-    fn bounded_stream_lines_reports_over_budget_without_waiting_for_eof() {
-        struct CountingReader {
-            remaining: usize,
-            bytes_read: usize,
-        }
+    fn a_line_that_is_too_long_ends_with_the_limit() {
+        // Without an end, as if the writer were still busy with it.
+        let endless = std::io::repeat(b'a').take(10_000);
+        let mut lines = StreamLines {
+            reader: std::io::BufReader::with_capacity(64, endless),
+            in_long_line: false,
+        };
+        let line = lines.next_line(Some(1024)).unwrap().unwrap();
+        assert_eq!(line.len(), 1026);
+        let unread = lines.reader.get_ref().limit();
+        assert!(unread >= 10_000 - 1026 - 64, "{unread}");
+        assert_eq!(lines.next_line(Some(1024)).unwrap(), None);
+    }
 
-        impl std::io::Read for CountingReader {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.remaining == 0 {
-                    return Ok(0);
-                }
-                let count = buf.len().min(self.remaining).min(64);
-                buf[..count].fill(b'a');
-                self.remaining -= count;
-                self.bytes_read += count;
-                Ok(count)
+    #[test]
+    fn lines_have_no_ends() {
+        let text = "12345\r\n1234\r\n\r\nééé\n1\r2\n1234567\n1234";
+        for (max, expected) in [
+            (
+                Some(4),
+                vec!["12345\r", "1234", "", "ééé", "1\r2", "123456", "1234"],
+            ),
+            (
+                Some(5),
+                vec!["12345", "1234", "", "ééé", "1\r2", "1234567", "1234"],
+            ),
+            (
+                None,
+                vec!["12345", "1234", "", "ééé", "1\r2", "1234567", "1234"],
+            ),
+        ] {
+            for capacity in 1..8 {
+                let mut lines = StreamLines {
+                    reader: std::io::BufReader::with_capacity(capacity, text.as_bytes()),
+                    in_long_line: false,
+                };
+                let read: Vec<_> = std::iter::from_fn(|| lines.next_line(max).unwrap()).collect();
+                assert_eq!(read, expected, "{max:?} {capacity}");
             }
         }
-
-        let reader = CountingReader {
-            remaining: 10_000,
-            bytes_read: 0,
-        };
-        let mut lines = BoundedStreamLines::new(std::io::BufReader::with_capacity(64, reader));
-
-        // The input is a single 10,000-byte physical line with no newline and
-        // no EOF yet. The budget breach must be reported after reading only
-        // the budget plus a bounded amount of buffered lookahead.
-        assert!(matches!(
-            lines.next_line(Some(1024)).unwrap(),
-            StreamLine::TooLong
-        ));
-        let bytes_read = lines.reader.get_ref().bytes_read;
-        assert!(
-            (1025..=1024 + 64 + 1).contains(&bytes_read),
-            "over-budget line should stop near the budget, read {bytes_read} bytes"
-        );
-
-        // The next call drains the unread remainder without allocating it,
-        // reaches EOF, and reports no further physical line.
-        assert!(matches!(
-            lines.next_line(Some(1024)).unwrap(),
-            StreamLine::Eof
-        ));
-        assert_eq!(lines.reader.get_ref().bytes_read, 10_000);
-        assert!(!lines.discard_until_newline);
-    }
-
-    #[test]
-    fn bounded_stream_lines_drains_over_budget_line_and_preserves_line_endings() {
-        let input = b"aaaaa\r\n1234\r\n\r\n";
-        let mut lines = BoundedStreamLines::new(std::io::BufReader::with_capacity(3, &input[..]));
-
-        assert!(matches!(
-            lines.next_line(Some(4)).unwrap(),
-            StreamLine::TooLong
-        ));
-        match lines.next_line(Some(4)).unwrap() {
-            StreamLine::Line(line) => assert_eq!(line, "1234"),
-            _ => panic!("expected the exact-limit CRLF line after draining the overlong line"),
-        }
-        match lines.next_line(Some(4)).unwrap() {
-            StreamLine::Line(line) => assert_eq!(line, ""),
-            _ => panic!("expected the trailing empty CRLF line"),
-        }
-        assert!(matches!(lines.next_line(Some(4)).unwrap(), StreamLine::Eof));
-
-        // An exact-limit physical line at EOF is accepted without a terminator.
-        let mut at_eof =
-            BoundedStreamLines::new(std::io::BufReader::with_capacity(2, &b"1234"[..]));
-        match at_eof.next_line(Some(4)).unwrap() {
-            StreamLine::Line(line) => assert_eq!(line, "1234"),
-            _ => panic!("exact-limit line at EOF must be accepted"),
-        }
-        assert!(matches!(
-            at_eof.next_line(Some(4)).unwrap(),
-            StreamLine::Eof
-        ));
-    }
-
-    #[test]
-    fn bounded_stream_lines_keeps_unlimited_lines_unbounded() {
-        let long = "x".repeat(5_000);
-        let input = format!("{long}\r\n");
-        let mut lines = BoundedStreamLines::new(std::io::Cursor::new(input));
-        match lines.next_line(None).unwrap() {
-            StreamLine::Line(line) => assert_eq!(line, long),
-            _ => panic!("unlimited mode should keep the complete physical line"),
-        }
-        assert!(matches!(lines.next_line(None).unwrap(), StreamLine::Eof));
     }
 }
