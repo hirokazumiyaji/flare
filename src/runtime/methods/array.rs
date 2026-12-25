@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::error::Error;
@@ -22,6 +23,28 @@ fn poll_wall_clock(rt: &Evaluator<'_>, work: u64) -> Result<(), Box<dyn Error>> 
         rt.check_wall_clock()?;
     }
     Ok(())
+}
+
+/// Stable sort that calls `poll` with the number of comparisons so far and
+/// fails with its first error.
+///
+/// It still sorts to the end after an error: the standard library panics if
+/// the comparisons contradict each other, so none may be cut short.
+fn sort_polling<T>(
+    items: &mut [T],
+    mut poll: impl FnMut(u64) -> Result<(), Box<dyn Error>>,
+    order: impl Fn(&T, &T) -> Ordering,
+) -> Result<(), Box<dyn Error>> {
+    let mut comparisons = 0;
+    let mut result = Ok(());
+    items.sort_by(|a, b| {
+        comparisons += 1;
+        if result.is_ok() {
+            result = poll(comparisons);
+        }
+        order(a, b)
+    });
+    result
 }
 
 /// Hash used only to bucket values for `uniq`.
@@ -334,22 +357,11 @@ pub fn eval_array_method(
         "len" => Ok(ExecFlow::Value(Value::Int(items.len() as i64))),
         "sort" => {
             let mut sorted = items;
-            let mut sort_err: Option<Box<dyn Error>> = None;
-            let mut comparisons = 0u64;
-            sorted.sort_by(|a, b| {
-                if sort_err.is_some() {
-                    return std::cmp::Ordering::Equal;
-                }
-                comparisons = comparisons.saturating_add(1);
-                if let Err(e) = poll_wall_clock(rt, comparisons) {
-                    sort_err = Some(e);
-                    return std::cmp::Ordering::Equal;
-                }
-                Value::cmp_for_order(a, b)
-            });
-            if let Some(err) = sort_err {
-                return Err(err);
-            }
+            sort_polling(
+                &mut sorted,
+                |n| poll_wall_clock(rt, n),
+                Value::cmp_for_order,
+            )?;
             Ok(ExecFlow::Value(Value::Array(sorted)))
         }
         "sort_by" => {
@@ -374,22 +386,11 @@ pub fn eval_array_method(
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                 }
             }
-            let mut sort_err: Option<Box<dyn Error>> = None;
-            let mut comparisons = 0u64;
-            keyed.sort_by(|(k1, _), (k2, _)| {
-                if sort_err.is_some() {
-                    return std::cmp::Ordering::Equal;
-                }
-                comparisons = comparisons.saturating_add(1);
-                if let Err(e) = poll_wall_clock(rt, comparisons) {
-                    sort_err = Some(e);
-                    return std::cmp::Ordering::Equal;
-                }
-                k1.cmp_for_order(k2)
-            });
-            if let Some(err) = sort_err {
-                return Err(err);
-            }
+            sort_polling(
+                &mut keyed,
+                |n| poll_wall_clock(rt, n),
+                |(a, _), (b, _)| a.cmp_for_order(b),
+            )?;
             let sorted = keyed.into_iter().map(|(_, item)| item).collect();
             Ok(ExecFlow::Value(Value::Array(sorted)))
         }
@@ -500,11 +501,10 @@ mod tests {
         runtime
     }
 
-    /// Run one sort method under an already-exhausted wall clock and a zero
-    /// loop-iteration budget, returning the error text. The zero loop budget
-    /// proves that sort work is not charged as loop iterations: an accidental
-    /// charge would fail before the periodic wall-clock check.
-    fn sort_work_error(name: &str, items: Vec<Value>, block: Option<&Block>) -> String {
+    /// Run a method under an already-exhausted wall clock and a zero
+    /// loop-iteration budget, returning the error text. An accidental charge
+    /// as loop iterations would fail before the periodic wall-clock check.
+    fn work_error(name: &str, items: Vec<Value>, block: Option<&Block>) -> String {
         let mut runtime = backdated_runtime();
         let err = {
             let mut rt = runtime.evaluator();
@@ -528,7 +528,7 @@ mod tests {
         );
         assert!(
             !text.contains("loop iteration"),
-            "sort work must not consume loop iterations: {text:?}"
+            "the work must not consume loop iterations: {text:?}"
         );
     }
 
@@ -537,7 +537,7 @@ mod tests {
         let items: Vec<Value> = (0..10_000)
             .map(|i| Value::Int((i * 7919) % 10_000))
             .collect();
-        let text = sort_work_error("sort", items, None);
+        let text = work_error("sort", items, None);
         assert_wall_clock_error(&text);
     }
 
@@ -551,7 +551,23 @@ mod tests {
                 Span::new(1, 1),
             ))],
         };
-        let text = sort_work_error("sort_by", items, Some(&block));
+        let text = work_error("sort_by", items, Some(&block));
         assert_wall_clock_error(&text);
+    }
+
+    #[test]
+    fn uniq_and_flatten_stop_at_the_wall_clock_without_charging_loop_iterations() {
+        for name in ["uniq", "flatten"] {
+            let items = (0..10_000).map(Value::Int).collect();
+            assert_wall_clock_error(&work_error(name, items, None));
+        }
+    }
+
+    #[test]
+    fn a_sort_stopped_by_the_wall_clock_does_not_panic() {
+        // In this order the standard library notices if every comparison from
+        // the first poll on answers "equal".
+        let items = (0..300).map(|i| Value::Int(i * i * 7877 % 1013)).collect();
+        assert_wall_clock_error(&work_error("sort", items, None));
     }
 }
