@@ -6,7 +6,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(s) = std::str::from_utf8(data) {
         // Enforce default limits with a strict wall-clock budget so execution
         // completes quickly and never hangs.
-        let limits = flare::RuntimeLimits::default().with_max_wall_clock_ms(50);
+        let limits = flare::RuntimeLimits::default().with_max_wall_clock(std::time::Duration::from_millis(50));
         let io = flare::InMemoryIo::new();
         // Fixed fixtures so File.read of known paths stays host-independent.
         io.insert("fixture.txt", "hello from fixture");

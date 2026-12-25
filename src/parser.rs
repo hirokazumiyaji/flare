@@ -1009,8 +1009,11 @@ impl Parser {
     /// reachable without a `Parser`. Returns the same message the in-parser
     /// walk produces.
     pub fn validate_stmt_depth(stmts: &[Stmt], max: usize) -> Result<(), Box<dyn Error>> {
-        let parser = Self::new_with_limits(Vec::new(), ParserLimits::default().with_max_depth(max));
-        parser.validate_program_limits(stmts)
+        let limits = ParserLimits {
+            max_depth: Some(max),
+            ..ParserLimits::default()
+        };
+        Self::new_with_limits(Vec::new(), limits).validate_program_limits(stmts)
     }
 
     fn validate_program_limits(&self, stmts: &[Stmt]) -> Result<(), Box<dyn Error>> {
@@ -1424,7 +1427,10 @@ mod tests {
     }
 
     fn token_budget(max: usize) -> ParserLimits {
-        ParserLimits::unlimited().with_max_tokens(max)
+        ParserLimits {
+            max_tokens: Some(max),
+            ..ParserLimits::default()
+        }
     }
 
     fn lex_ok(source: &str, max: usize) -> bool {
@@ -1432,7 +1438,7 @@ mod tests {
     }
 
     fn parse_ok_with_tokens(source: &str, max: usize) -> bool {
-        let tokens = crate::lexer::lex_with_limits(source, ParserLimits::unlimited()).unwrap();
+        let tokens = crate::lexer::lex(source).unwrap();
         Parser::new_with_limits(tokens, token_budget(max))
             .parse_program()
             .is_ok()
@@ -1449,9 +1455,7 @@ mod tests {
         // Interpolation counts the same way on both paths (inner tokens +
         // the closing `}` the lexer records as interp Eof).
         let interp = "\"a#{1}b\"";
-        let counted = count_source_tokens(
-            &crate::lexer::lex_with_limits(interp, ParserLimits::unlimited()).unwrap(),
-        );
+        let counted = count_source_tokens(&crate::lexer::lex(interp).unwrap());
         assert_eq!(counted, 3);
         assert!(lex_ok(interp, counted));
         assert!(parse_ok_with_tokens(interp, counted));

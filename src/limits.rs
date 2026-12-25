@@ -74,7 +74,7 @@ pub const NATIVE_STACK_RED_ZONE_BYTES: usize = 512 * 1024;
 pub(crate) fn native_stack_levels() -> usize {
     const WHEN_UNKNOWN: usize = 128;
     stacker::remaining_stack().map_or(WHEN_UNKNOWN, |left| {
-        left.saturating_sub(NATIVE_STACK_RED_ZONE_BYTES) / (4 * 1024)
+        left.saturating_sub(NATIVE_STACK_RED_ZONE_BYTES) / 4096
     })
 }
 
@@ -324,12 +324,6 @@ impl RuntimeLimits {
         }
     }
 
-    /// Alias for [`RuntimeLimits::unlimited`] emphasizing that this should only
-    /// be used for trusted scripts.
-    pub fn trusted() -> Self {
-        Self::unlimited()
-    }
-
     pub fn with_max_call_depth(mut self, limit: usize) -> Self {
         self.max_call_depth = Some(limit);
         self
@@ -352,11 +346,6 @@ impl RuntimeLimits {
 
     pub fn with_max_wall_clock(mut self, limit: Duration) -> Self {
         self.max_wall_clock = Some(limit);
-        self
-    }
-
-    pub fn with_max_wall_clock_ms(mut self, limit: u64) -> Self {
-        self.max_wall_clock = Some(Duration::from_millis(limit));
         self
     }
 
@@ -522,37 +511,6 @@ impl Default for ParserLimits {
     }
 }
 
-impl ParserLimits {
-    pub fn unlimited() -> Self {
-        Self {
-            max_depth: None,
-            max_source_bytes: None,
-            max_tokens: None,
-            max_interpolation_depth: None,
-        }
-    }
-
-    pub fn with_max_depth(mut self, limit: usize) -> Self {
-        self.max_depth = Some(limit);
-        self
-    }
-
-    pub fn with_max_source_bytes(mut self, limit: usize) -> Self {
-        self.max_source_bytes = Some(limit);
-        self
-    }
-
-    pub fn with_max_tokens(mut self, limit: usize) -> Self {
-        self.max_tokens = Some(limit);
-        self
-    }
-
-    pub fn with_max_interpolation_depth(mut self, limit: usize) -> Self {
-        self.max_interpolation_depth = Some(limit);
-        self
-    }
-}
-
 /// A snapshot of budget consumption after a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RuntimeUsage {
@@ -564,22 +522,4 @@ pub struct RuntimeUsage {
     pub max_query_results: usize,
     pub max_value_depth: usize,
     pub elapsed: Duration,
-}
-
-impl RuntimeUsage {
-    pub fn call_depth(&self) -> usize {
-        self.max_call_depth
-    }
-
-    pub fn steps_used(&self) -> u64 {
-        self.steps
-    }
-
-    pub fn loop_iterations_used(&self) -> u64 {
-        self.loop_iterations
-    }
-
-    pub fn query_results_used(&self) -> u64 {
-        self.query_results
-    }
 }

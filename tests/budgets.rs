@@ -105,6 +105,31 @@ fn step_budget_bounds_statement_count() {
 }
 
 #[test]
+fn a_run_applies_the_limits_of_the_lexer() {
+    let limits = RuntimeLimits::default();
+    for (limits, source, error) in [
+        (
+            limits.with_max_source_bytes(2),
+            "1+1",
+            "source exceeds maximum size of 2 bytes",
+        ),
+        (
+            limits.with_max_tokens(2),
+            "1 + 1",
+            "token limit exceeded (max 2)",
+        ),
+        (
+            limits.with_max_interpolation_depth(1),
+            r##""#{"#{"x"}"}""##,
+            "interpolation nesting limit exceeded (max 1)",
+        ),
+    ] {
+        let err = runtime_with(limits).run(source).unwrap_err();
+        assert!(err.to_string().contains(error), "{err}");
+    }
+}
+
+#[test]
 fn wall_clock_budget_bounds_a_slow_script() {
     // Disable the count budgets so only the wall clock can stop the script.
     // `m` is never reassigned (variables are immutable), so the loop body is

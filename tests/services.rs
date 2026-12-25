@@ -358,15 +358,21 @@ fn firestore_references_and_query_builders_do_not_require_a_backend() {
 }
 
 #[test]
-fn runtime_reports_timeout_support_for_selected_services() {
-    let mut runtime = Runtime::from_services_with_limits(
-        Services::in_memory(),
-        RuntimeLimits::default().with_backend_timeout(Duration::from_millis(123)),
-    );
-    assert!(!runtime.service_backend_timeout_supported(ServiceId::Auth));
-    assert!(!runtime.service_backend_timeout_supported(ServiceId::Storage));
+fn the_in_memory_services_do_not_support_a_timeout() {
+    let runtime = Runtime::from_services(Services::in_memory());
     assert_eq!(runtime.project_config(), &ProjectConfig::default());
-    runtime.set_limits(RuntimeLimits::default().without_backend_timeout());
+    assert!(!runtime.backend_timeout_supported());
+    for service in [
+        ServiceId::Firestore,
+        ServiceId::Auth,
+        ServiceId::Storage,
+        ServiceId::IO,
+    ] {
+        assert!(
+            !runtime.service_backend_timeout_supported(service),
+            "{service:?}"
+        );
+    }
 }
 
 #[test]
@@ -384,54 +390,35 @@ fn boxed_firestore_preserves_service_hooks_and_query_methods() {
 
 #[test]
 fn firestore_timeout_override_applies_only_to_firestore() {
-    let firestore_timeout = Rc::new(core::cell::Cell::new(None));
-    let auth_timeout = Rc::new(core::cell::Cell::new(None));
-    let storage_timeout = Rc::new(core::cell::Cell::new(None));
+    let [firestore, auth, storage] = [(); 3].map(|()| Rc::new(core::cell::Cell::new(None)));
     let services = Services::in_memory()
         .with_firestore(RecordingFirestore {
-            inner: RefCell::default(),
-            reads: Rc::new(core::cell::Cell::new(0)),
-            writes: Rc::new(core::cell::Cell::new(0)),
-            timeout: Rc::clone(&firestore_timeout),
+            timeout: Rc::clone(&firestore),
+            ..RecordingFirestore::default()
         })
         .with_auth(RecordingAuth {
-            timeout: Rc::clone(&auth_timeout),
+            timeout: Rc::clone(&auth),
         })
         .with_storage(RecordingStorage {
-            timeout: Rc::clone(&storage_timeout),
+            timeout: Rc::clone(&storage),
         });
-    let limits = RuntimeLimits::default()
-        .with_backend_timeout(Duration::from_secs(5))
-        .with_firestore_timeout(Duration::from_millis(25));
-    let runtime: Runtime<_, _> = Runtime::from_services_with_limits(services, limits);
-    assert_eq!(runtime.limits(), limits);
+    let mut runtime = Runtime::from_services(services);
 
-    // The Firestore-specific deadline wins for Firestore only; Auth and
-    // Storage keep the shared backend timeout instead of inheriting the
-    // emulator flag.
-    assert_eq!(
-        firestore_timeout.get(),
-        Some(Some(Duration::from_millis(25)))
-    );
-    assert_eq!(auth_timeout.get(), Some(Some(Duration::from_secs(5))));
-    assert_eq!(storage_timeout.get(), Some(Some(Duration::from_secs(5))));
-
-    // Without an override the shared timeout still reaches Firestore.
-    let fallback = Rc::new(core::cell::Cell::new(None));
-    let services = Services::in_memory().with_firestore(RecordingFirestore {
-        inner: RefCell::default(),
-        reads: Rc::new(core::cell::Cell::new(0)),
-        writes: Rc::new(core::cell::Cell::new(0)),
-        timeout: Rc::clone(&fallback),
-    });
-    let _runtime: Runtime<_, _> =
-        Runtime::from_services_with_limits(services, RuntimeLimits::default());
-    assert_eq!(
-        fallback.get(),
-        Some(Some(Duration::from_millis(
-            flare::DEFAULT_BACKEND_TIMEOUT_MS
-        )))
-    );
+    let shipped = Some(Duration::from_millis(flare::DEFAULT_BACKEND_TIMEOUT_MS));
+    let (short, long) = (Duration::from_secs(1), Duration::from_secs(60));
+    let limits = RuntimeLimits::default();
+    for (limits, for_firestore, for_the_others) in [
+        (limits, shipped, shipped),
+        (limits.with_firestore_timeout(short), Some(short), shipped),
+        (limits.with_backend_timeout(long), Some(long), Some(long)),
+        (limits.without_backend_timeout(), None, None),
+    ] {
+        runtime.set_limits(limits);
+        assert_eq!(runtime.limits(), limits);
+        assert_eq!(firestore.get(), Some(for_firestore), "{limits:?}");
+        assert_eq!(auth.get(), Some(for_the_others), "{limits:?}");
+        assert_eq!(storage.get(), Some(for_the_others), "{limits:?}");
+    }
 }
 
 #[test]
