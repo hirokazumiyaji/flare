@@ -8,8 +8,6 @@ mod unavailable;
 pub use fs::StdIo;
 pub use memory::InMemoryIo;
 pub use unavailable::UnavailableIO;
-#[allow(deprecated)]
-pub use unavailable::UnavailableIo;
 
 use crate::error::{check_limit, BudgetError};
 
