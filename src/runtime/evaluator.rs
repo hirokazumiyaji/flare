@@ -59,7 +59,7 @@ use crate::runtime::builtins::{
 use crate::runtime::contract::{
     check_block_arity, keyword_names, positional_arg_count, validate_call_contract,
     validate_func_params, validate_unique_keywords, validate_unique_params,
-    validate_user_call_contract, BlockPolicy, PositionalArity,
+    validate_user_call_contract, BlockPolicy,
 };
 use crate::runtime::error::RuntimeError;
 use crate::runtime::methods::{
@@ -1042,7 +1042,7 @@ impl Evaluator<'_> {
             Value::AuthSession(session) => Ok(auth_session_field(&session, name)),
             Value::Module(module) => {
                 if let Some(spec) = lookup_module_builtin(module, name) {
-                    if spec.contract.positional == PositionalArity::Exact(0)
+                    if spec.contract.positional.max == 0
                         && spec.contract.block == BlockPolicy::Forbidden
                     {
                         if let Some(service) = spec.required_service {

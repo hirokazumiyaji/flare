@@ -5,12 +5,11 @@ use crate::ast::{Block, CallArg, FuncParam};
 use crate::runtime::error::RuntimeError;
 use crate::value::Value;
 
-/// The positional part of a call contract.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PositionalArity {
-    Exact(usize),
-    Range(usize, usize),
-    Any,
+/// The fewest and the most arguments of a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arity {
+    pub min: usize,
+    pub max: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,69 +18,36 @@ pub enum BlockPolicy {
     Required,
 }
 
-/// Runtime validation shared by builtin functions and built-in methods.
-///
-/// `keywords` is intentionally small: the language's builtin API is
-/// positional except for `set(..., merge: true)`.  `array` and `puts` use
-/// `PositionalArity::Any` because their variable-arity behavior is part of
-/// the API.
+/// What a call of a builtin function or of a method may pass.
 #[derive(Clone, Copy)]
 pub struct CallContract {
-    pub positional: PositionalArity,
-    pub keywords: &'static [&'static str],
+    pub positional: Arity,
+    /// The name of the last argument, if a call may pass it by its name.
+    pub keyword: Option<&'static str>,
     pub block: BlockPolicy,
-    /// Keywords that occupy the same slot as a positional argument.
-    pub positional_keyword_conflicts: &'static [(&'static str, usize)],
-    /// Optional compatibility/detail hint for a missing argument.
-    pub missing_hint: Option<&'static str>,
 }
 
 impl CallContract {
-    pub const fn exact(positional: usize) -> Self {
+    pub const fn range(min: usize, max: usize) -> Self {
         Self {
-            positional: PositionalArity::Exact(positional),
-            keywords: &[],
+            positional: Arity { min, max },
+            keyword: None,
             block: BlockPolicy::Forbidden,
-            positional_keyword_conflicts: &[],
-            missing_hint: None,
         }
     }
 
-    pub const fn range(min: usize, max: usize) -> Self {
-        Self {
-            positional: PositionalArity::Range(min, max),
-            keywords: &[],
-            block: BlockPolicy::Forbidden,
-            positional_keyword_conflicts: &[],
-            missing_hint: None,
-        }
+    pub const fn exact(count: usize) -> Self {
+        Self::range(count, count)
     }
 
     pub const fn any() -> Self {
-        Self {
-            positional: PositionalArity::Any,
-            keywords: &[],
-            block: BlockPolicy::Forbidden,
-            positional_keyword_conflicts: &[],
-            missing_hint: None,
-        }
+        Self::range(0, usize::MAX)
     }
 
-    pub const fn with_keywords(mut self, keywords: &'static [&'static str]) -> Self {
-        self.keywords = keywords;
-        self
-    }
-
-    pub const fn with_positional_keyword_conflicts(
-        mut self,
-        conflicts: &'static [(&'static str, usize)],
-    ) -> Self {
-        self.positional_keyword_conflicts = conflicts;
-        self
-    }
-
-    pub const fn with_missing_hint(mut self, hint: &'static str) -> Self {
-        self.missing_hint = Some(hint);
+    /// One more argument, which a call may leave out or pass by its name.
+    pub const fn with_optional(mut self, name: &'static str) -> Self {
+        self.positional.max += 1;
+        self.keyword = Some(name);
         self
     }
 
@@ -213,63 +179,30 @@ pub fn validate_call_contract(
     block: Option<&Block>,
     contract: CallContract,
 ) -> Result<(), Box<dyn Error>> {
-    // Check this before arity/type checks so a call which supplies the same
-    // option in two ways always gets the actionable duplicate-argument error.
-    for (keyword, position) in contract.positional_keyword_conflicts {
-        if positional_len > *position && kwargs.contains_key(*keyword) {
-            return Err(RuntimeError::DuplicateArgument((*keyword).to_string()).into());
+    let Arity { min, max } = contract.positional;
+    if let Some(keyword) = contract.keyword {
+        // Before the count, so that a value passed in both ways is always called that.
+        if positional_len >= max && kwargs.contains_key(keyword) {
+            return Err(RuntimeError::DuplicateArgument(keyword.to_string()).into());
         }
     }
-
-    match contract.positional {
-        PositionalArity::Any => {}
-        PositionalArity::Exact(expected) => {
-            if positional_len != expected {
-                return Err(RuntimeError::PositionalArityMismatch {
-                    name: name.to_string(),
-                    expected,
-                    actual: positional_len,
-                    exact: true,
-                    hint: contract.missing_hint,
-                }
-                .into());
-            }
+    if !(min..=max).contains(&positional_len) {
+        return Err(RuntimeError::PositionalArityMismatch {
+            name: name.to_string(),
+            min,
+            max,
+            actual: positional_len,
         }
-        PositionalArity::Range(min, max) => {
-            if positional_len < min {
-                return Err(format!(
-                    "{name} expects at least {min} positional arguments, got {positional_len}"
-                )
-                .into());
-            }
-            if positional_len > max {
-                return Err(RuntimeError::PositionalArityMismatch {
-                    name: name.to_string(),
-                    expected: max,
-                    actual: positional_len,
-                    exact: false,
-                    hint: None,
-                }
-                .into());
-            }
-        }
+        .into());
     }
 
-    let unknown: Vec<&str> = kwargs
+    let unknown: Vec<String> = kwargs
         .keys()
-        .filter(|key| {
-            !contract
-                .keywords
-                .iter()
-                .any(|allowed| allowed == &key.as_str())
-        })
-        .map(String::as_str)
+        .filter(|key| contract.keyword != Some(key.as_str()))
+        .cloned()
         .collect();
     if !unknown.is_empty() {
-        return Err(RuntimeError::UnknownKeywordArguments(
-            unknown.iter().map(|k| k.to_string()).collect(),
-        )
-        .into());
+        return Err(RuntimeError::UnknownKeywordArguments(unknown).into());
     }
 
     match (contract.block, block) {
