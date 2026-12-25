@@ -3161,7 +3161,8 @@ fn file_read_checks_the_file_it_has_opened() {
 
     let script = format!(
         r#"attempts = "{}".split(",")
-puts(JSON.generate(attempts.map {{ |_| try {{ File.read({:?}) }} rescue |e| {{ e.message }} }}.uniq().sort()))"#,
+read = attempts.map {{ |_| try {{ {{text: File.read({:?})}} }} rescue |e| {{ {{error: e.message}} }} }}
+puts(JSON.generate([read.map {{ |r| r.text }}.uniq(), read.map {{ |r| r.error }}.uniq()]))"#,
         ",".repeat(3_000),
         path("link"),
     );
@@ -3178,10 +3179,11 @@ puts(JSON.generate(attempts.map {{ |_| try {{ File.read({:?}) }} rescue |e| {{ e
         std::fs::rename(path("next"), path("link")).unwrap();
     }
     let out = reader.join().unwrap();
-    let mut results: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
-    // macOS 26 may fail to follow a link that is being replaced.
-    let replaced = std::io::Error::from_raw_os_error(libc::EINVAL).to_string();
-    results.retain(|result| !result.ends_with(&replaced));
+    let [texts, errors]: [Vec<Option<String>>; 2] = serde_json::from_slice(&out.stdout).unwrap();
+    let texts: Vec<String> = texts.into_iter().flatten().collect();
+    assert_eq!(texts, ["content"], "{out:?}");
+    // Other errors are up to the kernel. While the link is being replaced, macOS
+    // 26 may fail to follow it, and Linux may find the directory that it is in.
     let refusal = format!("{}: refusing to operate on a FIFO", path("link").display());
-    assert_eq!(results, [refusal, "content".to_string()], "{out:?}");
+    assert!(errors.contains(&Some(refusal)), "{out:?}");
 }
