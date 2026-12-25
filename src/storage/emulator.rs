@@ -31,10 +31,8 @@ pub const STORAGE_HEADER_ALLOWANCE_BYTES: usize = 64 * 1024;
 
 use serde_json::Value as JsonValue;
 
-use super::{
-    validate_content_type, validate_storage_path, Storage, StorageError, StorageErrorKind,
-    StorageMetadata,
-};
+use super::{validate_content_type, Storage, StorageError, StorageErrorKind, StorageMetadata};
+use crate::domain::paths::StorageObjectPath;
 use crate::error::BudgetError;
 
 /// A request made by [`StorageEmulator`]. Paths are already URL escaped and
@@ -658,11 +656,10 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
 
     fn upload(
         &mut self,
-        path: &str,
+        path: &StorageObjectPath,
         data: &[u8],
         content_type: &str,
     ) -> Result<StorageMetadata, Box<dyn Error>> {
-        validate_storage_path(path)?;
         validate_content_type(content_type)?;
         let request = StorageRequest {
             method: "POST".to_string(),
@@ -681,8 +678,7 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
         )
     }
 
-    fn download(&self, path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-        validate_storage_path(path)?;
+    fn download(&self, path: &StorageObjectPath) -> Result<Vec<u8>, Box<dyn Error>> {
         let request = StorageRequest {
             method: "GET".to_string(),
             target: self.object_target(path, true),
@@ -706,8 +702,7 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
             })
     }
 
-    fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
-        validate_storage_path(path)?;
+    fn metadata(&self, path: &StorageObjectPath) -> Result<StorageMetadata, Box<dyn Error>> {
         let request = StorageRequest {
             method: "GET".to_string(),
             target: self.object_target(path, false),
@@ -719,8 +714,7 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
         parse_metadata(&response.body, path, &self.bucket, None, None)
     }
 
-    fn delete(&mut self, path: &str) -> Result<(), Box<dyn Error>> {
-        validate_storage_path(path)?;
+    fn delete(&mut self, path: &StorageObjectPath) -> Result<(), Box<dyn Error>> {
         let request = StorageRequest {
             method: "DELETE".to_string(),
             target: self.object_target(path, false),
@@ -1332,6 +1326,10 @@ mod tests {
 
     use super::*;
 
+    fn at(path: &str) -> StorageObjectPath {
+        path.parse().unwrap()
+    }
+
     struct FakeTransport {
         requests: RefCell<Vec<StorageRequest>>,
         responses: RefCell<Vec<StorageResponse>>,
@@ -1390,12 +1388,15 @@ mod tests {
         let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
         let data = [0x00, 0xff, 0x80];
         let metadata = emulator
-            .upload("avatars/a.png", &data, "image/png")
+            .upload(&at("avatars/a.png"), &data, "image/png")
             .unwrap();
         assert_eq!(metadata.size, 3);
-        assert_eq!(emulator.download("avatars/a.png").unwrap(), data);
-        assert_eq!(emulator.metadata("avatars/a.png").unwrap().generation, "7");
-        emulator.delete("avatars/a.png").unwrap();
+        assert_eq!(emulator.download(&at("avatars/a.png")).unwrap(), data);
+        assert_eq!(
+            emulator.metadata(&at("avatars/a.png")).unwrap().generation,
+            "7"
+        );
+        emulator.delete(&at("avatars/a.png")).unwrap();
         let requests = emulator.transport().requests.borrow();
         assert_eq!(requests[0].method, "POST");
         assert!(requests[0].target.contains("uploadType=media"));
@@ -1417,7 +1418,7 @@ mod tests {
             .with_auth_token("owner")
             .unwrap();
         emulator
-            .upload("avatars/a.png", &[0, 1, 2], "image/png")
+            .upload(&at("avatars/a.png"), &[0, 1, 2], "image/png")
             .unwrap();
         assert_eq!(
             emulator.transport().requests.borrow()[0].header("Authorization"),
@@ -1429,7 +1430,7 @@ mod tests {
     fn http_404_is_a_storage_not_found_error() {
         let transport = FakeTransport::new(vec![StorageResponse::new(404, b"missing")]);
         let emulator = StorageEmulator::with_transport("p", transport).unwrap();
-        let err = emulator.download("missing").unwrap_err();
+        let err = emulator.download(&at("missing")).unwrap_err();
         assert!(
             format!("{err}").contains("storage object not found"),
             "{err}"
@@ -1440,7 +1441,7 @@ mod tests {
     fn http_error_bodies_are_not_exposed() {
         let transport = FakeTransport::new(vec![StorageResponse::new(500, "private-token")]);
         let emulator = StorageEmulator::with_transport("p", transport).unwrap();
-        let err = emulator.download("object").unwrap_err().to_string();
+        let err = emulator.download(&at("object")).unwrap_err().to_string();
         assert!(err.contains("HTTP 500"), "{err}");
         assert!(!err.contains("private-token"), "{err}");
     }
@@ -1450,7 +1451,7 @@ mod tests {
         let transport = FakeTransport::new(vec![StorageResponse::new(404, b"")]);
         let mut emulator = StorageEmulator::with_transport("missing-project", transport).unwrap();
         let err = emulator
-            .upload("x/y", &[1], "application/octet-stream")
+            .upload(&at("x/y"), &[1], "application/octet-stream")
             .unwrap_err();
         let storage = err.downcast_ref::<StorageError>().expect("storage error");
         assert_eq!(storage.kind, StorageErrorKind::Backend);
@@ -1470,7 +1471,7 @@ mod tests {
             let transport = FakeTransport::new(vec![StorageResponse::new(status, body)]);
             let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
             let err = emulator
-                .upload("x/y", &[1], "application/octet-stream")
+                .upload(&at("x/y"), &[1], "application/octet-stream")
                 .unwrap_err();
             let storage = err.downcast_ref::<StorageError>().expect("storage error");
             assert_eq!(storage.kind, StorageErrorKind::PermissionDenied);
@@ -1488,7 +1489,7 @@ mod tests {
         let transport =
             FakeTransport::new(vec![StorageResponse::new(400, body.as_bytes().to_vec())]);
         let emulator = StorageEmulator::with_transport("p", transport).unwrap();
-        let text = emulator.download("file").unwrap_err().to_string();
+        let text = emulator.download(&at("file")).unwrap_err().to_string();
         assert!(text.contains("HTTP 400"), "{text}");
         assert!(!text.contains('\n'), "{text}");
         assert!(!text.contains('\t'), "{text}");
@@ -1506,7 +1507,7 @@ mod tests {
                 .with_auth_token(secret)
                 .unwrap();
             let err = emulator
-                .upload("x/y", &[1], "application/octet-stream")
+                .upload(&at("x/y"), &[1], "application/octet-stream")
                 .unwrap_err()
                 .to_string();
             assert!(!err.contains(secret), "status {status}: {err}");
@@ -1555,7 +1556,7 @@ mod tests {
         )]);
         let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
         let err = emulator
-            .upload("avatars/a.png", &[0, 1, 2], "image/png")
+            .upload(&at("avatars/a.png"), &[0, 1, 2], "image/png")
             .unwrap_err();
         assert!(format!("{err}").contains("metadata name mismatch"), "{err}");
     }
@@ -1568,7 +1569,7 @@ mod tests {
         )]);
         let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
         let err = emulator
-            .upload("avatars/a.png", &[0, 1, 2], "image/png")
+            .upload(&at("avatars/a.png"), &[0, 1, 2], "image/png")
             .unwrap_err();
         assert!(format!("{err}").contains("size mismatch"), "{err}");
     }
@@ -1968,7 +1969,7 @@ mod tests {
             .unwrap()
             .with_max_bytes_size(1);
         let metadata = emulator
-            .upload("tiny.bin", b"x", "application/octet-stream")
+            .upload(&at("tiny.bin"), b"x", "application/octet-stream")
             .unwrap();
         assert_eq!(metadata.size, 1);
         assert_eq!(metadata.name, "tiny.bin");
@@ -1991,7 +1992,7 @@ mod tests {
             .unwrap()
             .with_max_bytes_size(1);
         let err = emulator
-            .upload("tiny.bin", b"x", "application/octet-stream")
+            .upload(&at("tiny.bin"), b"x", "application/octet-stream")
             .unwrap_err()
             .to_string();
         assert!(err.contains("response body size exceeds limit"), "{err}");
@@ -2207,7 +2208,7 @@ mod tests {
             });
             let mut emulator = StorageEmulator::new_unconnected(address.to_string(), "p").unwrap();
             emulator.set_max_bytes_size(None);
-            let error = emulator.metadata("a.bin").unwrap_err().to_string();
+            let error = emulator.metadata(&at("a.bin")).unwrap_err().to_string();
             assert!(error.contains("limit"), "{framing}: {error}");
             assert!(server.join().unwrap() < REPLY, "{framing}");
         }
@@ -2229,7 +2230,7 @@ mod tests {
             ]);
             let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
             emulator.set_max_bytes_size(object_limit);
-            let path = "avatars/a.png";
+            let path = &at("avatars/a.png");
             emulator.upload(path, &[1, 2, 3], "image/png").unwrap();
             emulator.metadata(path).unwrap();
             emulator.download(path).unwrap();
@@ -2247,7 +2248,7 @@ mod tests {
         let emulator = StorageEmulator::with_transport("p", transport)
             .unwrap()
             .with_max_bytes_size(4);
-        let error = emulator.download("a.bin").unwrap_err();
+        let error = emulator.download(&at("a.bin")).unwrap_err();
         let error = error.downcast_ref::<StorageError>().unwrap();
         assert_eq!(error.kind, StorageErrorKind::NotFound);
     }
@@ -2266,14 +2267,14 @@ mod tests {
         let refused_by_the_transport = StorageEmulator::new_unconnected(address.to_string(), "p")
             .unwrap()
             .with_max_bytes_size(2_000_000)
-            .download("a.bin")
+            .download(&at("a.bin"))
             .unwrap_err();
         server.join().unwrap();
         let transport = FakeTransport::new(vec![StorageResponse::new(200, vec![0; 5])]);
         let refused_afterwards = StorageEmulator::with_transport("p", transport)
             .unwrap()
             .with_max_bytes_size(4)
-            .download("a.bin")
+            .download(&at("a.bin"))
             .unwrap_err();
         for (error, message) in [
             (
@@ -2312,7 +2313,7 @@ mod tests {
         emulator.set_timeout(Some(Duration::from_millis(100)));
         // More than the socket buffers of both sides hold.
         let error = emulator
-            .upload("a.bin", &vec![0; 64 << 20], "application/octet-stream")
+            .upload(&at("a.bin"), &vec![0; 64 << 20], "application/octet-stream")
             .unwrap_err()
             .to_string();
         assert_eq!(error, "storage emulator operation timed out");

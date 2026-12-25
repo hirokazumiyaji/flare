@@ -1,8 +1,4 @@
 //! Cloud Storage backend contract and the in-memory implementation.
-//!
-//! Storage object names are deliberately different from Firestore document
-//! paths: an object name is a sequence of one or more non-empty slash-
-//! separated segments and has no collection/document parity rule.
 
 mod emulator;
 mod memory;
@@ -20,6 +16,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
+use crate::domain::paths::StorageObjectPath;
 use crate::value::Value;
 
 /// The stable metadata surface exposed by the MVP Storage API.
@@ -282,16 +279,16 @@ pub trait Storage {
 
     fn upload(
         &mut self,
-        path: &str,
+        path: &StorageObjectPath,
         data: &[u8],
         content_type: &str,
     ) -> Result<StorageMetadata, Box<dyn Error>>;
 
-    fn download(&self, path: &str) -> Result<Vec<u8>, Box<dyn Error>>;
+    fn download(&self, path: &StorageObjectPath) -> Result<Vec<u8>, Box<dyn Error>>;
 
-    fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>>;
+    fn metadata(&self, path: &StorageObjectPath) -> Result<StorageMetadata, Box<dyn Error>>;
 
-    fn delete(&mut self, path: &str) -> Result<(), Box<dyn Error>>;
+    fn delete(&mut self, path: &StorageObjectPath) -> Result<(), Box<dyn Error>>;
 }
 
 /// A host may choose a backend at run time, or lend its own to a runtime.
@@ -317,22 +314,25 @@ macro_rules! forward {
 
             fn upload(
                 &mut self,
-                path: &str,
+                path: &StorageObjectPath,
                 data: &[u8],
                 content_type: &str,
             ) -> Result<StorageMetadata, Box<dyn Error>> {
                 (**self).upload(path, data, content_type)
             }
 
-            fn download(&self, path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+            fn download(&self, path: &StorageObjectPath) -> Result<Vec<u8>, Box<dyn Error>> {
                 (**self).download(path)
             }
 
-            fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
+            fn metadata(
+                &self,
+                path: &StorageObjectPath,
+            ) -> Result<StorageMetadata, Box<dyn Error>> {
                 (**self).metadata(path)
             }
 
-            fn delete(&mut self, path: &str) -> Result<(), Box<dyn Error>> {
+            fn delete(&mut self, path: &StorageObjectPath) -> Result<(), Box<dyn Error>> {
                 (**self).delete(path)
             }
         }
@@ -341,32 +341,6 @@ macro_rules! forward {
 
 forward!(Box<T>);
 forward!(&mut T);
-
-/// Validate an object name. Unlike `doc()` / `col()`, no segment parity is
-/// imposed: `avatar`, `avatars/alice.png`, and `a/b/c` are all valid.
-pub fn validate_storage_path(path: &str) -> Result<(), Box<dyn Error>> {
-    if path.is_empty() {
-        return Err(StorageError::invalid_path(path, "path must not be empty").into());
-    }
-    if path.len() > 1024 {
-        return Err(StorageError::invalid_path(path, "path exceeds 1024 bytes").into());
-    }
-    if path.starts_with('/') || path.ends_with('/') {
-        return Err(
-            StorageError::invalid_path(path, "leading or trailing '/' is not allowed").into(),
-        );
-    }
-    if path.contains("//") {
-        return Err(StorageError::invalid_path(path, "empty path segment").into());
-    }
-    if path.contains('\0') {
-        return Err(StorageError::invalid_path(path, "NUL is not allowed").into());
-    }
-    if path.chars().any(|c| c.is_control()) {
-        return Err(StorageError::invalid_path(path, "control characters are not allowed").into());
-    }
-    Ok(())
-}
 
 /// Content types are kept deliberately small and deterministic for MVP. A
 /// media type may include parameters (`; charset=utf-8`); the essence and
@@ -434,37 +408,6 @@ fn is_rfc9110_token(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn storage_paths_are_not_firestore_document_paths() {
-        for path in ["avatar", "avatars/alice.png", "a/b/c"] {
-            validate_storage_path(path).unwrap();
-        }
-        for path in ["", "/avatar", "avatar/", "a//b", "a/\0b"] {
-            let err = validate_storage_path(path).unwrap_err();
-            assert!(
-                format!("{err}").contains("invalid storage object path"),
-                "{err}"
-            );
-        }
-    }
-
-    #[test]
-    fn storage_paths_are_limited_to_1024_utf8_bytes() {
-        validate_storage_path(&"a".repeat(1024)).unwrap();
-        let err = validate_storage_path(&"a".repeat(1025)).unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("invalid storage object path"), "{message}");
-        assert!(message.contains("path exceeds 1024 bytes"), "{message}");
-
-        // The limit counts UTF-8 bytes, not characters.
-        validate_storage_path(&"あ".repeat(341)).unwrap();
-        let err = validate_storage_path(&"あ".repeat(342)).unwrap_err();
-        assert!(
-            format!("{err}").contains("path exceeds 1024 bytes"),
-            "{err}"
-        );
-    }
 
     #[test]
     fn content_type_validation_is_clear() {

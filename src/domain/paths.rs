@@ -1,5 +1,5 @@
-//! Paths and ids in Firestore. A text is checked when it becomes one of these
-//! types, so no code that gets one has to check it again.
+//! Paths and ids in Firestore and Storage. A text is checked when it becomes one
+//! of these types, so no code that gets one has to check it again.
 
 use std::error::Error;
 use std::fmt;
@@ -7,6 +7,7 @@ use std::ops::Deref;
 use std::str::FromStr;
 
 use crate::firestore::limits::{MAX_DOCUMENT_PATH_ELEMENTS, MAX_FIELD_NAME_BYTES};
+use crate::storage::StorageError;
 use crate::value::Text;
 
 mod fields;
@@ -27,7 +28,7 @@ impl fmt::Display for InvalidPath {
 impl Error for InvalidPath {}
 
 macro_rules! checked_text {
-    ($(#[$doc:meta])* $name:ident, $check:expr) => {
+    ($(#[$doc:meta])* $name:ident, $error:ty, $check:expr) => {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(Text);
@@ -39,18 +40,18 @@ macro_rules! checked_text {
         }
 
         impl TryFrom<Text> for $name {
-            type Error = InvalidPath;
+            type Error = $error;
 
-            fn try_from(text: Text) -> Result<Self, InvalidPath> {
+            fn try_from(text: Text) -> Result<Self, $error> {
                 $check(&text)?;
                 Ok(Self(text))
             }
         }
 
         impl FromStr for $name {
-            type Err = InvalidPath;
+            type Err = $error;
 
-            fn from_str(text: &str) -> Result<Self, InvalidPath> {
+            fn from_str(text: &str) -> Result<Self, $error> {
                 Text::from(text).try_into()
             }
         }
@@ -75,19 +76,30 @@ checked_text!(
     /// Where a document is: `users/1`. Ids of collections and of documents
     /// take turns, up to 100 of each.
     DocumentPath,
+    InvalidPath,
     |path: &str| check_path(path, "document", "even")
 );
 
 checked_text!(
     /// Where a collection is: `users`, or `users/1/posts` below a document.
     CollectionPath,
+    InvalidPath,
     |path: &str| check_path(path, "collection", "odd")
 );
 
 checked_text!(
     /// The id that all collections of a group have.
     CollectionGroupId,
+    InvalidPath,
     |id: &str| check_single_id(id, "collection group id")
+);
+
+checked_text!(
+    /// The name of an object in Storage: `avatars/alice.png`. It has one or more
+    /// parts, because there are no collections.
+    StorageObjectPath,
+    StorageError,
+    check_object_path
 );
 
 impl From<DocumentPath> for Text {
@@ -152,6 +164,25 @@ fn check_id(id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn check_object_path(path: &str) -> Result<(), StorageError> {
+    let reason = if path.is_empty() {
+        "path must not be empty"
+    } else if path.len() > 1024 {
+        "path exceeds 1024 bytes"
+    } else if path.starts_with('/') || path.ends_with('/') {
+        "leading or trailing '/' is not allowed"
+    } else if path.contains("//") {
+        "empty path segment"
+    } else if path.contains('\0') {
+        "NUL is not allowed"
+    } else if path.contains(char::is_control) {
+        "control characters are not allowed"
+    } else {
+        return Ok(());
+    };
+    Err(StorageError::invalid_path(path, reason))
+}
+
 /// Firestore keeps the names `__.*__` for itself. The ids that Datastore gave
 /// to its entities, such as `__id7__`, stay usable for the documents that have
 /// them.
@@ -170,7 +201,7 @@ mod tests {
     use proptest::collection::vec;
     use proptest::prelude::*;
 
-    fn refusal<T: FromStr<Err = InvalidPath> + fmt::Debug>(text: &str) -> String {
+    fn refusal<T: FromStr<Err: Error> + fmt::Debug>(text: &str) -> String {
         text.parse::<T>().unwrap_err().to_string()
     }
 
@@ -216,6 +247,30 @@ mod tests {
                 in_users("__name__"),
                 "invalid document id: __name__ (must not match the reserved pattern __.*__)",
             ),
+            (
+                refusal::<StorageObjectPath>(""),
+                "invalid storage object path:  (path must not be empty)",
+            ),
+            (
+                refusal::<StorageObjectPath>("/a"),
+                "invalid storage object path: /a (leading or trailing '/' is not allowed)",
+            ),
+            (
+                refusal::<StorageObjectPath>("a/"),
+                "invalid storage object path: a/ (leading or trailing '/' is not allowed)",
+            ),
+            (
+                refusal::<StorageObjectPath>("a//b"),
+                "invalid storage object path: a//b (empty path segment)",
+            ),
+            (
+                refusal::<StorageObjectPath>("a\0"),
+                "invalid storage object path: a\0 (NUL is not allowed)",
+            ),
+            (
+                refusal::<StorageObjectPath>("a\n"),
+                "invalid storage object path: a\n (control characters are not allowed)",
+            ),
         ];
         for (message, expected) in cases {
             assert_eq!(message, expected);
@@ -238,6 +293,24 @@ mod tests {
         assert!(format!("{id}/{id}").parse::<DocumentPath>().is_ok());
         let message = refusal::<CollectionGroupId>(&(id + "x"));
         assert!(message.ends_with("(must be at most 1,500 UTF-8 bytes)"));
+    }
+
+    #[test]
+    fn a_storage_object_has_a_name_of_1024_bytes_at_most() {
+        for text in [
+            "avatar",
+            "a/b/c",
+            "__a__/..",
+            &"a".repeat(1024),
+            &"é".repeat(512),
+        ] {
+            let path: StorageObjectPath = text.parse().unwrap();
+            assert_eq!(path.as_str(), text);
+        }
+        for text in ["a".repeat(1025), "é".repeat(513)] {
+            let message = refusal::<StorageObjectPath>(&text);
+            assert!(message.ends_with("(path exceeds 1024 bytes)"));
+        }
     }
 
     /// The rules of spec §6 for an id.
