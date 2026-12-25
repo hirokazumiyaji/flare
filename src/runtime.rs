@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use crate::ast::{BinOp, Block, Expr, Stmt};
 use crate::auth::Auth;
-use crate::domain::staging::StagedWrites;
 use crate::error::{BudgetError, CapabilityError, FlareError, ServiceId, Span, UserRaisedError};
 use crate::firestore::{
     validate_document_path_elements, validate_firestore_id, Firestore, WriteOp,
@@ -36,12 +35,6 @@ use evaluator::Evaluator;
 use evaluator::ScopeGuard;
 pub use methods::value_method_names;
 use state::RuntimeState;
-
-pub(crate) enum ExecCtx {
-    Normal,
-    Batch(StagedWrites),
-    Transaction(StagedWrites),
-}
 
 pub struct Runtime<F: Firestore, S: Storage = InMemoryStorage> {
     services: Services<F, S>,
@@ -865,6 +858,7 @@ impl ExecFlow {
 mod tests {
     use super::*;
     use crate::ast::ExprKind;
+    use crate::domain::staging::Staging;
     use crate::firestore::InMemoryFirestore;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -1222,7 +1216,7 @@ mod tests {
         }));
         assert!(result.is_err());
 
-        assert!(matches!(runtime.state.exec, ExecCtx::Normal));
+        assert!(matches!(runtime.state.staging, Staging::Normal));
         assert!(runtime.state.bindings.only_global());
         assert!(!runtime.state.execution_active);
         assert!(!runtime.services.firestore.in_tx);

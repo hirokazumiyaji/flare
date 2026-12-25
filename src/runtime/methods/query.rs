@@ -61,7 +61,6 @@ pub fn eval_query_method(
             Ok(Value::QueryRef(query))
         }
         "count" => {
-            rt.forbid_query_in_batch_or_transaction()?;
             // `order_by` は Firestore では暗黙の存在フィルタで、`get()` と
             // 同様に `count()` もそれに従う。offset / limit だけを外す。
             let mut unpaged = query.clone();
@@ -72,7 +71,6 @@ pub fn eval_query_method(
             Ok(Value::Int(count_query_with_budget(rt, &unpaged)?))
         }
         "get" => {
-            rt.forbid_query_in_batch_or_transaction()?;
             let rows = run_query_with_budget(rt, &query)?;
             let result = Value::Array(
                 rows.into_iter()

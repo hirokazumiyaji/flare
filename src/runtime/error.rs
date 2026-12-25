@@ -53,13 +53,6 @@ pub enum RuntimeError {
         name: String,
     },
     UnsupportedFieldAccess,
-    NestedStaging(String),
-    QueryInBatch,
-    QueryInTransaction,
-    GetInBatch,
-    GetAfterWriteInTransaction,
-    StorageInBatch,
-    StorageInTransaction,
     IntegerOverflow,
 }
 
@@ -138,22 +131,6 @@ impl fmt::Display for RuntimeError {
                 write!(f, "unknown module method: {module}.{name}")
             }
             Self::UnsupportedFieldAccess => write!(f, "field access is only supported on map"),
-            Self::NestedStaging(name) => write!(f, "nested {name} is not allowed"),
-            Self::QueryInBatch => write!(f, "queries are not allowed inside batch"),
-            Self::QueryInTransaction => {
-                write!(f, "queries are not allowed inside transaction")
-            }
-            Self::GetInBatch => write!(f, "get is not allowed inside batch"),
-            Self::GetAfterWriteInTransaction => {
-                write!(
-                    f,
-                    "get is not allowed after the first write in a transaction"
-                )
-            }
-            Self::StorageInBatch => write!(f, "storage APIs are not allowed inside batch"),
-            Self::StorageInTransaction => {
-                write!(f, "storage APIs are not allowed inside transaction")
-            }
             Self::IntegerOverflow => write!(f, "integer overflow"),
         }
     }

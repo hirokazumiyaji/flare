@@ -1154,6 +1154,68 @@ fn query_get_is_rejected_inside_batch_and_transaction() {
 }
 
 #[test]
+fn a_block_refuses_every_storage_call_and_query() {
+    for block in ["batch", "transaction"] {
+        for call in [
+            "storage_upload(\"a\", bytes(\"b\"))",
+            "storage_download(\"a\")",
+            "storage_metadata(\"a\")",
+            "storage_delete(\"a\")",
+            "Storage.upload(\"a\", bytes(\"b\"))",
+            "Storage.download(\"a\")",
+            "Storage.metadata(\"a\")",
+            "Storage.delete(\"a\")",
+        ] {
+            let err = run_script(&format!("{block} {{ {call} }}")).unwrap_err();
+            let refusal = format!("storage APIs are not allowed inside {block}");
+            assert!(err.to_string().ends_with(&refusal), "{call}: {err}");
+        }
+        for query in [
+            "col(\"c\")",
+            "col_group(\"c\")",
+            "Firestore.col(\"c\")",
+            "col(\"c\").where(\"n\", \"==\", 1)",
+        ] {
+            for run in ["get", "count"] {
+                let err = run_script(&format!("{block} {{ {query}.{run}() }}")).unwrap_err();
+                let refusal = format!("queries are not allowed inside {block}");
+                assert!(
+                    err.to_string().ends_with(&refusal),
+                    "{query}.{run}(): {err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_transaction_reads_only_while_no_write_is_staged() {
+    for (body, allowed) in [
+        ("get(\"c/d\")\nget(\"c/d\")\nset(\"c/d\", {})", true),
+        ("set(\"c/d\", {})\nget(\"c/d\")", false),
+        ("set(\"c/d\", {})\nFirestore.get(\"c/d\")", false),
+        ("get(write())", false),
+        ("Firestore.get(write())", false),
+        (
+            "try { write()\n raise(\"x\") } rescue |e| { nil }\nget(\"c/d\")",
+            true,
+        ),
+    ] {
+        let result = run_script(&format!(
+            "fn write() {{ set(\"c/d\", {{}})\n\"c/d\" }}\ntransaction {{ {body} }}"
+        ));
+        match result {
+            Ok(_) => assert!(allowed, "{body}"),
+            Err(err) => {
+                assert!(!allowed, "{body}: {err}");
+                let refusal = "get is not allowed after the first write in a transaction";
+                assert!(err.to_string().ends_with(refusal), "{body}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
 fn update_missing_document_fails_in_memory() {
     let err = run_script("update(\"users/nope\", {x: 1})").unwrap_err();
     assert!(format!("{err}").contains("document not found"));
