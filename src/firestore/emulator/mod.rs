@@ -13,9 +13,9 @@ use std::time::Duration;
 use gcloud_sdk::google::firestore::v1::{
     batch_get_documents_request, batch_get_documents_response, run_aggregation_query_request,
     run_query_request, structured_aggregation_query, structured_query, value as firestore_value,
-    BatchGetDocumentsRequest, BeginTransactionRequest, GetDocumentRequest, RollbackRequest,
-    RunAggregationQueryRequest, RunQueryRequest, StructuredAggregationQuery, StructuredQuery,
-    Write,
+    BatchGetDocumentsRequest, BeginTransactionRequest, CommitRequest, GetDocumentRequest,
+    RollbackRequest, RunAggregationQueryRequest, RunQueryRequest, StructuredAggregationQuery,
+    StructuredQuery,
 };
 use gcloud_sdk::tonic::{Code, Request};
 
@@ -299,21 +299,21 @@ impl FirestoreEmulator {
         self.client.operation_timeout
     }
 
-    /// Encode the writes of one commit.
+    /// Send the writes together, in a transaction unless its id is empty.
     ///
     /// The Firestore emulator replaces a non-Map intermediate value with a Map,
     /// while the in-memory backend rejects it (spec §6). The adapter therefore
     /// reads each affected document first: an ordinary read outside a
     /// transaction, and the transaction snapshot inside one. Documents that no
     /// write needs to inspect are never read.
-    fn prepare_writes(&self, writes: Vec<WriteOp>) -> Result<Vec<Write>, Box<dyn Error>> {
+    fn commit(&self, writes: &[WriteOp], transaction: Vec<u8>) -> Result<(), Box<dyn Error>> {
         let sdk_writes = writes
             .iter()
             .map(|write| {
                 writes::build_write(&self.client.project_id, write, self.value_limits.max_depth)
             })
             .collect::<Result<_, _>>()?;
-        writes::check_intermediate_fields(&writes, |path| {
+        writes::check_intermediate_fields(writes, |path| {
             let document = if self.transaction_id.is_some() {
                 self.transaction_get(path)?
             } else {
@@ -329,7 +329,21 @@ impl FirestoreEmulator {
                 None => Ok(None),
             }
         })?;
-        Ok(sdk_writes)
+        let db = &self.client.db;
+        let request = CommitRequest {
+            database: db.get_database_path().clone(),
+            writes: sdk_writes,
+            transaction,
+            request_options: None,
+        };
+        client::run_operation(
+            &self.client.runtime,
+            self.client.operation_timeout,
+            "commit",
+            async move { db.client().get().commit(Request::new(request)).await },
+        )
+        .map(|_| ())
+        .map_err(|error| writes::commit_error(error, writes))
     }
 }
 
@@ -395,14 +409,7 @@ impl Firestore for FirestoreEmulator {
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
-        let sdk_writes = self.prepare_writes(writes)?;
-        writes::commit_writes(
-            &self.client.db,
-            &self.client.runtime,
-            self.client.operation_timeout,
-            sdk_writes,
-            vec![],
-        )
+        self.commit(&writes, vec![])
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
@@ -570,18 +577,9 @@ impl Firestore for FirestoreEmulator {
         // pending-rollback path) instead of dropping the id and risking a
         // non-idempotent retry.
         let tid = self.transaction_id.clone().ok_or("not in transaction")?;
-        let sdk_writes = self.prepare_writes(writes)?;
-        let result = writes::commit_writes(
-            &self.client.db,
-            &self.client.runtime,
-            self.client.operation_timeout,
-            sdk_writes,
-            tid,
-        );
-        if result.is_ok() {
-            self.transaction_id = None;
-        }
-        result
+        self.commit(&writes, tid)?;
+        self.transaction_id = None;
+        Ok(())
     }
 
     fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {

@@ -27,11 +27,6 @@ pub(super) fn document_name(project_id: &str, path: &str) -> String {
     format!("{}/{path}", document_root(project_id))
 }
 
-pub(super) fn relative_document_name(name: &str) -> Result<String, Box<dyn Error>> {
-    let (_, _, relative) = parse_resource_name(name)?;
-    Ok(relative.to_string())
-}
-
 pub(super) fn relative_document_name_for(
     name: &str,
     project_id: &str,

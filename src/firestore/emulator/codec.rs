@@ -180,7 +180,6 @@ fn local_reference_path(name: &str, resource_root: &str) -> Option<DocumentPath>
 
 #[cfg(test)]
 mod tests {
-    use super::super::path::relative_document_name;
     use super::*;
     use crate::limits::DEFAULT_MAX_VALUE_DEPTH;
 
@@ -286,27 +285,6 @@ mod tests {
         };
         assert_eq!(m.get("a"), Some(&Value::from("v")));
         assert!(!m.contains_key("__name__"));
-    }
-
-    #[test]
-
-    fn decode_document_ignores_nested_documents_in_path() {
-        // パス中の "documents" は相対パス化(呼び出し側)で保持される。
-        // decode 自体は名前に触らない。
-        let doc = Document {
-            name: format!("{RESOURCE_ROOT}/teams/t1/documents/x"),
-            fields: HashMap::new(),
-            create_time: None,
-            update_time: None,
-        };
-        let Value::Map(m) = decode_document(&doc, RESOURCE_ROOT).unwrap() else {
-            panic!();
-        };
-        assert!(m.is_empty());
-        assert_eq!(
-            relative_document_name(&doc.name).unwrap(),
-            "teams/t1/documents/x"
-        );
     }
 
     #[test]
