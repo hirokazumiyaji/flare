@@ -22,12 +22,10 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::domain::paths::{is_reserved, is_simple_field_name, DocumentPath, QueryFieldPath};
-use crate::domain::query::{
-    normalize_document_id_filter_value, validate_query_filters, within_budget, Page,
-};
+use crate::domain::paths::{is_reserved, is_simple_field_name, DocumentPath};
+use crate::domain::query::{within_budget, Page};
 use crate::limits::ValueLimits;
-use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, QuerySource, Timestamp, Value};
+use crate::value::{Direction, QueryRef, QuerySource, Timestamp, Value};
 
 use limits::{
     MAX_ENTITY_BYTES, MAX_FIELD_NAME_BYTES, MAX_FIELD_PATH_BYTES, MAX_MAP_NESTING_LEVELS,
@@ -737,69 +735,11 @@ pub(crate) fn bounded_count_result(count: i64, max_results: usize) -> Result<i64
 /// types and for values that Flare cannot represent.
 pub(crate) struct PreparedQuery<'a> {
     pub(crate) query: &'a QueryRef,
-    filters: Vec<PreparedFilter<'a>>,
-}
-
-struct PreparedFilter<'a> {
-    field: &'a QueryFieldPath,
-    op: QueryOp,
-    operand: Value,
-}
-
-impl<'a> PreparedFilter<'a> {
-    fn new(filter: &'a QueryFilter) -> Self {
-        let field = &filter.field;
-        let operand = match field.is_document_id() {
-            true => normalize_document_id_filter_value(&filter.value),
-            false => filter.value.clone(),
-        };
-        Self {
-            field,
-            op: filter.op,
-            operand,
-        }
-    }
-
-    /// Whether the filter selects a document with this `value` in the field.
-    /// No filter selects a document without the field, and only `==` finds
-    /// `nil`, as in Firestore.
-    fn selects(&self, value: &Value) -> bool {
-        fn items(value: &Value) -> &[Value] {
-            match value {
-                Value::Array(items) => items,
-                _ => &[],
-            }
-        }
-        let operand = &self.operand;
-        if *value == Value::Nil {
-            return matches!(self.op, QueryOp::Eq) && *operand == Value::Nil;
-        }
-        let compares =
-            |accept: fn(Ordering) -> bool| value.cmp_for_where(operand).is_some_and(accept);
-        match self.op {
-            QueryOp::Eq => value == operand,
-            QueryOp::Ne => value != operand,
-            QueryOp::Gt => compares(Ordering::is_gt),
-            QueryOp::Ge => compares(Ordering::is_ge),
-            QueryOp::Lt => compares(Ordering::is_lt),
-            QueryOp::Le => compares(Ordering::is_le),
-            QueryOp::In => items(operand).contains(value),
-            QueryOp::NotIn => !items(operand)
-                .iter()
-                .any(|item| item == value || *item == Value::Nil),
-            QueryOp::ArrayContains => *operand != Value::Nil && items(value).contains(operand),
-            QueryOp::ArrayContainsAny => items(value)
-                .iter()
-                .any(|item| *item != Value::Nil && items(operand).contains(item)),
-        }
-    }
 }
 
 impl<'a> PreparedQuery<'a> {
-    pub(crate) fn new(query: &'a QueryRef) -> Result<Self, Box<dyn Error>> {
-        validate_query_filters(&query.filters)?;
-        let filters = query.filters.iter().map(PreparedFilter::new).collect();
-        Ok(Self { query, filters })
+    pub(crate) fn new(query: &'a QueryRef) -> Self {
+        Self { query }
     }
 
     /// Whether a document with this path is in the collection, or in one of
@@ -814,12 +754,12 @@ impl<'a> PreparedQuery<'a> {
 
     /// Whether the filters select a document.
     pub(crate) fn matches(&self, path: &DocumentPath, fields: &BTreeMap<String, Value>) -> bool {
-        self.filters.iter().all(|filter| {
-            if filter.field.is_document_id() {
-                return filter.selects(&Value::Str(path.clone().into()));
+        self.query.filters.iter().all(|filter| {
+            if filter.field().is_document_id() {
+                return filter.accepts(&Value::Str(path.clone().into()));
             }
-            let value = filter.field.lookup(fields);
-            value.is_some_and(|value| filter.selects(value))
+            let value = filter.field().lookup(fields);
+            value.is_some_and(|value| filter.accepts(value))
         })
     }
 
@@ -936,7 +876,7 @@ pub trait Firestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query)?;
+        let prepared = PreparedQuery::new(query);
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
@@ -965,7 +905,7 @@ pub trait Firestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query)?;
+        let prepared = PreparedQuery::new(query);
         let matches = self.run_query(query)?;
         prepared.count(matches.iter().map(|(_, fields)| fields), max_results)
     }
@@ -1148,8 +1088,6 @@ impl<T: Firestore + ?Sized> Firestore for &mut T {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use crate::value::QuerySource;
 
     struct FallbackFirestore;
 

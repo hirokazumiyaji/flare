@@ -104,7 +104,7 @@ impl Measure {
                     QuerySource::CollectionGroup(id) => id,
                 });
                 for filter in &query.filters {
-                    node.add_string(filter.field.as_str());
+                    node.add_string(filter.field().as_str());
                 }
                 for (field, _) in &query.order_by {
                     node.cost.nodes += 1;
@@ -353,10 +353,8 @@ mod tests {
                             source,
                             filters: filters
                                 .into_iter()
-                                .map(|(field, value)| QueryFilter {
-                                    field,
-                                    op: QueryOp::Eq,
-                                    value,
+                                .filter_map(|(field, value)| {
+                                    QueryFilter::new(field, QueryOp::Eq, value).ok()
                                 })
                                 .collect(),
                             order_by: order_by
@@ -429,8 +427,8 @@ mod tests {
                         self.strings.push(field.as_str().len());
                     }
                     for filter in &query.filters {
-                        self.strings.push(filter.field.as_str().len());
-                        self.visit(&filter.value, depth + 1);
+                        self.strings.push(filter.field().as_str().len());
+                        self.visit(filter.value(), depth + 1);
                     }
                 }
                 Value::AuthSession(session) => {

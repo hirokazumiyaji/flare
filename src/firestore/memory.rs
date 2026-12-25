@@ -119,7 +119,7 @@ impl Firestore for InMemoryFirestore {
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query)?;
+        let prepared = PreparedQuery::new(query);
         let matches = self.matches(&prepared);
         Ok(matches
             .map(|(path, doc)| (path.clone(), doc.clone()))
@@ -132,7 +132,7 @@ impl Firestore for InMemoryFirestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query)?;
+        let prepared = PreparedQuery::new(query);
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
@@ -148,7 +148,7 @@ impl Firestore for InMemoryFirestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query)?;
+        let prepared = PreparedQuery::new(query);
         let matches = self.matches(&prepared);
         prepared.count(matches.map(|(_, doc)| doc), max_results)
     }
@@ -325,11 +325,9 @@ mod tests {
     fn adult_query() -> QueryRef {
         QueryRef {
             source: QuerySource::Collection("users".parse().unwrap()),
-            filters: vec![QueryFilter {
-                field: "age".parse().unwrap(),
-                op: QueryOp::Ge,
-                value: Value::Int(20),
-            }],
+            filters: vec![
+                QueryFilter::new("age".parse().unwrap(), QueryOp::Ge, Value::Int(20)).unwrap(),
+            ],
             order_by: vec![("ord".parse().unwrap(), Direction::Asc)],
             offset: Some(1),
             limit: Some(1),
@@ -537,7 +535,7 @@ mod tests {
             offset: None,
             limit: None,
         };
-        let prepared = PreparedQuery::new(&query).unwrap();
+        let prepared = PreparedQuery::new(&query);
         let matches = fs.matches(&prepared).inspect(|_| polls += 1);
         let err = prepared.count(matches.map(|(_, doc)| doc), 2).unwrap_err();
         assert!(

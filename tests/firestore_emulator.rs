@@ -569,11 +569,12 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
     let expected_name = format!("{collection}/z");
     let local_only = QueryRef {
         source: QuerySource::Collection(collection.parse().unwrap()),
-        filters: vec![QueryFilter {
-            field: "tags".parse().unwrap(),
-            op: QueryOp::ArrayContains,
-            value: Value::from("z"),
-        }],
+        filters: vec![QueryFilter::new(
+            "tags".parse().unwrap(),
+            QueryOp::ArrayContains,
+            Value::from("z"),
+        )
+        .unwrap()],
         order_by: vec![],
         offset: None,
         limit: Some(1),
@@ -603,11 +604,9 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
 
     let server_filterable = QueryRef {
         source: QuerySource::Collection(collection.parse().unwrap()),
-        filters: vec![QueryFilter {
-            field: "kind".parse().unwrap(),
-            op: QueryOp::Eq,
-            value: Value::from("match"),
-        }],
+        filters: vec![
+            QueryFilter::new("kind".parse().unwrap(), QueryOp::Eq, Value::from("match")).unwrap(),
+        ],
         order_by: vec![],
         offset: None,
         limit: Some(1),

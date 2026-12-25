@@ -54,15 +54,6 @@ impl Key {
         }
     }
 
-    /// A `__name__` filter takes a path as a string or as a reference.
-    fn into_name(self) -> Self {
-        match self {
-            Self::DocRef(path) => Self::Str(path),
-            Self::Array(names) => Self::Array(names.into_iter().map(Self::into_name).collect()),
-            name => name,
-        }
-    }
-
     /// How the two compare, if `<` and `>` are defined between them.
     fn cmp_same_type(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {
@@ -210,11 +201,8 @@ fn arb_filter(
     let name = select(ops).prop_flat_map(move |op| {
         operand(op, name.clone().boxed()).prop_map(move |value| ("__name__", op, value))
     });
-    prop_oneof![5 => field, 1 => name].prop_map(|(field, op, value)| QueryFilter {
-        field: field.parse().unwrap(),
-        op,
-        value,
-    })
+    prop_oneof![5 => field, 1 => name]
+        .prop_map(|(field, op, value)| QueryFilter::new(field.parse().unwrap(), op, value).unwrap())
 }
 
 fn lookup(path: &str, fields: &Fields, field: &str) -> Option<Key> {
@@ -233,18 +221,15 @@ fn lookup(path: &str, fields: &Fields, field: &str) -> Option<Key> {
 }
 
 fn selects(filter: &QueryFilter, path: &str, fields: &Fields) -> bool {
-    let Some(field) = lookup(path, fields, filter.field.as_str()) else {
+    let Some(field) = lookup(path, fields, filter.field().as_str()) else {
         return false;
     };
-    let operand = match filter.field.as_str() {
-        "__name__" => Key::of(&filter.value).into_name(),
-        _ => Key::of(&filter.value),
-    };
+    let operand = Key::of(filter.value());
     if field == Key::Nil {
-        return filter.op == QueryOp::Eq && operand == Key::Nil;
+        return filter.op() == QueryOp::Eq && operand == Key::Nil;
     }
     let ordering = field.cmp_same_type(&operand);
-    match filter.op {
+    match filter.op() {
         QueryOp::Eq => field == operand,
         QueryOp::Ne => field != operand,
         QueryOp::Lt => ordering.is_some_and(Ordering::is_lt),
