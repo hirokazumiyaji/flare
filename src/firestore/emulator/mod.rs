@@ -13,15 +13,12 @@ use std::time::Duration;
 use gcloud_sdk::google::firestore::v1::{
     batch_get_documents_request, batch_get_documents_response, run_aggregation_query_request,
     run_query_request, structured_aggregation_query, structured_query, value as firestore_value,
-    BatchGetDocumentsRequest, BeginTransactionRequest, Document, GetDocumentRequest,
-    RollbackRequest, RunAggregationQueryRequest, RunQueryRequest, StructuredAggregationQuery,
-    StructuredQuery,
+    BatchGetDocumentsRequest, BeginTransactionRequest, GetDocumentRequest, RollbackRequest,
+    RunAggregationQueryRequest, RunQueryRequest, StructuredAggregationQuery, StructuredQuery,
 };
 use gcloud_sdk::tonic::{Code, Request};
 
-use super::{
-    apply_query_shape, parse_query_field_path, Firestore, PreparedQuery, QueryCandidates, WriteOp,
-};
+use super::{parse_query_field_path, Firestore, PreparedQuery, QueryCandidates, WriteOp};
 use crate::value::{DocRef, QueryFilter, QueryOp, QueryRef, QuerySource, Value};
 
 const COUNT_ALIAS: &str = "all";
@@ -406,122 +403,34 @@ impl Firestore for FirestoreEmulator {
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        super::validate_query_filters(&query.filters)?;
-        // Parse every filter and `order_by` path before constructing/sending
-        // the RPC.  This keeps malformed paths from reaching Firestore and
-        // gives both backends the same validation error (#559).
-        super::prepare_query_filters(&query.filters)?;
-        super::parse_order_by(query)?;
-        // Firestore の server filter は候補を減らすためだけに使ってよい。
-        // 最終的な一致判定は必ず共通の local matcher で行う(特に異型の
-        // 大小比較を Firestore の型順序に委ねない)。
-        let server_filters = server_prefilters(&query.filters);
-        match &query.source {
-            QuerySource::Collection(path) => {
-                let (parent, collection_id) = path::split_collection_path(path)?;
-                let sq = structured_query(
-                    &self.client.project_id,
-                    collection_id,
-                    false,
-                    &server_filters,
-                )?;
-                run_query_candidates(self, parent.as_deref(), sq, &query.filters)
-            }
-            QuerySource::CollectionGroup(id) => {
-                let sq = structured_query(&self.client.project_id, id, true, &server_filters)?;
-                run_query_candidates(self, None, sq, &query.filters)
-            }
-        }
+        let prepared = PreparedQuery::new(query)?;
+        self.matches(ServerQuery::new(self, query)?, &prepared, usize::MAX)
     }
 
     fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        super::validate_query_filters(&query.filters)?;
-        // 早期 return(limit 0)や server-safe でない filter でも、field path と
-        // order_by path の parse と制限は in-memory と同じタイミングで検査する
-        // (#559)。
-        super::prepare_query_filters(&query.filters)?;
-        super::parse_order_by(query)?;
-        // `limit(0)` is an empty page on both backends: it returns before any
-        // candidate is scanned and is therefore exempt from the query-result
-        // budget (spec §7 / §13).
+        if !can_push_path_page(query) {
+            return self.run_query_bounded(query, usize::MAX);
+        }
+        let prepared = PreparedQuery::new(query)?;
         if query.limit == Some(0) {
-            return Ok(vec![]);
+            return Ok(Vec::new());
         }
-        let server_filters = server_prefilters(&query.filters);
-        let (parent, mut sq) = match &query.source {
-            QuerySource::Collection(path) => {
-                let (parent, collection_id) = path::split_collection_path(path)?;
-                (
-                    parent,
-                    structured_query(
-                        &self.client.project_id,
-                        collection_id,
-                        false,
-                        &server_filters,
-                    )?,
-                )
-            }
-            QuerySource::CollectionGroup(id) => (
-                None,
-                structured_query(&self.client.project_id, id, true, &server_filters)?,
-            ),
-        };
-        let parent = parent.as_deref();
-
-        if can_push_path_page(query) {
-            push_path_page(query, &mut sq)?;
-            run_query_candidates(self, parent, sq, &query.filters)
-        } else {
-            let rows = run_query_candidates(self, parent, sq, &query.filters)?;
-            let order_by = super::parse_order_by(query)?;
-            Ok(apply_query_shape(rows, query, &order_by))
-        }
+        let mut server_query = ServerQuery::new(self, query)?;
+        push_path_page(query, &mut server_query.query)?;
+        self.matches(server_query, &prepared, usize::MAX)
     }
 
-    /// Run a query while refusing to walk more than `max_results` candidates.
-    ///
-    /// The stream is consumed with a bounded collector, so the extra row that
-    /// proves the budget was exceeded is never decoded or retained.  The
-    /// query's own `order_by` / `offset` / `limit` shape is applied to the
-    /// collected candidates afterwards, exactly as in `run_query_page`: the
-    /// budget bounds the server-side work, the query shape bounds the page.
     fn run_query_bounded(
         &self,
         query: &QueryRef,
         max_results: usize,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
-        super::validate_query_filters(&query.filters)?;
-        super::prepare_query_filters(&query.filters)?;
-        super::parse_order_by(query)?;
-        // Same short-circuit as `run_query_page` (and the in-memory backend):
-        // a zero limit is an empty page, not a scan that happens to return
-        // nothing, and it cannot exceed the query-result budget.
+        let prepared = PreparedQuery::new(query)?;
         if query.limit == Some(0) {
-            return Ok(vec![]);
+            return Ok(Vec::new());
         }
-        let server_filters = server_prefilters(&query.filters);
-        let (parent, sq) = match &query.source {
-            QuerySource::Collection(path) => {
-                let (parent, collection_id) = path::split_collection_path(path)?;
-                (
-                    parent,
-                    structured_query(
-                        &self.client.project_id,
-                        collection_id,
-                        false,
-                        &server_filters,
-                    )?,
-                )
-            }
-            QuerySource::CollectionGroup(id) => (
-                None,
-                structured_query(&self.client.project_id, id, true, &server_filters)?,
-            ),
-        };
-        let rows =
-            run_query_candidates_bounded(self, parent.as_deref(), sq, &query.filters, max_results)?;
-        let order_by = super::parse_order_by(query)?;
-        Ok(apply_query_shape(rows, query, &order_by))
+        let matches = self.matches(ServerQuery::new(self, query)?, &prepared, max_results)?;
+        Ok(prepared.page(matches))
     }
 
     /// Apply `RuntimeLimits::backend_timeout` to every subsequent RPC.
@@ -879,6 +788,25 @@ impl ServerQuery {
 }
 
 impl FirestoreEmulator {
+    fn matches(
+        &self,
+        server_query: ServerQuery,
+        prepared: &PreparedQuery,
+        max_results: usize,
+    ) -> Result<QueryCandidates, Box<dyn Error>> {
+        let mut matches = Vec::new();
+        self.for_each_match(
+            "query",
+            server_query,
+            prepared,
+            max_results,
+            |path, fields| {
+                matches.push((path, fields));
+            },
+        )?;
+        Ok(matches)
+    }
+
     /// Hand every match to `visit` as soon as it has arrived.
     ///
     /// The first match beyond `max_results` ends the call with an error, and
@@ -941,204 +869,6 @@ impl FirestoreEmulator {
             },
         )
     }
-}
-
-fn run_query_candidates(
-    fs: &FirestoreEmulator,
-    parent: Option<&str>,
-    query: StructuredQuery,
-    filters: &[QueryFilter],
-) -> Result<QueryCandidates, Box<dyn Error>> {
-    let docs = run_query_candidate_documents(fs, parent, query)?;
-    decode_query_documents(fs, docs, filters)
-}
-
-/// Consume a server-streaming query, decoding and matching rows as they
-/// arrive and stopping as soon as more than `max_results` candidates match.
-///
-/// The matcher runs inside the stream loop on purpose: the server's own
-/// filtering can be looser than the shared contract (missing fields,
-/// cross-type comparisons), so counting the stream rows would let the emulator
-/// reject queries the in-memory backend accepts.  Counting the same quantity
-/// on both backends keeps the budget's meaning identical everywhere.  The
-/// document that proves the budget was exceeded is not retained, and dropping
-/// the stream cancels the remaining RPC.
-fn run_query_candidates_bounded(
-    fs: &FirestoreEmulator,
-    parent: Option<&str>,
-    query: StructuredQuery,
-    filters: &[QueryFilter],
-    max_results: usize,
-) -> Result<QueryCandidates, Box<dyn Error>> {
-    let db = &fs.client.db;
-    let parent = path::parent_path(&fs.client.project_id, parent);
-    // The shared matcher needs the parsed field paths (quoted names, the
-    // `__name__` pseudo-field) and the normalized document-name filter values.
-    // Both are derived once per query, not per document.
-    let (field_paths, normalized_values) = super::prepare_query_filters(filters)?;
-    let project_id = fs.client.project_id.clone();
-    let resource_root = db.get_documents_path();
-    let max_value_depth = fs.max_value_depth;
-    let filters = filters.to_vec();
-    let (rows, exceeded) = client::run_operation(
-        &fs.client.runtime,
-        fs.client.operation_timeout,
-        "query",
-        async move {
-            let response = db
-                .client()
-                .get()
-                .run_query(Request::new(RunQueryRequest {
-                    parent,
-                    explain_options: None,
-                    query_type: Some(run_query_request::QueryType::StructuredQuery(query)),
-                    consistency_selector: None,
-                    request_options: None,
-                }))
-                .await?;
-            let mut stream = response.into_inner();
-            let mut rows: QueryCandidates = Vec::new();
-            let mut exceeded = false;
-            while let Some(row) = stream.message().await? {
-                let Some(doc) = row.document else {
-                    continue;
-                };
-                let rel = path::relative_document_name_for(
-                    &doc.name,
-                    &project_id,
-                    path::DEFAULT_DATABASE_ID,
-                )?;
-                let Value::Map(fields) =
-                    codec::decode_document_bounded(&doc, resource_root, max_value_depth)?
-                else {
-                    return Err(QueryStreamError::Local("query result must be a map".into()));
-                };
-                if !super::matches_filters(
-                    &rel,
-                    &fields,
-                    &filters,
-                    &field_paths,
-                    &normalized_values,
-                ) {
-                    continue;
-                }
-                if rows.len() >= max_results {
-                    exceeded = true;
-                    break;
-                }
-                rows.push((rel, fields.into_inner()));
-            }
-            Ok::<_, QueryStreamError>((rows, exceeded))
-        },
-    )?;
-    if exceeded {
-        return Err(super::query_result_limit_error(max_results));
-    }
-    Ok(rows)
-}
-
-/// Either a transport error or a decode/match error raised while consuming a
-/// query stream.  Decoding inside the stream loop needs both, and gRPC's
-/// `Status` cannot carry a flare-side message faithfully.
-#[derive(Debug)]
-enum QueryStreamError {
-    Rpc(gcloud_sdk::tonic::Status),
-    Local(Box<dyn Error>),
-}
-
-impl std::fmt::Display for QueryStreamError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Rpc(status) => write!(f, "{status}"),
-            Self::Local(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-impl Error for QueryStreamError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Rpc(_) => None,
-            Self::Local(error) => Some(error.as_ref()),
-        }
-    }
-}
-
-impl From<gcloud_sdk::tonic::Status> for QueryStreamError {
-    fn from(status: gcloud_sdk::tonic::Status) -> Self {
-        Self::Rpc(status)
-    }
-}
-
-impl From<Box<dyn Error>> for QueryStreamError {
-    fn from(error: Box<dyn Error>) -> Self {
-        Self::Local(error)
-    }
-}
-
-fn run_query_candidate_documents(
-    fs: &FirestoreEmulator,
-    parent: Option<&str>,
-    query: StructuredQuery,
-) -> Result<Vec<Document>, Box<dyn Error>> {
-    let db = &fs.client.db;
-    let parent = path::parent_path(&fs.client.project_id, parent);
-    client::run_operation(
-        &fs.client.runtime,
-        fs.client.operation_timeout,
-        "query",
-        async move {
-            let response = db
-                .client()
-                .get()
-                .run_query(Request::new(RunQueryRequest {
-                    parent,
-                    explain_options: None,
-                    query_type: Some(run_query_request::QueryType::StructuredQuery(query)),
-                    consistency_selector: None,
-                    request_options: None,
-                }))
-                .await?;
-            let mut stream = response.into_inner();
-            let mut docs = vec![];
-            while let Some(row) = stream.message().await? {
-                if let Some(doc) = row.document {
-                    docs.push(doc);
-                }
-            }
-            Ok::<_, gcloud_sdk::tonic::Status>(docs)
-        },
-    )
-}
-
-/// Decode collected documents and apply the complete predicate with the same
-/// matcher the in-memory backend uses, so server-specific null and
-/// structural-value behavior cannot leak through.  The server query is only a
-/// candidate-generation optimization.
-fn decode_query_documents(
-    fs: &FirestoreEmulator,
-    docs: Vec<Document>,
-    filters: &[QueryFilter],
-) -> Result<QueryCandidates, Box<dyn Error>> {
-    let (field_paths, normalized_values) = super::prepare_query_filters(filters)?;
-    let mut out = Vec::with_capacity(docs.len());
-    let resource_root = fs.client.db.get_documents_path();
-    for doc in docs {
-        let rel = path::relative_document_name_for(
-            &doc.name,
-            &fs.client.project_id,
-            path::DEFAULT_DATABASE_ID,
-        )?;
-        let Value::Map(fields) =
-            codec::decode_document_bounded(&doc, resource_root, fs.max_value_depth)?
-        else {
-            return Err("query result must be a map".into());
-        };
-        if super::matches_filters(&rel, &fields, filters, &field_paths, &normalized_values) {
-            out.push((rel, fields.into_inner()));
-        }
-    }
-    Ok(out)
 }
 
 fn is_not_found(error: &(dyn Error + 'static)) -> bool {
