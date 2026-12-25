@@ -1182,6 +1182,30 @@ col("{collection}").where("ts", "==", t).get().len()"#
 }
 
 #[test]
+fn emulator_server_timestamp_count_matches_after_round_trip() {
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let collection = test_collection("ts_count_rt");
+    let path = format!("{collection}/one");
+    let script = format!(
+        r#"set("{path}", {{ts: server_timestamp()}})
+t = get("{path}")["ts"]
+[
+  col("{collection}").where("ts", "==", t).count(),
+  col("{collection}").where("ts", "<=", t).count(),
+  col("{collection}").where("ts", "==", t).get().len(),
+]"#
+    );
+    let out = run_script_with_firestore(&script, fs).unwrap();
+    assert_eq!(
+        out,
+        Value::Array(vec![Value::Int(1), Value::Int(1), Value::Int(1)])
+    );
+}
+
+#[test]
 fn emulator_server_timestamp_is_shared_within_batch_and_transaction_commits() {
     let Some(fs) = emulator() else {
         eprintln!("skip: no emulator");
