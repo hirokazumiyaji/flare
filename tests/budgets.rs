@@ -130,18 +130,12 @@ fn a_run_applies_the_limits_of_the_lexer() {
 }
 
 #[test]
-fn wall_clock_budget_bounds_a_slow_script() {
-    // Disable the count budgets so only the wall clock can stop the script.
-    // `m` is never reassigned (variables are immutable), so the loop body is
-    // legal and the wall clock is the only possible failure.
-    let mut rt = runtime_with(
-        RuntimeLimits::default()
-            .with_max_loop_iterations(u64::MAX)
-            .with_max_steps(u64::MAX)
-            .with_max_wall_clock(Duration::from_nanos(1)),
-    );
-    let err = rt.run("m = 1\nwhile true { [1, 2, 3] }").unwrap_err();
-    assert_budget_error(err, "wall-clock limit exceeded");
+fn the_wall_clock_alone_stops_an_endless_loop() {
+    let limits = RuntimeLimits::unlimited().with_max_wall_clock(Duration::from_millis(20));
+    for source in ["while true { }", "9223372036854775807.times { }"] {
+        let err = runtime_with(limits).run(source).unwrap_err();
+        assert_budget_error(err, "wall-clock limit exceeded");
+    }
 }
 
 #[test]
@@ -1022,6 +1016,15 @@ fn a_successful_write_is_never_reported_as_a_timeout() {
     // `increment()` twice.
     rt.run("set(\"users/slow\", {visits: increment(1)})")
         .unwrap();
+}
+
+#[test]
+fn the_wall_clock_stops_a_script_that_makes_no_call() {
+    let limits = RuntimeLimits::default().with_max_wall_clock(Duration::from_millis(10));
+    let mut rt = Runtime::with_limits(SlowSuccessfulWrite::new(), limits);
+    // The write uses up the time, but nobody looks at the clock after it.
+    let script = format!("set(\"users/slow\", {{}})\n{}", "1\n".repeat(16));
+    assert_budget_error(rt.run(&script).unwrap_err(), "wall-clock limit exceeded");
 }
 
 #[test]

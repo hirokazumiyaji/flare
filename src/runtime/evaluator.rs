@@ -293,10 +293,19 @@ impl Evaluator<'_> {
         Ok(())
     }
 
-    pub(super) fn consume_step(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.usage.steps & 15 == 0 {
+    /// Check the wall clock now and then.
+    ///
+    /// Every expression and every iteration does this. To ask for the time takes
+    /// longer than most of them, so only one in 16 does.
+    pub(super) fn poll_wall_clock(&mut self) -> Result<(), Box<dyn Error>> {
+        self.polls = self.polls.wrapping_add(1);
+        if self.polls.is_multiple_of(16) {
             self.check_wall_clock()?;
         }
+        Ok(())
+    }
+
+    pub(super) fn consume_step(&mut self) -> Result<(), Box<dyn Error>> {
         if let Some(max) = self.limits.max_steps {
             if self.usage.steps >= max {
                 return Err(BudgetError::exceeded("step", max).into());
@@ -307,9 +316,7 @@ impl Evaluator<'_> {
     }
 
     pub(super) fn consume_loop_iteration(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.usage.loop_iterations & 15 == 0 {
-            self.check_wall_clock()?;
-        }
+        self.poll_wall_clock()?;
         if let Some(max) = self.limits.max_loop_iterations {
             if self.usage.loop_iterations >= max {
                 return Err(BudgetError::exceeded("loop iteration", max).into());
@@ -349,6 +356,7 @@ impl Evaluator<'_> {
     /// [`Self::check_native_stack`] for the direct native-stack guard.
     pub(super) fn enter_eval(&mut self) -> Result<(), Box<dyn Error>> {
         self.check_native_stack()?;
+        self.poll_wall_clock()?;
         if let Some(max) = self.limits.max_eval_depth {
             if self.eval_depth >= max {
                 return Err(BudgetError::exceeded("evaluation nesting", max).into());
@@ -704,10 +712,7 @@ impl Evaluator<'_> {
         };
         let mut out = BTreeMap::new();
         let mut budget = TreeBudget::container(self.limits.value_cost());
-        for (index, (k, expr)) in entries.iter().enumerate() {
-            if index & 1023 == 0 {
-                self.check_wall_clock()?;
-            }
+        for (k, expr) in entries {
             budget.charge(ValueCost {
                 nodes: 0,
                 bytes: k.len(),
@@ -729,10 +734,7 @@ impl Evaluator<'_> {
         };
         let mut out = vec![];
         let mut budget = TreeBudget::container(self.limits.value_cost());
-        for (index, item) in items.iter().enumerate() {
-            if index & 1023 == 0 {
-                self.check_wall_clock()?;
-            }
+        for item in items {
             match self.eval_expr(item)? {
                 ExecFlow::Value(v) => {
                     budget.charge_value(&v)?;
@@ -830,9 +832,6 @@ impl Evaluator<'_> {
         };
         let mut last = Value::Nil;
         loop {
-            // The condition evaluation itself is a checkpoint: a long
-            // body must not be able to hide past the wall-clock budget.
-            self.check_wall_clock()?;
             let cond = match self.eval_expr(cond)? {
                 ExecFlow::Value(v) => v,
                 flow @ ExecFlow::Return(_) => return Ok(flow),
@@ -1088,13 +1087,8 @@ impl Evaluator<'_> {
     ) -> Result<ControlFlow<ExecFlow, CallArgValues>, Box<dyn Error>> {
         let mut argv = vec![];
         let mut kw = BTreeMap::new();
-        // A flat argument list can span a long evaluation interval, so the
-        // wall clock is re-checked here.
         let mut budget = TreeBudget::new(self.limits.value_cost());
-        for (index, arg) in args.iter().enumerate() {
-            if index & 1023 == 0 {
-                self.check_wall_clock()?;
-            }
+        for arg in args {
             match arg {
                 CallArg::Positional(expr) => match self.eval_expr(expr)? {
                     ExecFlow::Value(v) => {

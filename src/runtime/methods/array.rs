@@ -12,37 +12,27 @@ use crate::value::{LimitedText, Value};
 
 use super::{slice_bounds, MethodTable};
 
-const WALL_CLOCK_POLL_INTERVAL: u64 = 1024;
-
-/// Bounds work that runs no `while` / `each` / `map` body and therefore does
-/// not count as loop iterations (§13).
-fn poll_wall_clock(rt: &Evaluator<'_>, work: u64) -> Result<(), Box<dyn Error>> {
-    if work.is_multiple_of(WALL_CLOCK_POLL_INTERVAL) {
-        rt.check_wall_clock()?;
-    }
-    Ok(())
-}
-
-/// Stable sort that calls `poll` with the number of comparisons so far and
-/// fails with its first error.
+/// Stable sort that fails if the time of the script is over.
 ///
-/// It still sorts to the end after an error: the standard library panics if
-/// the comparisons contradict each other, so none may be cut short.
-fn sort_polling<T>(
+/// It still sorts to the end then: the standard library panics if the
+/// comparisons contradict each other, so none may be cut short.
+fn sort_in_time<T>(
+    rt: &Evaluator<'_>,
     items: &mut [T],
-    mut poll: impl FnMut(u64) -> Result<(), Box<dyn Error>>,
     order: impl Fn(&T, &T) -> Ordering,
 ) -> Result<(), Box<dyn Error>> {
-    let mut comparisons = 0;
-    let mut result = Ok(());
+    let mut comparisons = 0u32;
+    let mut in_time = Ok(());
     items.sort_by(|a, b| {
-        comparisons += 1;
-        if result.is_ok() {
-            result = poll(comparisons);
+        // Not `poll_wall_clock`: with its shared count, sorting numbers takes a
+        // fifth longer.
+        comparisons = comparisons.wrapping_add(1);
+        if comparisons.is_multiple_of(1024) {
+            in_time = rt.check_wall_clock();
         }
         order(a, b)
     });
-    result
+    in_time
 }
 
 /// Hash used only to bucket values for `uniq`.
@@ -249,14 +239,11 @@ pub fn eval_array_block_method(
         }
         "sort_by" => {
             let mut keyed = Vec::with_capacity(items.len());
-            let mut key_evaluations = 0u64;
             // The sort keys are temporary values, but every one is a clone the
             // script can make the block return; charge them against the same
             // budget so `sort_by { b }` cannot hold one clone per element.
             let mut key_budget = TreeBudget::new(rt.limits.value_cost());
             for item in items {
-                key_evaluations = key_evaluations.saturating_add(1);
-                poll_wall_clock(rt, key_evaluations)?;
                 match rt.call_block(block, [item.clone()])? {
                     ExecFlow::Value(k) => {
                         key_budget.charge_value(&k)?;
@@ -265,11 +252,7 @@ pub fn eval_array_block_method(
                     flow @ ExecFlow::Return(_) => return Ok(flow),
                 }
             }
-            sort_polling(
-                &mut keyed,
-                |n| poll_wall_clock(rt, n),
-                |(a, _), (b, _)| a.cmp_for_order(b),
-            )?;
+            sort_in_time(rt, &mut keyed, |(a, _), (b, _)| a.cmp_for_order(b))?;
             let sorted = keyed.into_iter().map(|(_, item)| item.clone()).collect();
             Ok(ExecFlow::Value(Value::Array(sorted)))
         }
@@ -307,11 +290,7 @@ pub fn eval_array_method(
         "len" => Ok(ExecFlow::Value(Value::Int(items.len() as i64))),
         "sort" => {
             let mut sorted = items.to_vec();
-            sort_polling(
-                &mut sorted,
-                |n| poll_wall_clock(rt, n),
-                Value::cmp_for_order,
-            )?;
+            sort_in_time(rt, &mut sorted, Value::cmp_for_order)?;
             Ok(ExecFlow::Value(Value::from(sorted)))
         }
         "reverse" => {
@@ -331,8 +310,8 @@ pub fn eval_array_method(
         "uniq" => {
             let mut out: Vec<Value> = Vec::new();
             let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
-            for (item, work) in items.iter().zip(1..) {
-                poll_wall_clock(rt, work)?;
+            for item in items {
+                rt.poll_wall_clock()?;
                 let bucket = seen.entry(value_hash(item)).or_default();
                 let duplicate = bucket.iter().any(|&index| out[index] == *item);
                 if !duplicate {
@@ -344,8 +323,8 @@ pub fn eval_array_method(
         }
         "flatten" => {
             let mut out = Vec::new();
-            for (item, work) in items.iter().zip(1..) {
-                poll_wall_clock(rt, work)?;
+            for item in items {
+                rt.poll_wall_clock()?;
                 match item {
                     Value::Array(nested) => out.extend(nested.iter().cloned()),
                     other => out.push(other.clone()),
