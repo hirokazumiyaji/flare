@@ -30,7 +30,7 @@ pub struct Input {
 pub fn arb_text() -> impl Strategy<Value = String> {
     prop_oneof![
         8 => "[ab \n\"\\\\\u{df}\u{3042}]{0,4}",
-        1 => Just("resource limit exceeded: max value nodes (1)".to_string()),
+        1 => Just("value node limit exceeded (max 1)".to_string()),
     ]
 }
 

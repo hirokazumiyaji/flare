@@ -9,9 +9,9 @@ use serde::de::{
 use serde::ser::{Error as _SerError, Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use crate::ast::Block;
-use crate::domain::accounting::{CostLimits, TreeBudget, ValueCost};
+use crate::domain::accounting::{CostLimits, Measure, TreeBudget, ValueCost};
 use crate::error::BudgetError;
-use crate::limits::native_stack_levels;
+use crate::limits::{native_stack_levels, RuntimeLimits};
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::expect_string;
 use crate::value::Value;
@@ -26,77 +26,76 @@ fn map_csv_error(e: csv::Error) -> Box<dyn Error> {
     }
 }
 
-/// Tracks the running depth/node/byte totals while a streaming visitor builds
-/// a `Value` from a serde deserializer. Charging during the parse stops
-/// anchor/alias amplification and huge flat payloads before the DOM exists
-/// (§13, §17.2).
+/// Counts a document against the limits while it is read, so that a short text
+/// cannot build a huge value (§13, §17.2).
 struct ParseBudget {
+    total: TreeBudget,
     depth: usize,
-    nodes: usize,
-    bytes: usize,
     max_depth: Option<usize>,
     stack_levels: usize,
-    max_nodes: Option<usize>,
-    max_bytes: Option<usize>,
-    kind: CodecKind,
-    /// The limit that stopped the parse. The text of the error cannot tell: it
-    /// may quote the input.
-    exceeded: Option<BudgetError>,
+    /// The limit that stopped the parse. serde keeps only the text of an error,
+    /// which cannot tell: it may quote the input.
+    exceeded: Option<Box<dyn Error>>,
     /// The value just read is a number that serde_json wrapped in a map.
     read_number: bool,
 }
 
 impl ParseBudget {
-    fn new(rt: &Evaluator<'_>, kind: CodecKind) -> Self {
+    fn new(limits: &RuntimeLimits) -> Self {
         Self {
+            total: TreeBudget::new(limits.value_cost()),
             depth: 0,
-            nodes: 0,
-            bytes: 0,
-            max_depth: rt.state.limits.max_value_depth,
+            max_depth: limits.max_value_depth,
             stack_levels: native_stack_levels(),
-            max_nodes: rt.state.limits.max_value_nodes,
-            max_bytes: rt.state.limits.max_value_bytes,
-            kind,
             exceeded: None,
             read_number: false,
         }
     }
 
-    fn exceed(&mut self, detail: String) -> String {
-        let full = format!("{}: {detail}", self.kind.prefix());
-        self.exceeded = Some(BudgetError::new(full.clone()));
-        full
+    /// Count a complete value at the current depth.
+    fn value(&mut self, value: &Value) -> Result<(), Box<dyn Error>> {
+        let measure = Measure::of(value);
+        let depth = self.depth.saturating_add(measure.depth);
+        if let Some(max) = self.max_depth.filter(|max| depth > *max) {
+            return Err(
+                BudgetError::new(format!("value nesting limit exceeded (max {max})")).into(),
+            );
+        }
+        if depth > self.stack_levels {
+            return Err(BudgetError::new("native stack limit exceeded").into());
+        }
+        self.total.charge(measure.cost)
     }
 
-    /// Count a value at the current depth.
-    fn charge_node(&mut self) -> Result<(), String> {
-        if let Some(limit) = self.max_depth.filter(|limit| self.depth > *limit) {
-            return Err(self.exceed(format!(
-                "resource limit exceeded: max value depth ({limit})"
-            )));
-        }
-        if self.depth > self.stack_levels {
-            return Err(self.exceed("native stack limit exceeded".to_string()));
-        }
-        self.nodes = self.nodes.saturating_add(1);
-        if let Some(limit) = self.max_nodes {
-            if self.nodes > limit {
-                return Err(self.exceed(format!(
-                    "resource limit exceeded: max value nodes ({limit})"
-                )));
-            }
-        }
+    /// Count an array or a Map. The values up to `leave` are inside it.
+    fn enter(&mut self) -> Result<(), Box<dyn Error>> {
+        // Without its content it costs what any single value costs.
+        self.value(&Value::Nil)?;
+        self.depth += 1;
         Ok(())
     }
 
-    fn charge_bytes(&mut self, added: usize) -> Result<(), String> {
-        self.bytes = self.bytes.saturating_add(added);
-        if let Some(limit) = self.max_bytes {
-            if self.bytes > limit {
-                return Err(self.exceed(format!("value byte limit exceeded (max {limit})")));
-            }
-        }
-        Ok(())
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    fn key(&mut self, key: &str) -> Result<(), Box<dyn Error>> {
+        self.total.charge(ValueCost {
+            nodes: 0,
+            bytes: key.len(),
+        })
+    }
+
+    /// Turn a limit that `count` runs into into an error of serde.
+    fn check<E: de::Error>(
+        &mut self,
+        count: impl FnOnce(&mut Self) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(), E> {
+        count(self).map_err(|error| {
+            let text = E::custom(&error);
+            self.exceeded = Some(error);
+            text
+        })
     }
 }
 
@@ -140,13 +139,9 @@ struct ValueVisitor<'a> {
 }
 
 impl<'a> ValueVisitor<'a> {
-    fn charge_scalar<E: de::Error>(&mut self) -> Result<(), E> {
-        self.budget.charge_node().map_err(E::custom)
-    }
-
-    fn charge_str<E: de::Error>(&mut self, len: usize) -> Result<(), E> {
-        self.budget.charge_node().map_err(E::custom)?;
-        self.budget.charge_bytes(len).map_err(E::custom)
+    fn scalar<E: de::Error>(self, value: Value) -> Result<Value, E> {
+        self.budget.check(|budget| budget.value(&value))?;
+        Ok(value)
     }
 
     fn float_error<E: de::Error>(&self, repr: impl fmt::Display) -> E {
@@ -174,20 +169,17 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
         })
     }
 
-    fn visit_bool<E: de::Error>(mut self, v: bool) -> Result<Value, E> {
-        self.charge_scalar()?;
-        Ok(Value::Bool(v))
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
+        self.scalar(Value::Bool(v))
     }
 
-    fn visit_i64<E: de::Error>(mut self, v: i64) -> Result<Value, E> {
-        self.charge_scalar()?;
-        Ok(Value::Int(v))
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
+        self.scalar(Value::Int(v))
     }
 
-    fn visit_u64<E: de::Error>(mut self, v: u64) -> Result<Value, E> {
-        self.charge_scalar()?;
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
         match i64::try_from(v) {
-            Ok(i) => Ok(Value::Int(i)),
+            Ok(i) => self.scalar(Value::Int(i)),
             Err(_) => Err(self.out_of_range_error(v)),
         }
     }
@@ -204,12 +196,11 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
         Err(self.float_error(format_args!("{v:?}")))
     }
 
-    fn visit_str<E: de::Error>(mut self, v: &str) -> Result<Value, E> {
-        self.charge_str(v.len())?;
-        Ok(Value::from(v))
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+        self.scalar(Value::from(v))
     }
 
-    fn visit_string<E: de::Error>(mut self, v: String) -> Result<Value, E> {
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Value, E> {
         // serde_json passes the strings of a document to `visit_str`. Only the
         // digits of a number that fits no integer type (or `-0`) arrive here.
         if self.kind == CodecKind::Json {
@@ -217,18 +208,15 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
             self.budget.read_number = true;
             return Ok(value);
         }
-        self.charge_str(v.len())?;
-        Ok(Value::from(v))
+        self.scalar(Value::from(v))
     }
 
-    fn visit_none<E: de::Error>(mut self) -> Result<Value, E> {
-        self.charge_scalar()?;
-        Ok(Value::Nil)
+    fn visit_none<E: de::Error>(self) -> Result<Value, E> {
+        self.scalar(Value::Nil)
     }
 
-    fn visit_unit<E: de::Error>(mut self) -> Result<Value, E> {
-        self.charge_scalar()?;
-        Ok(Value::Nil)
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        self.scalar(Value::Nil)
     }
 
     fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Value, D::Error>
@@ -260,8 +248,7 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
     where
         A: SeqAccess<'de>,
     {
-        self.budget.charge_node().map_err(A::Error::custom)?;
-        self.budget.depth += 1;
+        self.budget.check(ParseBudget::enter)?;
         let mut items = Vec::new();
         while let Some(item) = seq.next_element_seed(ValueSeed {
             budget: &mut *self.budget,
@@ -269,7 +256,7 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
         })? {
             items.push(item);
         }
-        self.budget.depth -= 1;
+        self.budget.leave();
         Ok(Value::from(items))
     }
 
@@ -277,8 +264,7 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
     where
         A: MapAccess<'de>,
     {
-        self.budget.charge_node().map_err(A::Error::custom)?;
-        self.budget.depth += 1;
+        self.budget.check(ParseBudget::enter)?;
         let mut entries: BTreeMap<String, Value> = BTreeMap::new();
         let mut merged: BTreeMap<String, Value> = BTreeMap::new();
 
@@ -288,12 +274,10 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
                 kind: self.kind,
             })?;
             if std::mem::take(&mut self.budget.read_number) {
-                self.budget.depth -= 1;
+                self.budget.leave();
                 return Ok(value);
             }
-            self.budget
-                .charge_bytes(key.len())
-                .map_err(A::Error::custom)?;
+            self.budget.check(|budget| budget.key(&key))?;
             if self.kind == CodecKind::Yaml && key == YAML_MERGE_KEY {
                 apply_yaml_merge(value, &mut merged).map_err(A::Error::custom)?;
             } else {
@@ -312,7 +296,7 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
         for (k, v) in entries {
             merged.insert(k, v);
         }
-        self.budget.depth -= 1;
+        self.budget.leave();
         Ok(Value::from(merged))
     }
 }
@@ -512,7 +496,7 @@ pub fn builtin_json_parse(
     // Accept a leading UTF-8 BOM to match `CSV.parse` / `YAML.parse` and files
     // produced by Windows editors (§17.2).
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut budget = ParseBudget::new(rt, CodecKind::Json);
+    let mut budget = ParseBudget::new(&rt.state.limits);
     let seed = ValueSeed {
         budget: &mut budget,
         kind: CodecKind::Json,
@@ -816,7 +800,7 @@ pub fn builtin_yaml_parse(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let text = expect_string(args.first())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut budget = ParseBudget::new(rt, CodecKind::Yaml);
+    let mut budget = ParseBudget::new(&rt.state.limits);
     let seed = ValueSeed {
         budget: &mut budget,
         kind: CodecKind::Yaml,
@@ -837,8 +821,8 @@ fn codec_parse_error<E: fmt::Display>(
     err: E,
     budget: &mut ParseBudget,
 ) -> Box<dyn Error> {
-    if let Some(budget_err) = budget.exceeded.take() {
-        return budget_err.into();
+    if let Some(exceeded) = budget.exceeded.take() {
+        return exceeded;
     }
     let msg = err.to_string();
     let prefix = kind.prefix();

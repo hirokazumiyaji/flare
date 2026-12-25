@@ -706,7 +706,7 @@ fn codec_parse_error_classification_does_not_depend_on_user_input() {
     for key in [
         "resource limit exceeded",
         "value byte limit exceeded",
-        "max value nodes (100)",
+        "value node limit exceeded (max 100)",
     ] {
         let doc = format!("{{\"{key}\":1,\"{key}\":2}}");
         let out = run_script(&script_for_json(&doc)).unwrap();
@@ -739,7 +739,7 @@ fn codec_parse_error_classification_does_not_depend_on_user_input() {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("resource limit exceeded: max value nodes"),
+        err.contains("value node limit exceeded (max 1)"),
         "actual budget breaches bypass rescue: {err}",
     );
 }
@@ -1543,7 +1543,9 @@ YAML.generate(data)
         depth_limits,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("max value depth (2)"));
+    assert!(err
+        .to_string()
+        .contains("value nesting limit exceeded (max 2)"));
 
     // YAML parse exceeding max_value_depth during decoding
     let yaml_nested = "a:\\n  b:\\n    c: 1";
@@ -1554,7 +1556,9 @@ YAML.generate(data)
         depth_limits,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("max value depth (2)"));
+    assert!(err
+        .to_string()
+        .contains("value nesting limit exceeded (max 2)"));
 
     // CSV generate with empty array returns empty string under limits
     let script_empty_csv = "CSV.generate([])";
@@ -1582,7 +1586,7 @@ fn json_parse_rejects_huge_flat_array_before_building_dom() {
     let script = format!("JSON.parse({})", serde_json::to_string(&body).unwrap());
     let err = run_script(&script).unwrap_err().to_string();
     assert!(
-        err.contains("max value nodes"),
+        err.contains("value node limit exceeded"),
         "expected streaming node-budget failure, got: {err}"
     );
 }
