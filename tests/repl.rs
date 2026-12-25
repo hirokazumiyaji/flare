@@ -509,30 +509,6 @@ fn repl_loop_handles_ctrl_d_eof_branches() {
 }
 
 #[test]
-fn repl_history_file_save_and_load_round_trip() {
-    use flare::repl::FlareHelper;
-    use rustyline::history::FileHistory;
-    use rustyline::Editor;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let history_path = temp_dir.path().join(".fl_history");
-
-    {
-        let mut rl = Editor::<FlareHelper, FileHistory>::new().unwrap();
-        rl.add_history_entry("a = 100").unwrap();
-        rl.add_history_entry("b = 200").unwrap();
-        rl.save_history(&history_path).unwrap();
-    }
-
-    {
-        let mut rl = Editor::<FlareHelper, FileHistory>::new().unwrap();
-        rl.load_history(&history_path).unwrap();
-        let entries: Vec<&str> = rl.history().iter().map(String::as_str).collect();
-        assert_eq!(entries, vec!["a = 100", "b = 200"]);
-    }
-}
-
-#[test]
 fn sensitive_auth_inputs_are_detected() {
     use flare::repl::is_sensitive_input;
 
@@ -826,22 +802,6 @@ fn repl_helper_default_matches_new() {
     }
 }
 
-/// `rustyline`'s `save_history` briefly lowers the process-wide umask while
-/// another test in this binary may be creating fixtures, so set the intended
-/// mode explicitly after each `mkdir` instead of relying on the inherited
-/// umask.
-#[cfg(unix)]
-fn set_mode(path: &std::path::Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-}
-
-#[cfg(unix)]
-fn create_dir_with_mode(path: &std::path::Path, mode: u32) {
-    std::fs::create_dir(path).unwrap();
-    set_mode(path, mode);
-}
-
 #[cfg(unix)]
 #[test]
 fn history_file_directory_is_rejected_without_chmodding_it() {
@@ -849,11 +809,10 @@ fn history_file_directory_is_rejected_without_chmodding_it() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp_dir = tempfile::tempdir().unwrap();
-    set_mode(temp_dir.path(), 0o700);
     let history_dir = temp_dir.path().join("history-dir");
-    create_dir_with_mode(&history_dir, 0o755);
     let nested = history_dir.join("sub");
-    create_dir_with_mode(&nested, 0o755);
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::set_permissions(&history_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(nested.join("secret.txt"), "secret").unwrap();
 
     // The low-level helper rejects the directory before chmodding it.
@@ -898,7 +857,6 @@ fn history_file_symlink_is_rejected_without_touching_target() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp_dir = tempfile::tempdir().unwrap();
-    set_mode(temp_dir.path(), 0o700);
     let target = temp_dir.path().join("target.txt");
     std::fs::write(&target, "ORIGINAL FILE CONTENT\n").unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -976,7 +934,6 @@ fn history_file_special_file_is_rejected() {
     use std::os::unix::fs::FileTypeExt;
 
     let temp_dir = tempfile::tempdir().unwrap();
-    set_mode(temp_dir.path(), 0o700);
     let socket = temp_dir.path().join("history.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
 

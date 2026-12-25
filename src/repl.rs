@@ -418,47 +418,16 @@ fn inspect_history_file(path: &std::path::Path) -> std::io::Result<Option<std::f
 }
 
 /// Create any missing parent directories for the history file.
-///
-/// On Unix the previous 0700 fix-up is preserved, but only for a real
-/// directory: a symlinked parent (for example `/tmp` on macOS) is followed as
-/// usual and is never chmodded.
 fn create_history_parents(path: &std::path::Path) -> std::io::Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    if !parent.exists() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            std::io::Error::new(
-                err.kind(),
-                format!("create_dir_all failed for {}: {err}", parent.display()),
-            )
-        })?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = std::fs::symlink_metadata(parent) {
-            if metadata.file_type().is_dir() {
-                let mode = metadata.permissions().mode();
-                // If the directory lacks user execute permission (e.g. created while
-                // another thread temporarily set a restrictive umask), ensure the
-                // user has 0700.
-                if mode & 0o100 == 0 {
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode | 0o700))
-                        .map_err(|err| {
-                            std::io::Error::new(
-                                err.kind(),
-                                format!("set_permissions failed for {}: {err}", parent.display()),
-                            )
-                        })?;
-                }
-            }
-        }
-    }
-    Ok(())
+    std::fs::create_dir_all(parent).map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!("create_dir_all failed for {}: {err}", parent.display()),
+        )
+    })
 }
 
 /// Ensure `path` is a regular file with mode 0600.
