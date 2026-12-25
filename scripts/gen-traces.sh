@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerate specs/traces/transaction/*.itf.json deterministically.
+# Regenerate specs/traces/ deterministically.
 # Every scenario gets its own trace through `quint test --out-itf`,
 # plus random `quint run` traces of 20 steps each.  The `#meta`
 # block (which carries a timestamp) is stripped and each state is
@@ -9,8 +9,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 Q=(mise exec npm:@informalsystems/quint@0.35.0 java@temurin-jre-21.0.13.1 -- quint)
-SPEC=specs/transaction.qnt
-OUT=specs/traces/transaction
 SEEDS=(0x1 0x2 0x3 0x4)
 
 compact() {
@@ -25,22 +23,28 @@ for i, st in enumerate(states):
 sys.stdout.write("  ]\n}\n")'
 }
 
-rm -rf "${OUT}"; mkdir -p "${OUT}"
+rm -rf specs/traces
 tmp=$(mktemp -d); trap 'rm -rf "${tmp}"' EXIT
 
-echo "==> scenario traces"
-"${Q[@]}" test --main=transaction_ok --seed="${SEEDS[0]}" \
-       --out-itf="${tmp}/{test}_{seq}.itf.json" "${SPEC}" >/dev/null
-for f in "${tmp}"/*::*_*.itf.json; do
-  name=$(basename "${f}" .itf.json); stripped=${name##*::}; scen=${stripped%_*}
-  compact < "${f}" > "${OUT}/${scen}.itf.json"
-done
+for model in budget transaction; do
+  spec=specs/${model}.qnt
+  out=specs/traces/${model}
+  mkdir -p "${out}" "${tmp}/${model}"
 
-echo "==> random traces"
-for seed in "${SEEDS[@]}"; do
-  "${Q[@]}" run --main=transaction_ok --invariant=inv --max-samples=1 \
-         --max-steps=20 --seed="${seed}" --out-itf="${tmp}/r.itf.json" \
-         "${SPEC}" >/dev/null
-  compact < "${tmp}/r.itf.json" > "${OUT}/random_${seed}.itf.json"
+  echo "==> scenario traces of ${model}"
+  "${Q[@]}" test --main="${model}_ok" --seed="${SEEDS[0]}" \
+         --out-itf="${tmp}/${model}/{test}_{seq}.itf.json" "${spec}" >/dev/null
+  for f in "${tmp}/${model}"/*::*_*.itf.json; do
+    name=$(basename "${f}" .itf.json); stripped=${name##*::}; scen=${stripped%_*}
+    compact < "${f}" > "${out}/${scen}.itf.json"
+  done
+
+  echo "==> random traces of ${model}"
+  for seed in "${SEEDS[@]}"; do
+    "${Q[@]}" run --main="${model}_ok" --invariant=inv --max-samples=1 \
+           --max-steps=20 --seed="${seed}" --out-itf="${tmp}/r.itf.json" \
+           "${spec}" >/dev/null
+    compact < "${tmp}/r.itf.json" > "${out}/random_${seed}.itf.json"
+  done
+  ls "${out}"
 done
-ls "${OUT}"

@@ -11,9 +11,6 @@ cd "$(git rev-parse --show-toplevel)"
 
 Q=(mise exec npm:@informalsystems/quint@0.35.0 java@temurin-jre-21.0.13.1 -- quint)
 
-spec=specs/transaction.qnt
-# Apalache does not finish depth 4 within 8 minutes.
-verify_depth=3
 # On the default port, quint would use the server of another check on this
 # machine, and fail as soon as that one ends.
 endpoint=localhost:$((20000 + $$ % 10000))
@@ -21,9 +18,10 @@ samples=10000
 run_steps=10
 run_seed=0x1
 
-# row: <mode> <how> <main> <invariant>
+# row: <mode> <how> <main> <invariant>.  verify:N covers all histories
+# of N steps; Apalache does not finish one step more within 8 minutes.
 checks=(
-  "ok      verify transaction_ok                                       inv"
+  "ok      verify:3 transaction_ok                                     inv"
   "ok      run    transaction_ok                                       inv"
   "violate run    transaction_mut_staged_applied_at_once               I_visible"
   "violate run    transaction_mut_partial_batch                        I_visible"
@@ -34,21 +32,36 @@ checks=(
   "violate run    transaction_mut_get_after_write                      I_no_get_after_write"
   "violate run    transaction_mut_read_live_store                      I_snapshot_reads"
   "violate run    transaction_mut_unknown_retries                      I_applied_once"
+  "ok      verify:5 budget_ok                                          inv"
+  "ok      run    budget_ok                                            inv"
+  "violate run    budget_mut_excludes_references                       I_ledger"
+  "violate run    budget_mut_excludes_metadata                         I_ledger"
+  "violate run    budget_mut_excludes_users                            I_ledger"
+  "violate run    budget_mut_excludes_staged                           I_ledger"
+  "violate run    budget_mut_compare_just_new_item                     I_within_limit"
+  "violate run    budget_mut_shrink_also_refused                       I_only_growth_is_refused"
+  "violate run    budget_mut_abort_keeps_bytes                         I_ledger"
+  "violate run    budget_mut_rescue_keeps_bytes                        I_ledger"
+  "violate run    budget_mut_refused_commit_keeps_fitted               I_refusal_changes_nothing"
+  "violate run    budget_mut_release_staged_twice                      I_no_underflow"
 )
 
 t0=$(date +%s)
-echo "==> typecheck ${spec}"
-"${Q[@]}" typecheck "${spec}"
-echo "==> tests ${spec}"
-"${Q[@]}" test --main=transaction_ok "${spec}"
+for spec in specs/*.qnt; do
+  echo "==> typecheck ${spec}"
+  "${Q[@]}" typecheck "${spec}"
+  echo "==> tests ${spec}"
+  "${Q[@]}" test --main="$(basename "${spec}" .qnt)_ok" "${spec}"
+done
 
-echo "==> checks (verify at depth ${verify_depth}, run with ${samples} samples, seed ${run_seed})"
+echo "==> checks (run with ${samples} samples, seed ${run_seed})"
 for row in "${checks[@]}"; do
   read -r mode how main inv <<<"${row}"
+  spec=specs/${main%%_*}.qnt
   r0=$(date +%s); set +e
-  if [[ ${how} == verify ]]; then
+  if [[ ${how} == verify:* ]]; then
     out=$("${Q[@]}" verify --main="${main}" --invariant="${inv}" \
-               --max-steps="${verify_depth}" --server-endpoint="${endpoint}" \
+               --max-steps="${how#*:}" --server-endpoint="${endpoint}" \
                "${spec}" 2>&1); code=$?
   else
     out=$("${Q[@]}" run --main="${main}" --invariant="${inv}" \
@@ -62,7 +75,7 @@ for row in "${checks[@]}"; do
   else
     [[ ${code} -ne 0 && ${violated} == yes ]] && pass=ok || pass=FAIL
   fi
-  printf '%-4s %-45s %-20s  (%ss)\n' "${pass}" "${main}" "${inv}" "${dt}"
+  printf '%-4s %-45s %-25s  (%ss)\n' "${pass}" "${main}" "${inv}" "${dt}"
   if [[ ${pass} == FAIL ]]; then
     echo "  exit=${code} violated=${violated}"
     echo "${out}" | tail -20 | sed 's/^/  /'; exit 1

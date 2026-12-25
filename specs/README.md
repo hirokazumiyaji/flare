@@ -3,9 +3,10 @@
 State machines in [Quint](https://quint-lang.org) for the parts of flare where a
 bug hides in the order of events.
 
-| Model | Describes |
-|---|---|
-| `transaction.qnt` | `batch` and `transaction` (`docs/spec.md` §8): staged writes, `rescue`, commits without an answer, rollbacks that fail |
+| Model | Describes | All histories of |
+|---|---|---|
+| `transaction.qnt` | `batch` and `transaction` (`docs/spec.md` §8): staged writes, `rescue`, commits without an answer, rollbacks that fail | 3 steps |
+| `budget.qnt` | the memory that the in-memory stores and staged writes count together (§13): what a refusal changes, and what a rollback releases | 5 steps |
 
 `docs/spec.md` is right where a model disagrees with it. Whoever changes a rule
 there changes the model in the same pull request.
@@ -19,21 +20,21 @@ Both scripts need [mise](https://mise.jdx.dev), which fetches Quint 0.35.0 and
 Java 21.
 
 - `scripts/check-specs.sh` checks types, runs the scenarios, and looks for a
-  history that violates an invariant: all histories of 3 steps with Apalache,
-  then 10,000 random ones of 10 steps. For every broken variant of a model
-  (`module transaction_mut_…`) it has to find one. This takes about 4 minutes.
-  Apalache does not finish 4 steps within 8.
+  history that violates an invariant: all short ones with Apalache, as many steps
+  as the table says, then 10,000 random ones of 10 steps. For every broken variant
+  of a model (`module transaction_mut_…`) it has to find one. This takes about 4
+  minutes. Apalache does not finish one step more within 8.
 - `scripts/gen-traces.sh` writes what happens in the scenarios and in four random
   runs of 20 steps to `specs/traces/`, one state per line. The seeds are fixed,
   so a second run changes nothing.
 
 ## Replaying the traces
 
-`cargo test --test mbt` replays every trace on the runtime with the in-memory
-backend. After each step it compares the documents, what `get` returned, whether
-the backend still has a transaction, how many commits it has applied, and how a
-block ended. `Refused` is replayed once for each thing that it stands for. This
-needs neither Quint nor a network.
+`cargo test --test mbt` replays every trace of `transaction.qnt` on the runtime
+with the in-memory backend. After each step it compares the documents, what
+`get` returned, whether the backend still has a transaction, how many commits it
+has applied, and how a block ended. `Refused` is replayed once for each thing
+that it stands for. This needs neither Quint nor a network.
 
 With `--features emulator` and `FIRESTORE_EMULATOR_HOST`, the traces also run on
 the Firestore emulator, except those in which a write has to wait for the locks
@@ -83,3 +84,42 @@ What the model leaves out:
 - Other clients write only between two steps. That Firestore refuses a commit
   because of them is again `Refused`.
 - Queries, Storage and time limits are missing.
+
+## `budget.qnt`
+
+| Action | In the code |
+|---|---|
+| `store`, `remove` | a write outside of a block: `apply_writes_in_place` in Firestore, `upload` and `delete` in Storage, `sign_up` in Auth, each through `MemoryShare::resize` |
+| `enter` | the start of a `batch` or `transaction` |
+| `stage` | `StagedWrites::push` |
+| `rescue` | `StagedWrites::truncate` |
+| `commit` | `StagedWrites::into_writes`, then `apply_writes_in_place` |
+| `abort` | a block that an error ends; `StagedWrites` is dropped |
+| `setLimit` | `Runtime::set_limits` between two scripts |
+
+| State | In the code |
+|---|---|
+| `ledger`, `limit` | `used` and `max` of `SharedByteBudget` |
+| `held`, `kinds` | what each record counts, and what it is. Each of the three stores has a `MemoryShare` for its records |
+| `staged` | `StagedWrites`: `carried` is what a write counts until the block ends, `stored` what its document counts then |
+| `inBlock` | `Staging` |
+| `lastAction`, `ok` | the last step, and whether it succeeded |
+| `before`, `growth` | only for the invariants: `held` before the last step, and by how much that step wanted to raise the ledger |
+
+| Invariant | Broken by |
+|---|---|
+| `I_ledger`: the ledger is the sum of what the stores hold and what is staged | `excludes_references`, `excludes_metadata`, `excludes_users`, `excludes_staged`, `abort_keeps_bytes`, `rescue_keeps_bytes` |
+| `I_within_limit`: whatever raises the ledger leaves it within the limit | `compare_just_new_item` |
+| `I_refusal_changes_nothing`: after a refusal, the stores have what they had before | `refused_commit_keeps_fitted` |
+| `I_only_growth_is_refused`: a delete or a smaller value fits even above a lowered limit | `shrink_also_refused` |
+| `I_no_underflow`: nothing is released twice. `SharedByteBudget` would not notice, because it stops at 0 | `release_staged_twice` |
+
+What the model leaves out:
+
+- There are two names, four sizes and two limits. A size stands for all that a
+  record counts, with what `record_bytes` adds to its content.
+- A block writes only documents, and deletes none.
+- How a value gets its size: that is a function, and the property tests in
+  `src/domain/accounting.rs` compare it with a simpler one.
+- Steps, loop iterations and query results: their counters only grow while a
+  script runs, so nothing can be released twice or be forgotten.
