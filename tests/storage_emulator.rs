@@ -46,7 +46,7 @@ meta = storage_metadata("{path}")
     assert_eq!(
         out,
         Value::from(vec![
-            Value::Bytes(vec![0, 255, 128, 10, 0]),
+            Value::Bytes(vec![0, 255, 128, 10, 0].into()),
             Value::from(path.clone()),
             Value::from("application/octet-stream"),
             Value::Int(5),

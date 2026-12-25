@@ -9,16 +9,18 @@ use crate::domain::accounting::Measure;
 use crate::error::BudgetError;
 
 mod shared;
+mod text;
 
 pub use shared::Shared;
+pub use text::Text;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Int(i64),
-    Str(String),
+    Str(Text),
     /// UTF-8 ではないデータも失わず保持するバイナリ値。
     /// `bytes([0, 255])` で生成し、Storage の内容として往返する。
-    Bytes(Vec<u8>),
+    Bytes(Arc<[u8]>),
     Bool(bool),
     Nil,
     Array(Shared<Vec<Value>>),
@@ -347,13 +349,13 @@ impl<'a> Iterator for ValueChildren<'a> {
 
 impl From<&str> for Value {
     fn from(text: &str) -> Self {
-        Self::Str(text.to_string())
+        Self::Str(text.into())
     }
 }
 
 impl From<String> for Value {
     fn from(text: String) -> Self {
-        Self::Str(text)
+        Self::Str(text.into())
     }
 }
 
@@ -863,7 +865,7 @@ impl Value {
     pub fn display_bounded(&self, max_bytes: usize) -> Result<String, usize> {
         match self {
             Value::Str(s) if s.len() > max_bytes => Err(max_bytes),
-            Value::Str(s) => Ok(s.clone()),
+            Value::Str(s) => Ok(s.to_string()),
             other => other.inspect_bounded(usize::MAX, max_bytes),
         }
     }

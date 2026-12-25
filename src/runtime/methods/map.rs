@@ -25,7 +25,7 @@ pub fn eval_map_method(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
         "keys" => Ok(ExecFlow::Value(Value::Array(
-            map.keys().cloned().map(Value::Str).collect(),
+            map.keys().map(|key| Value::from(key.as_str())).collect(),
         ))),
         "values" => Ok(ExecFlow::Value(Value::Array(
             map.values().cloned().collect(),
@@ -36,12 +36,12 @@ pub fn eval_map_method(
                 Some(Value::Str(k)) => k,
                 _ => return Err("has_key key must be a string".into()),
             };
-            Ok(ExecFlow::Value(Value::Bool(map.contains_key(key))))
+            Ok(ExecFlow::Value(Value::Bool(map.contains_key(key.as_str()))))
         }
         "entries" => {
             let entries = map
                 .iter()
-                .map(|(k, v)| Value::from(vec![Value::Str(k.clone()), v.clone()]))
+                .map(|(k, v)| Value::from(vec![Value::from(k.as_str()), v.clone()]))
                 .collect();
             Ok(ExecFlow::Value(Value::Array(entries)))
         }
@@ -51,7 +51,7 @@ pub fn eval_map_method(
                 _ => return Err("delete key must be a string".into()),
             };
             let mut new_map = map.clone();
-            new_map.remove(key);
+            new_map.remove(key.as_str());
             Ok(ExecFlow::Value(Value::from(new_map)))
         }
         "merge" => {

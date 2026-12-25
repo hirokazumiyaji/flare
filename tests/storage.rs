@@ -34,7 +34,7 @@ meta = storage_metadata("avatars/alice.bin")
     assert_eq!(
         out,
         Value::from(vec![
-            Value::Bytes(vec![0, 255, 128, 10]),
+            Value::Bytes(vec![0, 255, 128, 10].into()),
             Value::from("application/octet-stream"),
             Value::Int(4),
             Value::Int(4),
@@ -74,7 +74,7 @@ fn firestore_accepts_bytes_fields() {
     // accept it on both backends.
     let out =
         run_script("set(\"users/a\", {data: bytes([1])})\nget(\"users/a\")[\"data\"]").unwrap();
-    assert_eq!(out, Value::Bytes(vec![1]));
+    assert_eq!(out, Value::Bytes(vec![1].into()));
     let out = run_script(
         "set(\"users/a\", {data: bytes([1])})\ncol(\"users\").where(\"data\", \"==\", bytes([1])).get().len()",
     )
@@ -90,7 +90,7 @@ fn storage_can_be_selected_without_changing_firestore() {
         &mut storage,
     )
     .unwrap();
-    assert_eq!(out, Value::Bytes(vec![1, 2]));
+    assert_eq!(out, Value::Bytes(vec![1, 2].into()));
     assert_eq!(storage.download("x").unwrap(), vec![1, 2]);
 }
 
@@ -126,7 +126,7 @@ fn fake_transport_can_drive_the_emulator_contract() {
     let out = runtime
         .run("storage_upload(\"x\", bytes([1, 2]))\nstorage_download(\"x\")")
         .unwrap();
-    assert_eq!(out, Value::Bytes(vec![1, 2]));
+    assert_eq!(out, Value::Bytes(vec![1, 2].into()));
     // The transport is owned by the runtime, so the fake's request log is
     // checked through a fresh direct client below rather than reaching into a
     // private Runtime field.

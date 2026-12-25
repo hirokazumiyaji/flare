@@ -336,7 +336,10 @@ read_bytes = File.read("{file}")
     let res = run_script(&script).unwrap();
     assert_eq!(
         res,
-        Value::from(vec![Value::Int(4), Value::Bytes(vec![0, 255, 128, 65]),])
+        Value::from(vec![
+            Value::Int(4),
+            Value::Bytes(vec![0, 255, 128, 65].into()),
+        ])
     );
 }
 
@@ -1786,7 +1789,7 @@ proptest::proptest! {
             .from_reader(text.as_bytes())
             .into_deserialize()
             .collect();
-        let strings = |record: Vec<String>| record.into_iter().map(Value::Str);
+        let strings = |record: Vec<String>| record.into_iter().map(Value::from);
         let expected = records.ok().and_then(|records| {
             let mut records = records.into_iter();
             if !headers {

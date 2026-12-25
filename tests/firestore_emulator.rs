@@ -747,7 +747,7 @@ col_group("{group}").where("active", "==", true).get()"#
             let Some(Value::Str(name)) = row.get("__name__") else {
                 panic!("expected document name");
             };
-            name.clone()
+            name.to_string()
         })
         .collect();
     names.sort();
@@ -1019,12 +1019,12 @@ rows = col("files/{run}/docs").where("payload", "==", bytes([0, 255])).get()
     assert_eq!(
         out,
         Value::from(vec![
-            Value::Bytes(vec![0, 255]),
+            Value::Bytes(vec![0, 255].into()),
             Value::from(vec![
-                Value::Bytes(vec![]),
-                Value::Bytes(vec![0, 127, 128, 255]),
+                Value::Bytes(vec![].into()),
+                Value::Bytes(vec![0, 127, 128, 255].into()),
             ]),
-            map! {"checksum" => Value::Bytes(vec![1, 2])},
+            map! {"checksum" => Value::Bytes(vec![1, 2].into())},
             Value::Int(1),
             Value::from(vec![
                 Value::from(format!("files/{run}/docs/a")),
@@ -1148,7 +1148,7 @@ fn emulator_timestamp_equality_keeps_same_second_nanos() {
     let mut names: Vec<String> = eq_paths
         .iter()
         .map(|value| match value {
-            Value::Str(path) => path.clone(),
+            Value::Str(path) => path.to_string(),
             other => panic!("expected path string, got {other:?}"),
         })
         .collect();

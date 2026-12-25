@@ -168,27 +168,33 @@ impl AuthUser {
 
     pub fn to_value(&self) -> Value {
         let mut map = std::collections::BTreeMap::new();
-        map.insert("uid".to_string(), Value::Str(self.uid.clone()));
-        map.insert("email".to_string(), Value::Str(self.email.clone()));
+        map.insert("uid".to_string(), Value::from(self.uid.as_str()));
+        map.insert("email".to_string(), Value::from(self.email.as_str()));
         map.insert(
             "emailVerified".to_string(),
             Value::Bool(self.email_verified),
         );
         map.insert("disabled".to_string(), Value::Bool(self.disabled));
         if let Some(display_name) = &self.display_name {
-            map.insert("displayName".to_string(), Value::Str(display_name.clone()));
+            map.insert(
+                "displayName".to_string(),
+                Value::from(display_name.as_str()),
+            );
         }
         if let Some(photo_url) = &self.photo_url {
-            map.insert("photoUrl".to_string(), Value::Str(photo_url.clone()));
+            map.insert("photoUrl".to_string(), Value::from(photo_url.as_str()));
         }
         if let Some(created_at) = &self.created_at {
-            map.insert("createdAt".to_string(), Value::Str(created_at.clone()));
+            map.insert("createdAt".to_string(), Value::from(created_at.as_str()));
         }
         if let Some(last_login_at) = &self.last_login_at {
-            map.insert("lastLoginAt".to_string(), Value::Str(last_login_at.clone()));
+            map.insert(
+                "lastLoginAt".to_string(),
+                Value::from(last_login_at.as_str()),
+            );
         }
         if let Some(provider_id) = &self.provider_id {
-            map.insert("providerId".to_string(), Value::Str(provider_id.clone()));
+            map.insert("providerId".to_string(), Value::from(provider_id.as_str()));
         }
         Value::from(map)
     }

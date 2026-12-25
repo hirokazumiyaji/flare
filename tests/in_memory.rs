@@ -407,9 +407,9 @@ set("files/c", {data: bytes([0, 255, 1])})
     .unwrap();
     let expected = Value::from(vec![
         map! {
-            "data" => Value::Bytes(vec![0, 255]),
-            "parts" => Value::from(vec![Value::Bytes(b"hi".to_vec()), Value::Bytes(vec![128])]),
-            "meta" => map! {"checksum" => Value::Bytes(vec![1, 2])},
+            "data" => Value::Bytes(vec![0, 255].into()),
+            "parts" => Value::from(vec![Value::Bytes(b"hi".to_vec().into()), Value::Bytes(vec![128].into())]),
+            "meta" => map! {"checksum" => Value::Bytes(vec![1, 2].into())},
         },
         Value::from(vec![Value::from("files/a")]),
         Value::from(vec![Value::from("files/b"), Value::from("files/c")]),
@@ -1265,6 +1265,39 @@ fn missing_keys_and_out_of_range_indices_return_nil() {
 }
 
 #[test]
+fn strings_are_indexed_by_character() {
+    // The second text is not ASCII, and its accent is a character of its own.
+    for (text, chars) in [
+        ("abcd", ["a", "b", "c", "d"]),
+        ("日e\u{301}🎉", ["日", "e", "\u{301}", "🎉"]),
+    ] {
+        let script = format!(
+            r#"s = "{text}"
+[range(0, 4).map {{ |i| s[i] }}, s[4], s[0 - 1], s.len(), len(s), s.slice(1, 2), s.slice(3, 9), s.slice(4, 1)]"#
+        );
+        assert_eq!(
+            run_script(&script).unwrap(),
+            Value::from(vec![
+                Value::from(chars.map(Value::from).to_vec()),
+                Value::Nil,
+                Value::Nil,
+                Value::Int(4),
+                Value::Int(4),
+                Value::from(chars[1..3].concat()),
+                Value::from(chars[3]),
+                Value::from(""),
+            ]),
+            "{text}"
+        );
+    }
+    let out = run_script(r#"["".len(), ""[0], "".slice(0, 1)]"#).unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![Value::Int(0), Value::Nil, Value::from("")])
+    );
+}
+
+#[test]
 fn array_index_conversion_is_checked_at_integer_boundaries() {
     let max_i64 = i64::MAX;
     let out = run_script(&format!(
@@ -1297,15 +1330,19 @@ fn same(x) { x }
 fn first_of(x, y = nil) { x }
 array = [1, 2, 3]
 map = {k: 1}
+text = "text"
+data = bytes("data")
 "#,
     )
     .unwrap();
     let mut address = |script: &str| match rt.run(script).unwrap() {
         Value::Array(items) => items.as_ptr() as usize,
         Value::Map(map) => &map["k"] as *const Value as usize,
+        Value::Str(text) => text.as_ptr() as usize,
+        Value::Bytes(data) => data.as_ptr() as usize,
         other => panic!("{script}: {other:?}"),
     };
-    for name in ["array", "map"] {
+    for name in ["array", "map", "text", "data"] {
         let original = address(name);
         for script in [
             format!("copy_of_{name} = {name}"),
@@ -2611,7 +2648,7 @@ set("users/where_missing", {other: 1})"#;
         let expected = Value::Array(
             expected_names
                 .iter()
-                .map(|name| Value::Str((*name).to_string()))
+                .map(|name| Value::from(*name))
                 .collect(),
         );
         assert_eq!(out, expected, "op={op}, filter={filter}");

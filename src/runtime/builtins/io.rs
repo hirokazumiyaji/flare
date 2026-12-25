@@ -82,7 +82,7 @@ pub fn builtin_file_read(
         .map_err(promote_resource_limit)?;
     let val = match String::from_utf8(data) {
         Ok(s) => Value::from(s),
-        Err(e) => Value::Bytes(e.into_bytes()),
+        Err(e) => Value::Bytes(e.into_bytes().into()),
     };
     validate_value_budget(rt, &val)?;
     Ok(ExecFlow::Value(val))
@@ -99,7 +99,7 @@ pub fn builtin_file_write(
     let content = args.get(1).ok_or("expected content argument")?;
     let bytes: &[u8] = match content {
         Value::Str(s) => s.as_bytes(),
-        Value::Bytes(b) => b.as_slice(),
+        Value::Bytes(b) => b,
         _ => return Err("File.write expects str or bytes content".into()),
     };
     let max_bytes = rt.state.limits.max_file_io_bytes;

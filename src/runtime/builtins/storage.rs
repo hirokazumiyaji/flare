@@ -57,7 +57,7 @@ pub fn builtin_storage_download(
             return Err(BudgetError::new(format!("bytes size limit exceeded (max {max})")).into());
         }
     }
-    Ok(ExecFlow::Value(Value::Bytes(bytes)))
+    Ok(ExecFlow::Value(Value::Bytes(bytes.into())))
 }
 
 pub fn builtin_storage_metadata(
