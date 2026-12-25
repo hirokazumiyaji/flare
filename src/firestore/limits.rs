@@ -39,6 +39,9 @@ pub(crate) const MAX_DOCUMENT_PATH_ELEMENTS: usize = 100;
 /// (受け付けるのは 1,499 バイトまで)。メッセージは emulator に合わせる。
 pub(crate) const MAX_FIELD_PATH_BYTES: usize = 1500;
 
+/// The most names that the field path of an `update` or a merge may have.
+pub(crate) const MAX_FIELD_PATH_NAMES: usize = 20;
+
 /// field 名の最大 UTF-8 バイト数。Firestore では field path と同じ上限。
 pub(crate) const MAX_FIELD_NAME_BYTES: usize = MAX_FIELD_PATH_BYTES;
 

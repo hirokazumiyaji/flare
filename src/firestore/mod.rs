@@ -20,23 +20,17 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::domain::paths::{is_reserved, is_simple_field_name, DocumentPath};
+use crate::domain::paths::{check_field_name, DocumentPath, UpdateFieldPath};
 use crate::limits::ValueLimits;
 use crate::value::{QueryRef, Timestamp, Value};
 
 use limits::{
-    MAX_ENTITY_BYTES, MAX_FIELD_NAME_BYTES, MAX_FIELD_PATH_BYTES, MAX_MAP_NESTING_LEVELS,
-    MAX_TIMESTAMP_SECONDS, MAX_VALUE_BYTES, MIN_TIMESTAMP_SECONDS,
+    MAX_ENTITY_BYTES, MAX_MAP_NESTING_LEVELS, MAX_TIMESTAMP_SECONDS, MAX_VALUE_BYTES,
+    MIN_TIMESTAMP_SECONDS,
 };
 pub use plan::WriteOp;
 
 use plan::Transform;
-
-/// Firestore の 1 フィールドパスの最大セグメント数。`update` / merge `set` の
-/// キー(と、その中の `delete_field` / transform のキー)はこの上限に従う。
-/// 20,000 セグメントのようなパスは、バックエンドがフィールドパスを再帰的に
-/// ネストする前にここで拒否する(#315)。
-const MAX_FIELD_PATH_SEGMENTS: usize = 20;
 
 /// Refuses what Firestore does not store below a field of a document.
 ///
@@ -65,7 +59,7 @@ fn check_value(
         }
         Value::Map(fields) => {
             for (name, value) in fields {
-                validate_firestore_field_name(name)?;
+                check_field_name(name)?;
                 let length = path.len();
                 path.push('.');
                 path.push_str(name);
@@ -97,22 +91,6 @@ fn check_items(
     }
     path.truncate(length);
     Ok(())
-}
-
-/// キーが field path かどうかに応じて、値の配置位置(`map_depth`)と、エラー
-/// 文言に使う document 直下のフィールド名(`root`)を返す。
-///
-/// `update` / merge `set` の `"p.q"` は document の 2 段目に値を置く。
-/// 値自身の Map はその次段から数えるので、開始 depth はセグメント数 - 1。
-/// これを 0 のままにすると、dotted key 経由で 20 段制限を迂回できる。
-fn field_path_root_and_depth(key: &str, keys_are_paths: bool) -> (&str, usize) {
-    if !keys_are_paths {
-        return (key, 0);
-    }
-    let mut segments = key.split('.');
-    let root = segments.next().unwrap_or(key);
-    let depth = key.split('.').count().saturating_sub(1);
-    (root, depth)
 }
 
 /// 1 値のサイズ上限。Firestore は文字数ではなく UTF-8 バイト数で判定する。
@@ -230,46 +208,24 @@ fn validate_firestore_fields(
     fields: &BTreeMap<String, Value>,
     keys_are_paths: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let mut path = String::new();
-    for (name, value) in fields {
-        if keys_are_paths {
-            validate_field_path(name)?;
-        } else {
-            validate_firestore_field_name(name)?;
-        }
-        let (root, map_depth) = field_path_root_and_depth(name, keys_are_paths);
-        path.clear();
-        path.push_str(name);
+    let mut text = String::new();
+    for (key, value) in fields {
+        let path = match keys_are_paths {
+            true => key.parse()?,
+            false => UpdateFieldPath::from_name(key)?,
+        };
+        let (root, map_depth) = (&path.names()[0], path.names().len() - 1);
+        text.clear();
+        text.push_str(key);
         match value {
             Value::ServerTimestamp | Value::Increment(_) | Value::DeleteField => {}
             Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
-                check_items(items, map_depth, root, &mut path)?;
+                check_items(items, map_depth, root, &mut text)?;
             }
-            value => check_value(value, false, map_depth, root, &mut path)?,
+            value => check_value(value, false, map_depth, root, &mut text)?,
         }
     }
     validate_firestore_entity_size(fields)?;
-    Ok(())
-}
-
-/// Firestore の MapValue / Document.fields のキーとして使える名前か検証する。
-/// 予約名は `__.*__`、空文字列は禁止。フィールド名は UTF-8 1,500 バイトまで。
-pub(crate) fn validate_firestore_field_name(name: &str) -> Result<(), Box<dyn Error>> {
-    if name.is_empty() {
-        return Err("The property.name is the empty string.".into());
-    }
-    if name.len() > MAX_FIELD_NAME_BYTES {
-        return Err(format!(
-            "invalid field name: {name:?} is too large (maximum {MAX_FIELD_NAME_BYTES} UTF-8 bytes)"
-        )
-        .into());
-    }
-    // Firestore の予約正規表現 `__.*__`。`__name__` も含め、Map の
-    // すべてのネストレベルで拒否する。Datastore 由来の数値 ID
-    // (`__id[0-9]+__`)は既存参照として例外的に許可する。
-    if is_reserved(name) {
-        return Err(format!("field name {name} is reserved").into());
-    }
     Ok(())
 }
 
@@ -353,43 +309,26 @@ pub(crate) fn split_write_values(data: &BTreeMap<String, Value>) -> WriteValues 
 /// Firebase SDK 互換の merge `set` セマンティクスに合わせ、プレーンな入れ子
 /// `Map` 値をリーフのフィールドパスへ展開する(#405)。トップレベル値が transform
 /// / `DeleteField` / `Array` / 非 `Map` のときはそのまま残し、空の `Map` も
-/// リーフとして保持する(その位置を `{}` に置き換える)。入れ子キーは単純名でなけれ
-/// ばならず、違反した場合は `validate_field_path` と同じ形式のエラーを返す。
+/// リーフとして保持する(その位置を `{}` に置き換える)。
 pub(crate) fn expand_merge_set_leaves(
     data: BTreeMap<String, Value>,
 ) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
     let mut out = BTreeMap::new();
     for (key, value) in data {
-        expand_merge_set_into(&mut out, &key, value)?;
+        expand_merge_set_into(&mut out, &key.parse()?, value)?;
     }
     Ok(out)
 }
 
 fn expand_merge_set_into(
     out: &mut BTreeMap<String, Value>,
-    path: &str,
+    path: &UpdateFieldPath,
     value: Value,
 ) -> Result<(), Box<dyn Error>> {
     match value {
-        Value::Map(ref map) if !map.is_empty() => {
-            let map = match value {
-                Value::Map(m) => m,
-                _ => unreachable!(),
-            };
-            for (child_key, child_value) in map.into_inner() {
-                if !is_simple_field_name(&child_key) {
-                    return Err(format!(
-                        "invalid field path: {path}.{child_key} (segment {child_key:?} must match [A-Za-z_][A-Za-z0-9_]*)"
-                    )
-                    .into());
-                }
-                let child_path = format!("{path}.{child_key}");
-                // Validate the expanded path at each step so it still fits
-                // the shared field-path limits (length + 20-segment cap).
-                // Reporting it here keeps the error inside the shared
-                // validator path, where it is classified as a Runtime error.
-                validate_field_path(&child_path)?;
-                expand_merge_set_into(out, &child_path, child_value)?;
+        Value::Map(map) if !map.is_empty() => {
+            for (name, value) in map.into_inner() {
+                expand_merge_set_into(out, &path.child(&name)?, value)?;
             }
         }
         other => {
@@ -409,10 +348,6 @@ fn expand_merge_set_into(
 pub(crate) fn plan_update_writes(
     data: &BTreeMap<String, Value>,
 ) -> Result<WriteValues, Box<dyn Error>> {
-    for key in data.keys() {
-        validate_field_path(key)?;
-    }
-
     let values = split_write_values(data);
     validate_no_overlapping_paths(
         values
@@ -425,43 +360,10 @@ pub(crate) fn plan_update_writes(
     Ok(values)
 }
 
-/// update / merge set のキーは `.` 区切りのフィールドパス(Firestore 準拠)。
-/// 各セグメントは Firestore の単純フィールドパス文法
-/// (`[A-Za-z_][A-Za-z0-9_]*`)に従うこと。バッククォートによるエスケープは
-/// 非対応なので、バッククォートや空セグメントを含むキーはエラーにする。
-/// セグメント数は Firestore と同じく最大 20 で、21 以上は両バックエンド共通の
-/// エラーになる(#315)。
-pub(crate) fn validate_field_path(key: &str) -> Result<(), Box<dyn Error>> {
-    // Firestore の field path 上限は 1,500 UTF-8 バイト(クエリの field path と
-    // update mask で共通)。セグメント単位の 1,500 バイト制限とは別に、`.`
-    // 区切りのパス全体にも同じ上限を課す。
-    if key.len() >= MAX_FIELD_PATH_BYTES {
-        return Err(format!("property path is longer than {MAX_FIELD_PATH_BYTES} bytes.").into());
-    }
-    for (index, segment) in key.split('.').enumerate() {
-        if index >= MAX_FIELD_PATH_SEGMENTS {
-            return Err(format!(
-                "invalid field path: {key} (field path must have at most {MAX_FIELD_PATH_SEGMENTS} segments)"
-            )
-            .into());
-        }
-        if !is_simple_field_name(segment) {
-            return Err(format!(
-                "invalid field path: {key} (segment {segment:?} must match [A-Za-z_][A-Za-z0-9_]*)"
-            )
-            .into());
-        }
-        // 単純フィールド名でも、Firestore の予約名(`__.*__`)やサイズ制限は
-        // 適用される。update / merge set のパスではここでも検証する。
-        validate_firestore_field_name(segment)?;
-    }
-    Ok(())
-}
-
 /// フィールドパスに沿って `map` に値を挿入する。中間の Map は必要なら作成し、
 /// 中間が Map でなければエラーにする。
 ///
-/// `validate_field_path` が通常は 20 セグメントに制限するが、検証を経ない
+/// `UpdateFieldPath` が通常は 20 セグメントに制限するが、検証を経ない
 /// 呼び出しでもネイティブスタックを消費しないよう、再帰ではなくループで
 /// たどる(#315)。
 pub(crate) fn insert_at_field_path(
@@ -1008,19 +910,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn field_path_limit_matches_the_emulator_boundary() {
-        // emulator は 1,500 バイトの path も拒否し、1,499 バイトまでは受け付ける。
-        assert!(validate_field_path(&"x".repeat(MAX_FIELD_PATH_BYTES - 1)).is_ok());
-        for length in [MAX_FIELD_PATH_BYTES, MAX_FIELD_PATH_BYTES + 1] {
-            let err = validate_field_path(&"x".repeat(length)).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!("property path is longer than {MAX_FIELD_PATH_BYTES} bytes.")
-            );
-        }
-    }
-
     fn shaped_page_query() -> QueryRef {
         QueryRef {
             source: QuerySource::Collection("users".parse().unwrap()),
@@ -1134,34 +1023,8 @@ mod tests {
     }
 
     #[test]
-    fn expand_merge_set_leaves_rejects_non_simple_child_key() {
-        let input = BTreeMap::from([(
-            "p".to_string(),
-            Value::from(BTreeMap::from([("a-b".to_string(), Value::Int(1))])),
-        )]);
-        let err = expand_merge_set_leaves(input).unwrap_err();
-        assert!(
-            err.to_string().contains("invalid field path: p.a-b"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn field_paths_allow_twenty_segments_and_reject_twenty_one() {
-        let twenty = vec!["a"; MAX_FIELD_PATH_SEGMENTS].join(".");
-        validate_field_path(&twenty).unwrap();
-
-        let twenty_one = vec!["a"; MAX_FIELD_PATH_SEGMENTS + 1].join(".");
-        let err = validate_field_path(&twenty_one).unwrap_err();
-        assert!(
-            err.to_string().contains("must have at most 20 segments"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn insert_at_field_path_handles_twenty_thousand_segments_iteratively() {
-        // `validate_field_path` は通常 20 セグメントで拒否する。それでも
+        // `UpdateFieldPath` は通常 20 セグメントで拒否する。それでも
         // 挿入そのものが再帰でスタックを消費しないことを、検証を経ない
         // 直接呼び出しで確認する(#315)。
         let segments = vec!["a"; 20_000];

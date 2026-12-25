@@ -11,10 +11,10 @@ use crate::value::Text;
 
 mod fields;
 
-pub(crate) use fields::is_simple_field_name;
 #[cfg(feature = "emulator")]
 pub(crate) use fields::quote_field_name;
 pub use fields::QueryFieldPath;
+pub(crate) use fields::{check_field_name, UpdateFieldPath};
 
 /// Says why a text is not a path or an id.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +157,7 @@ fn check_id(id: &str) -> Result<(), &'static str> {
 /// Firestore keeps the names `__.*__` for itself. The ids that Datastore gave
 /// to its entities, such as `__id7__`, stay usable for the documents that have
 /// them.
-pub(crate) fn is_reserved(name: &str) -> bool {
+fn is_reserved(name: &str) -> bool {
     let inner = name
         .strip_prefix("__")
         .and_then(|rest| rest.strip_suffix("__"));
