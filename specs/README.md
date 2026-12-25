@@ -27,6 +27,19 @@ Java 21.
   runs of 20 steps to `specs/traces/`, one state per line. The seeds are fixed,
   so a second run changes nothing.
 
+## Replaying the traces
+
+`cargo test --test mbt` replays every trace on the runtime with the in-memory
+backend. After each step it compares the documents, what `get` returned, whether
+the backend still has a transaction, how many commits it has applied, and how a
+block ended. `Refused` is replayed once for each thing that it stands for. This
+needs neither Quint nor a network.
+
+When a replay fails, the message has the trace, the step and the script. Either
+flare or the model is wrong, and `docs/spec.md` says which. After a change to a
+model, run both scripts and commit the new traces with it. A new action also
+needs a step in `tests/mbt/`.
+
 ## `transaction.qnt`
 
 | Action | In the code |

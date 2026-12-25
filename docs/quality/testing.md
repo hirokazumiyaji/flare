@@ -4,6 +4,7 @@
 |---|---|---|
 | Example | a case that does not do what the specification says | `tests/*.rs`, `mod tests` |
 | Property | any input that does not do what the specification says | `tests/property.rs`, `src/domain/`, `src/value/` |
+| Trace of a model | an order of events after which flare is not in the state of [a model](../../specs/README.md) | `specs/`, `tests/mbt/` |
 | Emulator | a difference between the in-memory backends and the Firebase emulators | `tests/*_emulator.rs`, `tests/cli.rs` |
 | Fuzzing | an input that crashes the interpreter or gets around a limit | `fuzz/`, `.github/workflows/fuzz.yml` |
 
