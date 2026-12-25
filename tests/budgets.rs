@@ -704,11 +704,11 @@ fn json_nesting_is_limited_by_the_budget_and_the_native_stack_only() {
         }
         for text in nested_json(301) {
             let err = parse(limits, &text).unwrap_err();
-            assert_budget_error(err, "max value depth (300)");
+            assert_budget_error(err, "value nesting limit exceeded (max 300)");
         }
         for text in nested_json(1_000_000) {
             let err = parse(RuntimeLimits::unlimited(), &text).unwrap_err();
-            assert_budget_error(err, "JSON.parse error: native stack limit exceeded");
+            assert_budget_error(err, "native stack limit exceeded");
         }
     });
 }
