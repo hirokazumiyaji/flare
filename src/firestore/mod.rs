@@ -405,123 +405,75 @@ pub trait Firestore {
     fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>>;
 }
 
-impl<T: Firestore + ?Sized> Firestore for Box<T> {
-    fn is_available(&self) -> bool {
-        (**self).is_available()
-    }
-    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
-        (**self).get(path)
-    }
-    fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
-        (**self).apply(writes)
-    }
-    fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        (**self).run_query(query)
-    }
-    fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        (**self).run_query_page(query)
-    }
-    fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
-        (**self).count_query(query)
-    }
-    fn count_query_bounded(
-        &self,
-        query: &QueryRef,
-        max_results: usize,
-    ) -> Result<i64, Box<dyn Error>> {
-        (**self).count_query_bounded(query, max_results)
-    }
-    fn run_query_bounded(
-        &self,
-        query: &QueryRef,
-        max_results: usize,
-    ) -> Result<QueryCandidates, Box<dyn Error>> {
-        (**self).run_query_bounded(query, max_results)
-    }
-    fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
-        (**self).set_timeout(timeout)
-    }
-    fn set_value_limits(&mut self, limits: ValueLimits) {
-        (**self).set_value_limits(limits)
-    }
-    fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
-        (**self).set_shared_memory_budget(budget)
-    }
-    fn supports_backend_timeout(&self) -> bool {
-        (**self).supports_backend_timeout()
-    }
-    fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
-        (**self).begin_transaction()
-    }
-    fn transaction_get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
-        (**self).transaction_get(path)
-    }
-    fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
-        (**self).commit_transaction(writes)
-    }
-    fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
-        (**self).abort_transaction()
-    }
+/// A host may choose a backend at run time, or lend its own to a runtime.
+macro_rules! forward {
+    ($pointer:ty) => {
+        impl<T: Firestore + ?Sized> Firestore for $pointer {
+            fn is_available(&self) -> bool {
+                (**self).is_available()
+            }
+            fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
+                (**self).get(path)
+            }
+            fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
+                (**self).apply(writes)
+            }
+            fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
+                (**self).run_query(query)
+            }
+            fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
+                (**self).run_query_page(query)
+            }
+            fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
+                (**self).count_query(query)
+            }
+            fn count_query_bounded(
+                &self,
+                query: &QueryRef,
+                max_results: usize,
+            ) -> Result<i64, Box<dyn Error>> {
+                (**self).count_query_bounded(query, max_results)
+            }
+            fn run_query_bounded(
+                &self,
+                query: &QueryRef,
+                max_results: usize,
+            ) -> Result<QueryCandidates, Box<dyn Error>> {
+                (**self).run_query_bounded(query, max_results)
+            }
+            fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
+                (**self).set_timeout(timeout)
+            }
+            fn set_value_limits(&mut self, limits: ValueLimits) {
+                (**self).set_value_limits(limits)
+            }
+            fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
+                (**self).set_shared_memory_budget(budget)
+            }
+            fn supports_backend_timeout(&self) -> bool {
+                (**self).supports_backend_timeout()
+            }
+            fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
+                (**self).begin_transaction()
+            }
+            fn transaction_get(
+                &self,
+                path: &DocumentPath,
+            ) -> Result<Option<Value>, Box<dyn Error>> {
+                (**self).transaction_get(path)
+            }
+            fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
+                (**self).commit_transaction(writes)
+            }
+            fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
+                (**self).abort_transaction()
+            }
+        }
+    };
 }
 
-impl<T: Firestore + ?Sized> Firestore for &mut T {
-    fn is_available(&self) -> bool {
-        (**self).is_available()
-    }
-    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
-        (**self).get(path)
-    }
-    fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
-        (**self).apply(writes)
-    }
-    fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        (**self).run_query(query)
-    }
-    fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        (**self).run_query_page(query)
-    }
-    fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
-        (**self).count_query(query)
-    }
-    fn count_query_bounded(
-        &self,
-        query: &QueryRef,
-        max_results: usize,
-    ) -> Result<i64, Box<dyn Error>> {
-        (**self).count_query_bounded(query, max_results)
-    }
-    fn run_query_bounded(
-        &self,
-        query: &QueryRef,
-        max_results: usize,
-    ) -> Result<QueryCandidates, Box<dyn Error>> {
-        (**self).run_query_bounded(query, max_results)
-    }
-    fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
-        (**self).set_timeout(timeout)
-    }
-    fn set_value_limits(&mut self, limits: ValueLimits) {
-        (**self).set_value_limits(limits)
-    }
-    fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
-        (**self).set_shared_memory_budget(budget)
-    }
-    fn supports_backend_timeout(&self) -> bool {
-        (**self).supports_backend_timeout()
-    }
-    fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
-        (**self).begin_transaction()
-    }
-    fn transaction_get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
-        (**self).transaction_get(path)
-    }
-    fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
-        (**self).commit_transaction(writes)
-    }
-    fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
-        (**self).abort_transaction()
-    }
-}
+forward!(Box<T>);
+forward!(&mut T);
 
 #[cfg(test)]
 mod tests {

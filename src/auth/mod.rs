@@ -297,65 +297,44 @@ pub trait Auth {
     fn sign_out(&mut self) -> Result<(), AuthError>;
 }
 
-/// Forwarding adapter so boxed backends (CLI selection, service builders)
-/// satisfy the same bound as concrete backends.
-impl<T: Auth + ?Sized> Auth for Box<T> {
-    fn is_available(&self) -> bool {
-        (**self).is_available()
-    }
+/// A host may choose a backend at run time, or lend its own to a runtime.
+macro_rules! forward {
+    ($pointer:ty) => {
+        impl<T: Auth + ?Sized> Auth for $pointer {
+            fn is_available(&self) -> bool {
+                (**self).is_available()
+            }
 
-    fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
-        (**self).set_timeout(timeout)
-    }
+            fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
+                (**self).set_timeout(timeout)
+            }
 
-    fn supports_backend_timeout(&self) -> bool {
-        (**self).supports_backend_timeout()
-    }
+            fn supports_backend_timeout(&self) -> bool {
+                (**self).supports_backend_timeout()
+            }
 
-    fn set_shared_memory_budget(&mut self, budget: SharedByteBudget) {
-        (**self).set_shared_memory_budget(budget)
-    }
+            fn set_shared_memory_budget(&mut self, budget: SharedByteBudget) {
+                (**self).set_shared_memory_budget(budget)
+            }
 
-    fn sign_up(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
-        (**self).sign_up(email, password)
-    }
-    fn sign_in(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
-        (**self).sign_in(email, password)
-    }
-    fn current_user(&self) -> Result<Option<AuthUser>, AuthError> {
-        (**self).current_user()
-    }
-    fn sign_out(&mut self) -> Result<(), AuthError> {
-        (**self).sign_out()
-    }
+            fn sign_up(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
+                (**self).sign_up(email, password)
+            }
+            fn sign_in(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
+                (**self).sign_in(email, password)
+            }
+            fn current_user(&self) -> Result<Option<AuthUser>, AuthError> {
+                (**self).current_user()
+            }
+            fn sign_out(&mut self) -> Result<(), AuthError> {
+                (**self).sign_out()
+            }
+        }
+    };
 }
 
-impl<T: Auth + ?Sized> Auth for &mut T {
-    fn is_available(&self) -> bool {
-        (**self).is_available()
-    }
-    fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
-        (**self).set_timeout(timeout)
-    }
-    fn supports_backend_timeout(&self) -> bool {
-        (**self).supports_backend_timeout()
-    }
-    fn set_shared_memory_budget(&mut self, budget: SharedByteBudget) {
-        (**self).set_shared_memory_budget(budget)
-    }
-    fn sign_up(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
-        (**self).sign_up(email, password)
-    }
-    fn sign_in(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
-        (**self).sign_in(email, password)
-    }
-    fn current_user(&self) -> Result<Option<AuthUser>, AuthError> {
-        (**self).current_user()
-    }
-    fn sign_out(&mut self) -> Result<(), AuthError> {
-        (**self).sign_out()
-    }
-}
+forward!(Box<T>);
+forward!(&mut T);
 
 /// Firebase's own limits.
 const MAX_EMAIL_BYTES: usize = 254;
