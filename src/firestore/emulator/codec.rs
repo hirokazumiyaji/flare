@@ -7,10 +7,20 @@ use std::error::Error;
 use gcloud_sdk::google::firestore::v1::{value, ArrayValue, Document, MapValue, Value as SdkValue};
 use prost_types::{NullValue, Timestamp as ProtoTimestamp};
 
-use super::path::document_name;
 use crate::domain::paths::DocumentPath;
 use crate::error::BudgetError;
 use crate::value::{DocRef, Timestamp, Value};
+
+/// `root` is the start of the name of every document in the database:
+/// `projects/p/databases/(default)/documents`.
+pub(super) fn document_name(root: &str, path: &str) -> String {
+    format!("{root}/{path}")
+}
+
+/// The path of a document, unless it is in another database.
+pub(super) fn document_path(root: &str, name: &str) -> Option<DocumentPath> {
+    name.strip_prefix(root)?.strip_prefix('/')?.parse().ok()
+}
 
 /// Codec recursion is bounded so a deeply nested value cannot overflow the
 /// native stack. The root field is depth 0, matching `max_value_depth`.
@@ -19,19 +29,19 @@ fn too_deep(max_depth: usize) -> Box<dyn Error> {
 }
 
 pub(super) fn encode_array_items_bounded(
-    project_id: &str,
+    root: &str,
     items: &[Value],
     depth: usize,
     max_depth: usize,
 ) -> Result<Vec<SdkValue>, Box<dyn Error>> {
     items
         .iter()
-        .map(|item| encode_field_value_bounded(project_id, item, depth, max_depth))
+        .map(|item| encode_field_value_bounded(root, item, depth, max_depth))
         .collect()
 }
 
 pub(super) fn encode_fields_bounded(
-    project_id: &str,
+    root: &str,
     map: &BTreeMap<String, Value>,
     depth: usize,
     max_depth: usize,
@@ -40,7 +50,7 @@ pub(super) fn encode_fields_bounded(
     for (k, v) in map {
         out.insert(
             k.clone(),
-            encode_field_value_bounded(project_id, v, depth, max_depth)?,
+            encode_field_value_bounded(root, v, depth, max_depth)?,
         );
     }
     Ok(out)
@@ -52,7 +62,7 @@ pub(super) fn encode_fields_bounded(
 /// backends can round-trip documents that store references. The shared
 /// write validator already lists them as writable values (spec §6).
 fn encode_field_value_bounded(
-    project_id: &str,
+    root: &str,
     v: &Value,
     depth: usize,
     max_depth: usize,
@@ -72,13 +82,13 @@ fn encode_field_value_bounded(
             }),
             Value::Bytes(bytes) => value::ValueType::BytesValue(bytes.to_vec()),
             Value::DocRef(doc_ref) => {
-                value::ValueType::ReferenceValue(document_name(project_id, &doc_ref.path))
+                value::ValueType::ReferenceValue(document_name(root, &doc_ref.path))
             }
             Value::Array(items) => value::ValueType::ArrayValue(ArrayValue {
-                values: encode_array_items_bounded(project_id, items, depth + 1, max_depth)?,
+                values: encode_array_items_bounded(root, items, depth + 1, max_depth)?,
             }),
             Value::Map(m) => value::ValueType::MapValue(MapValue {
-                fields: encode_fields_bounded(project_id, m, depth + 1, max_depth)?,
+                fields: encode_fields_bounded(root, m, depth + 1, max_depth)?,
             }),
             _ => return Err(format!("unsupported value in emulator write: {v:?}").into()),
         }),
@@ -90,14 +100,14 @@ fn encode_field_value_bounded(
 /// mistaken for paths in the current database.
 pub(super) fn decode_document_bounded(
     doc: &Document,
-    resource_root: &str,
+    root: &str,
     max_depth: usize,
 ) -> Result<Value, Box<dyn Error>> {
     let mut out = BTreeMap::new();
     for (k, fv) in &doc.fields {
         out.insert(
             k.clone(),
-            decode_field_value_bounded(fv, resource_root, 0, max_depth)?,
+            decode_field_value_bounded(fv, root, 0, max_depth)?,
         );
     }
     Ok(Value::from(out))
@@ -110,7 +120,7 @@ pub(super) fn decode_document_bounded(
 /// native stack before any later validation could run.
 fn decode_field_value_bounded(
     v: &SdkValue,
-    resource_root: &str,
+    root: &str,
     depth: usize,
     max_depth: usize,
 ) -> Result<Value, Box<dyn Error>> {
@@ -133,12 +143,7 @@ fn decode_field_value_bounded(
         value::ValueType::ArrayValue(arr) => {
             let mut out = vec![];
             for x in &arr.values {
-                out.push(decode_field_value_bounded(
-                    x,
-                    resource_root,
-                    depth + 1,
-                    max_depth,
-                )?);
+                out.push(decode_field_value_bounded(x, root, depth + 1, max_depth)?);
             }
             Ok(Value::from(out))
         }
@@ -147,7 +152,7 @@ fn decode_field_value_bounded(
             for (k, fv) in &map.fields {
                 out.insert(
                     k.clone(),
-                    decode_field_value_bounded(fv, resource_root, depth + 1, max_depth)?,
+                    decode_field_value_bounded(fv, root, depth + 1, max_depth)?,
                 );
             }
             Ok(Value::from(out))
@@ -162,20 +167,12 @@ fn decode_field_value_bounded(
             "GeoPoint({}, {})",
             p.latitude, p.longitude
         ))),
-        value::ValueType::ReferenceValue(name) => match local_reference_path(name, resource_root) {
+        value::ValueType::ReferenceValue(name) => match document_path(root, name) {
             Some(path) => Ok(Value::DocRef(DocRef { path })),
             None => Ok(Value::Opaque(format!("Reference({name})"))),
         },
         other => Err(format!("unsupported Firestore field value: {other:?}").into()),
     }
-}
-
-/// Return a reference's path only when the complete Firestore resource root
-/// matches. Requiring the separator after the root prevents a name such as
-/// `.../documents-archive/...` from being accepted as a local reference.
-fn local_reference_path(name: &str, resource_root: &str) -> Option<DocumentPath> {
-    let root = resource_root.strip_suffix('/').unwrap_or(resource_root);
-    name.strip_prefix(root)?.strip_prefix('/')?.parse().ok()
 }
 
 #[cfg(test)]
@@ -190,7 +187,7 @@ mod tests {
     const ROOT: &str = "projects/p/databases/(default)/documents";
 
     fn encode(value: &Value, max_depth: usize) -> Result<SdkValue, String> {
-        let encoded = encode_field_value_bounded("p", value, 0, max_depth);
+        let encoded = encode_field_value_bounded(ROOT, value, 0, max_depth);
         encoded.map_err(|error| error.to_string())
     }
 
