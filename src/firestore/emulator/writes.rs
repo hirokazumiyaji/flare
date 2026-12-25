@@ -1,18 +1,14 @@
 //! `WriteOp` → SDK `Write` の組み立て・transform・NotFound 整形。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::time::Duration;
 
-use firestore::FirestoreDb;
 use gcloud_sdk::google::firestore::v1::{
-    document_transform, precondition, value, write, ArrayValue, CommitRequest, Document,
-    DocumentMask, Precondition, Value as SdkValue, Write,
+    document_transform, precondition, value, write, ArrayValue, Document, DocumentMask,
+    Precondition, Value as SdkValue, Write,
 };
-use gcloud_sdk::tonic::{Code, Request, Status};
-use tokio::runtime::Runtime;
+use gcloud_sdk::tonic::{Code, Status};
 
-use super::client;
 use super::codec::{encode_array_items_bounded, encode_fields_bounded};
 use super::path::document_name;
 use crate::domain::paths::{DocumentPath, UpdateFieldPath};
@@ -20,92 +16,21 @@ use crate::firestore::plan::{Change, Transform};
 use crate::firestore::WriteOp;
 use crate::value::{Timestamp, Value};
 
-pub(super) fn commit_writes(
-    db: &FirestoreDb,
-    runtime: &Runtime,
-    operation_timeout: Option<Duration>,
-    writes: Vec<Write>,
-    transaction: Vec<u8>,
-) -> Result<(), Box<dyn Error>> {
-    let database = db.get_database_path().clone();
-    let not_found_context = exists_precondition_targets(&writes);
-    let has_exists_precondition = not_found_context.is_some();
-    let result = client::run_operation(runtime, operation_timeout, "commit", async move {
-        db.client()
-            .get()
-            .commit(Request::new(CommitRequest {
-                database,
-                writes,
-                transaction,
-                request_options: None,
-            }))
-            .await
-    });
-    match result {
-        Ok(_) => Ok(()),
-        Err(error) if status_is_missing_document(error.as_ref(), has_exists_precondition) => {
-            Err(not_found_error(not_found_context.as_deref()).into())
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn status_is_missing_document(
-    error: &(dyn Error + 'static),
-    has_exists_precondition: bool,
-) -> bool {
-    error
-        .downcast_ref::<Status>()
-        .is_some_and(|status| missing_document_status(status, has_exists_precondition))
-}
-
-fn missing_document_status(status: &Status, has_exists_precondition: bool) -> bool {
-    status.code() == Code::NotFound
-        || (status.code() == Code::FailedPrecondition && has_exists_precondition)
-}
-
-fn not_found_error(context: Option<&str>) -> String {
-    match context {
-        Some(context) => format!("document not found: {context}"),
-        None => "document not found".to_string(),
-    }
-}
-
-/// Only writes that assert `exists == true` can trigger a NOT_FOUND; the
-/// message lists just their targets so the in-memory and emulator contracts
-/// stay identical regardless of other writes in the same batch.
-fn exists_precondition_targets(writes: &[Write]) -> Option<String> {
-    let mut targets: Vec<String> = writes
+/// The error of a commit that the server refused. The server does not say which
+/// document an update did not find, so the message has all that had to exist.
+pub(super) fn commit_error(error: Box<dyn Error>, writes: &[WriteOp]) -> Box<dyn Error> {
+    let updated: BTreeSet<&str> = writes
         .iter()
-        .filter(|write| write_requires_existing_document(write))
-        .filter_map(write_target)
+        .filter(|write| matches!(write.change, Change::Merge { must_exist, .. } if must_exist))
+        .map(|write| write.path.as_str())
         .collect();
-    targets.sort();
-    targets.dedup();
-    match targets.as_slice() {
-        [] => None,
-        [single] => Some(single.clone()),
-        _ => Some(targets.join(", ")),
+    match error.downcast_ref::<Status>().map(Status::code) {
+        Some(Code::NotFound | Code::FailedPrecondition) if !updated.is_empty() => {
+            let updated = Vec::from_iter(updated).join(", ");
+            format!("document not found: {updated}").into()
+        }
+        _ => error,
     }
-}
-
-fn write_requires_existing_document(write: &Write) -> bool {
-    matches!(
-        write
-            .current_document
-            .as_ref()
-            .and_then(|p| p.condition_type),
-        Some(precondition::ConditionType::Exists(true))
-    )
-}
-
-fn write_target(write: &Write) -> Option<String> {
-    let name = match write.operation.as_ref()? {
-        write::Operation::Update(doc) => &doc.name,
-        write::Operation::Delete(name) => name,
-        write::Operation::Transform(transform) => &transform.document,
-    };
-    Some(super::path::relative_document_name(name).unwrap_or_else(|_| name.clone()))
 }
 
 /// `update` / merge `set` の dotted field path の中間フィールドが Map でない
@@ -324,7 +249,10 @@ mod tests {
                 mask
             );
             assert_eq!(paths(&write), transforms);
-            assert_eq!(write_requires_existing_document(&write), must_exist);
+            let exists = Precondition {
+                condition_type: Some(precondition::ConditionType::Exists(true)),
+            };
+            assert_eq!(write.current_document, must_exist.then_some(exists));
         }
         let name = "projects/p/databases/(default)/documents/users/a".to_string();
         let deleted = Some(write::Operation::Delete(name));
@@ -392,23 +320,23 @@ mod tests {
     #[test]
     fn a_missing_document_is_one_that_an_update_is_for() {
         let one = || [("x", Value::Int(1))];
-        let only_sets = [encode(set(one())), encode(delete())];
-        assert_eq!(exists_precondition_targets(&only_sets), None);
-        let missing = |path| encode(update_at(path, one()));
-        let writes = [encode(set(one())), missing("c/2"), missing("c/1")];
-        let targets = exists_precondition_targets(&writes);
-        assert_eq!(targets.as_deref(), Some("c/1, c/2"));
-        let error = not_found_error(targets.as_deref());
-        assert_eq!(error, "document not found: c/1, c/2");
-
-        for (status, has_update, is_missing) in [
-            (Status::not_found("no entity"), false, true),
-            (Status::failed_precondition("no document"), true, true),
-            (Status::failed_precondition("another one"), false, false),
-            (Status::aborted("contention"), true, false),
+        let update = |path| update_at(path, one());
+        let others = || vec![set(one()), merge(one()), delete()];
+        let both = || [others(), vec![update("c/2"), update("c/1"), update("c/2")]].concat();
+        for (writes, code, is_missing) in [
+            (both(), Code::NotFound, true),
+            (both(), Code::FailedPrecondition, true),
+            (both(), Code::Aborted, false),
+            (others(), Code::NotFound, false),
+            (others(), Code::FailedPrecondition, false),
         ] {
-            let missing = missing_document_status(&status, has_update);
-            assert_eq!(missing, is_missing, "{status:?}");
+            let refused = Status::new(code, "of the server");
+            let expected = match is_missing {
+                true => "document not found: c/1, c/2".to_string(),
+                false => refused.to_string(),
+            };
+            let error = commit_error(refused.into(), &writes);
+            assert_eq!(error.to_string(), expected);
         }
     }
 
