@@ -205,6 +205,71 @@ mod tests {
     use super::*;
     use crate::domain::memory::document_bytes;
 
+    type Make = fn(DocumentPath, BTreeMap<String, Value>) -> Result<WriteOp, Box<dyn Error>>;
+
+    fn make(function: Make, data: BTreeMap<String, Value>) -> Result<(), String> {
+        let write = function("c/d".parse().unwrap(), data);
+        write.map(drop).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_field_is_written_once() {
+        let [set, merge, update] = [WriteOp::set as Make, WriteOp::merge, WriteOp::update];
+        let one = || Value::Int(1);
+        let map = |fields: &[&str]| {
+            let fields = fields.iter().map(|name| (name.to_string(), Value::Int(1)));
+            Value::from(BTreeMap::from_iter(fields))
+        };
+        let overlap = || Err("overlapping field paths: a and a.b".to_string());
+        let twice = || Err("merge set produced duplicate field path \"a.b\"".to_string());
+        for (function, data, expected) in [
+            (update, [("a", one()), ("a.b", one())], overlap()),
+            (
+                update,
+                [("a", Value::DeleteField), ("a.b", one())],
+                overlap(),
+            ),
+            (
+                update,
+                [("a", one()), ("a.b", Value::DeleteField)],
+                overlap(),
+            ),
+            (
+                update,
+                [("a", Value::Increment(1)), ("a.b", Value::ServerTimestamp)],
+                overlap(),
+            ),
+            (merge, [("a", map(&[])), ("a.b", one())], overlap()),
+            (merge, [("a", map(&["b"])), ("a.b", one())], twice()),
+            (merge, [("a", map(&["b"])), ("a.c", one())], Ok(())),
+            (update, [("a", one()), ("ab", one())], Ok(())),
+            // A value is computed after the others are written.
+            (update, [("a", one()), ("a.b", Value::Increment(1))], Ok(())),
+            (
+                update,
+                [("a", Value::ServerTimestamp), ("a.b", one())],
+                Ok(()),
+            ),
+            // These are the names of two fields.
+            (set, [("a", one()), ("a.b", one())], Ok(())),
+        ] {
+            let shown = format!("{data:?}");
+            let data = data.map(|(key, value)| (key.to_string(), value));
+            assert_eq!(make(function, data.into()), expected, "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_field_is_found_among_many() {
+        // Comparing every pair took more than five seconds.
+        let keys = (0..40_000).map(|i| format!("k{i}"));
+        let mut data = BTreeMap::from_iter(keys.map(|key| (key, Value::Nil)));
+        assert_eq!(make(WriteOp::update, data.clone()), Ok(()));
+        data.extend(["k7.a", "k7.b"].map(|key| (key.to_string(), Value::Nil)));
+        let overlap = "overlapping field paths: k7 and k7.a".to_string();
+        assert_eq!(make(WriteOp::update, data), Err(overlap));
+    }
+
     #[test]
     fn a_waiting_write_counts_like_a_document_with_its_data() {
         let path: DocumentPath = "c/d".parse().unwrap();
