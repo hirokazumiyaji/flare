@@ -217,7 +217,7 @@ mod tests {
     fn stage(staging: &mut Staging) {
         if let Some(writes) = staging.writes_mut() {
             let path = "c/d".parse().unwrap();
-            writes.push(WriteOp::Delete { path }).unwrap();
+            writes.push(WriteOp::delete(path)).unwrap();
         }
     }
 
@@ -245,7 +245,7 @@ mod tests {
                     let path: DocumentPath = path.parse().unwrap();
                     let bytes = document_bytes(&path, &BTreeMap::new());
                     let fits = writes.memory.held() + bytes <= max;
-                    let staged = writes.push(WriteOp::Delete { path: path.clone() });
+                    let staged = writes.push(WriteOp::delete(path.clone()));
                     prop_assert_eq!(staged.is_ok(), fits);
                     paths.extend(fits.then_some(path));
                 } else {

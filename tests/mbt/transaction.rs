@@ -88,12 +88,9 @@ impl<F: Firestore> Replay<F> {
     fn advance(&mut self, result: &str) {
         if let Some(write) = self.next("WriteByOthers") {
             let value = Value::Int(write["v"].as_i64().unwrap());
-            let write = WriteOp::Set {
-                path: path(&self.backend.collection, write).parse().unwrap(),
-                data: BTreeMap::from([("v".to_string(), value)]),
-                merge: false,
-            };
-            self.backend.store.apply(vec![write]).unwrap();
+            let path = path(&self.backend.collection, write).parse().unwrap();
+            let write = WriteOp::set(path, BTreeMap::from([("v".to_string(), value)]));
+            self.backend.store.apply(vec![write.unwrap()]).unwrap();
         }
         self.step += 1;
         let Some(state) = self.trace.get(self.step).cloned() else {

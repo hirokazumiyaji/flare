@@ -276,43 +276,19 @@ mod tests {
 
     fn seed_ordered_users() -> InMemoryFirestore {
         let mut fs = InMemoryFirestore::default();
+        let user = |name: &str, age, ord| {
+            let data = BTreeMap::from([
+                ("age".into(), Value::Int(age)),
+                ("ord".into(), Value::Int(ord)),
+                ("payload".into(), Value::from(name.repeat(64))),
+            ]);
+            WriteOp::set(doc(&format!("users/{name}")), data).unwrap()
+        };
         fs.apply(vec![
-            WriteOp::Set {
-                path: doc("users/c"),
-                data: BTreeMap::from([
-                    ("age".into(), Value::Int(30)),
-                    ("ord".into(), Value::Int(3)),
-                    ("payload".into(), Value::from("c".repeat(64))),
-                ]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: doc("users/a"),
-                data: BTreeMap::from([
-                    ("age".into(), Value::Int(20)),
-                    ("ord".into(), Value::Int(1)),
-                    ("payload".into(), Value::from("a".repeat(64))),
-                ]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: doc("users/b"),
-                data: BTreeMap::from([
-                    ("age".into(), Value::Int(25)),
-                    ("ord".into(), Value::Int(2)),
-                    ("payload".into(), Value::from("b".repeat(64))),
-                ]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: doc("users/skip"),
-                data: BTreeMap::from([
-                    ("age".into(), Value::Int(10)),
-                    ("ord".into(), Value::Int(0)),
-                    ("payload".into(), Value::from("s".repeat(64))),
-                ]),
-                merge: false,
-            },
+            user("c", 30, 3),
+            user("a", 20, 1),
+            user("b", 25, 2),
+            user("skip", 10, 0),
         ])
         .unwrap();
         fs
@@ -330,12 +306,17 @@ mod tests {
         }
     }
 
+    fn set(path: &str, name: &str, value: Value) -> WriteOp {
+        WriteOp::set(doc(path), BTreeMap::from([(name.into(), value)])).unwrap()
+    }
+
     fn set_doc(path: &str, n: i64) -> WriteOp {
-        WriteOp::Set {
-            path: doc(path),
-            data: BTreeMap::from([("n".into(), Value::Int(n))]),
-            merge: false,
-        }
+        set(path, "n", Value::Int(n))
+    }
+
+    fn update_doc(path: &str, n: i64) -> WriteOp {
+        let data = BTreeMap::from([("n".into(), Value::Int(n))]);
+        WriteOp::update(doc(path), data).unwrap()
     }
 
     fn get_n(fs: &InMemoryFirestore, path: &str) -> Option<i64> {
@@ -358,20 +339,9 @@ mod tests {
 
         let err = fs
             .commit_transaction(vec![
-                WriteOp::Set {
-                    path: doc("users/existing"),
-                    data: BTreeMap::from([("n".into(), Value::Int(99))]),
-                    merge: false,
-                },
-                WriteOp::Set {
-                    path: doc("users/new"),
-                    data: BTreeMap::from([("n".into(), Value::Int(100))]),
-                    merge: false,
-                },
-                WriteOp::Update {
-                    path: doc("users/missing"),
-                    data: BTreeMap::from([("n".into(), Value::Int(2))]),
-                },
+                set_doc("users/existing", 99),
+                set_doc("users/new", 100),
+                update_doc("users/missing", 2),
             ])
             .unwrap_err();
         assert!(err.to_string().contains("document not found"));
@@ -412,10 +382,7 @@ mod tests {
         fs.begin_transaction().unwrap();
 
         let err = fs
-            .commit_transaction(vec![WriteOp::Update {
-                path: doc("users/missing"),
-                data: BTreeMap::from([("n".into(), Value::Int(2))]),
-            }])
+            .commit_transaction(vec![update_doc("users/missing", 2)])
             .unwrap_err();
         assert!(err.to_string().contains("document not found"));
         // The failed commit did not consume the snapshot, so cleanup can
@@ -547,57 +514,31 @@ mod tests {
     #[test]
     fn failed_batch_apply_leaves_prior_docs_unchanged() {
         let mut fs = InMemoryFirestore::default();
-        fs.apply(vec![WriteOp::Set {
-            path: doc("users/a"),
-            data: BTreeMap::from([("n".into(), Value::Int(1))]),
-            merge: false,
-        }])
-        .unwrap();
+        fs.apply(vec![set_doc("users/a", 1)]).unwrap();
 
         let err = fs
             .apply(vec![
-                WriteOp::Update {
-                    path: doc("users/a"),
-                    data: BTreeMap::from([("n".into(), Value::Int(99))]),
-                },
-                WriteOp::Update {
-                    path: doc("users/missing"),
-                    data: BTreeMap::from([("n".into(), Value::Int(2))]),
-                },
+                update_doc("users/a", 99),
+                update_doc("users/missing", 2),
             ])
             .unwrap_err();
         assert!(err.to_string().contains("document not found"));
-        assert_eq!(
-            fs.get(&doc("users/a")).unwrap(),
-            Some(Value::from(BTreeMap::from([("n".into(), Value::Int(1))])))
-        );
+        assert_eq!(get_n(&fs, "users/a"), Some(1));
     }
 
     #[test]
     fn apply_keeps_shared_payload_for_untouched_docs() {
         let mut fs = InMemoryFirestore::default();
-        let payload = "x".repeat(8 * 1024);
+        let payload = Value::from("x".repeat(8 * 1024));
         fs.apply(vec![
-            WriteOp::Set {
-                path: doc("users/a"),
-                data: BTreeMap::from([("payload".into(), Value::from(payload.clone()))]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: doc("users/b"),
-                data: BTreeMap::from([("payload".into(), Value::from(payload))]),
-                merge: false,
-            },
+            set("users/a", "payload", payload.clone()),
+            set("users/b", "payload", payload),
         ])
         .unwrap();
 
         let untouched = Rc::as_ptr(fs.docs.get(&doc("users/a")).unwrap());
         let updated_before = Rc::as_ptr(fs.docs.get(&doc("users/b")).unwrap());
-        fs.apply(vec![WriteOp::Update {
-            path: doc("users/b"),
-            data: BTreeMap::from([("n".into(), Value::Int(1))]),
-        }])
-        .unwrap();
+        fs.apply(vec![update_doc("users/b", 1)]).unwrap();
         assert_eq!(
             Rc::as_ptr(fs.docs.get(&doc("users/a")).unwrap()),
             untouched,
@@ -621,22 +562,12 @@ mod tests {
         // never gets replaced by a new allocation, so `Rc::as_ptr` stays
         // stable).
         let mut fs = InMemoryFirestore::default();
-        fs.apply(vec![WriteOp::Set {
-            path: doc("witness/a"),
-            data: BTreeMap::from([("n".into(), Value::Int(0))]),
-            merge: false,
-        }])
-        .unwrap();
+        fs.apply(vec![set_doc("witness/a", 0)]).unwrap();
         let witness_ptr = Rc::as_ptr(fs.docs.get(&doc("witness/a")).unwrap());
         let witness_handle = Rc::clone(fs.docs.get(&doc("witness/a")).unwrap());
 
         for i in 0..2_000 {
-            fs.apply(vec![WriteOp::Set {
-                path: doc(&format!("items/{i}")),
-                data: BTreeMap::from([("n".into(), Value::Int(i))]),
-                merge: false,
-            }])
-            .unwrap();
+            fs.apply(vec![set_doc(&format!("items/{i}"), i)]).unwrap();
         }
 
         assert_eq!(
@@ -665,16 +596,8 @@ mod tests {
         });
 
         fs.apply(vec![
-            WriteOp::Set {
-                path: doc("users/a"),
-                data: BTreeMap::from([("t".into(), Value::ServerTimestamp)]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: doc("users/b"),
-                data: BTreeMap::from([("t".into(), Value::ServerTimestamp)]),
-                merge: false,
-            },
+            set("users/a", "t", Value::ServerTimestamp),
+            set("users/b", "t", Value::ServerTimestamp),
         ])
         .unwrap();
 
@@ -715,12 +638,7 @@ mod tests {
         };
         store("users/deep", MAX_MAP_NESTING_LEVELS + 1);
         store("users/ok", MAX_MAP_NESTING_LEVELS);
-        let err = fs
-            .apply(vec![WriteOp::Update {
-                path: doc("users/deep"),
-                data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
-            }])
-            .unwrap_err();
+        let err = fs.apply(vec![update_doc("users/deep", 1)]).unwrap_err();
         assert_eq!(
             err.to_string(),
             "Property p contains an invalid nested entity."
@@ -729,14 +647,10 @@ mod tests {
         let Value::Map(fields) = fs.get(&doc("users/deep")).unwrap().unwrap() else {
             panic!("document must be a map");
         };
-        assert!(!fields.contains_key("x"), "{fields:?}");
+        assert!(!fields.contains_key("n"), "{fields:?}");
 
         // 上限ちょうどの document は更新できる。
-        fs.apply(vec![WriteOp::Update {
-            path: doc("users/ok"),
-            data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
-        }])
-        .unwrap();
+        fs.apply(vec![update_doc("users/ok", 1)]).unwrap();
     }
 
     #[test]
@@ -810,21 +724,9 @@ mod tests {
             set_doc("c/a", 1),
             set_doc("c/b", 2),
             set_doc("c/c", 3),
-            WriteOp::Set {
-                path: doc("c/d"),
-                data: BTreeMap::from([("n".into(), Value::Int(4)), ("ord".into(), Value::Int(0))]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: doc("c/e"),
-                data: BTreeMap::from([("n".into(), Value::Int(5)), ("ord".into(), Value::Int(1))]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: doc("c/f"),
-                data: BTreeMap::from([("n".into(), Value::Int(6)), ("ord".into(), Value::Int(2))]),
-                merge: false,
-            },
+            set("c/d", "ord", Value::Int(0)),
+            set("c/e", "ord", Value::Int(1)),
+            set("c/f", "ord", Value::Int(2)),
         ])
         .unwrap();
         let q = QueryRef {

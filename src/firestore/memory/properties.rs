@@ -12,8 +12,26 @@ use crate::error::BackendByteLimitExceeded;
 type Path = Vec<String>;
 type Leaves = BTreeMap<Path, Value>;
 type Documents = BTreeMap<DocumentPath, Leaves>;
+type Write = (Kind, DocumentPath, BTreeMap<String, Value>);
 
-fn arb_write() -> impl Strategy<Value = WriteOp> {
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Delete,
+    Set,
+    Merge,
+    Update,
+}
+
+fn write_op((kind, path, data): Write) -> Result<WriteOp, Box<dyn Error>> {
+    match kind {
+        Kind::Delete => Ok(WriteOp::delete(path)),
+        Kind::Set => WriteOp::set(path, data),
+        Kind::Merge => WriteOp::merge(path, data),
+        Kind::Update => WriteOp::update(path, data),
+    }
+}
+
+fn arb_write() -> impl Strategy<Value = Write> {
     let scalar = prop_oneof![
         Just(Value::Nil),
         (0..3i64).prop_map(Value::Int),
@@ -39,20 +57,13 @@ fn arb_write() -> impl Strategy<Value = WriteOp> {
     let key = prop_oneof![4 => "[ab](\\.[ab])?", 1 => "[ab](\\.[ab]){2}"];
     let data = btree_map(key, field, 0..4);
     let path = "users/[ab]".prop_map(|path| path.parse().unwrap());
-    (path, data, 0..8).prop_map(|(path, data, kind)| match kind {
-        0 => WriteOp::Delete { path },
-        1..=2 => WriteOp::Set {
-            path,
-            data,
-            merge: false,
-        },
-        3..=4 => WriteOp::Set {
-            path,
-            data,
-            merge: true,
-        },
-        _ => WriteOp::Update { path, data },
-    })
+    let kind = prop_oneof![
+        1 => Just(Kind::Delete),
+        2 => Just(Kind::Set),
+        2 => Just(Kind::Merge),
+        3 => Just(Kind::Update),
+    ];
+    (kind, path, data)
 }
 
 fn leaves(path: Path, value: &Value) -> Leaves {
@@ -69,24 +80,24 @@ fn leaves(path: Path, value: &Value) -> Leaves {
 }
 
 /// The documents after a commit, or `None` if it fails.
-fn commit(documents: &Documents, writes: &[WriteOp], now: &Value) -> Option<Documents> {
+fn commit(documents: &Documents, writes: &[Write], now: &Value) -> Option<Documents> {
     let mut documents = documents.clone();
-    for write in writes {
+    for (kind, path, data) in writes {
         let split = |key: &String| key.split('.').map(str::to_string).collect::<Path>();
         let mut fields = Vec::new();
-        let (path, mut document) = match write {
-            WriteOp::Delete { path } => {
+        let mut document = match kind {
+            Kind::Delete => {
                 documents.remove(path);
                 continue;
             }
-            WriteOp::Set { path, data, merge } if *merge => {
+            Kind::Merge => {
                 fields.extend(
                     data.iter()
                         .flat_map(|(key, value)| leaves(split(key), value)),
                 );
-                (path, documents.get(path).cloned().unwrap_or_default())
+                documents.get(path).cloned().unwrap_or_default()
             }
-            WriteOp::Set { path, data, .. } => {
+            Kind::Set => {
                 if data.values().any(|value| *value == Value::DeleteField) {
                     return None;
                 }
@@ -94,11 +105,11 @@ fn commit(documents: &Documents, writes: &[WriteOp], now: &Value) -> Option<Docu
                     data.iter()
                         .map(|(name, value)| (vec![name.clone()], value.clone())),
                 );
-                (path, Leaves::new())
+                Leaves::new()
             }
-            WriteOp::Update { path, data } => {
+            Kind::Update => {
                 fields.extend(data.iter().map(|(key, value)| (split(key), value.clone())));
-                (path, documents.get(path)?.clone())
+                documents.get(path)?.clone()
             }
         };
         // Transforms see what the rest of the write leaves.
@@ -192,7 +203,8 @@ proptest! {
             let time = ticks.load(Ordering::Relaxed);
             let expected = commit(&documents, &writes, &Value::Timestamp(Timestamp { seconds: time }));
             let stamped = format!("{writes:?}").contains("ServerTimestamp");
-            match firestore.apply(writes) {
+            let writes: Result<_, _> = writes.into_iter().map(write_op).collect();
+            match writes.and_then(|writes| firestore.apply(writes)) {
                 Err(error) if error.is::<BackendByteLimitExceeded>() => {
                     prop_assert!(max_bytes.is_some());
                 }

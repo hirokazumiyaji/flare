@@ -1219,57 +1219,29 @@ mod tests {
 
     #[test]
     fn dotted_update_and_merge_keys_account_for_target_depth() {
-        let data = |levels: usize| BTreeMap::from([("p.q".to_string(), nested_map(levels))]);
+        let path = || "users/u".parse().unwrap();
+        let data = |levels| BTreeMap::from([("p.q".to_string(), nested_map(levels))]);
+        let max = MAX_MAP_NESTING_LEVELS;
 
         // `update` の "p.q" の値は展開されず document の 2 段目に置かれる。
         // 19 段の値なら最深部はちょうど 20 段目で許可される。
-        let update_at_limit = MAX_MAP_NESTING_LEVELS - 1;
-        assert!(validate_write_op(&WriteOp::Update {
-            path: "users/u".parse().unwrap(),
-            data: data(update_at_limit),
-        })
-        .is_ok());
-
-        // merge set は入れ子の Map をリーフの field path へ展開する (#405)。
-        // dotted key `p.q` + 18 段 = 20 セグメントが境界で、19 段なら 21
-        // セグメントになり validate_field_path が拒否する。
-        let merge_at_limit = MAX_MAP_NESTING_LEVELS - 2;
-        assert!(plan::WritePlan::new(WriteOp::Set {
-            path: "users/u".parse().unwrap(),
-            data: data(merge_at_limit),
-            merge: true,
-        })
-        .is_ok());
-        let err = plan::WritePlan::new(WriteOp::Set {
-            path: "users/u".parse().unwrap(),
-            data: data(merge_at_limit + 1),
-            merge: true,
-        })
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("field path must have at most"),
-            "{err}"
-        );
-
-        // 20 段の値は update でも 21 段目になるため dotted key では迂回できない。
-        let err = validate_write_op(&WriteOp::Update {
-            path: "users/u".parse().unwrap(),
-            data: data(MAX_MAP_NESTING_LEVELS),
-        })
-        .unwrap_err();
+        assert!(WriteOp::update(path(), data(max - 1)).is_ok());
+        let error = WriteOp::update(path(), data(max)).unwrap_err();
         assert_eq!(
-            err.to_string(),
+            error.to_string(),
             "Property p contains an invalid nested entity."
         );
 
+        // merge set は入れ子の Map をリーフの field path へ展開する (#405)。
+        // dotted key `p.q` + 18 段 = 20 セグメントが境界になる。
+        assert!(WriteOp::merge(path(), data(max - 2)).is_ok());
+        let error = WriteOp::merge(path(), data(max - 1)).unwrap_err();
+        let too_long = "field path must have at most";
+        assert!(error.to_string().contains(too_long), "{error}");
+
         // replacement set の "p.q" はリテラルのフィールド名なので、値の Map は
         // document 直下の 1 段目から数える。20 段でも許可される。
-        assert!(validate_write_op(&WriteOp::Set {
-            path: "users/u".parse().unwrap(),
-            data: data(MAX_MAP_NESTING_LEVELS),
-            merge: false,
-        })
-        .is_ok());
+        assert!(WriteOp::set(path(), data(max)).is_ok());
     }
 
     #[test]
