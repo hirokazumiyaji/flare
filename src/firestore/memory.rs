@@ -3,7 +3,8 @@ use std::error::Error;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::{validate_write_op, Firestore, PreparedQuery, QueryCandidates, WriteOp};
+use super::plan::WritePlan;
+use super::{Firestore, PreparedQuery, QueryCandidates, WriteOp};
 use crate::domain::memory::{document_bytes, MemoryShare, SharedByteBudget};
 use crate::value::{QueryRef, Timestamp, Value};
 
@@ -216,24 +217,29 @@ fn apply_writes_in_place(
     request_time: &mut RequestTime<'_>,
     memory: &mut MemoryShare,
 ) -> Result<(), Box<dyn Error>> {
-    let mut undo: Vec<(String, Option<Rc<DocMap>>)> = Vec::with_capacity(writes.len());
+    let plans: Vec<_> = writes
+        .into_iter()
+        .map(WritePlan::new)
+        .collect::<Result<_, _>>()?;
+    let mut undo = Vec::with_capacity(plans.len());
     let held_before = memory.held();
-    for op in writes {
-        let path = write_op_path(&op).to_string();
-        let prev = docs.get(&path).cloned();
-        let prev_bytes = prev.as_deref().map_or(0, |doc| document_bytes(&path, doc));
-        undo.push((path.clone(), prev));
-        let applied = apply_write_to_docs(docs, op, request_time).and_then(|()| {
-            let new_bytes = docs.get(&path).map_or(0, |doc| document_bytes(&path, doc));
-            Ok(memory.resize(prev_bytes, new_bytes)?)
-        });
-        if let Err(error) = applied {
-            rollback_writes(docs, undo);
-            memory.hold_unchecked(held_before);
-            return Err(error);
-        }
+    let applied = plans.into_iter().try_for_each(|plan| {
+        let bytes = |doc: Option<&DocMap>| doc.map_or(0, |doc| document_bytes(&plan.path, doc));
+        let prev = docs.get(&plan.path).map(Rc::as_ref);
+        let next = plan.apply(prev, &mut || request_time.get().cloned())?;
+        memory.resize(bytes(prev), bytes(next.as_ref()))?;
+        let prev = match next {
+            Some(doc) => docs.insert(plan.path.clone(), Rc::new(doc)),
+            None => docs.remove(&plan.path),
+        };
+        undo.push((plan.path, prev));
+        Ok(())
+    });
+    if applied.is_err() {
+        rollback_writes(docs, undo);
+        memory.hold_unchecked(held_before);
     }
-    Ok(())
+    applied
 }
 
 fn rollback_writes(docs: &mut DocStore, undo: Vec<(String, Option<Rc<DocMap>>)>) {
@@ -247,190 +253,6 @@ fn rollback_writes(docs: &mut DocStore, undo: Vec<(String, Option<Rc<DocMap>>)>)
             }
         }
     }
-}
-
-fn write_op_path(op: &WriteOp) -> &str {
-    match op {
-        WriteOp::Set { path, .. } | WriteOp::Update { path, .. } | WriteOp::Delete { path } => path,
-    }
-}
-
-fn apply_write_to_docs(
-    docs: &mut DocStore,
-    op: WriteOp,
-    request_time: &mut RequestTime<'_>,
-) -> Result<(), Box<dyn Error>> {
-    validate_write_op(&op)?;
-    match op {
-        WriteOp::Set {
-            path,
-            mut data,
-            merge,
-        } => {
-            if merge {
-                // Firebase SDK 互換の merge: 入れ子の Map を葉のフィールドパスへ
-                // 展開してから update と同じ経路に流す(#405)。
-                let mut data = super::expand_merge_set_leaves(data)?;
-                let current = Rc::make_mut(docs.entry(path).or_default());
-                apply_update_map(current, &mut data, request_time)?;
-                // merge 後の entity 全体を検査する。payload 単体が小さくても
-                // 既存 document と合わせて 1 MiB を超える write は emulator の
-                // server が拒否するため、in-memory も同じ境界で失敗させる。
-                super::validate_firestore_entity_size(current)?;
-                // payload の検証を迂回した既存 document が混ざっていても、
-                // 確定した document の Map 深さを再検査する (defense in depth)。
-                super::validate_firestore_document_depth(current)?;
-            } else {
-                resolve_sentinel_map(&mut data, None, request_time)?;
-                docs.insert(path, Rc::new(data));
-            }
-            Ok(())
-        }
-        WriteOp::Update { path, mut data } => {
-            let current = docs
-                .get_mut(&path)
-                .ok_or_else(|| format!("document not found: {path}"))?;
-            apply_update_map(Rc::make_mut(current), &mut data, request_time)?;
-            super::validate_firestore_entity_size(current)?;
-            super::validate_firestore_document_depth(current)?;
-            Ok(())
-        }
-        WriteOp::Delete { path } => {
-            docs.remove(&path);
-            Ok(())
-        }
-    }
-}
-
-fn apply_update_map(
-    current: &mut DocMap,
-    updates: &mut BTreeMap<String, Value>,
-    request_time: &mut RequestTime<'_>,
-) -> Result<(), Box<dyn Error>> {
-    let super::WriteValues {
-        plain,
-        transforms,
-        deletes,
-    } = super::plan_update_writes(updates)?;
-
-    // Firestore の挙動に合わせ、1) 削除 2) 通常フィールド更新 3) フィールド変換(increment等)
-    // の順序で適用する。
-    for k in &deletes {
-        let segments: Vec<&str> = k.split('.').collect();
-        super::remove_at_field_path(current, &segments)?;
-    }
-    for (k, v) in plain {
-        let segments: Vec<&str> = k.split('.').collect();
-        super::insert_at_field_path(current, &segments, v)?;
-    }
-    for (k, v) in transforms {
-        let segments: Vec<&str> = k.split('.').collect();
-        let base = lookup_field_path(Some(current), &segments);
-        let resolved = match v {
-            Value::ArrayUnion(values) => {
-                let mut arr = match base {
-                    Some(Value::Array(a)) => a.to_vec(),
-                    _ => vec![],
-                };
-                for item in &values {
-                    if !arr.contains(item) {
-                        arr.push(item.clone());
-                    }
-                }
-                Value::from(arr)
-            }
-            Value::ArrayRemove(values) => {
-                let arr = match base {
-                    Some(Value::Array(a)) => a.to_vec(),
-                    _ => vec![],
-                };
-                Value::Array(arr.into_iter().filter(|v| !values.contains(v)).collect())
-            }
-            Value::ServerTimestamp => Value::Timestamp(request_time.get()?.clone()),
-            Value::Increment(n) => match base {
-                Some(Value::Int(cur)) => Value::Int(cur.checked_add(n).unwrap_or_else(|| {
-                    if n.is_negative() {
-                        i64::MIN
-                    } else {
-                        i64::MAX
-                    }
-                })),
-                _ => Value::Int(n),
-            },
-            Value::DeleteField => unreachable!(),
-            other => other,
-        };
-        super::insert_at_field_path(current, &segments, resolved)?;
-    }
-    Ok(())
-}
-
-fn resolve_sentinel_map(
-    map: &mut DocMap,
-    current: Option<&DocMap>,
-    request_time: &mut RequestTime<'_>,
-) -> Result<(), Box<dyn Error>> {
-    for (k, v) in map.clone() {
-        super::reject_nested_sentinels(&v, false)?;
-        let segments: Vec<&str> = k.split('.').collect();
-        let base = || lookup_field_path(current, &segments);
-        let resolved = match v {
-            Value::ArrayUnion(values) => {
-                let mut arr = match base() {
-                    Some(Value::Array(a)) => a.to_vec(),
-                    _ => vec![],
-                };
-                for item in &values {
-                    if !arr.contains(item) {
-                        arr.push(item.clone());
-                    }
-                }
-                Value::from(arr)
-            }
-            Value::ArrayRemove(values) => {
-                let arr = match base() {
-                    Some(Value::Array(a)) => a.to_vec(),
-                    _ => vec![],
-                };
-                Value::Array(arr.into_iter().filter(|v| !values.contains(v)).collect())
-            }
-            Value::ServerTimestamp => Value::Timestamp(request_time.get()?.clone()),
-            Value::Increment(n) => match base() {
-                Some(Value::Int(cur)) => Value::Int(cur.checked_add(n).unwrap_or_else(|| {
-                    if n.is_negative() {
-                        i64::MIN
-                    } else {
-                        i64::MAX
-                    }
-                })),
-                _ => Value::Int(n),
-            },
-            // 置換 set(merge なし)でフィールド削除は意味を持たない。
-            // Firestore と同様にエラーにし、emulator と挙動を揃える。
-            Value::DeleteField => {
-                return Err("delete_field() cannot be used with set() without merge".into());
-            }
-            other => other,
-        };
-        map.insert(k, resolved);
-    }
-    Ok(())
-}
-
-/// フィールドパスでネストした値を参照する(中間が Map でなければ見つからない)。
-fn lookup_field_path<'a>(map: Option<&'a DocMap>, segments: &[&str]) -> Option<&'a Value> {
-    let mut cur = map?;
-    for (i, seg) in segments.iter().enumerate() {
-        let v = cur.get(*seg)?;
-        if i == segments.len() - 1 {
-            return Some(v);
-        }
-        match v {
-            Value::Map(m) => cur = m,
-            _ => return None,
-        }
-    }
-    None
 }
 
 #[cfg(test)]
