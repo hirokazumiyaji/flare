@@ -165,8 +165,7 @@ pub(super) fn run_operation<T, E, F>(
     future: F,
 ) -> Result<T, Box<dyn Error>>
 where
-    T: Sized,
-    E: Error + 'static,
+    E: Into<Box<dyn Error>>,
     F: Future<Output = Result<T, E>>,
 {
     if tokio::runtime::Handle::try_current().is_ok() {
