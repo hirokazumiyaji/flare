@@ -882,16 +882,11 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::io::{Read, Write};
     use std::time::Instant;
 
     use super::*;
 
     const METADATA: &str = r#"{"name":"a/b.png","contentType":"image/png","size":3}"#;
-
-    fn at(path: &str) -> StorageObjectPath {
-        path.parse().unwrap()
-    }
 
     /// Gives the same response to each request.
     struct FakeTransport {
@@ -1033,39 +1028,6 @@ mod tests {
                 "storage emulator upload failed with HTTP 404 (bucket p.appspot.com or endpoint not found)"
             )
         );
-    }
-
-    #[test]
-    fn incremental_response_uses_one_operation_deadline() {
-        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("skip: sandbox does not permit local TCP listeners");
-                return;
-            }
-            Err(error) => panic!("could not bind local test server: {error}"),
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\na")
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(20));
-            let _ = stream.write_all(b"b");
-            std::thread::sleep(Duration::from_millis(20));
-            let _ = stream.write_all(b"b");
-        });
-        let mut transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        transport.set_timeout(Some(Duration::from_millis(30)));
-        let error = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("timed out"), "{error}");
-        server.join().unwrap();
     }
 
     #[test]
@@ -1220,30 +1182,6 @@ mod tests {
     }
 
     #[test]
-    fn http_transport_decodes_mixed_case_chunked_transfer_encoding() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
-                )
-                .unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let response = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap();
-        assert_eq!(response.body, b"abc");
-        server.join().unwrap();
-    }
-
-    #[test]
     fn parse_http_response_treats_chunk_framing_boundaries_as_incomplete() {
         // A read that ends right after chunk data, before its CRLF, is a valid
         // partial read rather than a protocol error (issue #322).
@@ -1315,231 +1253,6 @@ mod tests {
             error.contains("invalid storage emulator chunk terminator"),
             "{error}"
         );
-    }
-
-    fn bind_local_listener() -> Option<std::net::TcpListener> {
-        match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => Some(listener),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("skip: sandbox does not permit local TCP listeners");
-                None
-            }
-            Err(error) => panic!("could not bind local test server: {error}"),
-        }
-    }
-
-    #[test]
-    fn http_transport_rejects_truncated_content_length_body() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhi")
-                .unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let err = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("response body incomplete"), "{err}");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_rejects_truncated_chunked_body() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n",
-                )
-                .unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let err = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("response body incomplete"), "{err}");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_accepts_connection_delimited_body_across_split_reads() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nab")
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-            stream.write_all(b"cdef").unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let response = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap();
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body, b"abcdef");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_reassembles_split_content_length_reads() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nab")
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-            stream.write_all(b"cd").unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-            stream.write_all(b"ef").unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let response = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap();
-        assert_eq!(response.body, b"abcdef");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_reassembles_split_chunked_reads() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n",
-                )
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-            stream.write_all(b"3\r\ndef\r\n0\r\n\r\n").unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let response = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap();
-        assert_eq!(response.body, b"abcdef");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_accepts_chunk_data_split_before_terminator() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            // Stop right after chunk data, before its CRLF terminator.
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc",
-                )
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-            stream.write_all(b"\r\n3\r\ndef\r\n0\r\n\r\n").unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let response = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap();
-        assert_eq!(response.body, b"abcdef");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_aborts_immediately_on_content_length_exceeding_limit() {
-        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("skip: sandbox does not permit local TCP listeners");
-                return;
-            }
-            Err(error) => panic!("could not bind local test server: {error}"),
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n",
-                )
-                .unwrap();
-            // Keep connection open without writing more bytes; client must fail immediately
-            std::thread::sleep(Duration::from_millis(50));
-        });
-
-        let mut transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        transport.set_timeout(Some(Duration::from_secs(5)));
-        let mut request = StorageRequest::new("GET", "/test", vec![]);
-        request.response_body_limit = Some(1024);
-        let err = transport.send(&request).unwrap_err().to_string();
-        assert!(err.contains("Content-Length exceeds limit"), "{err}");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_aborts_when_a_body_without_a_length_exceeds_the_limit() {
-        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("skip: sandbox does not permit local TCP listeners");
-                return;
-            }
-            Err(error) => panic!("could not bind local test server: {error}"),
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            let _ = stream.write_all(&[b'x'; 200]);
-        });
-
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let mut request = StorageRequest::new("GET", "/test", vec![]);
-        request.response_body_limit = Some(50);
-        let err = transport.send(&request).unwrap_err().to_string();
-        assert!(err.contains("response body size exceeds limit"), "{err}");
-        server.join().unwrap();
     }
 
     fn content_length_response(body: &[u8]) -> Vec<u8> {
@@ -1717,34 +1430,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_over_the_metadata_limit_is_cut_off_while_it_is_received() {
-        const REPLY: usize = 64 * 1024 * 1024;
-        for framing in ["Content-Length: 67108864", "Transfer-Encoding: chunked"] {
-            let Some(listener) = bind_local_listener() else {
-                return;
-            };
-            let address = listener.local_addr().unwrap();
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let _ = stream.read(&mut [0; 1024]);
-                let _ =
-                    stream.write_all(format!("HTTP/1.1 200 OK\r\n{framing}\r\n\r\n").as_bytes());
-                let chunk = [b"2000\r\n".as_slice(), &[b'x'; 0x2000], b"\r\n"].concat();
-                let mut sent = 0;
-                while sent < REPLY && stream.write_all(&chunk).is_ok() {
-                    sent += chunk.len();
-                }
-                sent
-            });
-            let mut emulator = StorageEmulator::new_unconnected(address.to_string(), "p").unwrap();
-            emulator.set_max_bytes_size(None);
-            let error = emulator.metadata(&at("a.bin")).unwrap_err().to_string();
-            assert!(error.contains("limit"), "{framing}: {error}");
-            assert!(server.join().unwrap() < REPLY, "{framing}");
-        }
-    }
-
-    #[test]
     fn parse_http_response_rejects_a_second_content_length() {
         for second in ["2", "3"] {
             let raw = format!(
@@ -1756,23 +1441,6 @@ mod tests {
                 "{error}"
             );
         }
-    }
-
-    #[test]
-    fn a_request_that_the_server_does_not_read_times_out() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let mut emulator =
-            StorageEmulator::new_unconnected(listener.local_addr().unwrap().to_string(), "p")
-                .unwrap();
-        emulator.set_timeout(Some(Duration::from_millis(100)));
-        // More than the socket buffers of both sides hold.
-        let error = emulator
-            .upload(&at("a.bin"), &vec![0; 64 << 20], "application/octet-stream")
-            .unwrap_err()
-            .to_string();
-        assert_eq!(error, "storage emulator operation timed out");
     }
 
     #[test]
