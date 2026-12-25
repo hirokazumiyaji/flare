@@ -1767,6 +1767,10 @@ update("users/{run}/docs/update", {{a: delete_field(), "a.b": 1}})"#
             r#"set("users/{run}/docs/merge", {{}})
 set("users/{run}/docs/merge", {{a: 1, "a.b": 2}}, merge: true)"#
         ),
+        // Every write is checked before the first one runs.
+        format!(
+            r#"batch {{ update("users/{run}/docs/batch-missing", {{a: 1}}); update("users/{run}/docs/batch-missing", {{a: 1, "a.b": 2}}) }}"#
+        ),
     ] {
         let Some(fs) = emulator() else {
             eprintln!("skip: no emulator");

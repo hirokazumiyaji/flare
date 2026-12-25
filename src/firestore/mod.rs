@@ -4,6 +4,7 @@
 mod emulator;
 pub(crate) mod limits;
 mod memory;
+mod plan;
 mod unavailable;
 
 #[cfg(feature = "emulator")]
@@ -29,6 +30,7 @@ use limits::{
     MAX_MAP_NESTING_LEVELS, MAX_QUERY_STRING_BYTES, MAX_TIMESTAMP_SECONDS, MAX_VALUE_BYTES,
     MIN_TIMESTAMP_SECONDS,
 };
+use plan::Transform;
 
 /// Firestore の 1 フィールドパスの最大セグメント数。`update` / merge `set` の
 /// キー(と、その中の `delete_field` / transform のキー)はこの上限に従う。
@@ -907,7 +909,7 @@ pub(crate) fn quote_field_name(field: &str) -> String {
 #[derive(Debug)]
 pub(crate) struct WriteValues {
     pub(crate) plain: BTreeMap<String, Value>,
-    pub(crate) transforms: Vec<(String, Value)>,
+    pub(crate) transforms: Vec<(String, Transform)>,
     pub(crate) deletes: Vec<String>,
 }
 
@@ -917,10 +919,14 @@ pub(crate) fn split_write_values(data: &BTreeMap<String, Value>) -> WriteValues 
     let mut deletes = vec![];
     for (key, value) in data {
         match value {
-            Value::ArrayUnion(_)
-            | Value::ArrayRemove(_)
-            | Value::ServerTimestamp
-            | Value::Increment(_) => transforms.push((key.clone(), value.clone())),
+            Value::ServerTimestamp => transforms.push((key.clone(), Transform::ServerTimestamp)),
+            Value::Increment(n) => transforms.push((key.clone(), Transform::Increment(*n))),
+            Value::ArrayUnion(items) => {
+                transforms.push((key.clone(), Transform::ArrayUnion(items.clone())))
+            }
+            Value::ArrayRemove(items) => {
+                transforms.push((key.clone(), Transform::ArrayRemove(items.clone())))
+            }
             Value::DeleteField => deletes.push(key.clone()),
             _ => {
                 plain.insert(key.clone(), value.clone());
@@ -2461,7 +2467,7 @@ mod tests {
         assert_eq!(plan.plain.get("a"), Some(&Value::Int(100)));
         assert_eq!(
             plan.transforms,
-            vec![("a.b".to_string(), Value::Increment(1))]
+            vec![("a.b".to_string(), Transform::Increment(1))]
         );
         assert!(plan.deletes.is_empty());
     }

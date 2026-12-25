@@ -17,7 +17,7 @@ use super::codec::encode_fields_bounded;
 use super::path::document_name;
 use crate::firestore::{
     insert_at_field_path, plan_update_writes, quote_field_name, remove_at_field_path,
-    split_write_values, validate_write_op, WriteOp,
+    split_write_values, validate_write_op, Transform, WriteOp,
 };
 use crate::value::Value;
 
@@ -371,15 +371,15 @@ fn nest_field_paths(
 
 fn encode_field_transforms(
     project_id: &str,
-    transforms: &[(String, Value)],
+    transforms: &[(String, Transform)],
     max_value_depth: usize,
 ) -> Result<Vec<document_transform::FieldTransform>, Box<dyn Error>> {
     let mut out = vec![];
-    for (path, v) in transforms {
+    for (path, transform) in transforms {
         out.push(encode_field_transform(
             project_id,
             path,
-            v,
+            transform,
             max_value_depth,
         )?);
     }
@@ -389,18 +389,18 @@ fn encode_field_transforms(
 fn encode_field_transform(
     project_id: &str,
     field_path: &str,
-    v: &Value,
+    transform: &Transform,
     max_value_depth: usize,
 ) -> Result<document_transform::FieldTransform, Box<dyn Error>> {
-    let transform_type = match v {
-        Value::ServerTimestamp => {
+    let transform_type = match transform {
+        Transform::ServerTimestamp => {
             // Keep this as a server transform: Firestore assigns one request
             // time to every ServerTimestamp in the enclosing CommitRequest.
             document_transform::field_transform::TransformType::SetToServerValue(
                 document_transform::field_transform::ServerValue::RequestTime.into(),
             )
         }
-        Value::ArrayUnion(items) => {
+        Transform::ArrayUnion(items) => {
             document_transform::field_transform::TransformType::AppendMissingElements(ArrayValue {
                 values: super::codec::encode_array_items_bounded(
                     project_id,
@@ -410,7 +410,7 @@ fn encode_field_transform(
                 )?,
             })
         }
-        Value::ArrayRemove(items) => {
+        Transform::ArrayRemove(items) => {
             document_transform::field_transform::TransformType::RemoveAllFromArray(ArrayValue {
                 values: super::codec::encode_array_items_bounded(
                     project_id,
@@ -420,12 +420,11 @@ fn encode_field_transform(
                 )?,
             })
         }
-        Value::Increment(n) => {
+        Transform::Increment(n) => {
             document_transform::field_transform::TransformType::Increment(SdkValue {
                 value_type: Some(value::ValueType::IntegerValue(*n)),
             })
         }
-        _ => return Err("not a transform value".into()),
     };
     Ok(document_transform::FieldTransform {
         field_path: field_path.to_string(),
