@@ -38,10 +38,9 @@ pub enum RuntimeError {
     },
     PositionalArityMismatch {
         name: String,
-        expected: usize,
+        min: usize,
+        max: usize,
         actual: usize,
-        exact: bool,
-        hint: Option<&'static str>,
     },
     UnsupportedMethodReceiver,
     UnknownMethod {
@@ -99,30 +98,29 @@ impl fmt::Display for RuntimeError {
             }
             Self::PositionalArityMismatch {
                 name,
-                expected,
+                min,
+                max,
                 actual,
-                exact,
-                hint,
-            } => {
-                if *expected == 0 {
+            } => match (min, max) {
+                (_, 0) => write!(
+                    f,
+                    "{name} does not take arguments: too many positional arguments (expected 0, got {actual})"
+                ),
+                _ if actual > max => {
+                    let expectation = if min == max { "exactly" } else { "at most" };
                     write!(
                         f,
-                        "{name} does not take arguments: too many positional arguments (expected 0, got {actual})"
-                    )
-                } else if *actual < *expected {
-                    let h = hint.map(|h| format!(" ({h})")).unwrap_or_default();
-                    write!(
-                        f,
-                        "{name} is missing positional arguments: expected {expected}, got {actual}{h}"
-                    )
-                } else {
-                    let expectation = if *exact { "exactly" } else { "at most" };
-                    write!(
-                        f,
-                        "too many positional arguments for {name} (expected {expectation} {expected}, got {actual})"
+                        "too many positional arguments for {name} (expected {expectation} {max}, got {actual})"
                     )
                 }
-            }
+                _ => {
+                    let expectation = if min == max { "" } else { "at least " };
+                    write!(
+                        f,
+                        "{name} is missing positional arguments: expected {expectation}{min}, got {actual}"
+                    )
+                }
+            },
             Self::UnsupportedMethodReceiver => write!(f, "unsupported method receiver"),
             Self::UnknownMethod { receiver, name } => {
                 write!(f, "unknown {receiver} method: {name}")

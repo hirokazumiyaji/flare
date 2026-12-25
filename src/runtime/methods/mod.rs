@@ -290,7 +290,7 @@ pub fn module_builtin_spec(
 mod tests {
     use super::*;
     use crate::run_script;
-    use crate::runtime::contract::{BlockPolicy, PositionalArity};
+    use crate::runtime::contract::BlockPolicy;
 
     #[test]
     fn every_listed_method_is_implemented() {
@@ -306,11 +306,7 @@ mod tests {
             ("1", int::INT_METHODS),
         ] {
             for (name, contract) in table {
-                let arity = match contract.positional {
-                    PositionalArity::Exact(count) | PositionalArity::Range(count, _) => count,
-                    PositionalArity::Any => 0,
-                };
-                let args = vec!["0"; arity].join(", ");
+                let args = vec!["0"; contract.positional.min].join(", ");
                 let block = match contract.block {
                     BlockPolicy::Required => " { 0 }",
                     BlockPolicy::Forbidden => "",

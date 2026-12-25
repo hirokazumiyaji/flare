@@ -227,7 +227,7 @@ pub const BUILTIN_SPECS: [BuiltinSpec; 45] = {
             Some(Firestore),
             "increment",
             "increment",
-            CallContract::exact(1).with_missing_hint("expected int argument"),
+            CallContract::exact(1),
             None,
             core::builtin_increment,
         ),
@@ -243,9 +243,7 @@ pub const BUILTIN_SPECS: [BuiltinSpec; 45] = {
             Some(Firestore),
             "set",
             "set",
-            CallContract::range(2, 3)
-                .with_keywords(&["merge"])
-                .with_positional_keyword_conflicts(&[("merge", 2)]),
+            CallContract::exact(2).with_optional("merge"),
             Some(FirestoreService),
             firestore::builtin_set,
         ),
@@ -285,9 +283,7 @@ pub const BUILTIN_SPECS: [BuiltinSpec; 45] = {
             Some(Storage),
             "upload",
             "storage_upload",
-            CallContract::range(2, 3)
-                .with_keywords(&["content_type"])
-                .with_positional_keyword_conflicts(&[("content_type", 2)]),
+            CallContract::exact(2).with_optional("content_type"),
             Some(StorageService),
             storage::builtin_storage_upload,
         ),
@@ -399,9 +395,7 @@ pub const BUILTIN_SPECS: [BuiltinSpec; 45] = {
             Some(JSON),
             "generate",
             "json_generate",
-            CallContract::range(1, 2)
-                .with_keywords(&["pretty"])
-                .with_positional_keyword_conflicts(&[("pretty", 1)]),
+            CallContract::exact(1).with_optional("pretty"),
             None,
             codecs::builtin_json_generate,
         ),
@@ -409,9 +403,7 @@ pub const BUILTIN_SPECS: [BuiltinSpec; 45] = {
             Some(CSV),
             "parse",
             "csv_parse",
-            CallContract::range(1, 2)
-                .with_keywords(&["headers"])
-                .with_positional_keyword_conflicts(&[("headers", 1)]),
+            CallContract::exact(1).with_optional("headers"),
             None,
             codecs::builtin_csv_parse,
         ),

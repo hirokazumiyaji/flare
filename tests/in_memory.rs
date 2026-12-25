@@ -1668,7 +1668,7 @@ fn builtin_call_contracts_reject_excess_arguments_and_keywords() {
         ("timestamp(1).add_seconds()", "missing positional arguments"),
         (
             "set(\"users/1\")",
-            "expects at least 2 positional arguments",
+            "missing positional arguments: expected at least 2, got 1",
         ),
         ("get(\"users/1\", 99)", "too many positional arguments"),
         ("now(1)", "too many positional arguments"),
@@ -3291,7 +3291,7 @@ fn increment_adds_to_numeric_fields() {
     assert_eq!(out.inspect(), "{\"stats\" => {\"m\" => 4, \"n\" => 3}}");
     // 引数なしはエラー。非 Int やオーバーフローは Firestore と同様に上書き・飽和する。
     let err = run_script("increment()").unwrap_err();
-    assert!(format!("{err}").contains("expected int argument"), "{err}");
+    assert!(format!("{err}").contains("expected 1, got 0"), "{err}");
     let out = run_script(
         "set(\"users/ic3\", {name: \"a\"})\nupdate(\"users/ic3\", {name: increment(1)})\nget(\"users/ic3\")",
     )
@@ -3985,7 +3985,7 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     // 引数 0 個はエラー
     let err = run_script("col(\"users\").order_by()").unwrap_err();
     assert!(
-        format!("{err}").contains("expects at least 1 positional arguments, got 0"),
+        format!("{err}").contains("missing positional arguments: expected at least 1, got 0"),
         "{err}"
     );
 }
