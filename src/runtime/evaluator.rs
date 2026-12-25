@@ -9,6 +9,7 @@ use crate::error::{
     add_call_frame, attach_span, BackendCategory, BudgetError, CapabilityError, ErrorKind,
     FlareError, ServiceId, Span,
 };
+use crate::lexer::lex_spanned_with_limits;
 use crate::limits::native_stack_left;
 use crate::runtime::builtins::{
     is_builtin_name, lookup_global_builtin, lookup_module_builtin, BuiltinSpec,
@@ -98,83 +99,31 @@ impl Drop for StagedBlockGuard<'_, '_> {
 }
 
 impl Evaluator<'_> {
+    /// Run a program that a host has built. The parser has not seen it, so this
+    /// checks how deeply it nests.
     pub(super) fn eval_program(&mut self, stmts: &[Stmt]) -> Result<Value, Box<dyn Error>> {
         self.with_execution(|rt| {
-            rt.validate_external_ast_depth(stmts)?;
-            rt.check_wall_clock_at_source()
-                .and_then(|_| rt.eval_block(stmts).map(ExecFlow::into_value))
-        })
-    }
-
-    /// トップレベル文の開始位置付きで評価し、失敗した文の位置を
-    /// runtime/backend エラーに付与する。既に span を持つ lex/parse エラーは
-    /// そのまま通す。
-    pub(super) fn eval_program_with_spans(
-        &mut self,
-        stmts: &[Stmt],
-        spans: &[Span],
-    ) -> Result<Value, Box<dyn Error>> {
-        self.with_execution(|rt| {
-            rt.check_wall_clock_at_source()
-                .and_then(|_| rt.eval_program_with_spans_active(stmts, spans))
-        })
-    }
-
-    /// Externally supplied ASTs (an embedder calling the public API) may nest
-    /// far deeper than the parser would produce, so the parser-depth budget is
-    /// enforced here too. Without it, a hand-built deeply nested `Call` or
-    /// `Binary` chain would recurse into `eval_expr` without ever reaching the
-    /// parser guard.
-    pub(super) fn validate_external_ast_depth(&self, stmts: &[Stmt]) -> Result<(), Box<dyn Error>> {
-        let Some(max) = self.limits.max_parser_depth else {
-            return Ok(());
-        };
-        Parser::validate_stmt_depth(stmts, max).map_err(|error| attach_span(error, Span::new(1, 1)))
-    }
-
-    pub(super) fn eval_program_with_spans_active(
-        &mut self,
-        stmts: &[Stmt],
-        spans: &[Span],
-    ) -> Result<Value, Box<dyn Error>> {
-        self.validate_external_ast_depth(stmts)?;
-        let mut last = Value::Nil;
-        for (i, stmt) in stmts.iter().enumerate() {
-            let span = spans.get(i).copied().unwrap_or(stmt.span());
-            match self.eval_stmt(stmt) {
-                Ok(ExecFlow::Value(v)) => last = v,
-                Ok(ExecFlow::Return(v)) => return Ok(v),
-                Err(e) => return Err(attach_span(e, span)),
+            if let Some(max) = rt.limits.max_parser_depth {
+                Parser::validate_stmt_depth(stmts, max)?;
             }
-        }
-        Ok(last)
+            rt.check_wall_clock_at_source()?;
+            rt.eval_block(stmts).map(ExecFlow::into_value)
+        })
     }
 
-    /// ソースを字句解析・構文解析・評価する一連の処理。`lib.rs` の
-    /// エントリポイントとテストの共有ヘルパー。
     pub(super) fn run(&mut self, source: &str) -> Result<Value, Box<dyn Error>> {
-        self.with_execution(|rt| rt.run_active(source))
+        self.with_execution(|rt| {
+            let limits = rt.limits.parser_limits();
+            // The lexer and the parser do not look at the clock.
+            rt.check_wall_clock_at_source()?;
+            let tokens = lex_spanned_with_limits(source, limits)?;
+            rt.check_wall_clock_at_source()?;
+            let program = Parser::from_spanned_with_limits(tokens, limits).parse_program()?;
+            rt.check_wall_clock_at_source()?;
+            rt.eval_block(&program).map(ExecFlow::into_value)
+        })
     }
 
-    pub(super) fn run_active(&mut self, source: &str) -> Result<Value, Box<dyn Error>> {
-        // Check before lexing as well as after parsing.  This matters for a
-        // zero/very-small wall-clock budget: source-size/token limits are
-        // separate guards and may be intentionally disabled by an embedder.
-        //
-        // A budget failure raised before evaluation has no statement to point
-        // at, so attach the start of the program.  The CLI contract is that
-        // runtime failures always carry a position.
-        self.check_wall_clock_at_source()?;
-        let spanned = crate::lexer::lex_spanned_with_limits(source, self.limits.parser_limits())?;
-        self.check_wall_clock_at_source()?;
-        let mut parser = Parser::from_spanned_with_limits(spanned, self.limits.parser_limits());
-        let (program, spans) = parser.parse_program_with_spans()?;
-        self.check_wall_clock_at_source()?;
-        self.eval_program_with_spans_active(&program, &spans)
-    }
-
-    /// Wall-clock check for the pre-evaluation phase, reported at the start of
-    /// the program because no statement has begun yet.
     pub(super) fn finish_execution(&mut self) {
         if let Some(started_at) = self.started_at.take() {
             self.usage.elapsed = started_at.elapsed();
@@ -184,6 +133,8 @@ impl Evaluator<'_> {
         self.execution_active = false;
     }
 
+    /// Wall-clock check for the pre-evaluation phase, reported at the start of
+    /// the program because no statement has begun yet.
     pub(super) fn check_wall_clock_at_source(&self) -> Result<(), Box<dyn Error>> {
         self.check_wall_clock()
             .map_err(|e| attach_span(e, Span::new(1, 1)))
@@ -191,7 +142,7 @@ impl Evaluator<'_> {
 
     /// 実行を開始し、budget の起点を記録する。
     ///
-    /// 公開エントリポイント (`run` / `eval_program*`) は再入を許さない。
+    /// 公開エントリポイント (`run` / `eval_program`) は再入を許さない。
     /// 許すと `start_execution` が実行中の `usage` / `started_at` を静かに
     /// リセットし、step / value / wall-clock の budget が実質無効になる。
     pub(super) fn start_execution(&mut self) -> Result<(), Box<dyn Error>> {

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::ast::{BinOp, Block, Expr, Stmt};
 use crate::auth::Auth;
 use crate::domain::paths::DocumentPath;
-use crate::error::{BudgetError, FlareError, ServiceId, Span};
+use crate::error::{BudgetError, FlareError, ServiceId};
 use crate::firestore::{Firestore, WriteOp};
 use crate::limits::{RuntimeLimits, RuntimeUsage};
 use crate::parser::Parser;
@@ -214,14 +214,6 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
 
     pub fn eval_program(&mut self, stmts: &[Stmt]) -> Result<Value, Box<dyn Error>> {
         self.evaluator().eval_program(stmts)
-    }
-
-    pub fn eval_program_with_spans(
-        &mut self,
-        stmts: &[Stmt],
-        spans: &[Span],
-    ) -> Result<Value, Box<dyn Error>> {
-        self.evaluator().eval_program_with_spans(stmts, spans)
     }
 
     /// Keep top-level variables and functions from one run to the next, and
@@ -539,7 +531,6 @@ impl ExecFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::ExprKind;
     use crate::domain::staging::{Backend, Staging};
     use crate::firestore::InMemoryFirestore;
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -623,21 +614,6 @@ mod tests {
         }
     }
 
-    fn empty_transaction_stmt() -> Stmt {
-        Stmt::Expr(Expr::new(
-            ExprKind::Call {
-                receiver: None,
-                name: "transaction".into(),
-                args: vec![],
-                block: Some(Block {
-                    params: vec![],
-                    body: vec![],
-                }),
-            },
-            Span::new(1, 1),
-        ))
-    }
-
     fn has_open_transaction<F: Firestore>(runtime: &Runtime<F>) -> bool {
         matches!(
             runtime.state.staging,
@@ -657,7 +633,7 @@ mod tests {
     #[test]
     fn transaction_aborts_on_commit_failure() {
         let mut runtime = failing_commit_runtime(0);
-        let res = runtime.eval_program(&[empty_transaction_stmt()]);
+        let res = runtime.run("transaction { }");
         assert!(res.is_err());
         assert_eq!(runtime.services.firestore.abort_calls, 1);
         assert!(runtime.services.firestore.aborted);
@@ -667,9 +643,7 @@ mod tests {
     #[test]
     fn transaction_keeps_commit_error_when_abort_also_fails() {
         let mut runtime = failing_commit_runtime(1);
-        let err = runtime
-            .eval_program(&[empty_transaction_stmt()])
-            .unwrap_err();
+        let err = runtime.run("transaction { }").unwrap_err();
         assert!(err.to_string().contains("commit failed"));
         assert_eq!(runtime.services.firestore.abort_calls, 1);
         // A failed rollback leaves the transaction available for retry.
@@ -693,16 +667,14 @@ mod tests {
         // `transaction` block succeeds and the block reaches commit instead of
         // failing with "already in transaction".
         let mut runtime = failing_commit_runtime(1);
-        assert!(runtime.eval_program(&[empty_transaction_stmt()]).is_err());
+        assert!(runtime.run("transaction { }").is_err());
         assert!(runtime.services.firestore.in_tx);
         assert!(has_open_transaction(&runtime));
 
         // The fake commit always fails, so this run still errors — but with
         // the commit error, which proves the stale transaction was cleared
         // before `begin_transaction`.
-        let err = runtime
-            .eval_program(&[empty_transaction_stmt()])
-            .unwrap_err();
+        let err = runtime.run("transaction { }").unwrap_err();
         assert!(err.to_string().contains("commit failed"));
         // Abort calls: the failed transaction's rollback, the retry before the
         // new begin, and the rollback after this commit failed too.
@@ -715,10 +687,8 @@ mod tests {
         // Every rollback fails, so the retry cannot clear the state. The next
         // block must still surface an honest error instead of succeeding.
         let mut runtime = failing_commit_runtime(usize::MAX);
-        assert!(runtime.eval_program(&[empty_transaction_stmt()]).is_err());
-        let err = runtime
-            .eval_program(&[empty_transaction_stmt()])
-            .unwrap_err();
+        assert!(runtime.run("transaction { }").is_err());
+        let err = runtime.run("transaction { }").unwrap_err();
         assert!(err.to_string().contains("already in transaction"), "{err}");
         assert!(has_open_transaction(&runtime));
     }
