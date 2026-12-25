@@ -357,45 +357,6 @@ pub(crate) fn validate_firestore_field_name(name: &str) -> Result<(), Box<dyn Er
     Ok(())
 }
 
-/// 1 つの `set` / `update` data_map を、staging 前に検証する。
-///
-/// ここで使うのは `validate_write_op` と同じ共有 validator なので、runtime が
-/// staging を拒否する条件と各 backend が write 境界で拒否する条件は 1 箇所に
-/// 集約されている。`keys_are_paths` は merge `set` / `update` のキーを field
-/// path として扱うか(replacement `set` はリテラル名)を示し、Map 深さの起点を
-/// `validate_write_op` と同じ規則で決める。キー文法そのものの検証は従来通り
-/// backend に委ねる。
-///
-/// DocRef は両バックエンドで同じ扱いではないため、ここでは許可する。in-memory は
-/// 参照を直接保持し、emulator の write codec が `unsupported value in emulator
-/// write` で拒否する(§7)。
-pub(crate) fn validate_write_data(
-    data: &BTreeMap<String, Value>,
-    keys_are_paths: bool,
-) -> Result<(), Box<dyn Error>> {
-    let mut path = String::new();
-    for (name, value) in data {
-        reject_nested_sentinels(value, false)?;
-        let (root, map_depth) = field_path_root_and_depth(name, keys_are_paths);
-        path.clear();
-        path.push_str(name);
-        validate_firestore_value_at(value, false, map_depth, root, &mut path)?;
-        validate_firestore_writable_value(value)?;
-    }
-    validate_firestore_entity_size(data)?;
-    Ok(())
-}
-
-/// Merge `set` の pre-flight: runtime 層で入れ子の `Map` を leaf path へ
-/// 展開した結果が共有 validator の field-path 制限 (長さ・20 セグメント) に
-/// 収まるかを確認する。超過は runtime 層のエラーとして報告するため
-/// `validate_write_data` の後にここで走らせる(#405)。
-pub(crate) fn validate_merge_set_expansion(
-    data: &BTreeMap<String, Value>,
-) -> Result<(), Box<dyn Error>> {
-    expand_merge_set_leaves(data.clone()).map(|_| ())
-}
-
 pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -678,6 +639,43 @@ pub enum WriteOp {
     Delete {
         path: DocumentPath,
     },
+}
+
+impl WriteOp {
+    /// Puts `data` in the place of the document. Its keys are names of fields.
+    pub fn set(path: DocumentPath, data: BTreeMap<String, Value>) -> Result<Self, Box<dyn Error>> {
+        let merge = false;
+        Self::Set { path, data, merge }.checked()
+    }
+
+    /// Writes the fields in `data` and keeps the others of the document. The
+    /// keys are field paths like `address.city`. A Map in `data` is not a value
+    /// but has more fields, unless it is empty.
+    pub fn merge(
+        path: DocumentPath,
+        data: BTreeMap<String, Value>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let merge = true;
+        Self::Set { path, data, merge }.checked()
+    }
+
+    /// Writes the fields in `data`, whose keys are field paths, to a document
+    /// that has to exist.
+    pub fn update(
+        path: DocumentPath,
+        data: BTreeMap<String, Value>,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::Update { path, data }.checked()
+    }
+
+    pub fn delete(path: DocumentPath) -> Self {
+        Self::Delete { path }
+    }
+
+    fn checked(self) -> Result<Self, Box<dyn Error>> {
+        plan::WritePlan::new(self.clone())?;
+        Ok(self)
+    }
 }
 
 /// クエリ候補: フィルタに一致した (相対ドキュメントパス, フィールド) の列。

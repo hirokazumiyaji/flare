@@ -2788,6 +2788,55 @@ fn update_field_paths_require_simple_field_grammar() {
 }
 
 #[test]
+fn a_wrong_key_is_an_error_of_the_write_that_has_it() {
+    use flare::{ErrorKind, FlareError, Span};
+
+    let no_name = "must match [A-Za-z_][A-Za-z0-9_]*)";
+    for (write, message) in [
+        (
+            r#"update("a/1", {"a-b": 1})"#,
+            format!("invalid field path: a-b (segment \"a-b\" {no_name}"),
+        ),
+        (
+            r#"set("a/1", {a: {"b-c": 1}}, merge: true)"#,
+            format!("invalid field path: a.b-c (segment \"b-c\" {no_name}"),
+        ),
+        (
+            r#"set("a/1", {"": 1})"#,
+            "The property.name is the empty string.".into(),
+        ),
+        (
+            r#"set("a/1", {a: delete_field()})"#,
+            "delete_field() cannot be used with set() without merge".into(),
+        ),
+        (
+            r#"update("a/1", {a: 1, "a.b": 2})"#,
+            "overlapping field paths: a and a.b".into(),
+        ),
+        (
+            r#"set("a/1", {a: {b: 1}, "a.b": 2}, merge: true)"#,
+            "merge set produced duplicate field path \"a.b\"".into(),
+        ),
+    ] {
+        for (script, span) in [
+            (write.to_string(), Span::new(1, 1)),
+            (format!("batch {{\n  {write}\n}}"), Span::new(2, 3)),
+            (format!("transaction {{\n  {write}\n}}"), Span::new(2, 3)),
+        ] {
+            let error = run_script(&script).unwrap_err();
+            let error = error.downcast_ref::<FlareError>().unwrap();
+            assert_eq!(error.message, message);
+            assert_eq!((error.kind, error.span), (ErrorKind::Runtime, Some(span)));
+        }
+        let rescued = format!(
+            r#"batch {{ set("a/2", {{n: 1}}); try {{ {write} }} rescue |e| {{ nil }} }}
+get("a/2")["n"]"#
+        );
+        assert_eq!(run_script(&rescued).unwrap(), Value::Int(1), "{write}");
+    }
+}
+
+#[test]
 fn dotted_update_and_merge_set_accept_twenty_segments() {
     // Firestore's field-path limit is 20 segments; the boundary itself must
     // keep working on both backends (#315).

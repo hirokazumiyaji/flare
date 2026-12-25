@@ -2,7 +2,7 @@ use std::error::Error;
 
 use crate::ast::Block;
 use crate::domain::staging::{BlockKind, Operation, Staging};
-use crate::firestore::{validate_merge_set_expansion, validate_write_data, WriteOp};
+use crate::firestore::WriteOp;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::{backend_err, expect_doc_path, expect_map, expect_string};
 use crate::value::{CollectionGroupRef, CollectionRef, DocRef, Value};
@@ -70,13 +70,10 @@ pub fn builtin_set(
         Some(_) => return Err("set merge must be bool".into()),
         None => false,
     };
-    // merge set のキーは update と同じ field path なので、Map 深さの起点を
-    // セグメント数から決める。replacement set はリテラル名として扱う。
-    validate_write_data(&data, merge)?;
-    if merge {
-        validate_merge_set_expansion(&data)?;
-    }
-    rt.dispatch_write(WriteOp::Set { path, data, merge })?;
+    rt.dispatch_write(match merge {
+        true => WriteOp::merge(path, data)?,
+        false => WriteOp::set(path, data)?,
+    })?;
     Ok(ExecFlow::Value(Value::Nil))
 }
 
@@ -88,8 +85,7 @@ pub fn builtin_update(
     let mut args = args.into_iter();
     let path = expect_doc_path(args.next().as_ref())?;
     let data = expect_map(args.next())?;
-    validate_write_data(&data, true)?;
-    rt.dispatch_write(WriteOp::Update { path, data })?;
+    rt.dispatch_write(WriteOp::update(path, data)?)?;
     Ok(ExecFlow::Value(Value::Nil))
 }
 
@@ -99,7 +95,7 @@ pub fn builtin_delete(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_doc_path(args.first())?;
-    rt.dispatch_write(WriteOp::Delete { path })?;
+    rt.dispatch_write(WriteOp::delete(path))?;
     Ok(ExecFlow::Value(Value::Nil))
 }
 
