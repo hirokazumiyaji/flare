@@ -5876,6 +5876,24 @@ test_sort_by_return()
     );
     assert_eq!(run_script("[].flatten()").unwrap(), Value::Array(vec![]));
 
+    // 2^32 is past the end, also where `usize` has 32 bits (#567).
+    assert_eq!(
+        run_script("[1, 2, 3].slice(4294967296, 2)").unwrap(),
+        Value::Array(vec![])
+    );
+    assert_eq!(
+        run_script("\"abcdef\".slice(4294967296, 2)").unwrap(),
+        Value::Str(String::new())
+    );
+    assert_eq!(
+        run_script("[1, 2, 3].slice(1, 4294967296)").unwrap(),
+        Value::Array(vec![Value::Int(2), Value::Int(3)])
+    );
+    assert_eq!(
+        run_script("\"abcdef\".slice(1, 4294967296)").unwrap(),
+        Value::Str("bcdef".to_string())
+    );
+
     // any { |x| ... } and all { |x| ... }
     assert_eq!(
         run_script("[1, 2, 3].any { |x| x == 2 }").unwrap(),

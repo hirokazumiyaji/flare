@@ -7,7 +7,7 @@ use crate::runtime::builtins::{lookup_module_builtin, universal_value_builtin, B
 use crate::runtime::contract::{validate_call_contract, CallContract};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::runtime::{expect_string, validate_document_id};
+use crate::runtime::{checked_array_index, expect_string, validate_document_id};
 use crate::value::{BuiltinModule, DocRef, Value};
 
 pub mod array;
@@ -51,6 +51,17 @@ pub fn check_method_receiver(receiver: &Value, name: &str) -> Result<(), Box<dyn
             }
         }
     }
+}
+
+/// Read the arguments of `slice(start, len)`. A number too large for `usize`
+/// is past the end of every value.
+fn slice_bounds(args: &[Value]) -> Result<(usize, usize), Box<dyn Error>> {
+    let bound = |index: usize, name: &str| match args.get(index) {
+        Some(Value::Int(n)) if *n < 0 => Err(format!("slice {name} must be >= 0")),
+        Some(Value::Int(n)) => Ok(checked_array_index(*n).unwrap_or(usize::MAX)),
+        _ => Err(format!("slice {name} must be an int")),
+    };
+    Ok((bound(0, "start")?, bound(1, "len")?))
 }
 
 pub fn method_call_label(receiver: &Value, name: &str) -> String {
