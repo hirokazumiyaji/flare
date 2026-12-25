@@ -24,6 +24,7 @@ use crate::domain::paths::DocumentPath;
 use crate::domain::query::Page;
 use crate::limits::{RuntimeLimits, ValueLimits};
 use crate::value::{QueryFilter, QueryOp, QueryRef, QuerySource, Shared, Timestamp, Value};
+use codec::Codec;
 
 const COUNT_ALIAS: &str = "all";
 
@@ -297,9 +298,11 @@ impl FirestoreEmulator {
         self.client.operation_timeout
     }
 
-    /// The start of the name of every document in the database.
-    fn root(&self) -> &str {
-        self.client.db.get_documents_path()
+    fn codec(&self) -> Codec<'_> {
+        Codec {
+            root: self.client.db.get_documents_path(),
+            max_depth: self.value_limits.max_depth,
+        }
     }
 
     /// Send the writes together, in a transaction unless its id is empty.
@@ -310,10 +313,11 @@ impl FirestoreEmulator {
     /// transaction, and the transaction snapshot inside one. Documents that no
     /// write needs to inspect are never read.
     fn commit(&self, writes: &[WriteOp], transaction: Vec<u8>) -> Result<(), Box<dyn Error>> {
-        let sdk_writes = writes
+        let codec = self.codec();
+        let encoded = writes
             .iter()
-            .map(|write| writes::build_write(self.root(), write, self.value_limits.max_depth))
-            .collect::<Result<_, _>>()?;
+            .map(|write| writes::build_write(&codec, write));
+        let encoded = encoded.collect::<Result<_, _>>()?;
         writes::check_intermediate_fields(writes, |path| {
             let document = if self.transaction_id.is_some() {
                 self.transaction_get(path)?
@@ -333,7 +337,7 @@ impl FirestoreEmulator {
         let db = &self.client.db;
         let request = CommitRequest {
             database: db.get_database_path().clone(),
-            writes: sdk_writes,
+            writes: encoded,
             transaction,
             request_options: None,
         };
@@ -380,7 +384,7 @@ fn validate_config(name: &str, value: &str) -> Result<(), Box<dyn Error>> {
 impl Firestore for FirestoreEmulator {
     fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         let db = &self.client.db;
-        let name = codec::document_name(self.root(), path);
+        let name = self.codec().document_name(path);
         let result = client::run_operation(
             &self.client.runtime,
             self.client.operation_timeout,
@@ -398,12 +402,10 @@ impl Firestore for FirestoreEmulator {
             },
         );
         match result {
-            Ok(resp) => codec::decode_document_bounded(
-                &resp.into_inner(),
-                self.root(),
-                self.value_limits.max_depth,
-            )
-            .map(Some),
+            Ok(response) => {
+                let fields = self.codec().decode_document(&response.into_inner())?;
+                Ok(Some(fields.into()))
+            }
             Err(error) if is_not_found(error.as_ref()) => Ok(None),
             Err(error) => Err(error),
         }
@@ -414,7 +416,7 @@ impl Firestore for FirestoreEmulator {
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        self.matches(ServerQuery::new(self.root(), query), query)
+        self.matches(self.server_query(query), query)
     }
 
     fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
@@ -424,7 +426,7 @@ impl Firestore for FirestoreEmulator {
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
-        let mut server_query = ServerQuery::new(self.root(), query);
+        let mut server_query = self.server_query(query);
         push_path_page(query, &mut server_query.query)?;
         self.matches(server_query, query)
     }
@@ -444,7 +446,7 @@ impl Firestore for FirestoreEmulator {
         let mut budget = TreeBudget::container(self.value_limits.cost());
         self.for_each_match(
             "query",
-            ServerQuery::new(self.root(), query),
+            self.server_query(query),
             query,
             max_results,
             |path, fields| {
@@ -476,7 +478,7 @@ impl Firestore for FirestoreEmulator {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        let server_query = ServerQuery::new(self.root(), query);
+        let server_query = self.server_query(query);
         // The server cannot be asked for the documents that have the fields of
         // `order_by`.
         if query.order_by.is_empty() && server_selects_exactly(&query.filters) {
@@ -523,7 +525,7 @@ impl Firestore for FirestoreEmulator {
         let tid = self.transaction_id.clone().ok_or("not in transaction")?;
         let db = &self.client.db;
         let database = db.get_database_path().clone();
-        let document = codec::document_name(self.root(), path);
+        let document = self.codec().document_name(path);
         let result = client::run_operation(
             &self.client.runtime,
             self.client.operation_timeout,
@@ -555,12 +557,8 @@ impl Firestore for FirestoreEmulator {
                 Ok::<_, gcloud_sdk::tonic::Status>(None)
             },
         )?;
-        result
-            .as_ref()
-            .map(|doc| {
-                codec::decode_document_bounded(doc, self.root(), self.value_limits.max_depth)
-            })
-            .transpose()
+        let fields = result.map(|document| self.codec().decode_document(&document));
+        Ok(fields.transpose()?.map(Value::from))
     }
 
     fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -741,23 +739,23 @@ struct ServerQuery {
     query: StructuredQuery,
 }
 
-impl ServerQuery {
-    fn new(root: &str, query: &QueryRef) -> Self {
+impl FirestoreEmulator {
+    fn server_query(&self, query: &QueryRef) -> ServerQuery {
+        let codec = self.codec();
+        let root = codec.root.to_string();
         let (parent, collection_id, all_descendants) = match &query.source {
             QuerySource::Collection(path) => match path.rsplit_once('/') {
-                Some((document, id)) => (codec::document_name(root, document), id, false),
-                None => (root.to_string(), path.as_str(), false),
+                Some((document, id)) => (codec.document_name(document), id, false),
+                None => (root, path.as_str(), false),
             },
-            QuerySource::CollectionGroup(id) => (root.to_string(), id.as_str(), true),
+            QuerySource::CollectionGroup(id) => (root, id.as_str(), true),
         };
-        Self {
+        ServerQuery {
             parent,
             query: structured_query(collection_id, all_descendants, &query.filters),
         }
     }
-}
 
-impl FirestoreEmulator {
     fn matches(
         &self,
         server_query: ServerQuery,
@@ -794,6 +792,7 @@ impl FirestoreEmulator {
             parent,
             query: sent,
         } = server_query;
+        let codec = self.codec();
         let mut remaining = max_results;
         client::run_operation(
             &self.client.runtime,
@@ -816,16 +815,10 @@ impl FirestoreEmulator {
                     let Some(document) = row.document else {
                         continue;
                     };
-                    let path = codec::document_path(self.root(), &document.name)
+                    let path = codec
+                        .document_path(&document.name)
                         .ok_or_else(|| format!("unexpected document name: {}", document.name))?;
-                    let Value::Map(fields) = codec::decode_document_bounded(
-                        &document,
-                        self.root(),
-                        self.value_limits.max_depth,
-                    )?
-                    else {
-                        return Err("query result must be a map".into());
-                    };
+                    let fields = Shared::from(codec.decode_document(&document)?);
                     if !query.selects(&path, &fields) {
                         continue;
                     }
