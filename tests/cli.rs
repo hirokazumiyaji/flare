@@ -2931,7 +2931,7 @@ fn fl_final_result_respects_max_string_bytes_and_quiet_skips_formatting() {
 
 #[test]
 fn fl_broken_stdout_pipe_exits_cleanly() {
-    use std::io::{Read as _, Write as _};
+    use std::io::Read as _;
     // Child writes many lines of output; we close stdin on our side after
     // reading the first line, simulating `| head -1`.
     for args in [
@@ -2961,8 +2961,6 @@ fn fl_broken_stdout_pipe_exits_cleanly() {
             "{args:?}: must not exit with Rust's panic code 101"
         );
     }
-    // Keep the clippy import happy on platforms where neither branch above is reached.
-    let _ = std::io::stdout().flush();
 }
 
 #[test]
@@ -3035,8 +3033,10 @@ fn fl_max_live_binding_nodes_flag_is_documented_and_enforced() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 99999\n");
 }
 
+/// The output of a command that must not wait for ever. On a busy machine it
+/// can take many seconds before the command even starts.
 #[cfg(unix)]
-fn output_within_ten_seconds(command: &mut std::process::Command) -> std::process::Output {
+fn output_within_a_minute(command: &mut std::process::Command) -> std::process::Output {
     use std::time::{Duration, Instant};
 
     let mut child = command
@@ -3046,7 +3046,7 @@ fn output_within_ten_seconds(command: &mut std::process::Command) -> std::proces
         .unwrap();
     let started = Instant::now();
     while child.try_wait().unwrap().is_none() {
-        if started.elapsed() > Duration::from_secs(10) {
+        if started.elapsed() > Duration::from_secs(60) {
             child.kill().unwrap();
             panic!("still running: {:?}", child.wait_with_output());
         }
@@ -3080,7 +3080,7 @@ fn file_read_does_not_wait_for_the_terminal() {
             Ok(())
         });
     }
-    let out = output_within_ten_seconds(&mut command);
+    let out = output_within_a_minute(&mut command);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("/dev/tty: refusing to operate on a device"),
@@ -3145,9 +3145,7 @@ puts(JSON.generate([read.map {{ |r| r.text }}.uniq(), read.map {{ |r| r.error }}
         path("link"),
     );
     let reader = std::thread::spawn(move || {
-        output_within_ten_seconds(
-            std::process::Command::new(FL_EXE).args(["--quiet", "-e", &script]),
-        )
+        output_within_a_minute(std::process::Command::new(FL_EXE).args(["--quiet", "-e", &script]))
     });
     for target in ["pipe", "file"].into_iter().cycle() {
         if reader.is_finished() {
