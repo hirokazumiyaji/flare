@@ -761,15 +761,18 @@ struct ServerQuery {
 
 impl ServerQuery {
     fn new(fs: &FirestoreEmulator, query: &QueryRef) -> Result<Self, Box<dyn Error>> {
+        let project_id = &fs.client.project_id;
         let (parent, collection_id, all_descendants) = match &query.source {
-            QuerySource::Collection(path) => {
-                let (parent, collection_id) = path::split_collection_path(path)?;
-                (parent, collection_id, false)
+            QuerySource::Collection(path) => match path.rsplit_once('/') {
+                Some((document, id)) => (path::document_name(project_id, document), id, false),
+                None => (path::document_root(project_id), path.as_str(), false),
+            },
+            QuerySource::CollectionGroup(id) => {
+                (path::document_root(project_id), id.as_str(), true)
             }
-            QuerySource::CollectionGroup(id) => (None, id.as_str(), true),
         };
         Ok(Self {
-            parent: path::parent_path(&fs.client.project_id, parent.as_deref()),
+            parent,
             query: structured_query(collection_id, all_descendants, &query.filters),
         })
     }
@@ -1120,7 +1123,7 @@ mod tests {
 
     fn page_of_users() -> QueryRef {
         QueryRef {
-            source: QuerySource::Collection("users".to_string()),
+            source: QuerySource::Collection("users".parse().unwrap()),
             filters: vec![],
             order_by: vec![],
             offset: Some(2),
@@ -1132,7 +1135,7 @@ mod tests {
     fn the_server_pages_a_collection_in_the_order_of_the_paths() {
         let refused = [
             QueryRef {
-                source: QuerySource::CollectionGroup("users".to_string()),
+                source: QuerySource::CollectionGroup("users".parse().unwrap()),
                 ..page_of_users()
             },
             QueryRef {

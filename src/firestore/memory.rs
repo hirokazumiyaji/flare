@@ -319,7 +319,7 @@ mod tests {
 
     fn adult_query() -> QueryRef {
         QueryRef {
-            source: QuerySource::Collection("users".to_string()),
+            source: QuerySource::Collection("users".parse().unwrap()),
             filters: vec![QueryFilter {
                 field: "age".to_string(),
                 op: QueryOp::Ge,
@@ -523,7 +523,7 @@ mod tests {
 
         let mut polls = 0usize;
         let query = QueryRef {
-            source: QuerySource::Collection("users".to_string()),
+            source: QuerySource::Collection("users".parse().unwrap()),
             filters: vec![],
             order_by: vec![],
             offset: None,
@@ -740,7 +740,7 @@ mod tests {
 
     fn bad_filter_path_query() -> QueryRef {
         QueryRef {
-            source: QuerySource::Collection("c".into()),
+            source: QuerySource::Collection("c".parse().unwrap()),
             filters: vec![QueryFilter {
                 field: "bad`path".into(),
                 op: QueryOp::Eq,
@@ -754,7 +754,7 @@ mod tests {
 
     fn bad_order_by_path_query() -> QueryRef {
         QueryRef {
-            source: QuerySource::Collection("c".into()),
+            source: QuerySource::Collection("c".parse().unwrap()),
             filters: vec![],
             order_by: vec![("bad`path".into(), Direction::Asc)],
             offset: None,
@@ -852,7 +852,7 @@ mod tests {
         fs.apply((0..5i64).map(|i| set_doc(&format!("c/{i}"), i)).collect())
             .unwrap();
         let q = QueryRef {
-            source: QuerySource::Collection("c".into()),
+            source: QuerySource::Collection("c".parse().unwrap()),
             filters: vec![],
             order_by: vec![("x".into(), Direction::Asc)],
             offset: None,
@@ -921,7 +921,7 @@ mod tests {
         ])
         .unwrap();
         let q = QueryRef {
-            source: QuerySource::Collection("c".into()),
+            source: QuerySource::Collection("c".parse().unwrap()),
             filters: vec![],
             order_by: vec![("ord".into(), Direction::Asc)],
             offset: None,

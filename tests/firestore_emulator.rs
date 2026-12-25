@@ -517,7 +517,7 @@ fn emulator_limit_zero_validates_filter_and_order_by_paths() {
         return;
     };
     let bad_filter = QueryRef {
-        source: QuerySource::Collection(test_collection("limit_zero_bad_filter")),
+        source: QuerySource::Collection(test_collection("limit_zero_bad_filter").parse().unwrap()),
         filters: vec![QueryFilter {
             field: "bad`path".into(),
             op: QueryOp::Eq,
@@ -549,7 +549,7 @@ fn emulator_limit_zero_validates_filter_and_order_by_paths() {
     }
 
     let bad_order = QueryRef {
-        source: QuerySource::Collection(test_collection("limit_zero_bad_order")),
+        source: QuerySource::Collection(test_collection("limit_zero_bad_order").parse().unwrap()),
         filters: vec![],
         order_by: vec![("bad`path".into(), flare::value::Direction::Asc)],
         offset: None,
@@ -640,7 +640,7 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
 
     let expected_name = format!("{collection}/z");
     let local_only = QueryRef {
-        source: QuerySource::Collection(collection.clone()),
+        source: QuerySource::Collection(collection.parse().unwrap()),
         filters: vec![QueryFilter {
             field: "tags".to_string(),
             op: QueryOp::ArrayContains,
@@ -674,7 +674,7 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
     assert_eq!(unlimited, expected);
 
     let server_filterable = QueryRef {
-        source: QuerySource::Collection(collection.clone()),
+        source: QuerySource::Collection(collection.parse().unwrap()),
         filters: vec![QueryFilter {
             field: "kind".to_string(),
             op: QueryOp::Eq,
@@ -1038,10 +1038,10 @@ get("{doc}")"#
         &script,
         fs,
         map! {
-            "owner" => Value::DocRef(flare::value::DocRef { path: owner.clone() }),
-            "tags" => Value::from(vec![Value::DocRef(flare::value::DocRef { path: tag })]),
+            "owner" => Value::DocRef(flare::value::DocRef { path: owner.parse().unwrap() }),
+            "tags" => Value::from(vec![Value::DocRef(flare::value::DocRef { path: tag.parse().unwrap() })]),
             "meta" => map! {
-                "owner" => Value::DocRef(flare::value::DocRef { path: owner }),
+                "owner" => Value::DocRef(flare::value::DocRef { path: owner.parse().unwrap() }),
             },
             "n" => Value::Int(1),
         },
@@ -2155,7 +2155,7 @@ fn emulator_set_rejects_unsupported_values_recursively() {
         rt.run(&format!("get(\"users/{run}/docs/doc\")[\"value\"]"))
             .unwrap(),
         Value::DocRef(flare::value::DocRef {
-            path: "users/ref".to_string(),
+            path: "users/ref".parse().unwrap(),
         }),
     );
 }

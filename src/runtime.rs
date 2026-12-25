@@ -357,7 +357,7 @@ pub(crate) fn expect_array(v: Option<&Value>) -> Result<&Shared<Vec<Value>>, Box
 pub(crate) fn expect_doc_path(v: Option<&Value>) -> Result<DocumentPath, Box<dyn Error>> {
     match v {
         Some(Value::Str(path)) => Ok(path.clone().try_into()?),
-        Some(Value::DocRef(document)) => Ok(document.path.parse()?),
+        Some(Value::DocRef(document)) => Ok(document.path.clone()),
         _ => Err("expected document path string or doc object".into()),
     }
 }

@@ -150,7 +150,9 @@ proptest! {
 
         let mut fs = InMemoryFirestore::default();
         fs.apply(writes).unwrap();
-        let query = CollectionGroupRef { id: "items".into() }.to_query();
+        let query = CollectionGroupRef {
+            id: "items".parse().unwrap(),
+        }.to_query();
         let paths: Vec<_> = fs.run_query_page(&query).unwrap()
             .into_iter()
             .map(|(path, _)| path)

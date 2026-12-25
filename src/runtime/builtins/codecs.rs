@@ -428,9 +428,9 @@ fn csv_cell(v: &Value) -> Result<String, Box<dyn Error>> {
         Value::Timestamp(ts) => ts
             .to_rfc3339()
             .map_err(|e| -> Box<dyn Error> { format!("CSV.generate error: {e}").into() }),
-        Value::DocRef(d) => Ok(d.path.clone()),
-        Value::CollectionRef(c) => Ok(c.path.clone()),
-        Value::CollectionGroupRef(cg) => Ok(cg.id.clone()),
+        Value::DocRef(d) => Ok(d.path.to_string()),
+        Value::CollectionRef(c) => Ok(c.path.to_string()),
+        Value::CollectionGroupRef(cg) => Ok(cg.id.to_string()),
         other => Err(format!("cannot convert {} to CSV", other.type_name()).into()),
     }
 }

@@ -28,7 +28,7 @@ fn main() {
     firestore.apply(writes).unwrap();
 
     let all = QueryRef {
-        source: QuerySource::Collection("items".to_string()),
+        source: QuerySource::Collection("items".parse().unwrap()),
         filters: vec![],
         order_by: vec![],
         offset: None,

@@ -108,8 +108,8 @@ pub fn arb_case(root: &str, id: &str) -> impl Strategy<Value = Case> {
         })
         .collect();
     let sources = vec![
-        QuerySource::Collection(collection),
-        QuerySource::CollectionGroup(id.to_string()),
+        QuerySource::Collection(collection.parse().unwrap()),
+        QuerySource::CollectionGroup(id.parse().unwrap()),
     ];
     vec(arb_scalar(), 4).prop_flat_map(move |scalars| {
         let value = arb_field_value(select(scalars)).boxed();
@@ -163,7 +163,9 @@ pub fn arb_scalar() -> impl Strategy<Value = Value> + Clone {
         (-1..2i64).prop_map(|seconds| Value::Timestamp(Timestamp { seconds })),
         select(vec!["", "a", "ab", "b", "é"]).prop_map(Value::from),
         select(vec![&b""[..], b"a", b"ab", b"\xff"]).prop_map(|bytes| Value::Bytes(bytes.into())),
-        select(vec!["c/a", "c/b"]).prop_map(|path| Value::DocRef(DocRef { path: path.into() })),
+        select(vec!["c/a", "c/b"]).prop_map(|path| Value::DocRef(DocRef {
+            path: path.parse().unwrap()
+        })),
     ]
 }
 
@@ -209,7 +211,9 @@ fn arb_filter(
     });
     let name = (select(paths), any::<bool>()).prop_map(|(path, as_text)| match as_text {
         true => Value::from(path),
-        false => Value::DocRef(DocRef { path }),
+        false => Value::DocRef(DocRef {
+            path: path.parse().unwrap(),
+        }),
     });
     let name = select(ops).prop_flat_map(move |op| {
         operand(op, name.clone().boxed()).prop_map(move |value| ("__name__", op, value))
@@ -270,7 +274,7 @@ fn selects(filter: &QueryFilter, path: &str, fields: &Fields) -> bool {
 fn belongs_to(source: &QuerySource, path: &str) -> bool {
     let (collection, _) = path.rsplit_once('/').expect("a document path");
     match source {
-        QuerySource::Collection(source) => collection == source,
+        QuerySource::Collection(source) => collection == source.as_str(),
         QuerySource::CollectionGroup(id) => collection.rsplit('/').next() == Some(id),
     }
 }

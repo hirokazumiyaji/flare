@@ -2534,7 +2534,7 @@ fn legacy_datastore_numeric_ids_are_accepted() {
         Value::from(vec![
             Value::Int(1),
             Value::DocRef(flare::value::DocRef {
-                path: "users/__id123__".to_string()
+                path: "users/__id123__".parse().unwrap()
             }),
         ])
     );
