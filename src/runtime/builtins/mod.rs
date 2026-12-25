@@ -4,6 +4,7 @@ pub mod core;
 pub mod firestore;
 pub mod io;
 pub mod storage;
+pub mod yaml;
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
@@ -436,7 +437,7 @@ pub const BUILTIN_SPECS: [BuiltinSpec; 45] = {
             "yaml_generate",
             CallContract::exact(1),
             None,
-            codecs::builtin_yaml_generate,
+            yaml::builtin_yaml_generate,
         ),
     ]
 };

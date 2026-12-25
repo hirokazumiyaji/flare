@@ -868,7 +868,9 @@ Flare maps are keyed by strings, while YAML mappings accept arbitrary keys. `YAM
 - A tagged key is decoded from the tag's value; the tag itself is ignored, matching tagged values elsewhere in the document.
 - Sequence and mapping keys have no string form and produce `YAML.parse error: unsupported mapping key of type Sequence` or `... of type Mapping`.
 
-Keys that collide after conversion, such as the number `1` and the string `"1"`, produce `YAML.parse error: duplicate map key "1"`. Converted scalar keys round-trip as strings: `YAML.generate` quotes any key that would otherwise parse as a non-string scalar.
+Keys that collide after conversion, such as the number `1` and the string `"1"`, produce `YAML.parse error: duplicate map key "1"`.
+
+`YAML.generate` writes block style. It quotes a string, also as a key, only where a reader could take it for something else, for example `'null'`, `'0x1F'`, `'017'`, or `'<<'`, so converted keys stay strings. A string with line breaks becomes a literal block (`|`). Characters that YAML cannot hold as they are, such as control characters, are escaped in double quotes.
 
 `JSON.parse` applies the same rule: a repeated object key at any depth is `JSON.parse error: duplicate map key "a"`, so importing a JSON document cannot silently drop a repeated field.
 

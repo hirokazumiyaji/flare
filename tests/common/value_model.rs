@@ -35,17 +35,23 @@ pub fn arb_text() -> impl Strategy<Value = String> {
 }
 
 pub fn arb_json() -> impl Strategy<Value = Value> {
+    arb_json_with(arb_text().boxed())
+}
+
+pub fn arb_json_with(
+    text: impl Strategy<Value = String> + Clone + 'static,
+) -> impl Strategy<Value = Value> {
     let leaf = prop_oneof![
         Just(Value::Nil),
         any::<bool>().prop_map(Value::Bool),
         (0..3i64).prop_map(Value::Int),
         any::<i64>().prop_map(Value::Int),
-        arb_text().prop_map(Value::from),
+        text.clone().prop_map(Value::from),
     ];
-    leaf.prop_recursive(3, 16, 4, |inner| {
+    leaf.prop_recursive(3, 16, 4, move |inner| {
         prop_oneof![
             vec(inner.clone(), 0..4).prop_map(Value::from),
-            btree_map(arb_text(), inner, 0..4).prop_map(Value::from),
+            btree_map(text.clone(), inner, 0..4).prop_map(Value::from),
         ]
     })
 }
