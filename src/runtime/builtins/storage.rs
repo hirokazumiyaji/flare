@@ -1,10 +1,11 @@
 use std::error::Error;
 
 use crate::ast::Block;
+use crate::domain::paths::StorageObjectPath;
 use crate::error::check_limit;
 use crate::runtime::backend_err;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::storage::{validate_content_type, validate_storage_path};
+use crate::storage::validate_content_type;
 use crate::value::Value;
 
 pub fn builtin_storage_upload(
@@ -19,11 +20,10 @@ pub fn builtin_storage_upload(
         Some(_) => return Err("storage_upload content_type must be a string".into()),
         None => "application/octet-stream",
     };
-    validate_storage_path(path)?;
     validate_content_type(content_type)?;
     rt.services
         .storage
-        .upload(path, content, content_type)
+        .upload(&path, content, content_type)
         .map(|metadata| ExecFlow::Value(metadata.to_value()))
         .map_err(backend_err)
 }
@@ -34,8 +34,7 @@ pub fn builtin_storage_download(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_storage_path(args.first())?;
-    validate_storage_path(path)?;
-    let bytes = rt.services.storage.download(path).map_err(backend_err)?;
+    let bytes = rt.services.storage.download(&path).map_err(backend_err)?;
     check_limit("bytes size", bytes.len(), rt.limits.max_bytes_size)?;
     Ok(ExecFlow::Value(Value::Bytes(bytes.into())))
 }
@@ -46,10 +45,9 @@ pub fn builtin_storage_metadata(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_storage_path(args.first())?;
-    validate_storage_path(path)?;
     rt.services
         .storage
-        .metadata(path)
+        .metadata(&path)
         .map(|metadata| ExecFlow::Value(metadata.to_value()))
         .map_err(backend_err)
 }
@@ -60,14 +58,13 @@ pub fn builtin_storage_delete(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_storage_path(args.first())?;
-    validate_storage_path(path)?;
-    rt.services.storage.delete(path).map_err(backend_err)?;
+    rt.services.storage.delete(&path).map_err(backend_err)?;
     Ok(ExecFlow::Value(Value::Nil))
 }
 
-fn expect_storage_path(v: Option<&Value>) -> Result<&str, Box<dyn Error>> {
+fn expect_storage_path(v: Option<&Value>) -> Result<StorageObjectPath, Box<dyn Error>> {
     match v {
-        Some(Value::Str(path)) => Ok(path),
+        Some(Value::Str(path)) => Ok(path.clone().try_into()?),
         _ => Err("storage API expects an object path string".into()),
     }
 }

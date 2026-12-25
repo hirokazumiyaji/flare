@@ -10,7 +10,7 @@ use std::rc::Rc;
 use flare::limits::SharedByteBudget;
 use flare::{
     FlareError, InMemoryFirestore, InMemoryStorage, Io, Runtime, RuntimeLimits, Services, Storage,
-    StorageMetadata,
+    StorageMetadata, StorageObjectPath,
 };
 use serde_json::{json, Value as Json};
 
@@ -61,19 +61,24 @@ impl Storage for MeteredStorage {
         self.store.set_shared_memory_budget(budget);
     }
 
-    fn upload(&mut self, path: &str, data: &[u8], content_type: &str) -> Result<StorageMetadata> {
+    fn upload(
+        &mut self,
+        path: &StorageObjectPath,
+        data: &[u8],
+        content_type: &str,
+    ) -> Result<StorageMetadata> {
         self.store.upload(path, data, content_type)
     }
 
-    fn download(&self, path: &str) -> Result<Vec<u8>> {
+    fn download(&self, path: &StorageObjectPath) -> Result<Vec<u8>> {
         self.store.download(path)
     }
 
-    fn metadata(&self, path: &str) -> Result<StorageMetadata> {
+    fn metadata(&self, path: &StorageObjectPath) -> Result<StorageMetadata> {
         self.store.metadata(path)
     }
 
-    fn delete(&mut self, path: &str) -> Result<()> {
+    fn delete(&mut self, path: &StorageObjectPath) -> Result<()> {
         self.store.delete(path)
     }
 }
