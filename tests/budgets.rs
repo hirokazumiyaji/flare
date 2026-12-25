@@ -9,7 +9,7 @@ use std::time::Duration;
 use flare::firestore::{Firestore, QueryCandidates, WriteOp};
 use flare::runtime::Runtime;
 use flare::value::QueryRef;
-use flare::{ErrorKind, FlareError, InMemoryFirestore, RuntimeLimits, Value};
+use flare::{DocumentPath, ErrorKind, FlareError, InMemoryFirestore, RuntimeLimits, Value};
 
 fn runtime_with(limits: RuntimeLimits) -> Runtime<InMemoryFirestore> {
     Runtime::with_limits(InMemoryFirestore::default(), limits)
@@ -944,7 +944,7 @@ fn external_asts_are_depth_checked_before_evaluation() {
 /// succeeds, so a post-write deadline check would report a persistent write as
 /// a timeout.
 struct SlowSuccessfulWrite {
-    stored: std::collections::BTreeMap<String, Value>,
+    stored: std::collections::BTreeMap<DocumentPath, Value>,
 }
 
 impl SlowSuccessfulWrite {
@@ -956,7 +956,7 @@ impl SlowSuccessfulWrite {
 }
 
 impl Firestore for SlowSuccessfulWrite {
-    fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Ok(self.stored.get(path).cloned())
     }
 
@@ -986,7 +986,10 @@ impl Firestore for SlowSuccessfulWrite {
         Err("transactions are not used by this test".into())
     }
 
-    fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    fn transaction_get(
+        &self,
+        _path: &DocumentPath,
+    ) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Err("transactions are not used by this test".into())
     }
 
@@ -1028,7 +1031,7 @@ fn a_transaction_that_outruns_its_budget_is_aborted_before_commit() {
     }
 
     impl Firestore for SlowBegin {
-        fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             self.inner.get(path)
         }
         fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn std::error::Error>> {
@@ -1056,7 +1059,10 @@ fn a_transaction_that_outruns_its_budget_is_aborted_before_commit() {
             std::thread::sleep(Duration::from_millis(20));
             Ok(())
         }
-        fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        fn transaction_get(
+            &self,
+            path: &DocumentPath,
+        ) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             self.inner.transaction_get(path)
         }
         fn commit_transaction(
@@ -2335,7 +2341,7 @@ fn a_seeded_backend_over_the_ceiling_can_shrink() {
     let mut fs = InMemoryFirestore::default();
     for path in ["a/1", "a/2"] {
         fs.apply(vec![WriteOp::Set {
-            path: path.into(),
+            path: path.parse().unwrap(),
             data: [("x".to_string(), Value::from("a".repeat(20)))].into(),
             merge: false,
         }])

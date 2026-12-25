@@ -73,7 +73,7 @@ pub fn eval_query_method(
             let rows = run_query_with_budget(rt, &query)?;
             let result = Value::Array(
                 rows.into_iter()
-                    .map(|(path, doc)| wrap_doc(&path, &doc))
+                    .map(|(path, fields)| wrap_doc(path, fields))
                     .collect(),
             );
             // `run_query_with_budget` checks each document field, but the

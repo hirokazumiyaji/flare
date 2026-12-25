@@ -22,6 +22,7 @@ use gcloud_sdk::tonic::{Code, Request};
 use super::plan::WritePlan;
 use super::{Firestore, Page, PreparedQuery, QueryCandidates, QueryFieldPath, WriteOp};
 use crate::domain::accounting::TreeBudget;
+use crate::domain::paths::DocumentPath;
 use crate::limits::{RuntimeLimits, ValueLimits};
 use crate::value::{QueryFilter, QueryOp, QueryRef, QuerySource, Shared, Timestamp, Value};
 
@@ -366,7 +367,7 @@ fn validate_config(name: &str, value: &str) -> Result<(), Box<dyn Error>> {
 }
 
 impl Firestore for FirestoreEmulator {
-    fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         let db = &self.client.db;
         let name = path::document_name(&self.client.project_id, path);
         let result = client::run_operation(
@@ -524,7 +525,7 @@ impl Firestore for FirestoreEmulator {
         Ok(())
     }
 
-    fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn transaction_get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         let tid = self.transaction_id.clone().ok_or("not in transaction")?;
         let db = &self.client.db;
         let database = db.get_database_path().clone();
@@ -811,7 +812,10 @@ impl FirestoreEmulator {
         ServerQuery { parent, query }: ServerQuery,
         prepared: &PreparedQuery,
         max_results: usize,
-        mut visit: impl FnMut(String, Shared<BTreeMap<String, Value>>) -> Result<(), Box<dyn Error>>,
+        mut visit: impl FnMut(
+            DocumentPath,
+            Shared<BTreeMap<String, Value>>,
+        ) -> Result<(), Box<dyn Error>>,
     ) -> Result<(), Box<dyn Error>> {
         let db = &self.client.db;
         let mut remaining = max_results;

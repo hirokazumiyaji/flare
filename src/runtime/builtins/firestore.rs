@@ -63,7 +63,7 @@ pub fn builtin_set(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let mut args = args.into_iter();
-    let path = expect_doc_path(args.next().as_ref())?.to_string();
+    let path = expect_doc_path(args.next().as_ref())?;
     let data = expect_map(args.next())?;
     let merge = match args.next() {
         Some(Value::Bool(merge)) => merge,
@@ -86,7 +86,7 @@ pub fn builtin_update(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let mut args = args.into_iter();
-    let path = expect_doc_path(args.next().as_ref())?.to_string();
+    let path = expect_doc_path(args.next().as_ref())?;
     let data = expect_map(args.next())?;
     validate_write_data(&data, true)?;
     rt.dispatch_write(WriteOp::Update { path, data })?;
@@ -98,7 +98,7 @@ pub fn builtin_delete(
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let path = expect_doc_path(args.first())?.to_string();
+    let path = expect_doc_path(args.first())?;
     rt.dispatch_write(WriteOp::Delete { path })?;
     Ok(ExecFlow::Value(Value::Nil))
 }

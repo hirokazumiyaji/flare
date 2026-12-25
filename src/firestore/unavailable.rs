@@ -1,5 +1,6 @@
 use std::error::Error;
 
+use crate::domain::paths::DocumentPath;
 use crate::error::{CapabilityError, ServiceId};
 use crate::value::{QueryRef, Value};
 
@@ -13,7 +14,7 @@ impl Firestore for UnavailableFirestore {
         false
     }
 
-    fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         Err(CapabilityError::new(ServiceId::Firestore).into())
     }
 
@@ -29,7 +30,7 @@ impl Firestore for UnavailableFirestore {
         Err(CapabilityError::new(ServiceId::Firestore).into())
     }
 
-    fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn transaction_get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         Err(CapabilityError::new(ServiceId::Firestore).into())
     }
 

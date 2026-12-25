@@ -7,8 +7,8 @@ use flare::value::QueryRef;
 use flare::{
     firestore::{QueryCandidates, WriteOp},
     run_script_with_services, run_script_with_services_and_limits, Auth, AuthError, AuthSession,
-    AuthUser, CapabilityError, Firestore, InMemoryFirestore, InMemoryStorage, ProjectConfig,
-    Runtime, RuntimeLimits, ServiceId, Services, Storage, StorageMetadata, Value,
+    AuthUser, CapabilityError, DocumentPath, Firestore, InMemoryFirestore, InMemoryStorage,
+    ProjectConfig, Runtime, RuntimeLimits, ServiceId, Services, Storage, StorageMetadata, Value,
 };
 
 #[derive(Default)]
@@ -20,7 +20,7 @@ struct RecordingFirestore {
 }
 
 impl Firestore for RecordingFirestore {
-    fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         self.reads.set(self.reads.get() + 1);
         self.inner.borrow().get(path)
     }
@@ -38,7 +38,7 @@ impl Firestore for RecordingFirestore {
         self.inner.borrow_mut().begin_transaction()
     }
 
-    fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn transaction_get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         self.inner.borrow().transaction_get(path)
     }
 
@@ -159,7 +159,7 @@ fn runtime_borrows_firestore_so_caller_can_inspect_after_run() {
         .run(r#"set("users/1", {name: "Ada"})"#)
         .unwrap();
     assert_eq!(
-        fs.get("users/1").unwrap(),
+        fs.get(&"users/1".parse().unwrap()).unwrap(),
         Some(Value::Map(
             [("name".to_string(), Value::Str("Ada".into()))]
                 .into_iter()

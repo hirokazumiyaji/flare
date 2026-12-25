@@ -85,6 +85,12 @@ checked_text!(
     |id: &str| check_single_id(id, "collection group id")
 );
 
+impl From<DocumentPath> for Text {
+    fn from(path: DocumentPath) -> Self {
+        path.0
+    }
+}
+
 impl CollectionPath {
     /// The path of the document `id` in this collection.
     pub fn document(&self, id: &str) -> Result<DocumentPath, InvalidPath> {

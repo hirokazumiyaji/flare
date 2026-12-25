@@ -9,7 +9,7 @@ use std::error::Error;
 
 use flare::firestore::WriteOp;
 use flare::value::{Direction, DocRef, QueryFilter, QueryOp, QueryRef, QuerySource, Timestamp};
-use flare::{Firestore, Value};
+use flare::{DocumentPath, Firestore, Value};
 use proptest::collection::{btree_map, vec};
 use proptest::option;
 use proptest::prelude::*;
@@ -17,7 +17,7 @@ use proptest::sample::{select, subsequence};
 use proptest::test_runner::TestCaseError;
 
 type Fields = BTreeMap<String, Value>;
-type Row = (String, Fields);
+type Row = (DocumentPath, Fields);
 
 /// The one field of a generated query that no query may name.
 const INVALID_FIELD: &str = "a..b";
@@ -89,7 +89,7 @@ impl Key {
 #[derive(Debug, Clone)]
 pub struct Case {
     /// Every path a case can use, with the fields of those that exist.
-    documents: Vec<(String, Option<Fields>)>,
+    documents: Vec<(DocumentPath, Option<Fields>)>,
     queries: Vec<QueryRef>,
 }
 
@@ -104,7 +104,7 @@ pub fn arb_case(root: &str, id: &str) -> impl Strategy<Value = Case> {
         .flat_map(|path| {
             let nested = format!("{path}/{id}/a");
             let similar = format!("{path}/x{id}/a");
-            [path, nested, similar]
+            [path, nested, similar].map(|path| path.parse::<DocumentPath>().unwrap())
         })
         .collect();
     let sources = vec![
@@ -126,7 +126,7 @@ pub fn arb_case(root: &str, id: &str) -> impl Strategy<Value = Case> {
 fn arb_query(
     sources: Vec<QuerySource>,
     value: BoxedStrategy<Value>,
-    paths: Vec<String>,
+    paths: Vec<DocumentPath>,
 ) -> impl Strategy<Value = QueryRef> {
     let order_by = prop_oneof![
         15 => subsequence(vec!["a", "b", "m.x", "m", "__name__"], 0..3).prop_shuffle(),
@@ -196,7 +196,7 @@ fn arb_fields(value: BoxedStrategy<Value>) -> impl Strategy<Value = Fields> {
 
 fn arb_filter(
     value: BoxedStrategy<Value>,
-    paths: Vec<String>,
+    paths: Vec<DocumentPath>,
 ) -> impl Strategy<Value = QueryFilter> {
     use QueryOp::{ArrayContains, ArrayContainsAny, Eq, Ge, Gt, In, Le, Lt, Ne, NotIn};
     let ops = vec![Eq, Ne, Gt, Ge, Lt, Le, In, NotIn];
@@ -210,10 +210,8 @@ fn arb_filter(
         operand(op, value.clone()).prop_map(move |value| (field, op, value))
     });
     let name = (select(paths), any::<bool>()).prop_map(|(path, as_text)| match as_text {
-        true => Value::from(path),
-        false => Value::DocRef(DocRef {
-            path: path.parse().unwrap(),
-        }),
+        true => Value::from(path.as_str()),
+        false => Value::DocRef(DocRef { path }),
     });
     let name = select(ops).prop_flat_map(move |op| {
         operand(op, name.clone().boxed()).prop_map(move |value| ("__name__", op, value))

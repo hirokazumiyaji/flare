@@ -194,6 +194,7 @@ mod tests {
     use super::Backend::{Idle, TransactionOpen};
     use super::BlockKind::{Batch, Transaction};
     use super::*;
+    use crate::domain::paths::DocumentPath;
 
     /// The open block, how many writes it has staged, and the backend.
     type State = (Option<BlockKind>, usize, Backend);
@@ -215,7 +216,7 @@ mod tests {
 
     fn stage(staging: &mut Staging) {
         if let Some(writes) = staging.writes_mut() {
-            let path = "c/d".to_string();
+            let path = "c/d".parse().unwrap();
             writes.push(WriteOp::Delete { path }).unwrap();
         }
     }
@@ -234,13 +235,14 @@ mod tests {
         #[test]
         fn exactly_the_waiting_writes_count_in_the_ledger(
             // Stage a write to this path, or forget half of the writes.
-            steps in prop::collection::vec(prop::option::weighted(0.8, "[a-z]{1,200}"), 0..20),
+            steps in prop::collection::vec(prop::option::weighted(0.8, "c/[a-z]{1,200}"), 0..20),
             max in 0..10_000usize,
         ) {
             let mut writes = StagedWrites::new(SharedByteBudget::new(Some(max)));
             let mut paths = Vec::new();
             for step in steps {
                 if let Some(path) = step {
+                    let path: DocumentPath = path.parse().unwrap();
                     let bytes = document_bytes(&path, &BTreeMap::new());
                     let fits = writes.memory.held() + bytes <= max;
                     let staged = writes.push(WriteOp::Delete { path: path.clone() });
