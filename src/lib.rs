@@ -38,7 +38,7 @@ pub use error::{
 #[cfg(feature = "emulator")]
 pub use firestore::{
     parse_timeout_ms, EmulatorAuth, EmulatorConfig, EmulatorConnectionError, FirestoreEmulator,
-    FirestoreEmulatorOptions, DEFAULT_OPERATION_TIMEOUT, OPERATION_TIMEOUT_ENV,
+    DEFAULT_OPERATION_TIMEOUT, OPERATION_TIMEOUT_ENV,
 };
 pub use firestore::{Firestore, InMemoryFirestore, RequestClock, UnavailableFirestore};
 pub use io::{InMemoryIo, Io, StdIo, UnavailableIO};

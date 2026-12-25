@@ -132,14 +132,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             let host = env::var("FIRESTORE_EMULATOR_HOST")
                 .map_err(|_| "FIRESTORE_EMULATOR_HOST must be set when using --backend emulator")?;
             validate_emulator_host(&host)?;
-            Some(EmulatorConfig {
-                host,
-                project_id: project.project_id.clone().unwrap(),
-                operation_timeout: match emulator_timeout {
-                    Some(timeout) => timeout,
-                    None => timeout_from_env()?,
-                },
-            })
+            let mut config = EmulatorConfig::new(host, project.project_id.clone().unwrap());
+            config.operation_timeout = Some(match emulator_timeout {
+                Some(timeout) => timeout,
+                None => timeout_from_env()?,
+            });
+            Some(config)
         }
 
         other => {
@@ -156,7 +154,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
 
     // `Runtime::from_services_with_limits` applies the runtime budgets after
-    // `FirestoreEmulator::new_with_timeout` has already been given a deadline.
+    // `FirestoreEmulator::connect` has already been given a deadline.
     // Mirror the resolved flag > env > default value into the Firestore-only
     // timeout so the requested deadline is the one the emulator client
     // enforces: changing the shared `backend_timeout` here would also retime
@@ -166,7 +164,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "emulator")]
     let emulator_operation_timeout = backend_config
         .as_ref()
-        .map(|config| config.operation_timeout);
+        .and_then(|config| config.operation_timeout);
     #[cfg(feature = "emulator")]
     let limits = match emulator_operation_timeout {
         Some(timeout) if emulator_timeout.is_some() || limits.backend_timeout.is_some() => {
@@ -286,11 +284,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let firestore: Box<dyn Firestore> = Box::new(InMemoryFirestore::default());
     #[cfg(feature = "emulator")]
     if let Some(config) = backend_config {
-        firestore = Box::new(FirestoreEmulator::new_with_timeout(
-            config.host,
-            config.project_id,
-            emulator_operation_timeout,
-        )?);
+        firestore = Box::new(FirestoreEmulator::connect(config)?);
     }
     let services = Services::in_memory()
         .with_firestore(firestore)
@@ -411,7 +405,7 @@ fn limit(option: &str) -> Option<SetLimit> {
 
 #[cfg(feature = "emulator")]
 fn parse_timeout_ms(value: &str) -> Result<Duration, Box<dyn Error>> {
-    // Reuse the library parser so the CLI and FirestoreEmulator::from_env
+    // Reuse the library parser so the CLI and EmulatorConfig::from_env
     // cannot disagree about what a valid timeout is.
     parse_library_timeout_ms(value)
 }

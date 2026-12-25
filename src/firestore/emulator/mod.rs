@@ -37,36 +37,9 @@ pub use client::EmulatorAuth;
 /// runtime and SDK client remain available for the next operation.
 pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Environment variable used by [`FirestoreEmulator::from_env`] and the CLI
+/// Environment variable used by [`EmulatorConfig::from_env`] and the CLI
 /// for an application-level per-operation timeout, in milliseconds.
 pub const OPERATION_TIMEOUT_ENV: &str = "FIRESTORE_EMULATOR_TIMEOUT_MS";
-
-/// Optional constructor settings for [`FirestoreEmulator`].
-#[derive(Debug, Clone, Copy)]
-pub struct FirestoreEmulatorOptions {
-    pub operation_timeout: Option<Duration>,
-}
-
-impl Default for FirestoreEmulatorOptions {
-    fn default() -> Self {
-        Self {
-            operation_timeout: Some(DEFAULT_OPERATION_TIMEOUT),
-        }
-    }
-}
-
-impl FirestoreEmulatorOptions {
-    pub fn with_operation_timeout(mut self, operation_timeout: Duration) -> Self {
-        self.operation_timeout = Some(operation_timeout);
-        self
-    }
-
-    /// Explicitly disable the adapter deadline.
-    pub fn without_operation_timeout(mut self) -> Self {
-        self.operation_timeout = None;
-        self
-    }
-}
 
 pub struct FirestoreEmulator {
     client: client::EmulatorClient,
@@ -81,27 +54,63 @@ pub struct FirestoreEmulator {
     value_limits: ValueLimits,
 }
 
-/// A validated emulator configuration. Holding this costs nothing and opens no
-/// socket, so it can be obtained before the CLI blocks on script input.
+/// How to reach the emulator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmulatorConfig {
     pub host: String,
     pub project_id: String,
-    pub operation_timeout: Duration,
+    pub auth: EmulatorAuth,
+    /// The deadline of each call. `Runtime` replaces it with the one of its
+    /// limits.
+    pub operation_timeout: Option<Duration>,
 }
 
-impl Default for EmulatorConfig {
-    fn default() -> Self {
+impl EmulatorConfig {
+    /// The owner of the project, and [`DEFAULT_OPERATION_TIMEOUT`].
+    pub fn new(host: impl Into<String>, project_id: impl Into<String>) -> Self {
         Self {
-            host: String::new(),
-            project_id: String::new(),
-            operation_timeout: DEFAULT_OPERATION_TIMEOUT,
+            host: host.into(),
+            project_id: project_id.into(),
+            auth: EmulatorAuth::Owner,
+            operation_timeout: Some(DEFAULT_OPERATION_TIMEOUT),
         }
+    }
+
+    /// Read `FIRESTORE_EMULATOR_HOST`, `FIRESTORE_PROJECT_ID`, and
+    /// `FIRESTORE_EMULATOR_TIMEOUT_MS`. `None` means that there is no host.
+    pub fn from_env() -> Result<Option<Self>, Box<dyn Error>> {
+        let text = |name| match env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(VarError::NotPresent) => Ok(None),
+            Err(VarError::NotUnicode(_)) => Err(format!("{name} must be valid UTF-8")),
+        };
+        let Some(host) = text("FIRESTORE_EMULATOR_HOST")? else {
+            return Ok(None);
+        };
+        let project_id = text("FIRESTORE_PROJECT_ID")?;
+        let mut config = Self::new(host, project_id.as_deref().unwrap_or("flare-test"));
+        if let Some(timeout) = text(OPERATION_TIMEOUT_ENV)? {
+            config.operation_timeout = Some(parse_timeout_ms(&timeout)?);
+        }
+        config.validate()?;
+        Ok(Some(config))
+    }
+
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.host.trim().is_empty() {
+            return Err("FIRESTORE_EMULATOR_HOST must not be empty".into());
+        }
+        crate::services::validate_emulator_host(&self.host)
+            .map_err(|error| format!("FIRESTORE_EMULATOR_HOST is invalid: {error}"))?;
+        if self.project_id.trim().is_empty() {
+            return Err("FIRESTORE_PROJECT_ID must not be empty".into());
+        }
+        Ok(())
     }
 }
 
 /// Public so a library consumer can `downcast_ref` a connection failure out of
-/// the `Box<dyn Error>` returned by [`FirestoreEmulator::new`] instead of
+/// the `Box<dyn Error>` returned by [`FirestoreEmulator::connect`] instead of
 /// string-matching the message.
 #[derive(Debug)]
 pub struct EmulatorConnectionError {
@@ -126,176 +135,25 @@ impl Error for EmulatorConnectionError {
 }
 
 impl FirestoreEmulator {
-    /// Reads the emulator configuration from the environment.
-    ///
-    /// This compatibility constructor preserves the historical `Option` API.
-    /// Call [`Self::try_from_env`] when configuration and connection errors
-    /// must be surfaced to the caller.
-    pub fn from_env() -> Option<Self> {
-        Self::try_from_env().ok().flatten()
-    }
-
-    /// `FIRESTORE_EMULATOR_HOST` から作る。`auth` で資格情報を選ぶ。
-    /// rules 検証用に EnforceRules で接続したいテスト向け。
-    pub fn from_env_with_auth(auth: client::EmulatorAuth) -> Option<Self> {
-        let config = Self::config_from_env().ok()??;
-        Self::new_with_auth_and_timeout(
-            config.host,
-            config.project_id,
-            auth,
-            Some(config.operation_timeout),
-        )
-        .ok()
-    }
-
-    /// Fallible environment constructor. `Ok(None)` means that
-    /// `FIRESTORE_EMULATOR_HOST` is not set; a configured but invalid or
-    /// unreachable emulator is returned as an error.
-    pub fn try_from_env() -> Result<Option<Self>, Box<dyn Error>> {
-        match Self::config_from_env()? {
-            None => Ok(None),
-            Some(config) => Ok(Some(Self::new_with_timeout(
-                config.host,
-                config.project_id,
-                Some(config.operation_timeout),
-            )?)),
+    pub fn connect(config: EmulatorConfig) -> Result<Self, Box<dyn Error>> {
+        config.validate()?;
+        match client::connect(&config) {
+            Ok(client) => Ok(Self {
+                client,
+                transaction_id: None,
+                value_limits: RuntimeLimits::unlimited().value_limits(),
+            }),
+            Err(source) => Err(Box::new(EmulatorConnectionError {
+                host: config.host,
+                source,
+            })),
         }
     }
 
-    /// Parse and validate the emulator configuration from the environment
-    /// without opening a connection.
-    ///
-    /// This is deliberately separate from [`FirestoreEmulator::try_from_env`]:
-    /// validation is pure and instant, so a CLI can reject a misconfiguration
-    /// before it blocks on reading a script from stdin, while the actual
-    /// network connect is deferred until the client is first needed.
-    /// A malformed `FIRESTORE_EMULATOR_TIMEOUT_MS` is reported instead of
-    /// silently treated as an unavailable emulator.
-    pub fn config_from_env() -> Result<Option<EmulatorConfig>, Box<dyn Error>> {
-        let host = match env::var("FIRESTORE_EMULATOR_HOST") {
-            Ok(host) => host,
-            Err(VarError::NotPresent) => return Ok(None),
-            Err(VarError::NotUnicode(_)) => {
-                return Err("FIRESTORE_EMULATOR_HOST must be valid UTF-8".into());
-            }
-        };
-        // Validate both variables here, not in `new`: this is the pure,
-        // instant half of the setup, and the CLI relies on it to reject every
-        // misconfiguration before it blocks on script input. `new` re-validates
-        // so it stays safe for direct callers.
-        validate_config("FIRESTORE_EMULATOR_HOST", &host)?;
-
-        let project_id = match env::var("FIRESTORE_PROJECT_ID") {
-            Ok(project_id) => project_id,
-            Err(VarError::NotPresent) => "flare-test".to_string(),
-            Err(VarError::NotUnicode(_)) => {
-                return Err("FIRESTORE_PROJECT_ID must be valid UTF-8".into());
-            }
-        };
-        validate_config("FIRESTORE_PROJECT_ID", &project_id)?;
-
-        Ok(Some(EmulatorConfig {
-            host,
-            project_id,
-            operation_timeout: operation_timeout_from_env()?,
-        }))
-    }
-
-    /// Construct using the configured application default.
-    pub fn new(host: String, project_id: String) -> Result<Self, Box<dyn Error>> {
-        Self::new_with_timeout(host, project_id, Some(DEFAULT_OPERATION_TIMEOUT))
-    }
-
-    /// 接続を確立して作る。`auth = EnforceRules` なら admin 資格を使わず
-    /// security rules を評価させる(deploy rules の検証用)。
-    pub fn new_with_auth(
-        host: String,
-        project_id: String,
-        auth: client::EmulatorAuth,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::new_with_auth_and_timeout(host, project_id, auth, Some(DEFAULT_OPERATION_TIMEOUT))
-    }
-
-    /// auth と timeout の両方を指定する完全版。
-    pub fn new_with_auth_and_timeout(
-        host: String,
-        project_id: String,
-        auth: client::EmulatorAuth,
-        operation_timeout: Option<Duration>,
-    ) -> Result<Self, Box<dyn Error>> {
-        validate_config("FIRESTORE_EMULATOR_HOST", &host)?;
-        validate_config("FIRESTORE_PROJECT_ID", &project_id)?;
-
-        let client = match client::connect(&host, &project_id, auth, operation_timeout) {
-            Ok(client) => client,
-            Err(source) => {
-                return Err(Box::new(EmulatorConnectionError { host, source }));
-            }
-        };
-        Ok(Self {
-            client,
-            transaction_id: None,
-            value_limits: RuntimeLimits::unlimited().value_limits(),
-        })
-    }
-
-    /// Construct with an embedding-level per-operation timeout override.
-    /// Construct with an embedding-level per-operation timeout override.
-    ///
-    /// `None` explicitly disables the adapter deadline, which is what
-    /// `RuntimeLimits::unlimited()` means for this backend.
-    pub fn new_with_timeout(
-        host: String,
-        project_id: String,
-        operation_timeout: Option<Duration>,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::new_with_options(
-            host,
-            project_id,
-            FirestoreEmulatorOptions { operation_timeout },
-        )
-    }
-
-    pub fn new_with_options(
-        host: String,
-        project_id: String,
-        options: FirestoreEmulatorOptions,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::new_with_auth_and_timeout(
-            host,
-            project_id,
-            client::EmulatorAuth::Owner,
-            options.operation_timeout,
-        )
-    }
-
-    /// Override the timeout after construction without replacing the SDK client
-    /// or its reusable runtime. `None` disables the adapter deadline.
-    pub fn with_operation_timeout(mut self, operation_timeout: Option<Duration>) -> Self {
-        self.client.operation_timeout = operation_timeout;
-        self
-    }
-
-    /// Short alias for [`Self::with_operation_timeout`].
-    pub fn with_timeout(self, operation_timeout: Option<Duration>) -> Self {
-        self.with_operation_timeout(operation_timeout)
-    }
-
-    /// Set the per-operation deadline used by all subsequent emulator RPCs.
-    /// This is also the hook `Runtime` calls when it propagates
-    /// `RuntimeLimits::backend_timeout`.
-    pub fn set_operation_timeout(&mut self, operation_timeout: Option<Duration>) {
-        self.client.operation_timeout = operation_timeout;
-    }
-
-    /// Return the maximum `Value` nesting depth the codec will traverse.
-    pub fn max_value_depth(&self) -> usize {
-        self.value_limits.max_depth
-    }
-
-    /// Return the currently configured per-operation deadline.
-    pub fn operation_timeout(&self) -> Option<Duration> {
-        self.client.operation_timeout
+    /// Connect as [`EmulatorConfig::from_env`] says. `None` means that there is
+    /// no `FIRESTORE_EMULATOR_HOST`.
+    pub fn from_env() -> Result<Option<Self>, Box<dyn Error>> {
+        EmulatorConfig::from_env()?.map(Self::connect).transpose()
     }
 
     fn codec(&self) -> Codec<'_> {
@@ -352,14 +210,6 @@ impl FirestoreEmulator {
     }
 }
 
-fn operation_timeout_from_env() -> Result<Duration, Box<dyn Error>> {
-    match std::env::var(OPERATION_TIMEOUT_ENV) {
-        Ok(value) => parse_timeout_ms(&value),
-        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_OPERATION_TIMEOUT),
-        Err(error) => Err(error.into()),
-    }
-}
-
 pub fn parse_timeout_ms(value: &str) -> Result<Duration, Box<dyn Error>> {
     let millis = value.trim().parse::<u64>().map_err(|_| {
         format!("{OPERATION_TIMEOUT_ENV} must be a positive integer number of milliseconds")
@@ -368,17 +218,6 @@ pub fn parse_timeout_ms(value: &str) -> Result<Duration, Box<dyn Error>> {
         return Err(format!("{OPERATION_TIMEOUT_ENV} must be greater than zero").into());
     }
     Ok(Duration::from_millis(millis))
-}
-
-fn validate_config(name: &str, value: &str) -> Result<(), Box<dyn Error>> {
-    if value.trim().is_empty() {
-        return Err(format!("{name} must not be empty").into());
-    }
-    if name == "FIRESTORE_EMULATOR_HOST" {
-        crate::services::validate_emulator_host(value)
-            .map_err(|e| format!("{name} is invalid: {e}"))?;
-    }
-    Ok(())
 }
 
 impl Firestore for FirestoreEmulator {
@@ -460,9 +299,8 @@ impl Firestore for FirestoreEmulator {
         Ok(page.finish())
     }
 
-    /// Apply `RuntimeLimits::backend_timeout` to every subsequent RPC.
     fn set_timeout(&mut self, timeout: Option<Duration>) {
-        self.set_operation_timeout(timeout);
+        self.client.operation_timeout = timeout;
     }
 
     fn set_value_limits(&mut self, limits: ValueLimits) {
@@ -934,6 +772,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_wrong_setting_is_an_error_before_there_is_a_connection() {
+        let local = "127.0.0.1:1";
+        for (host, project, expected) in [
+            (" ", "p", "FIRESTORE_EMULATOR_HOST must not be empty"),
+            (
+                "192.168.1.1:8080",
+                "p",
+                "FIRESTORE_EMULATOR_HOST is invalid: ",
+            ),
+            (local, " ", "FIRESTORE_PROJECT_ID must not be empty"),
+        ] {
+            let result = FirestoreEmulator::connect(EmulatorConfig::new(host, project));
+            let error = result.err().unwrap().to_string();
+            assert!(error.starts_with(expected), "{host:?} {project:?}: {error}");
+        }
+    }
+
+    #[test]
     fn new_fails_fast_without_emulator() {
         // OS に一時的に確保させ、接続していない loopback port を取得する。
         // discard port のように「通常誰も使わない」固定 port には依存しない。
@@ -943,11 +799,10 @@ mod tests {
 
         // 接続は構築時に確立する。届かない相手には connect deadline までに
         // エラーになる。
-        let res = FirestoreEmulator::new_with_timeout(
-            host,
-            "p".to_string(),
-            Some(std::time::Duration::from_millis(50)),
-        );
+        let res = FirestoreEmulator::connect(EmulatorConfig {
+            operation_timeout: Some(Duration::from_millis(50)),
+            ..EmulatorConfig::new(host, "p")
+        });
         match res {
             Ok(_) => panic!("expected connection failure"),
             Err(e) => assert!(!format!("{e}").is_empty()),

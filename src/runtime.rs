@@ -60,7 +60,7 @@ impl<F: Firestore> Runtime<F, InMemoryStorage> {
     ///
     /// The backend hook applies to subsequent operations. A
     /// `FirestoreEmulator` that must also apply the same deadline while
-    /// connecting should be created with `FirestoreEmulator::new_with_timeout`.
+    /// connecting needs it in its `EmulatorConfig` as well.
     pub fn with_limits(fs: F, limits: RuntimeLimits) -> Self {
         Self::with_storage_and_limits(fs, InMemoryStorage::default(), limits)
     }

@@ -10,6 +10,7 @@ use gcloud_sdk::google::firestore::v1::GetDocumentRequest;
 use gcloud_sdk::tonic::Request;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
+use super::EmulatorConfig;
 use crate::error::FlareError;
 
 pub(super) struct EmulatorClient {
@@ -43,25 +44,18 @@ pub enum EmulatorAuth {
     EnforceRules,
 }
 
-pub(super) fn connect(
-    host: &str,
-    project_id: &str,
-    auth: EmulatorAuth,
-    operation_timeout: Option<Duration>,
-) -> Result<EmulatorClient, Box<dyn Error>> {
+pub(super) fn connect(config: &EmulatorConfig) -> Result<EmulatorClient, Box<dyn Error>> {
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err(std::io::Error::other(
             "Firestore emulator construction cannot run inside an active Tokio runtime",
         )
         .into());
     }
-    crate::services::validate_emulator_host(host)
-        .map_err(|e| format!("FIRESTORE_EMULATOR_HOST is invalid: {e}"))?;
     let runtime = RuntimeBuilder::new_current_thread()
         .enable_all()
         .build()
         .expect("create tokio runtime for Firestore SDK");
-    let options = sdk_options(host, project_id);
+    let options = sdk_options(&config.host, &config.project_id);
     // The SDK has its own (30 second) connect timeout.  Keep the connect step
     // bounded by the shorter of the caller-supplied operation timeout and the
     // dedicated connect deadline so an embedding caller is not forced to wait
@@ -70,7 +64,7 @@ pub(super) fn connect(
     // A caller that disabled the *operation* deadline (`RuntimeLimits`
     // unlimited) still gets the connect deadline: disabling per-operation
     // budgets must not turn a dead host into an unbounded constructor call.
-    let connect_timeout = match operation_timeout {
+    let connect_timeout = match config.operation_timeout {
         Some(limit) => limit.min(CONNECT_TIMEOUT),
         None => CONNECT_TIMEOUT,
     };
@@ -82,7 +76,7 @@ pub(super) fn connect(
         &runtime,
         Some(connect_timeout),
         "connect",
-        FirestoreDb::with_options_auth(options, emulator_auth_headers(auth)),
+        FirestoreDb::with_options_auth(options, emulator_auth_headers(config.auth)),
     )?;
     let probe_timeout = remaining_budget(connect_timeout, sequence_started.elapsed());
 
@@ -145,7 +139,7 @@ pub(super) fn connect(
     Ok(EmulatorClient {
         db,
         runtime,
-        operation_timeout,
+        operation_timeout: config.operation_timeout,
     })
 }
 
@@ -334,7 +328,7 @@ mod tests {
             .build()
             .unwrap();
         let error = outer.block_on(async {
-            match connect("127.0.0.1:1", "project", EmulatorAuth::Owner, None) {
+            match connect(&EmulatorConfig::new("127.0.0.1:1", "project")) {
                 Err(error) => error.to_string(),
                 Ok(_) => panic!("construction inside Tokio should fail"),
             }
@@ -349,16 +343,9 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _listener = listener;
-            tx.send(
-                connect(
-                    &host,
-                    "p",
-                    EmulatorAuth::Owner,
-                    Some(Duration::from_secs(30)),
-                )
-                .is_err(),
-            )
-            .expect("send result");
+            let config = EmulatorConfig::new(host, "p");
+            assert!(config.operation_timeout.unwrap() > CONNECT_TIMEOUT);
+            tx.send(connect(&config).is_err()).expect("send result");
         });
         assert!(rx
             .recv_timeout(CONNECT_TIMEOUT + Duration::from_secs(2))
