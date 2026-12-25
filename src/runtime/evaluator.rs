@@ -63,7 +63,7 @@ use crate::runtime::contract::{
 };
 use crate::runtime::error::RuntimeError;
 use crate::runtime::methods::{
-    check_method_receiver, eval_method_call, required_service_for_method, validate_method_call,
+    eval_method_call, required_service_for_method, validate_method_call,
 };
 use crate::services::ServiceAccess;
 use crate::value::{self, BuiltinModule, UserFunc};
@@ -1092,14 +1092,10 @@ impl Evaluator<'_> {
             // can run.
             validate_unique_keywords(args)?;
             let receiver_value = match receiver {
-                Some(expr) => {
-                    let value = match self.eval_expr(expr)? {
-                        ExecFlow::Value(v) => v,
-                        flow @ ExecFlow::Return(_) => return Ok(flow),
-                    };
-                    check_method_receiver(&value, name)?;
-                    Some(value)
-                }
+                Some(expr) => match self.eval_expr(expr)? {
+                    ExecFlow::Value(value) => Some(value),
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                },
                 None => None,
             };
             let has_keywords = args.iter().any(|a| matches!(a, CallArg::Keyword { .. }));
@@ -1266,10 +1262,7 @@ impl Evaluator<'_> {
             if let (Value::Module(_), Some(spec)) = (&rec, spec) {
                 return (spec.handler)(self, args, kwargs, block);
             }
-            if !kwargs.is_empty() {
-                return Err("keyword args are not supported for method calls yet".into());
-            }
-            return eval_method_call(self, rec, name, args, kwargs, block);
+            return eval_method_call(self, rec, name, args, block);
         }
 
         // ビルトインはテーブル駆動で引く。ユーザー定義より優先されるため、

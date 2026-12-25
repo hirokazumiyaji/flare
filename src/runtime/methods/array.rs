@@ -468,11 +468,7 @@ pub fn eval_array_method(
             }
             Ok(ExecFlow::Value(Value::Bool(true)))
         }
-        _ => Err(RuntimeError::UnknownMethod {
-            receiver: "array".to_string(),
-            name: name.to_string(),
-        }
-        .into()),
+        _ => unreachable!("no contract for {name}"),
     }
 }
 

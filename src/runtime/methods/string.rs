@@ -2,7 +2,6 @@ use std::error::Error;
 
 use crate::error::BudgetError;
 use crate::runtime::contract::CallContract;
-use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::{Text, Value};
 
@@ -142,10 +141,6 @@ pub fn eval_string_method(
             };
             Ok(ExecFlow::Value(Value::Bool(s.contains(substr.as_str()))))
         }
-        _ => Err(RuntimeError::UnknownMethod {
-            receiver: "string".to_string(),
-            name: name.to_string(),
-        }
-        .into()),
+        _ => unreachable!("no contract for {name}"),
     }
 }

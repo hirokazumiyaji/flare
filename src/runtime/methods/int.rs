@@ -16,7 +16,6 @@ pub fn eval_int_method(
     rt: &mut Evaluator<'_>,
     n: i64,
     name: &str,
-    _args: Vec<Value>,
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
@@ -47,6 +46,6 @@ pub fn eval_int_method(
             }
             Ok(ExecFlow::Value(Value::Int(n)))
         }
-        _ => Err(format!("unknown int method: {name}").into()),
+        _ => unreachable!("no contract for {name}"),
     }
 }
