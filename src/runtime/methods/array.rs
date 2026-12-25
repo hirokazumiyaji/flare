@@ -203,7 +203,7 @@ pub fn eval_array_method(
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                 }
             }
-            Ok(ExecFlow::Value(Value::Array(out)))
+            Ok(ExecFlow::Value(Value::from(out)))
         }
         "filter" | "select" => {
             let Some(block) = block else {
@@ -222,7 +222,7 @@ pub fn eval_array_method(
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                 }
             }
-            Ok(ExecFlow::Value(Value::Array(out)))
+            Ok(ExecFlow::Value(Value::from(out)))
         }
         "reject" => {
             let Some(block) = block else {
@@ -241,7 +241,7 @@ pub fn eval_array_method(
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                 }
             }
-            Ok(ExecFlow::Value(Value::Array(out)))
+            Ok(ExecFlow::Value(Value::from(out)))
         }
         "each_with_index" => {
             let Some(block) = block else {
@@ -274,7 +274,7 @@ pub fn eval_array_method(
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                 }
             }
-            Ok(ExecFlow::Value(Value::Array(out)))
+            Ok(ExecFlow::Value(Value::from(out)))
         }
         "reduce" | "inject" => {
             let Some(block) = block else {
@@ -362,7 +362,7 @@ pub fn eval_array_method(
                 |n| poll_wall_clock(rt, n),
                 Value::cmp_for_order,
             )?;
-            Ok(ExecFlow::Value(Value::Array(sorted)))
+            Ok(ExecFlow::Value(Value::from(sorted)))
         }
         "sort_by" => {
             let Some(block) = block else {
@@ -407,7 +407,7 @@ pub fn eval_array_method(
             let (start, len) = slice_bounds(&args)?;
             let start = start.min(items.len());
             let end = start.saturating_add(len).min(items.len());
-            Ok(ExecFlow::Value(Value::Array(items[start..end].to_vec())))
+            Ok(ExecFlow::Value(Value::from(items[start..end].to_vec())))
         }
         "uniq" => {
             let mut out: Vec<Value> = Vec::new();
@@ -421,7 +421,7 @@ pub fn eval_array_method(
                     out.push(item);
                 }
             }
-            Ok(ExecFlow::Value(Value::Array(out)))
+            Ok(ExecFlow::Value(Value::from(out)))
         }
         "flatten" => {
             let mut out = Vec::new();
@@ -432,7 +432,7 @@ pub fn eval_array_method(
                     other => out.push(other),
                 }
             }
-            Ok(ExecFlow::Value(Value::Array(out)))
+            Ok(ExecFlow::Value(Value::from(out)))
         }
         "any" => {
             let Some(block) = block else {

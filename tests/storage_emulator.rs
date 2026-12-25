@@ -45,7 +45,7 @@ meta = storage_metadata("{path}")
     let out = run_script_with_storage(&script, storage).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Bytes(vec![0, 255, 128, 10, 0]),
             Value::Str(path.clone()),
             Value::Str("application/octet-stream".to_string()),

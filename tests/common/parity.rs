@@ -71,7 +71,7 @@ set("{two}", {{"a-b": 9, "a.b": 8, profile: {{age: 1}}}})
   col("users/{run}/rows").order_by("a-b", "asc").get()[0]["__name__"]
 ]"#,
     );
-    let expected = Value::Array(vec![
+    let expected = Value::from(vec![
         Value::Str(one.clone()),
         Value::Str(one.clone()),
         Value::Str(one.clone()),
@@ -95,7 +95,7 @@ set("{collection}/2", {{name: "bob", created: timestamp(200), active: false}})
     );
     (
         script,
-        Value::Array(vec![Value::Int(2), Value::Int(1), Value::Int(1)]),
+        Value::from(vec![Value::Int(2), Value::Int(1), Value::Int(1)]),
     )
 }
 
@@ -135,13 +135,13 @@ set("{collection}/remove", {{"x.y": array_remove(["a"])}})
   get("{collection}/remove")["x.y"],
 ]"#
     );
-    let expected = Value::Array(vec![
+    let expected = Value::from(vec![
         Value::Int(1),
         Value::Int(2),
         Value::Int(3),
         Value::Int(4),
-        Value::Array(vec![Value::Int(2)]),
-        Value::Array(vec![]),
+        Value::from(vec![Value::Int(2)]),
+        Value::from(vec![]),
     ]);
     (script, expected)
 }
@@ -177,8 +177,8 @@ set("{collection}/r6", {{other: 1}})
   col("{collection}").where("age", ">=", 20).count(),
 ]"#
     );
-    let expected = Value::Array(vec![
-        Value::Array(vec![Value::Int(5), Value::Int(4)]),
+    let expected = Value::from(vec![
+        Value::from(vec![Value::Int(5), Value::Int(4)]),
         Value::Int(3),
         Value::Int(3),
         Value::Int(2),
@@ -213,7 +213,7 @@ set("users/{run}/rows/n5", {{v: 2, tags: [1, 2]}})
   col("users/{run}/rows").where("tags", "array_contains_any", [1]).where("tags", "array_contains_any", [2]).get().len(),
 ]"#
     );
-    let expected = Value::Array(vec![
+    let expected = Value::from(vec![
         Value::Int(3),
         Value::Int(3),
         Value::Int(3),
@@ -254,7 +254,7 @@ get("{path}")"#
                 "c" => Value::Int(20)
             }
         },
-        "z" => Value::Map(std::collections::BTreeMap::new())
+        "z" => Value::from(std::collections::BTreeMap::new())
     };
     (script, expected)
 }
@@ -267,9 +267,9 @@ pub fn value_validation_valid_write() -> (String, Value) {
 get("{path}")"#
     );
     let expected = map! {
-        "rows" => Value::Array(vec![
-            map! {"values" => Value::Array(vec![Value::Int(1), Value::Int(2)])},
-            map! {"values" => Value::Array(vec![Value::Int(3)])},
+        "rows" => Value::from(vec![
+            map! {"values" => Value::from(vec![Value::Int(1), Value::Int(2)])},
+            map! {"values" => Value::from(vec![Value::Int(3)])},
         ])
     };
     (script, expected)

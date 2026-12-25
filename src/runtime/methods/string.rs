@@ -120,7 +120,7 @@ pub fn eval_string_method(
                     parts.push(Value::Str(piece.to_string()));
                 }
             }
-            Ok(ExecFlow::Value(Value::Array(parts)))
+            Ok(ExecFlow::Value(Value::from(parts)))
         }
         "starts_with" => {
             let prefix = match args.first() {

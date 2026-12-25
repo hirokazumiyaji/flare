@@ -76,7 +76,7 @@ proptest! {
             .expect("in-memory get must succeed")
             .expect("document must exist");
 
-        prop_assert_eq!(retrieved, Value::Map(data));
+        prop_assert_eq!(retrieved, Value::from(data));
     }
 
     #[test]

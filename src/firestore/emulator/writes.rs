@@ -449,7 +449,7 @@ mod tests {
         // recursing without bound.
         let mut data = Value::Int(1);
         for _ in 0..20 {
-            data = Value::Map(BTreeMap::from([("n".to_string(), data)]));
+            data = Value::from(BTreeMap::from([("n".to_string(), data)]));
         }
         let op = WriteOp::Set {
             path: "users/deep".to_string(),
@@ -747,7 +747,7 @@ mod tests {
             BTreeMap::from([("__name__".to_string(), Value::Int(1))]),
             BTreeMap::from([(
                 "items".to_string(),
-                Value::Array(vec![Value::Array(vec![Value::Int(1)])]),
+                Value::from(vec![Value::from(vec![Value::Int(1)])]),
             )]),
         ];
         for data in cases {
@@ -918,7 +918,7 @@ mod tests {
             &[
                 WriteOp::Set {
                     path: "users/p".to_string(),
-                    data: BTreeMap::from([("a".to_string(), Value::Map(BTreeMap::new()))]),
+                    data: BTreeMap::from([("a".to_string(), Value::from(BTreeMap::new()))]),
                     merge: false,
                 },
                 WriteOp::Update {
@@ -959,7 +959,7 @@ mod tests {
             &[
                 WriteOp::Set {
                     path: "users/p".to_string(),
-                    data: BTreeMap::from([("a".to_string(), Value::Map(BTreeMap::new()))]),
+                    data: BTreeMap::from([("a".to_string(), Value::from(BTreeMap::new()))]),
                     merge: true,
                 },
                 WriteOp::Update {
@@ -1034,7 +1034,7 @@ mod tests {
                     ("a.b".to_string(), Value::Increment(1)),
                 ]),
             }],
-            Some(document([("a", Value::Map(BTreeMap::new()))])),
+            Some(document([("a", Value::from(BTreeMap::new()))])),
         );
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -1046,7 +1046,7 @@ mod tests {
     fn expanded_merge_set_nested_maps_validate_scalar_intermediates() {
         let nested_map = BTreeMap::from([(
             "a".to_string(),
-            Value::Map(BTreeMap::from([("b".to_string(), Value::Int(2))])),
+            Value::from(BTreeMap::from([("b".to_string(), Value::Int(2))])),
         )]);
         let expanded = expand_merge_set_writes(vec![WriteOp::Set {
             path: "users/dot".to_string(),
@@ -1068,9 +1068,9 @@ mod tests {
         // Existing parent is a Map, but its child is scalar.
         let nested_child = BTreeMap::from([(
             "a".to_string(),
-            Value::Map(BTreeMap::from([(
+            Value::from(BTreeMap::from([(
                 "b".to_string(),
-                Value::Map(BTreeMap::from([("c".to_string(), Value::Int(2))])),
+                Value::from(BTreeMap::from([("c".to_string(), Value::Int(2))])),
             )])),
         )]);
         let expanded = expand_merge_set_writes(vec![WriteOp::Set {
@@ -1083,7 +1083,7 @@ mod tests {
             &expanded,
             Some(document([(
                 "a",
-                Value::Map(BTreeMap::from([("b".to_string(), Value::Int(5))])),
+                Value::from(BTreeMap::from([("b".to_string(), Value::Int(5))])),
             )])),
         );
         assert_eq!(

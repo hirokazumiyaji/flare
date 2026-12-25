@@ -247,7 +247,7 @@ fn normal_recursion_and_loops_still_work() {
     let out = rt.run("[1, 2, 3, 4].map { |n| n * 2 }").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Int(4),
             Value::Int(6),
@@ -429,7 +429,7 @@ fn chain_nesting_is_released_between_sibling_expressions() {
     let value = flare::run_script(&src).unwrap();
     assert_eq!(
         value,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(20),
             Value::Int(20),
             Value::Int(20),
@@ -770,7 +770,7 @@ fn deeply_nested_expressions_within_the_parser_budget_still_evaluate() {
                 .unwrap();
             let mut expected = Value::Int(1);
             for _ in 0..60 {
-                expected = Value::Array(vec![expected]);
+                expected = Value::from(vec![expected]);
             }
             assert_eq!(out, expected);
 
@@ -849,8 +849,8 @@ fn embedding_entry_points_accept_limits() {
 fn value_depth_limit_is_inclusive_of_the_deepest_existing_level() {
     use flare::validate_value_limits;
     let leaf = Value::Int(1);
-    let one_deep = Value::Array(vec![leaf.clone()]);
-    let two_deep = Value::Array(vec![one_deep.clone()]);
+    let one_deep = Value::from(vec![leaf.clone()]);
+    let two_deep = Value::from(vec![one_deep.clone()]);
 
     // The root is depth 0, so `[1]` puts a leaf at depth 1 and is valid at a
     // limit of 1. Only a child that actually exists may push the depth over.
@@ -862,7 +862,7 @@ fn value_depth_limit_is_inclusive_of_the_deepest_existing_level() {
     // An empty container has no children, so it is valid even at a limit of
     // zero.
     assert_eq!(
-        validate_value_limits(&Value::Array(vec![]), Some(0), None).unwrap(),
+        validate_value_limits(&Value::from(vec![]), Some(0), None).unwrap(),
         0
     );
     assert_eq!(validate_value_limits(&leaf, Some(0), None).unwrap(), 0);
@@ -957,10 +957,10 @@ impl Firestore for SlowSuccessfulWrite {
         for op in writes {
             match op {
                 WriteOp::Set { path, data, .. } => {
-                    self.stored.insert(path, Value::Map(data));
+                    self.stored.insert(path, Value::from(data));
                 }
                 WriteOp::Update { path, data, .. } => {
-                    self.stored.insert(path, Value::Map(data));
+                    self.stored.insert(path, Value::from(data));
                 }
                 WriteOp::Delete { path } => {
                     self.stored.remove(&path);
@@ -1256,14 +1256,14 @@ fn string_method_edges_close_to_the_string_budget_are_unchanged() {
     );
     // Existing edge cases: no leading/trailing empties for an empty
     // separator, but they are kept for a non-empty one.
-    assert_eq!(rt.run("\"\".split(\"\")").unwrap(), Value::Array(vec![]));
+    assert_eq!(rt.run("\"\".split(\"\")").unwrap(), Value::from(vec![]));
     assert_eq!(
         rt.run("\"\".split(\",\")").unwrap(),
-        Value::Array(vec![Value::Str(String::new())])
+        Value::from(vec![Value::Str(String::new())])
     );
     assert_eq!(
         rt.run("\",a,\".split(\",\")").unwrap(),
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str(String::new()),
             Value::Str("a".to_string()),
             Value::Str(String::new()),
@@ -1355,7 +1355,7 @@ fn validate_value_limits_with_sizes_checks_bounds() {
     assert!(validate_value_limits_with_sizes(&leaf_bytes, None, None, None, Some(5)).is_err());
     assert!(validate_value_limits_with_sizes(&leaf_bytes, None, None, None, Some(20)).is_ok());
 
-    let nested = Value::Array(vec![Value::Str("toolarge".to_string())]);
+    let nested = Value::from(vec![Value::Str("toolarge".to_string())]);
     assert!(validate_value_limits_with_sizes(&nested, None, None, Some(4), None).is_err());
 }
 
@@ -1391,12 +1391,12 @@ fn uniq_and_flatten_do_not_consume_loop_iterations() {
 
     let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(0));
     let out = rt.run(&format!("{array}.uniq()")).unwrap();
-    assert_eq!(out, Value::Array(expected.clone()));
+    assert_eq!(out, Value::from(expected.clone()));
     assert_eq!(rt.usage().loop_iterations, 0);
 
     let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(0));
     let out = rt.run(&format!("{array}.flatten()")).unwrap();
-    assert_eq!(out, Value::Array(expected));
+    assert_eq!(out, Value::from(expected));
     assert_eq!(rt.usage().loop_iterations, 0);
 
     // Together more elements than the default budget has iterations (#563).
@@ -1481,7 +1481,7 @@ fn small_sorts_keep_their_ordering() {
     let out = rt.run("[3, 1, 2, 1].sort()").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(1),
             Value::Int(1),
             Value::Int(2),
@@ -1503,7 +1503,7 @@ fn small_sorts_keep_their_ordering() {
         .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("c".to_string()),
             Value::Str("a".to_string()),
             Value::Str("b".to_string()),
@@ -1527,10 +1527,10 @@ fn default_value_byte_budget_is_finite_and_covers_one_max_payload() {
 fn value_bytes_counts_strings_bytes_and_map_keys() {
     let mut map = std::collections::BTreeMap::new();
     map.insert("key".to_string(), Value::Str("value".to_string()));
-    let value = Value::Array(vec![
+    let value = Value::from(vec![
         Value::Str("abc".to_string()),
         Value::Bytes(vec![0; 4]),
-        Value::Map(map),
+        Value::from(map),
         Value::Int(1),
         Value::Bool(true),
     ]);
@@ -1547,11 +1547,11 @@ fn value_bytes_counts_strings_bytes_and_map_keys() {
 fn validate_value_limits_with_bytes_enforces_the_aggregate_budget() {
     use flare::validate_value_limits_with_bytes;
 
-    let nested = Value::Array(vec![Value::Str("toolarge".to_string())]);
+    let nested = Value::from(vec![Value::Str("toolarge".to_string())]);
     assert!(validate_value_limits_with_bytes(&nested, None, None, None, None, Some(8)).is_ok());
     assert!(validate_value_limits_with_bytes(&nested, None, None, None, None, Some(7)).is_err());
 
-    let map = Value::Map(std::collections::BTreeMap::from([(
+    let map = Value::from(std::collections::BTreeMap::from([(
         "key".to_string(),
         Value::Int(1),
     )]));
@@ -1605,7 +1605,7 @@ fn map_keys_count_toward_the_value_byte_budget() {
     let out = rt.run("{\"abcd\": 1}").unwrap();
     assert_eq!(
         out,
-        Value::Map(std::collections::BTreeMap::from([(
+        Value::from(std::collections::BTreeMap::from([(
             "abcd".to_string(),
             Value::Int(1)
         )]))
@@ -1624,21 +1624,21 @@ fn normal_arrays_and_maps_still_fit_the_value_byte_budget() {
     map.insert("name".to_string(), Value::Str("flare".to_string()));
     map.insert(
         "tags".to_string(),
-        Value::Array(vec![Value::Str("a".to_string()), b.clone()]),
+        Value::from(vec![Value::Str("a".to_string()), b.clone()]),
     );
-    assert_eq!(out, Value::Array(vec![b.clone(), b, Value::Map(map)]));
+    assert_eq!(out, Value::from(vec![b.clone(), b, Value::from(map)]));
 }
 
 #[test]
 fn value_nodes_counts_a_tree_iteratively() {
     use flare::value_nodes;
     assert_eq!(value_nodes(&Value::Int(1)), 1);
-    assert_eq!(value_nodes(&Value::Array(vec![])), 1);
-    let tree = Value::Array(vec![
+    assert_eq!(value_nodes(&Value::from(vec![])), 1);
+    let tree = Value::from(vec![
         Value::Int(1),
-        Value::Map(std::collections::BTreeMap::from([(
+        Value::from(std::collections::BTreeMap::from([(
             "k".to_string(),
-            Value::Array(vec![Value::Int(2), Value::Int(3)]),
+            Value::from(vec![Value::Int(2), Value::Int(3)]),
         )])),
     ]);
     // array root + Int + Map + nested Array + two Ints = 6.
@@ -1670,7 +1670,7 @@ fn array_and_map_literals_charge_nodes_per_element() {
     let mut ok_rt = runtime_with(limits);
     assert_eq!(
         ok_rt.run("a = range(0, 4)\n[a]").unwrap(),
-        Value::Array(vec![Value::Array(vec![
+        Value::from(vec![Value::from(vec![
             Value::Int(0),
             Value::Int(1),
             Value::Int(2),
@@ -1733,7 +1733,7 @@ fn bytes_to_array_rejects_over_budget_result_before_allocating() {
     // 3 bytes -> root + 3 Int leaves = 4 nodes, exactly at the limit.
     assert_eq!(
         rt.run("bytes(\"abc\").to_array()").unwrap(),
-        Value::Array(vec![Value::Int(97), Value::Int(98), Value::Int(99)])
+        Value::from(vec![Value::Int(97), Value::Int(98), Value::Int(99)])
     );
     // 4 bytes -> 5 nodes; reject before collecting the Vec.
     let err = rt.run("bytes(\"abcd\").to_array()").unwrap_err();

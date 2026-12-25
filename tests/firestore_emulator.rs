@@ -211,15 +211,15 @@ set("{b}", {{n: 2}})
         panic!("expected array");
     };
     assert_eq!(rows.len(), 5);
-    assert_eq!(rows[0], Value::Array(vec![Value::Str(a.clone())]));
-    assert_eq!(rows[1], Value::Array(vec![Value::Str(b.clone())]));
+    assert_eq!(rows[0], Value::from(vec![Value::Str(a.clone())]));
+    assert_eq!(rows[1], Value::from(vec![Value::Str(b.clone())]));
     assert_eq!(
         rows[2],
-        Value::Array(vec![Value::Str(a.clone()), Value::Str(b.clone())])
+        Value::from(vec![Value::Str(a.clone()), Value::Str(b.clone())])
     );
     // `>` / `<=` on `__name__` compare relative paths lexicographically (#406).
-    assert_eq!(rows[3], Value::Array(vec![Value::Str(b)]));
-    assert_eq!(rows[4], Value::Array(vec![Value::Str(a)]));
+    assert_eq!(rows[3], Value::from(vec![Value::Str(b)]));
+    assert_eq!(rows[4], Value::from(vec![Value::Str(a)]));
 }
 
 #[test]
@@ -312,7 +312,7 @@ set("{two}", {{"a-b": 9, "a.b": 8, profile: {{age: 1}}}})
     assert_parity_ok(
         &script,
         fs,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str(one.clone()),
             Value::Str(one.clone()),
             Value::Str(one.clone()),
@@ -492,7 +492,7 @@ fn emulator_order_by_existence_filter_and_max_query_results_boundary_table() {
             RuntimeLimits::default().with_max_query_results(budget),
         )
         .unwrap();
-        assert_eq!(out, Value::Array(vec![]), "limit(0) budget={budget}");
+        assert_eq!(out, Value::from(vec![]), "limit(0) budget={budget}");
     }
 
     for budget in [5_usize, 6] {
@@ -502,7 +502,7 @@ fn emulator_order_by_existence_filter_and_max_query_results_boundary_table() {
             RuntimeLimits::default().with_max_query_results(budget),
         )
         .unwrap();
-        assert_eq!(out, Value::Array(vec![]), "get budget={budget}");
+        assert_eq!(out, Value::from(vec![]), "get budget={budget}");
         let out = run_script_with_firestore_and_limits(
             &count_script,
             emulator().unwrap(),
@@ -606,7 +606,7 @@ col("{collection}").order_by("n", "desc").offset(1).limit(0).get()"#
             &script,
             || emulator().unwrap(),
             RuntimeLimits::default().with_max_query_results(max),
-            Value::Array(vec![]),
+            Value::from(vec![]),
         );
     }
 
@@ -677,7 +677,7 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
         RuntimeLimits::unlimited(),
     )
     .unwrap();
-    let expected = Value::Array(vec![Value::Str(expected_name.clone())]);
+    let expected = Value::from(vec![Value::Str(expected_name.clone())]);
     assert_eq!(bounded, expected);
     assert_eq!(unlimited, expected);
 
@@ -985,9 +985,9 @@ get("{path}")"#
         &source,
         fs,
         map! {
-            "rows" => Value::Array(vec![
-                map! {"values" => Value::Array(vec![Value::Int(1), Value::Int(2)])},
-                map! {"values" => Value::Array(vec![Value::Int(3)])},
+            "rows" => Value::from(vec![
+                map! {"values" => Value::from(vec![Value::Int(1), Value::Int(2)])},
+                map! {"values" => Value::from(vec![Value::Int(3)])},
             ])
         },
     );
@@ -1018,15 +1018,15 @@ rows = col("files/{run}/docs").where("payload", "==", bytes([0, 255])).get()
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Bytes(vec![0, 255]),
-            Value::Array(vec![
+            Value::from(vec![
                 Value::Bytes(vec![]),
                 Value::Bytes(vec![0, 127, 128, 255]),
             ]),
             map! {"checksum" => Value::Bytes(vec![1, 2])},
             Value::Int(1),
-            Value::Array(vec![
+            Value::from(vec![
                 Value::Str(format!("files/{run}/docs/a")),
                 Value::Str(format!("files/{run}/docs/c")),
                 Value::Str(format!("files/{run}/docs/b")),
@@ -1058,7 +1058,7 @@ get("{doc}")"#
         fs,
         map! {
             "owner" => Value::DocRef(flare::value::DocRef { path: owner.clone() }),
-            "tags" => Value::Array(vec![Value::DocRef(flare::value::DocRef { path: tag })]),
+            "tags" => Value::from(vec![Value::DocRef(flare::value::DocRef { path: tag })]),
             "meta" => map! {
                 "owner" => Value::DocRef(flare::value::DocRef { path: owner }),
             },
@@ -1201,7 +1201,7 @@ t = get("{path}")["ts"]
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(1), Value::Int(1), Value::Int(1)])
+        Value::from(vec![Value::Int(1), Value::Int(1), Value::Int(1)])
     );
 }
 
@@ -1374,7 +1374,7 @@ set("{collection}/2", {{name: "bob", created: timestamp(200), active: false}})
     assert_parity_ok(
         &script,
         fs,
-        Value::Array(vec![Value::Int(2), Value::Int(1), Value::Int(1)]),
+        Value::from(vec![Value::Int(2), Value::Int(1), Value::Int(1)]),
     );
 }
 
@@ -1440,7 +1440,7 @@ set("{collection}/missing", {{other: 1}})"#,
         } else {
             vec![Value::Str(format!("{collection}/{suffix}"))]
         };
-        expected.push(Value::Array(rows));
+        expected.push(Value::from(rows));
     }
     queries.push(format!(
         "col(\"{collection}\").where(\"v\", \"==\", nil).get().len()"
@@ -1457,7 +1457,7 @@ set("{collection}/missing", {{other: 1}})"#,
 
     let script = format!("{setup}\n[\n{}\n]", queries.join(",\n"));
     let out = run_script_with_firestore(&script, fs).unwrap();
-    assert_eq!(out, Value::Array(expected));
+    assert_eq!(out, Value::from(expected));
 }
 
 #[test]
@@ -1792,13 +1792,13 @@ set("{collection}/remove", {{"x.y": array_remove(["a"])}})
     assert_parity_ok(
         &script,
         fs,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(1),
             Value::Int(2),
             Value::Int(3),
             Value::Int(4),
-            Value::Array(vec![Value::Int(2)]),
-            Value::Array(vec![]),
+            Value::from(vec![Value::Int(2)]),
+            Value::from(vec![]),
         ]),
     );
 }
@@ -1859,7 +1859,7 @@ fn emulator_where_validates_nested_filter_string_sizes() {
             return;
         };
         let out = run_script_with_firestore(&script, fs).unwrap();
-        assert_eq!(out, Value::Array(vec![]));
+        assert_eq!(out, Value::from(vec![]));
     }
 
     let invalid_cases = [
@@ -2017,8 +2017,8 @@ set("{collection}/r6", {{other: 1}})
     assert_parity_ok(
         &script,
         fs,
-        Value::Array(vec![
-            Value::Array(vec![Value::Int(5), Value::Int(4)]),
+        Value::from(vec![
+            Value::from(vec![Value::Int(5), Value::Int(4)]),
             Value::Int(3),
             Value::Int(3),
             Value::Int(2),
@@ -2060,10 +2060,10 @@ set("{collection}/d3", {{n: 1}})
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Int(2),
-            Value::Array(vec![
+            Value::from(vec![
                 Value::Str(format!("{collection}/d2")),
                 Value::Str(format!("{collection}/d3")),
             ]),
@@ -2105,15 +2105,15 @@ r = col("{collection}").where("kind", "==", "match").where("active", ">", false)
   r.count(),
 ]"#
     );
-    let expected = Value::Array(vec![
+    let expected = Value::from(vec![
         Value::Int(2),
         Value::Int(2),
-        Value::Array(vec![Value::Str(format!("{collection}/b"))]),
-        Value::Array(vec![Value::Str(format!("{collection}/d"))]),
+        Value::from(vec![Value::Str(format!("{collection}/b"))]),
+        Value::from(vec![Value::Str(format!("{collection}/d"))]),
         Value::Int(2),
         Value::Int(2),
-        Value::Array(vec![Value::Str(format!("{collection}/a"))]),
-        Value::Array(vec![Value::Str(format!("{collection}/b"))]),
+        Value::from(vec![Value::Str(format!("{collection}/a"))]),
+        Value::from(vec![Value::Str(format!("{collection}/b"))]),
         Value::Int(2),
         Value::Int(2),
     ]);
@@ -2147,7 +2147,7 @@ set("{collection}/m", {{v: 2, tags: ["x"], active: true}})
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Int(2),
             Value::Int(1),
@@ -2176,7 +2176,7 @@ q = col("{collection}").order_by("n")
 [q.get().len(), q.count()]"#
     );
     let out = run_script_with_firestore(&script, fs).unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(1)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1), Value::Int(1)]));
 }
 
 #[test]
@@ -2201,9 +2201,9 @@ set("users/{run}/rows/other", {{kind: "skip", payload: "{payload}"}})
     // `map` は行ごとにブロックの値を 1 つ返すため、2 番目の要素は行の配列。
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(3),
-            Value::Array(vec![Value::Array(vec![
+            Value::from(vec![Value::from(vec![
                 Value::Str(format!("users/{run}/rows/m")),
                 Value::Int((32 * 1024) as i64),
             ])]),
@@ -2246,7 +2246,7 @@ set("users/{run}/rows/n5", {{v: 2, tags: [1, 2]}})
     assert_parity_ok(
         &script,
         fs,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(3),
             Value::Int(3),
             Value::Int(3),
@@ -2310,7 +2310,7 @@ fn emulator_query_encodes_doc_refs_and_ignores_external_references() {
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(1),
             Value::Int(1),
             Value::Int(1),
@@ -2462,12 +2462,12 @@ fn emulator_documented_values_and_direct_transforms_remain_writable() {
     assert!(matches!(fields.get("ts"), Some(Value::Timestamp(_))));
     assert_eq!(
         fields.get("tags"),
-        Some(&Value::Array(vec![
+        Some(&Value::from(vec![
             Value::Str("a".to_string()),
             Value::Str("b".to_string())
         ]))
     );
-    assert_eq!(fields.get("items"), Some(&Value::Array(vec![])));
+    assert_eq!(fields.get("items"), Some(&Value::from(vec![])));
     assert!(!fields.contains_key("remove_me"));
     assert_eq!(fields.get("count"), Some(&Value::Int(12)));
     assert!(matches!(
@@ -2515,8 +2515,8 @@ get("{path}")"#
         fs,
         map! {
             "n" => Value::Int(5),
-            "tags" => Value::Array(vec![Value::Str("b".to_string())]),
-            "removable" => Value::Array(vec![]),
+            "tags" => Value::from(vec![Value::Str("b".to_string())]),
+            "removable" => Value::from(vec![]),
         },
     );
 }

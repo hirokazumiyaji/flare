@@ -61,7 +61,7 @@ fn token_fields_project_redacted_values() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::RedactedToken("id_token"),
             Value::RedactedToken("refresh_token"),
             Value::Str("tokens@example.com".to_string()),

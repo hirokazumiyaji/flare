@@ -25,7 +25,7 @@ Storage.upload("avatars/alice", bytes([1, 2]), content_type: "application/octet-
 
     assert_eq!(
         result,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("alice@example.com".into()),
             Value::Str("alice@example.com".into()),
             Value::Int(1),

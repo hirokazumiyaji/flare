@@ -101,7 +101,7 @@ pub fn builtin_array(
     _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    Ok(ExecFlow::Value(Value::Array(args)))
+    Ok(ExecFlow::Value(Value::from(args)))
 }
 
 pub fn builtin_range(
@@ -157,7 +157,7 @@ pub fn builtin_range(
             cur = cur.checked_add(step).ok_or("range overflow")?;
         }
     }
-    Ok(ExecFlow::Value(Value::Array(items)))
+    Ok(ExecFlow::Value(Value::from(items)))
 }
 
 pub fn builtin_len(

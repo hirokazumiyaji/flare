@@ -190,7 +190,7 @@ impl AuthUser {
         if let Some(provider_id) = &self.provider_id {
             map.insert("providerId".to_string(), Value::Str(provider_id.clone()));
         }
-        Value::Map(map)
+        Value::from(map)
     }
 }
 

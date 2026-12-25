@@ -828,7 +828,7 @@ impl Evaluator<'_> {
                 flow @ ExecFlow::Return(_) => return Ok(flow),
             }
         }
-        Ok(ExecFlow::Value(Value::Map(out)))
+        Ok(ExecFlow::Value(Value::from(out)))
     }
 
     fn eval_array_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
@@ -849,7 +849,7 @@ impl Evaluator<'_> {
                 flow @ ExecFlow::Return(_) => return Ok(flow),
             }
         }
-        Ok(ExecFlow::Value(Value::Array(out)))
+        Ok(ExecFlow::Value(Value::from(out)))
     }
 
     fn eval_index_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
@@ -1042,7 +1042,7 @@ impl Evaluator<'_> {
                         None => Value::Nil,
                     },
                 );
-                let err_val = Value::Map(err_map);
+                let err_val = Value::from(err_map);
 
                 let scope = ScopeGuard::block(self);
                 if let Some(param) = err_param {

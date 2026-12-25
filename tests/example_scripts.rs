@@ -12,14 +12,14 @@ fn runs_example_scripts_successfully() {
         ),
         (
             "examples/scripts/04_timestamp.fl",
-            Value::Array(vec![Value::Int(1769871600), Value::Int(1769871660)]),
+            Value::from(vec![Value::Int(1769871600), Value::Int(1769871660)]),
         ),
         (
             "examples/scripts/06_array_ops.fl",
             Value::Map(
                 [(
                     "tags".to_string(),
-                    Value::Array(vec![
+                    Value::from(vec![
                         Value::Str("b".to_string()),
                         Value::Str("c".to_string()),
                     ]),
@@ -38,11 +38,11 @@ fn runs_example_scripts_successfully() {
         ),
         (
             "examples/scripts/10_iteration.fl",
-            Value::Array(vec![Value::Int(2), Value::Int(4), Value::Int(6)]),
+            Value::from(vec![Value::Int(2), Value::Int(4), Value::Int(6)]),
         ),
         (
             "examples/scripts/11_storage_crud.fl",
-            Value::Array(vec![
+            Value::from(vec![
                 Value::Bytes(vec![0, 255, 128, 10]),
                 Value::Str("application/octet-stream".to_string()),
                 Value::Int(4),
@@ -50,7 +50,7 @@ fn runs_example_scripts_successfully() {
         ),
         (
             "examples/scripts/12_all_services.fl",
-            Value::Array(vec![
+            Value::from(vec![
                 Value::Bool(true),
                 Value::Str("all-services@example.com".to_string()),
                 Value::Bytes(b"flare".to_vec()),

@@ -1710,7 +1710,7 @@ mod tests {
         };
         let cases = [
             (QueryOp::Eq, ref_value()),
-            (QueryOp::In, Value::Array(vec![ref_value()])),
+            (QueryOp::In, Value::from(vec![ref_value()])),
             (QueryOp::ArrayContains, ref_value()),
         ];
         for (op, value) in cases {

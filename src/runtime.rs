@@ -472,7 +472,7 @@ pub(crate) fn validate_path(path: &str, collection: bool) -> Result<(), Box<dyn 
 pub(crate) fn wrap_doc(path: &str, doc: &BTreeMap<String, Value>) -> Value {
     let mut out = doc.clone();
     out.insert("__name__".to_string(), Value::Str(path.to_string()));
-    Value::Map(out)
+    Value::from(out)
 }
 
 /// Convert an array index to the host index type. Generic over `T` so a test
