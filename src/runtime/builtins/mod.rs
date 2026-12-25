@@ -429,7 +429,7 @@ pub const BUILTIN_SPECS: [BuiltinSpec; 45] = {
             "yaml_parse",
             CallContract::exact(1),
             None,
-            codecs::builtin_yaml_parse,
+            yaml::builtin_yaml_parse,
         ),
         spec(
             Some(YAML),

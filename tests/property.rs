@@ -272,7 +272,7 @@ proptest! {
     #[test]
     fn yaml_parse_reads_what_yaml_generate_writes(
         value in arb_json_with(
-            "(~|null|true|[0-9]e9|0x1|[-?:,\\[\\]{}#&*!|>'\"%@`.+01a\u{e9} \n\t\r\u{1}\u{85}\u{a0}\u{2028}\u{feff}\u{1f600}]){0,4}",
+            "(<<|~|null|true|[0-9]e9|0x1|[-?:,\\[\\]{}#&*!|>'\"%@`.+01a\u{e9} \n\t\r\u{1}\u{85}\u{a0}\u{2028}\u{feff}\u{1f600}]){0,4}",
         ),
     ) {
         let io = InMemoryIo::new();

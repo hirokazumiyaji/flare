@@ -1274,6 +1274,66 @@ data["merged"]
 }
 
 #[test]
+fn yaml_parse_follows_yaml_1_2() {
+    let parse = |text: &str| {
+        let io = InMemoryIo::new();
+        io.insert("text", text);
+        let script = r#"
+yaml = File.read("text")
+try { JSON.generate(YAML.parse(yaml)) } rescue |e| { e.message }"#;
+        run_script_with_services(script, Services::in_memory().with_io(io)).unwrap()
+    };
+    for (text, expected) in [
+        ("", "null"),
+        ("[0x1F, 0o17, 0b11, +1, -0x10]", "[31,15,3,1,-16]"),
+        (
+            "[017, 1_000, 12:30, yes, inf]",
+            r#"["017","1_000","12:30","yes","inf"]"#,
+        ),
+        ("[!!str 1, !!int '1', !mine 1]", r#"["1",1,1]"#),
+        // A name is text, as it is written.
+        (
+            "{1.10: a, 0x10: b, ~: c, 99999999999999999999: d}",
+            r#"{"1.10":"a","16":"b","99999999999999999999":"d","null":"c"}"#,
+        ),
+        // Only a plain `<<` merges, and what stands in the mapping itself wins.
+        (
+            "{<<: {a: 1, b: 2}, b: 3, <<: [{a: 4, c: 5}]}",
+            r#"{"a":1,"b":3,"c":5}"#,
+        ),
+        (r#"{"<<": {a: 1}}"#, r#"{"<<":{"a":1}}"#),
+        ("{!!str <<: {a: 1}}", r#"{"<<":{"a":1}}"#),
+        (
+            "{<<: 1}",
+            "YAML.parse error: merge key << value must be a mapping or sequence of mappings, got Int",
+        ),
+        // An alias means the last anchor before it, also in a name.
+        ("[&x 1, *x, &x 2, *x]", "[1,1,2,2]"),
+        ("{&x a: &y [1], *x : *y}", r#"YAML.parse error: duplicate map key "a""#),
+        ("[{&x <<: {a: 1}}, *x]", r#"[{"a":1},"<<"]"#),
+        (
+            "&x [*x]",
+            "YAML.parse error: a value cannot contain an alias to itself",
+        ),
+        // A block has the line breaks that the text has.
+        ("|\n  a", r#""a""#),
+        ("|\n  a\n", r#""a\n""#),
+        ("|+\n  a\n\n", r#""a\n\n""#),
+        (
+            "a: 1\n---\nb: 2",
+            "YAML.parse error: a second document is not allowed",
+        ),
+        ("!!int x", r#"YAML.parse error: "x" is not a valid !!int"#),
+        (
+            "a: b: c",
+            "YAML.parse error: mapping values are not allowed in this context at line 1 column 5",
+        ),
+    ] {
+        assert_eq!(parse(text), Value::from(expected), "{text}");
+    }
+}
+
+#[test]
 fn yaml_parse_rejects_complex_mapping_keys_without_debug_output() {
     let cases = [
         (r#"YAML.parse("? [a, b]\n: 1\n")"#, "Sequence", "Sequence ["),
@@ -1345,7 +1405,7 @@ fn yaml_parse_rejects_float_and_out_of_range_numbers() {
         ),
         (
             r#"YAML.parse("a: 1e3")"#,
-            "YAML.parse error: number 1000.0 is not an integer (Float is unsupported)",
+            "YAML.parse error: number 1e3 is not an integer (Float is unsupported)",
         ),
         (
             r#"YAML.parse("a: 9223372036854775808")"#,
@@ -1409,8 +1469,6 @@ fn codec_parse_keeps_integers_as_int() {
     );
 }
 
-/// Contract for a serde_yaml replacement that drops unsafe-libyaml.
-/// Keep these observables when swapping the YAML crate.
 #[test]
 fn yaml_edge_roundtrip_contract() {
     let script = r#"
@@ -1696,8 +1754,7 @@ fn json_parse_rejects_huge_flat_array_before_building_dom() {
     );
 }
 
-/// serde_yaml replays alias events, so a budget that charges per emitted
-/// scalar stops anchor/alias amplification before the DOM exists.
+/// An alias costs what the value costs that it stands for.
 #[test]
 fn yaml_parse_rejects_alias_amplification_before_building_dom() {
     let anchored = "a".repeat(4096);

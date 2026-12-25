@@ -757,7 +757,7 @@ The generic synchronous `Firestore` trait cannot forcibly interrupt arbitrary im
 
 The following are explicitly **unsupported**. Do not implement them or imply support in the README.
 
-- Float (numbers are Int only). `JSON.parse` / `YAML.parse` reject non-integer number syntax (for example `1.5` or `1e3`) and integer values outside the 64-bit signed range with a positioned parse error instead of producing an `Opaque` value; §17.2 states the codec number rule and YAML's underlying 128-bit parsing limit.
+- Float (numbers are Int only). `JSON.parse` / `YAML.parse` reject non-integer number syntax (for example `1.5` or `1e3`) and integer values outside the 64-bit signed range with a positioned parse error instead of producing an `Opaque` value (§17.2).
 - Authenticated access to production Firestore
 - Authenticated access to production Cloud Storage (automatic ID token acquisition, OAuth, etc.). The emulator client accepts an explicit bearer token option for testing; without one, requests are unauthenticated and governed by local rules.
 - **Connecting to production Firebase Authentication** (`AuthEmulator` supports only the local emulator)
@@ -854,17 +854,19 @@ Data codecs operate purely in memory and remain available even when `Unavailable
 
 Numbers follow the Int-only rule (§14). `JSON.parse` and `YAML.parse` return `Value::Int` only for integer values that fit in a 64-bit signed integer, and `-0` parses as `Int(0)`. Errors are positioned at the `JSON.parse` / `YAML.parse` call site:
 
-- Float syntax (a JSON number token containing `.`, `e`, or `E`, or a YAML scalar resolved as a float, such as `1.5` or `1e3`) fails with `JSON.parse error: number 1.5 is not an integer (Float is unsupported)` / `YAML.parse error: ...`. JSON keeps arbitrary-precision integer tokens exactly; exponent spelling may be normalized (`1e3` is reported as `1e+3`).
-- Integers outside the `i64` range fail with `JSON.parse error: number -9223372036854775809 is out of range for Int` / `YAML.parse error: ...`. JSON classifies the number token itself, so every integer token outside `i64` gets this error. YAML uses the same wording for positive `u64` values above `i64::MAX` and for the `u128` / `i128` integer errors raised while deserializing larger integers; integers too large for 128-bit handling are resolved as floats by `serde_yaml` and report the float error instead.
+- Float syntax (a JSON number token containing `.`, `e`, or `E`, or a YAML scalar resolved as a float, such as `1.5` or `1e3`) fails with `JSON.parse error: number 1.5 is not an integer (Float is unsupported)` / `YAML.parse error: ...`. YAML reports the number as it is written; JSON may normalize the exponent (`1e3` is reported as `1e+3`).
+- Integers outside the `i64` range fail with `JSON.parse error: number -9223372036854775809 is out of range for Int` / `YAML.parse error: ...`.
 
 Neither codec returns `Opaque` for a number; `Opaque` is reserved for emulator reads (§3).
+
+`YAML.parse` reads one document of YAML 1.2; a second one is an error. A plain scalar means what the core schema says: `null`, `~`, or no text at all is nil, `true` and `false` are Bool, and decimal, `0x`, and `0o` numbers are Int, as are binary ones (`0b`), which the schema lacks. Any other plain scalar is text, for example `yes`, `017`, `1_000`, or `2026-12-25`. An alias stands for the last value before it that has an anchor of that name. A syntax error names the line and the column in the document: `YAML.parse error: mapping values are not allowed in this context at line 1 column 5`.
 
 Codec conversion errors name the flare type of unsupported values, for example `cannot convert Function to JSON` or `cannot convert Function to YAML`; they do not include Rust `Debug` representations of internal values.
 
 Flare maps are keyed by strings, while YAML mappings accept arbitrary keys. `YAML.parse` converts mapping keys with these rules:
 
 - String keys keep their content.
-- Scalar Boolean, number, and null keys use their YAML spelling: `true`, `false`, the number's text, and `null`.
+- Boolean, integer, and null keys become `true`, `false`, the decimal number, and `null`. A number that Int cannot hold is no error in a key: `1.10` keeps its text.
 - A tagged key is decoded from the tag's value; the tag itself is ignored, matching tagged values elsewhere in the document.
 - Sequence and mapping keys have no string form and produce `YAML.parse error: unsupported mapping key of type Sequence` or `... of type Mapping`.
 
@@ -874,7 +876,7 @@ Keys that collide after conversion, such as the number `1` and the string `"1"`,
 
 `JSON.parse` applies the same rule: a repeated object key at any depth is `JSON.parse error: duplicate map key "a"`, so importing a JSON document cannot silently drop a repeated field.
 
-`YAML.parse` applies the YAML 1.1 merge key (`<<`): the value is either a single mapping or a sequence of mappings, whose entries are merged into the containing mapping with "first source wins" inside the sequence, and with any explicit key on the containing mapping overriding every merged value regardless of its position relative to `<<`. Merged entries are already charged to `max_value_depth` / `max_value_nodes` / `max_value_bytes` as the aliased value is deserialized. Using `<<` with a value that is not a mapping or a sequence of mappings fails with `YAML.parse error: merge key << value must be a mapping or sequence of mappings, got <Type>`.
+`YAML.parse` applies the YAML 1.1 merge key (`<<`): the value is either a single mapping or a sequence of mappings, whose entries are merged into the containing mapping with "first source wins" inside the sequence, and with any explicit key on the containing mapping overriding every merged value regardless of its position relative to `<<`. Only a plain `<<` merges; in quotes, or with the tag `!!str`, it is a key like any other. Using `<<` with a value that is not a mapping or a sequence of mappings fails with `YAML.parse error: merge key << value must be a mapping or sequence of mappings, got <Type>`.
 
 `CSV.generate` writes each cell through the same scalar conversion for Map-row and Array-row inputs. `Str` passes through unchanged; `Nil` is the empty string; `Int` and `Bool` use their `to_string` form; `Timestamp` emits the RFC 3339 spelling that `JSON.generate` uses; and `DocRef`, `CollectionRef`, and `CollectionGroupRef` emit their path or id. Composite or binary cells (`Array`, `Map`, `Bytes`, and any other non-scalar value) fail with `cannot convert <Type> to CSV` instead of writing a flare `inspect` representation into the output.
 
@@ -882,6 +884,6 @@ Every record must have as many fields as the first one, which is the header row 
 
 `JSON.parse`, `CSV.parse`, and `YAML.parse` all strip one leading UTF-8 BOM (`U+FEFF`) before parsing, matching the script reader (§2) so files produced by Windows editors round-trip without a decode error.
 
-`JSON.parse` and `YAML.parse` build the resulting `Value` as a streaming deserializer visits each event, charging `max_value_depth`, `max_value_nodes`, and `max_value_bytes` while the parse runs. A payload that crosses a budget is rejected before the full DOM is allocated; for `YAML.parse` this also stops anchor / alias amplification, because serde_yaml replays each alias as a fresh event stream and every event is charged separately. Exceeding a budget is a positioned, uncatchable `BudgetError` with the same message as for any other value: `value node limit exceeded (max N)`, `value nesting limit exceeded (max N)`, or `value byte limit exceeded (max N)`.
+`JSON.parse` and `YAML.parse` build the resulting `Value` as a streaming deserializer visits each event, charging `max_value_depth`, `max_value_nodes`, and `max_value_bytes` while the parse runs. A payload that crosses a budget is rejected before the full DOM is allocated; for `YAML.parse` this also stops anchor / alias amplification, because an alias costs as much as the value that it stands for. Exceeding a budget is a positioned, uncatchable `BudgetError` with the same message as for any other value: `value node limit exceeded (max N)`, `value nesting limit exceeded (max N)`, or `value byte limit exceeded (max N)`.
 
-A document may also nest only as deeply as the native stack has room for: 4 KiB for each level, on top of the 512 KiB reserve (§13). That is about 1,900 levels with an 8 MiB stack, and 128 where the runtime cannot tell the size of the stack. Beyond that, `JSON.parse` fails with `native stack limit exceeded`, also with `RuntimeLimits::unlimited()`: a trusted script may still read a document from elsewhere. `YAML.parse` always stops at 128 levels.
+A document may also nest only as deeply as the native stack has room for: 4 KiB for each level, on top of the 512 KiB reserve (§13). That is about 1,900 levels with an 8 MiB stack, and 128 where the runtime cannot tell the size of the stack. Beyond that, `JSON.parse` and `YAML.parse` fail with `native stack limit exceeded`, also with `RuntimeLimits::unlimited()`: a trusted script may still read a document from elsewhere.

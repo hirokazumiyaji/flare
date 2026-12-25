@@ -1,8 +1,10 @@
 //! The YAML codec.
 
 mod generate;
+mod parse;
 
 pub use generate::builtin_yaml_generate;
+pub use parse::builtin_yaml_parse;
 
 use crate::value::Value;
 

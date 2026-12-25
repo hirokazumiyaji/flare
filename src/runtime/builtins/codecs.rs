@@ -29,7 +29,7 @@ fn map_csv_error(e: csv::Error) -> Box<dyn Error> {
 
 /// Counts a document against the limits while it is read, so that a short text
 /// cannot build a huge value (§13, §17.2).
-struct ParseBudget {
+pub(super) struct ParseBudget {
     total: TreeBudget,
     depth: usize,
     max_depth: Option<usize>,
@@ -42,7 +42,7 @@ struct ParseBudget {
 }
 
 impl ParseBudget {
-    fn new(limits: &RuntimeLimits) -> Self {
+    pub(super) fn new(limits: &RuntimeLimits) -> Self {
         Self {
             total: TreeBudget::new(limits.value_cost()),
             depth: 0,
@@ -54,7 +54,7 @@ impl ParseBudget {
     }
 
     /// Count a complete value at the current depth.
-    fn value(&mut self, value: &Value) -> Result<(), Box<dyn Error>> {
+    pub(super) fn value(&mut self, value: &Value) -> Result<(), Box<dyn Error>> {
         let measure = Measure::of(value);
         let depth = self.depth.saturating_add(measure.depth);
         if let Some(max) = self.max_depth.filter(|max| depth > *max) {
@@ -69,18 +69,18 @@ impl ParseBudget {
     }
 
     /// Count an array or a Map. The values up to `leave` are inside it.
-    fn enter(&mut self) -> Result<(), Box<dyn Error>> {
+    pub(super) fn enter(&mut self) -> Result<(), Box<dyn Error>> {
         // Without its content it costs what any single value costs.
         self.value(&Value::Nil)?;
         self.depth += 1;
         Ok(())
     }
 
-    fn leave(&mut self) {
+    pub(super) fn leave(&mut self) {
         self.depth -= 1;
     }
 
-    fn key(&mut self, key: &str) -> Result<(), Box<dyn Error>> {
+    pub(super) fn key(&mut self, key: &str) -> Result<(), Box<dyn Error>> {
         self.total.charge(ValueCost {
             nodes: 0,
             bytes: key.len(),
@@ -796,26 +796,6 @@ pub fn builtin_csv_generate(
     let result = Value::from(text);
     validate_value_budget(rt, &result)?;
     Ok(ExecFlow::Value(result))
-}
-
-pub fn builtin_yaml_parse(
-    rt: &mut Evaluator<'_>,
-    args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
-    _block: Option<&Block>,
-) -> Result<ExecFlow, Box<dyn Error>> {
-    let text = expect_string(args.first())?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut budget = ParseBudget::new(&rt.state.limits);
-    let seed = ValueSeed {
-        budget: &mut budget,
-        kind: CodecKind::Yaml,
-    };
-    let deserializer = serde_yaml::Deserializer::from_str(text);
-    let val = seed
-        .deserialize(deserializer)
-        .map_err(|e| codec_parse_error(CodecKind::Yaml, e, &mut budget))?;
-    Ok(ExecFlow::Value(val))
 }
 
 /// Normalizes a serde error back to flare's codec wording. Visitor errors
