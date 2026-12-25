@@ -866,7 +866,7 @@ Neither codec returns `Opaque` for a number; `Opaque` is reserved for emulator r
 
 `YAML.parse` reads one document of YAML 1.2; a second one is an error. A plain scalar means what the core schema says: `null`, `~`, or no text at all is nil, `true` and `false` are Bool, and decimal, `0x`, and `0o` numbers are Int, as are binary ones (`0b`), which the schema lacks. Any other plain scalar is text, for example `yes`, `017`, `1_000`, or `2026-12-25`. An alias stands for the last value before it that has an anchor of that name.
 
-`JSON.generate` and `YAML.generate` write some values that the formats have no form for: a Timestamp as RFC 3339 text, a reference as its path or id, Bytes as an array of numbers from 0 to 255, `array_union(...)` and `array_remove(...)` as an array, and an AuthSession as its user. Any other value fails with its type, for example `cannot convert Function to JSON` or `cannot convert QueryRef to YAML`.
+`JSON.generate` and `YAML.generate` write some values that the formats have no form for: a Timestamp as RFC 3339 text, a reference as its path or id, Bytes as an array of numbers from 0 to 255, `array_union(...)` and `array_remove(...)` as an array, an AuthSession as its user, one of its tokens as the name of the token (`id_token`), and an `Opaque` value as the text that `puts` shows. Any other value fails with its type, for example `cannot convert Function to JSON` or `cannot convert QueryRef to YAML`.
 
 Flare maps are keyed by strings, while YAML mappings accept arbitrary keys. `YAML.parse` converts mapping keys with these rules:
 
@@ -877,7 +877,7 @@ Flare maps are keyed by strings, while YAML mappings accept arbitrary keys. `YAM
 
 Keys that collide after conversion, such as the number `1` and the string `"1"`, produce `YAML.parse error: duplicate map key "1"`.
 
-`YAML.generate` writes block style. It quotes a string, also as a key, only where a reader could take it for something else, for example `'null'`, `'0x1F'`, `'017'`, or `'<<'`, so converted keys stay strings. A string with line breaks becomes a literal block (`|`). Characters that YAML cannot hold as they are, such as control characters, are escaped in double quotes.
+`YAML.generate` writes block style. It quotes a string, also as a key, only where a reader of YAML 1.2 could take it for something else, for example `'null'`, `'0x1F'`, `'017'`, or `'<<'`, so converted keys stay strings. The readers of Ruby and Python follow YAML 1.1, which has more rules: they take the strings `no`, `1_000`, `12:30`, and `2026-12-26` for a Boolean, two numbers, and a date. A string with line breaks becomes a literal block (`|`). Characters that YAML cannot hold as they are, such as control characters, are escaped in double quotes.
 
 `JSON.parse` applies the same rule: a repeated object key at any depth is `JSON.parse error: duplicate map key "a"`, so importing a JSON document cannot silently drop a repeated field.
 
