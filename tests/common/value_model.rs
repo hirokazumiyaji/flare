@@ -77,7 +77,8 @@ pub fn arb_input() -> impl Strategy<Value = Input> {
 }
 
 impl Input {
-    pub fn variables(&self) -> [(&'static str, Value); 11] {
+    pub fn variables(&self) -> [(&'static str, Value); 12] {
+        let json = to_json(&array(self.a.clone()));
         [
             ("a", Value::from(self.a.clone())),
             ("b", Value::from(self.b.clone())),
@@ -89,7 +90,8 @@ impl Input {
             ("i", int(self.i)),
             ("j", int(self.j)),
             ("p", Value::Bool(self.p)),
-            ("u", to_json(&array(self.a.clone())).to_string().into()),
+            ("u", json.to_string().into()),
+            ("v", format!("[&x {json}, *x]").into()),
         ]
     }
 }
@@ -258,6 +260,11 @@ pub const EXPRESSIONS: &[Expression] = &[
     ("s.ends_with(t)", |x| Value::Bool(x.s.ends_with(&x.t))),
     ("s.contains(t)", |x| Value::Bool(x.s.contains(&x.t))),
     ("JSON.parse(u)", |x| array(x.a.clone())),
+    ("YAML.parse(u)", |x| array(x.a.clone())),
+    ("YAML.parse(v)", |x| {
+        let a = Value::from(x.a.clone());
+        array([a.clone(), a])
+    }),
     ("JSON.generate(m, pretty: p)", |x| {
         let json = to_json(&x.m.clone().into());
         let pretty = serde_json::to_string_pretty(&json).unwrap();

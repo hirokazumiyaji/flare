@@ -67,16 +67,7 @@ feature-depth = 1
 [advisories]
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
-ignore = [
-    # Direct dep: serde_yaml 0.9 (YAML.parse / YAML.generate Value DOM).
-    # Transitive only: unsafe-libyaml (no other crate pulls it; not via SDK).
-    # Recheck when Cargo.lock changes serde_yaml or drops unsafe-libyaml.
-    # Remove when `cargo tree -i unsafe-libyaml` is empty and
-    # `cargo deny check advisories` passes without this id.
-    # Behavior gate: yaml_parse_and_generate, yaml_edge_roundtrip_contract
-    # in tests/io_and_formats.rs.
-    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml via direct serde_yaml; remove once serde_yaml is replaced and unsafe-libyaml leaves the lockfile" },
-]
+ignore = []
 
 [licenses]
 # List of explicitly allowed licenses
