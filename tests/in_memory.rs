@@ -3251,6 +3251,39 @@ fn inspect_and_to_s_follow_ruby_style() {
 }
 
 #[test]
+fn inspect_shows_every_kind_of_value() {
+    for (source, shown) in [
+        ("nil", "nil"),
+        ("false", "false"),
+        ("[-7]", "[-7]"),
+        ("[]", "[]"),
+        ("{}", "{}"),
+        ("[[], {}, [1, nil]]", "[[], {}, [1, nil]]"),
+        (
+            r##"{"a\"\#{b}": "\\\r\t#"}"##,
+            r##"{"a\"\#{b}" => "\\\r\t#"}"##,
+        ),
+        ("bytes([0, 35]).to_str()", r##""\u{0000}#""##),
+        ("timestamp(5)", "Timestamp(5)"),
+        (r#"bytes("ab")"#, "Bytes(6162)"),
+        ("server_timestamp()", "ServerTimestamp"),
+        ("delete_field()", "DeleteField"),
+        ("increment(-1)", "Increment(-1)"),
+        ("array_union([])", "ArrayUnion([])"),
+        ("array_union([1, [2]])", "ArrayUnion([1, [2]])"),
+        ("array_remove([])", "ArrayRemove([])"),
+        (r#"array_remove(["x", {}])"#, r#"ArrayRemove(["x", {}])"#),
+        ("JSON", "JSON"),
+        (r#"col("users").limit(1)"#, "#<QueryRef>"),
+        ("fn f() { 1 }\nf", "<func>"),
+    ] {
+        assert_eq!(run_script(source).unwrap().inspect(), shown, "{source}");
+        let text = run_script(&format!("{source}.inspect()")).unwrap();
+        assert_eq!(text, Value::from(shown), "{source}");
+    }
+}
+
+#[test]
 fn delete_field_removes_fields_via_update_and_merge_set() {
     // emulator テスト(emulator_delete_field_and_increment_match_in_memory)と
     // 同じケース。update / merge set でフィールドを削除できる。

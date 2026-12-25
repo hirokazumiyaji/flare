@@ -49,7 +49,7 @@ pub fn builtin_inspect(
     let val = &args[0];
     let max = rt.limits.max_string_bytes.unwrap_or(usize::MAX);
     let s = val
-        .inspect_bounded(usize::MAX, max)
+        .inspect_bounded(max)
         .map_err(|limit| BudgetError::new(format!("string size limit exceeded (max {limit})")))?;
     let res = Value::from(s);
     rt.check_value(&res)?;
