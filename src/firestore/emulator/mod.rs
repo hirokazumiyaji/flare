@@ -18,7 +18,7 @@ use gcloud_sdk::google::firestore::v1::{
 };
 use gcloud_sdk::tonic::{Code, Request};
 
-use super::{parse_query_field_path, Firestore, PreparedQuery, QueryCandidates, WriteOp};
+use super::{parse_query_field_path, Firestore, Page, PreparedQuery, QueryCandidates, WriteOp};
 use crate::value::{DocRef, QueryFilter, QueryOp, QueryRef, QuerySource, Value};
 
 const COUNT_ALIAS: &str = "all";
@@ -404,7 +404,7 @@ impl Firestore for FirestoreEmulator {
 
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
         let prepared = PreparedQuery::new(query)?;
-        self.matches(ServerQuery::new(self, query)?, &prepared, usize::MAX)
+        self.matches(ServerQuery::new(self, query)?, &prepared)
     }
 
     fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
@@ -417,7 +417,7 @@ impl Firestore for FirestoreEmulator {
         }
         let mut server_query = ServerQuery::new(self, query)?;
         push_path_page(query, &mut server_query.query)?;
-        self.matches(server_query, &prepared, usize::MAX)
+        self.matches(server_query, &prepared)
     }
 
     fn run_query_bounded(
@@ -429,8 +429,15 @@ impl Firestore for FirestoreEmulator {
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
-        let matches = self.matches(ServerQuery::new(self, query)?, &prepared, max_results)?;
-        Ok(prepared.page(matches))
+        let mut page = Page::new(&prepared);
+        self.for_each_match(
+            "query",
+            ServerQuery::new(self, query)?,
+            &prepared,
+            max_results,
+            |path, fields| page.push(path, fields),
+        )?;
+        Ok(page.finish())
     }
 
     /// Apply `RuntimeLimits::backend_timeout` to every subsequent RPC.
@@ -788,17 +795,14 @@ impl FirestoreEmulator {
         &self,
         server_query: ServerQuery,
         prepared: &PreparedQuery,
-        max_results: usize,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
         let mut matches = Vec::new();
         self.for_each_match(
             "query",
             server_query,
             prepared,
-            max_results,
-            |path, fields| {
-                matches.push((path, fields));
-            },
+            usize::MAX,
+            |path, fields| matches.push((path, fields)),
         )?;
         Ok(matches)
     }

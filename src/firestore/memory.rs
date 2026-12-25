@@ -3,7 +3,7 @@ use std::error::Error;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::{validate_write_op, within_budget, Firestore, PreparedQuery, QueryCandidates, WriteOp};
+use super::{validate_write_op, Firestore, PreparedQuery, QueryCandidates, WriteOp};
 use crate::domain::memory::{document_bytes, MemoryShare, SharedByteBudget};
 use crate::value::{QueryRef, Timestamp, Value};
 
@@ -123,8 +123,7 @@ impl Firestore for InMemoryFirestore {
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
-        let matches = within_budget(self.matches(&prepared), max_results);
-        let page = prepared.page(matches.collect::<Result<_, _>>()?);
+        let page = prepared.page(self.matches(&prepared), max_results)?;
         Ok(page
             .into_iter()
             .map(|(path, doc)| (path.clone(), doc.clone()))

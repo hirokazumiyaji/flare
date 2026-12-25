@@ -1300,14 +1300,14 @@ impl<'a> PreparedQuery<'a> {
 
     /// Documents that are equal in every field of `order_by` are in the order
     /// of their paths.
-    fn compare(
-        &self,
-        (left_path, left): (&str, &BTreeMap<String, Value>),
-        (right_path, right): (&str, &BTreeMap<String, Value>),
-    ) -> Ordering {
-        let by_path = left_path.cmp(right_path);
+    fn compare<P, D>(&self, (left_path, left): &(P, D), (right_path, right): &(P, D)) -> Ordering
+    where
+        P: Borrow<String>,
+        D: Borrow<BTreeMap<String, Value>>,
+    {
+        let by_path = left_path.borrow().cmp(right_path.borrow());
         for (field, direction) in &self.order_by {
-            let ordering = match (field.lookup(left), field.lookup(right)) {
+            let ordering = match (field.lookup(left.borrow()), field.lookup(right.borrow())) {
                 _ if field.is_document_id() => by_path,
                 (Some(left), Some(right)) => left.cmp_for_order(right),
                 _ => unreachable!("a document without the field was not dropped"),
@@ -1334,20 +1334,65 @@ impl<'a> PreparedQuery<'a> {
     }
 
     /// The documents of `matches` that the script gets.
-    pub(crate) fn page<P, D>(&self, mut matches: Vec<(P, D)>) -> Vec<(P, D)>
+    pub(crate) fn page<P, D>(
+        &self,
+        matches: impl IntoIterator<Item = (P, D)>,
+        max_results: usize,
+    ) -> Result<Vec<(P, D)>, Box<dyn Error>>
     where
         P: Borrow<String>,
         D: Borrow<BTreeMap<String, Value>>,
     {
-        matches.retain(|(_, fields)| self.has_order_fields(fields.borrow()));
-        matches.sort_by(|left, right| {
-            self.compare(
-                (left.0.borrow(), left.1.borrow()),
-                (right.0.borrow(), right.1.borrow()),
-            )
-        });
-        let page = matches.into_iter().skip(self.query.offset.unwrap_or(0));
-        page.take(self.query.limit.unwrap_or(usize::MAX)).collect()
+        let mut page = Page::new(self);
+        for matched in within_budget(matches, max_results) {
+            let (path, fields) = matched?;
+            page.push(path, fields);
+        }
+        Ok(page.finish())
+    }
+}
+
+/// Collects the documents that the script gets while the matches arrive.
+///
+/// With `limit`, it holds less than twice the documents up to the end of the
+/// page: what is certain to come after that is dropped.
+pub(crate) struct Page<'a, P, D> {
+    query: &'a PreparedQuery<'a>,
+    /// `offset` and `limit` together.
+    end: usize,
+    rows: Vec<(P, D)>,
+}
+
+impl<'a, P: Borrow<String>, D: Borrow<BTreeMap<String, Value>>> Page<'a, P, D> {
+    pub(crate) fn new(query: &'a PreparedQuery<'a>) -> Self {
+        let offset = query.query.offset.unwrap_or(0);
+        let limit = query.query.limit.unwrap_or(usize::MAX);
+        Self {
+            query,
+            end: offset.saturating_add(limit),
+            rows: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, path: P, fields: D) {
+        if !self.query.has_order_fields(fields.borrow()) {
+            return;
+        }
+        self.rows.push((path, fields));
+        if self.rows.len() >= self.end.saturating_mul(2) {
+            let query = self.query;
+            self.rows
+                .select_nth_unstable_by(self.end, |left, right| query.compare(left, right));
+            self.rows.truncate(self.end);
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<(P, D)> {
+        let query = self.query;
+        self.rows.sort_by(|left, right| query.compare(left, right));
+        self.rows.truncate(self.end);
+        let offset = query.query.offset.unwrap_or(0);
+        self.rows.into_iter().skip(offset).collect()
     }
 }
 
@@ -1416,8 +1461,7 @@ pub trait Firestore {
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
-        let matches = within_budget(self.run_query(query)?, max_results);
-        Ok(prepared.page(matches.collect::<Result<_, _>>()?))
+        prepared.page(self.run_query(query)?, max_results)
     }
 
     /// Counts the documents of a query: [`count_query_bounded`] without a
@@ -2468,5 +2512,26 @@ mod tests {
             format!("{err}").contains("overlapping field paths: a and a.b"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_page_drops_what_comes_after_its_end() {
+        let query = QueryRef {
+            source: QuerySource::Collection("c".into()),
+            filters: vec![],
+            order_by: vec![("n".into(), Direction::Asc)],
+            offset: Some(30),
+            limit: Some(50),
+        };
+        let prepared = PreparedQuery::new(&query).unwrap();
+        let mut page = Page::new(&prepared);
+        for n in (0..1000).map(|i| i * 617 % 1000) {
+            let fields = BTreeMap::from([("n".into(), Value::Int(n))]);
+            page.push(format!("c/{n}"), fields);
+            assert!(page.rows.len() < 160);
+        }
+        let paths = page.finish().into_iter().map(|(path, _)| path);
+        let expected = (30..80).map(|n| format!("c/{n}"));
+        assert!(paths.eq(expected));
     }
 }
