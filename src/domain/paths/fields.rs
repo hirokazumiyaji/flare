@@ -118,14 +118,14 @@ fn value_at<'a>(fields: &'a BTreeMap<String, Value>, names: &[String]) -> Option
 }
 
 /// Whether Firestore needs no backticks around the name.
-fn is_simple_field_name(name: &str) -> bool {
+pub(crate) fn is_simple_field_name(name: &str) -> bool {
     let is_word = |char: char| char.is_ascii_alphanumeric() || char == '_';
     let starts_with_digit = name.starts_with(|char: char| char.is_ascii_digit());
     !name.is_empty() && !starts_with_digit && name.chars().all(is_word)
 }
 
 /// How Firestore spells the name in a field path.
-fn quote_field_name(name: &str) -> String {
+pub(crate) fn quote_field_name(name: &str) -> String {
     match is_simple_field_name(name) {
         true => name.to_string(),
         false => format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`")),

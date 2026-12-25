@@ -9,7 +9,7 @@ use std::error::Error;
 
 use flare::firestore::WriteOp;
 use flare::value::{Direction, DocRef, QueryFilter, QueryOp, QueryRef, QuerySource, Timestamp};
-use flare::{DocumentPath, Firestore, Value};
+use flare::{DocumentPath, Firestore, QueryFieldPath, Value};
 use proptest::collection::{btree_map, vec};
 use proptest::option;
 use proptest::prelude::*;
@@ -18,9 +18,6 @@ use proptest::test_runner::TestCaseError;
 
 type Fields = BTreeMap<String, Value>;
 type Row = (DocumentPath, Fields);
-
-/// The one field of a generated query that no query may name.
-const INVALID_FIELD: &str = "a..b";
 
 /// A value as it is compared. The variants are in the order of the types, and
 /// the derived order is the one the specification describes for each of them.
@@ -128,10 +125,7 @@ fn arb_query(
     value: BoxedStrategy<Value>,
     paths: Vec<DocumentPath>,
 ) -> impl Strategy<Value = QueryRef> {
-    let order_by = prop_oneof![
-        15 => subsequence(vec!["a", "b", "m.x", "m", "__name__"], 0..3).prop_shuffle(),
-        1 => Just(vec!["a", INVALID_FIELD]),
-    ];
+    let order_by = subsequence(vec!["a", "b", "m.x", "m", "__name__"], 0..3).prop_shuffle();
     let directions = vec(select(vec![Direction::Asc, Direction::Desc]), 2);
     (
         select(sources),
@@ -146,7 +140,7 @@ fn arb_query(
                 filters,
                 order_by: fields
                     .into_iter()
-                    .map(str::to_string)
+                    .map(|field| field.parse().unwrap())
                     .zip(directions)
                     .collect(),
                 offset,
@@ -205,7 +199,7 @@ fn arb_filter(
         In | NotIn | ArrayContainsAny => vec(value, 0..4).prop_map(Value::from).boxed(),
         _ => value,
     };
-    let fields = prop_oneof![15 => select(vec!["a", "b", "m.x", "m"]), 1 => Just(INVALID_FIELD)];
+    let fields = select(vec!["a", "b", "m.x", "m"]);
     let field = (fields, select(field_ops)).prop_flat_map(move |(field, op)| {
         operand(op, value.clone()).prop_map(move |value| (field, op, value))
     });
@@ -217,7 +211,7 @@ fn arb_filter(
         operand(op, name.clone().boxed()).prop_map(move |value| ("__name__", op, value))
     });
     prop_oneof![5 => field, 1 => name].prop_map(|(field, op, value)| QueryFilter {
-        field: field.to_string(),
+        field: field.parse().unwrap(),
         op,
         value,
     })
@@ -239,7 +233,7 @@ fn lookup(path: &str, fields: &Fields, field: &str) -> Option<Key> {
 }
 
 fn selects(filter: &QueryFilter, path: &str, fields: &Fields) -> bool {
-    let Some(field) = lookup(path, fields, &filter.field) else {
+    let Some(field) = lookup(path, fields, filter.field.as_str()) else {
         return false;
     };
     let operand = match filter.field.as_str() {
@@ -277,11 +271,11 @@ fn belongs_to(source: &QuerySource, path: &str) -> bool {
     }
 }
 
-fn compare(order_by: &[(String, Direction)], left: &Row, right: &Row) -> Ordering {
+fn compare(order_by: &[(QueryFieldPath, Direction)], left: &Row, right: &Row) -> Ordering {
     order_by
         .iter()
         .map(|(field, direction)| {
-            let key = |(path, fields): &Row| lookup(path, fields, field);
+            let key = |(path, fields): &Row| lookup(path, fields, field.as_str());
             match direction {
                 Direction::Asc => key(left).cmp(&key(right)),
                 Direction::Desc => key(right).cmp(&key(left)),
@@ -294,12 +288,7 @@ fn compare(order_by: &[(String, Direction)], left: &Row, right: &Row) -> Orderin
 impl Case {
     /// How many documents the filters select, which is what the budget limits,
     /// and those that have every field of the order, in that order.
-    fn answer(&self, query: &QueryRef) -> Result<(usize, Vec<Row>), String> {
-        let order = || query.order_by.iter().map(|(field, _)| field);
-        let mut named = query.filters.iter().map(|f| &f.field).chain(order());
-        if named.any(|field| field == INVALID_FIELD) {
-            return Err("invalid field path: a..b (empty field segment)".to_string());
-        }
+    fn answer(&self, query: &QueryRef) -> (usize, Vec<Row>) {
         let mut rows: Vec<Row> = self
             .documents
             .iter()
@@ -308,9 +297,12 @@ impl Case {
             .filter(|(path, fields)| query.filters.iter().all(|f| selects(f, path, fields)))
             .collect();
         let selected = rows.len();
-        rows.retain(|(path, fields)| order().all(|field| lookup(path, fields, field).is_some()));
+        rows.retain(|(path, fields)| {
+            let mut order = query.order_by.iter();
+            order.all(|(field, _)| lookup(path, fields, field.as_str()).is_some())
+        });
         rows.sort_by(|left, right| compare(&query.order_by, left, right));
-        Ok((selected, rows))
+        (selected, rows)
     }
 
     /// Store the documents in `backend`, then compare its answers.
@@ -332,26 +324,22 @@ impl Case {
     /// Run the query in every way there is, with result budgets around what it
     /// needs.
     fn check_query(&self, query: &QueryRef, backend: &impl Firestore) -> Result<(), TestCaseError> {
-        let answer = self.answer(query);
-        let selected = answer.as_ref().map_or(0, |(selected, _)| *selected);
-        let count = answer.clone().map(|(_, rows)| rows.len() as i64);
-        let page = answer.map(|(_, rows)| {
-            let rows = rows.into_iter().skip(query.offset.unwrap_or(0));
-            rows.take(query.limit.unwrap_or(usize::MAX))
-                .collect::<Vec<_>>()
-        });
+        let (selected, rows) = self.answer(query);
+        let count = rows.len() as i64;
+        let rows = rows.into_iter().skip(query.offset.unwrap_or(0));
+        let page: Vec<_> = rows.take(query.limit.unwrap_or(usize::MAX)).collect();
+        prop_assert_eq!(&backend.run_query_page(query).unwrap(), &page);
+        prop_assert_eq!(backend.count_query(query).unwrap(), count);
         let text = |error: Box<dyn Error>| error.to_string();
-        prop_assert_eq!(&backend.run_query_page(query).map_err(text), &page);
-        prop_assert_eq!(&backend.count_query(query).map_err(text), &count);
         for max in [0, selected.saturating_sub(1), selected, selected + 1] {
             let exceeded = format!("query result limit exceeded (max {max})");
             let bounded_count = match selected > max {
                 true => Err(exceeded.clone()),
-                false => count.clone(),
+                false => Ok(count),
             };
             let bounded_page = match selected > max && query.limit != Some(0) {
                 true => Err(exceeded),
-                false => page.clone(),
+                false => Ok(page.clone()),
             };
             prop_assert_eq!(
                 backend.run_query_bounded(query, max).map_err(text),

@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::domain::paths::{is_reserved, DocumentPath, QueryFieldPath};
+use crate::domain::paths::{is_reserved, is_simple_field_name, DocumentPath, QueryFieldPath};
 use crate::limits::ValueLimits;
 use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, QuerySource, Timestamp, Value};
 
@@ -399,12 +399,6 @@ pub(crate) fn validate_merge_set_expansion(
     expand_merge_set_leaves(data.clone()).map(|_| ())
 }
 
-/// `__name__` は保存されたフィールドではなく相対ドキュメントパスを指す
-/// 疑似フィールド。
-fn is_document_name_field(field: &str) -> bool {
-    field == "__name__"
-}
-
 /// Normalize a value used for a `__name__` filter to the relative path shape
 /// used by the in-memory candidate matcher.  A DocRef is accepted as a
 /// convenience and is equivalent to its relative path string.
@@ -442,11 +436,11 @@ pub(crate) fn validate_query_filters(filters: &[QueryFilter]) -> Result<(), Box<
 /// Validate one `where` operand. `where()` runs this at construction so an
 /// operand no query could use fails there instead of when the query runs.
 pub(crate) fn validate_query_filter(
-    field: &str,
+    field: &QueryFieldPath,
     op: QueryOp,
     value: &Value,
 ) -> Result<(), Box<dyn Error>> {
-    if is_document_name_field(field) {
+    if field.is_document_id() {
         // `__name__` は reference 型で配列を保持しない。Firestore も
         // `documentId()` に対する `array_contains` / `array_contains_any` を
         // 拒否するため、クエリ実行前に同じエラーで止める。
@@ -459,7 +453,7 @@ pub(crate) fn validate_query_filter(
         }
         validate_document_id_filter_value(value)?;
     } else {
-        check_query_value_size(field, value)?;
+        check_query_value_size(field.as_str(), value)?;
     }
     let (op_name, max) = match op {
         QueryOp::In => ("in", MAX_IN_FILTER_VALUES),
@@ -558,37 +552,6 @@ pub(crate) fn validate_no_overlapping_paths<'a>(
         }
     }
     Ok(())
-}
-
-/// Firestore の 1 セグメントの単純フィールド名
-/// (`[A-Za-z_][A-Za-z0-9_]*`)かどうかを返す。
-fn is_simple_field_name(field: &str) -> bool {
-    let mut chars = field.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// フィールド名を Firestore API の field path 表現へ変換する。単純名だけを
-/// quote せず、それ以外はバッククォートで囲み、内部のバッククォートと
-/// バックスラッシュをエスケープする。
-/// emulator でのみ使うため、通常ビルドの dead_code 警告を避ける。
-/// 単体テストでも検証できるよう test でも有効化する。
-#[cfg(any(test, feature = "emulator"))]
-pub(crate) fn quote_field_name(field: &str) -> String {
-    if is_simple_field_name(field) {
-        return field.to_string();
-    }
-
-    let mut quoted = String::with_capacity(field.len() + 2);
-    quoted.push('`');
-    for ch in field.chars() {
-        if matches!(ch, '`' | '\\') {
-            quoted.push('\\');
-        }
-        quoted.push(ch);
-    }
-    quoted.push('`');
-    quoted
 }
 
 /// write data を通常の値・transform・削除に分ける。update / merge では
@@ -893,28 +856,27 @@ pub(crate) fn bounded_count_result(count: i64, max_results: usize) -> Result<i64
 /// types and for values that Flare cannot represent.
 pub(crate) struct PreparedQuery<'a> {
     query: &'a QueryRef,
-    filters: Vec<PreparedFilter>,
-    order_by: Vec<(QueryFieldPath, Direction)>,
+    filters: Vec<PreparedFilter<'a>>,
 }
 
-struct PreparedFilter {
-    field: QueryFieldPath,
+struct PreparedFilter<'a> {
+    field: &'a QueryFieldPath,
     op: QueryOp,
     operand: Value,
 }
 
-impl PreparedFilter {
-    fn new(filter: &QueryFilter) -> Result<Self, Box<dyn Error>> {
-        let field: QueryFieldPath = filter.field.parse()?;
+impl<'a> PreparedFilter<'a> {
+    fn new(filter: &'a QueryFilter) -> Self {
+        let field = &filter.field;
         let operand = match field.is_document_id() {
             true => normalize_document_id_filter_value(&filter.value),
             false => filter.value.clone(),
         };
-        Ok(Self {
+        Self {
             field,
             op: filter.op,
             operand,
-        })
+        }
     }
 
     /// Whether the filter selects a document with this `value` in the field.
@@ -955,16 +917,8 @@ impl PreparedFilter {
 impl<'a> PreparedQuery<'a> {
     pub(crate) fn new(query: &'a QueryRef) -> Result<Self, Box<dyn Error>> {
         validate_query_filters(&query.filters)?;
-        let filters = query.filters.iter().map(PreparedFilter::new);
-        let order_by = query
-            .order_by
-            .iter()
-            .map(|(field, direction)| Ok((field.parse()?, *direction)));
-        Ok(Self {
-            query,
-            filters: filters.collect::<Result<_, _>>()?,
-            order_by: order_by.collect::<Result<_, Box<dyn Error>>>()?,
-        })
+        let filters = query.filters.iter().map(PreparedFilter::new).collect();
+        Ok(Self { query, filters })
     }
 
     /// Whether a document with this path is in the collection, or in one of
@@ -991,7 +945,8 @@ impl<'a> PreparedQuery<'a> {
     /// `order_by` also selects: a document without one of its fields has no
     /// place in the order.
     pub(crate) fn has_order_fields(&self, fields: &BTreeMap<String, Value>) -> bool {
-        self.order_by
+        self.query
+            .order_by
             .iter()
             .all(|(field, _)| field.is_document_id() || field.lookup(fields).is_some())
     }
@@ -1004,7 +959,7 @@ impl<'a> PreparedQuery<'a> {
         D: Borrow<BTreeMap<String, Value>>,
     {
         let by_path = left_path.borrow().cmp(right_path.borrow());
-        for (field, direction) in &self.order_by {
+        for (field, direction) in &self.query.order_by {
             let ordering = match (field.lookup(left.borrow()), field.lookup(right.borrow())) {
                 _ if field.is_document_id() => by_path,
                 (Some(left), Some(right)) => left.cmp_for_order(right),
@@ -1375,17 +1330,17 @@ mod tests {
         let bad = Value::Int(1);
         for filter in [
             QueryFilter {
-                field: "__name__".to_string(),
+                field: "__name__".parse().unwrap(),
                 op: QueryOp::Eq,
                 value: bad.clone(),
             },
             QueryFilter {
-                field: "__name__".to_string(),
+                field: "__name__".parse().unwrap(),
                 op: QueryOp::In,
                 value: Value::from(vec![Value::from("users/a"), bad.clone()]),
             },
             QueryFilter {
-                field: "__name__".to_string(),
+                field: "__name__".parse().unwrap(),
                 op: QueryOp::Ne,
                 value: Value::Nil,
             },
@@ -1414,7 +1369,7 @@ mod tests {
             "fixture should exceed the string bound"
         );
         let filter = QueryFilter {
-            field: "__name__".to_string(),
+            field: "__name__".parse().unwrap(),
             op: QueryOp::Eq,
             value: Value::from(valid),
         };
@@ -1423,7 +1378,7 @@ mod tests {
         // 1 ID だけ上限を超える reference は拒否する。拒否理由は `doc()` /
         // `get()` / write と同じ共有规则的文言になる。
         let filter = QueryFilter {
-            field: "__name__".to_string(),
+            field: "__name__".parse().unwrap(),
             op: QueryOp::Eq,
             value: Value::from(format!("{deep}/{}", "y".repeat(MAX_FIELD_NAME_BYTES + 1))),
         };
@@ -1438,7 +1393,7 @@ mod tests {
     fn document_name_filter_paths_follow_the_shared_path_rules() {
         let accept = |path: &str| {
             let filter = QueryFilter {
-                field: "__name__".to_string(),
+                field: "__name__".parse().unwrap(),
                 op: QueryOp::Eq,
                 value: Value::from(path),
             };
@@ -1809,7 +1764,7 @@ mod tests {
     #[test]
     fn query_filter_timestamps_use_the_write_range() {
         let filter = QueryFilter {
-            field: "t".to_string(),
+            field: "t".parse().unwrap(),
             op: QueryOp::Eq,
             value: Value::Timestamp(Timestamp { seconds: i64::MAX }),
         };
@@ -1820,7 +1775,7 @@ mod tests {
         );
 
         let filter = QueryFilter {
-            field: "t".to_string(),
+            field: "t".parse().unwrap(),
             op: QueryOp::Eq,
             value: Value::Timestamp(Timestamp {
                 seconds: MAX_TIMESTAMP_SECONDS,
@@ -1831,7 +1786,7 @@ mod tests {
 
     fn filter(op: QueryOp, value: Value) -> QueryFilter {
         QueryFilter {
-            field: "b".to_string(),
+            field: "b".parse().unwrap(),
             op,
             value,
         }
@@ -1863,14 +1818,14 @@ mod tests {
 
         for make_value in [map_array as fn(&str) -> Value, array_map] {
             assert!(validate_query_filters(&[QueryFilter {
-                field: "payload".to_string(),
+                field: "payload".parse().unwrap(),
                 op: QueryOp::Eq,
                 value: make_value(&valid),
             }])
             .is_ok());
 
             let err = validate_query_filters(&[QueryFilter {
-                field: "payload".to_string(),
+                field: "payload".parse().unwrap(),
                 op: QueryOp::Eq,
                 value: make_value(&invalid),
             }])
@@ -1886,7 +1841,7 @@ mod tests {
         QueryRef {
             source: QuerySource::Collection("users".parse().unwrap()),
             filters: vec![],
-            order_by: vec![("ord".to_string(), Direction::Asc)],
+            order_by: vec![("ord".parse().unwrap(), Direction::Asc)],
             offset: Some(1),
             limit: Some(1),
         }
@@ -2023,16 +1978,6 @@ mod tests {
     }
 
     #[test]
-    fn quote_field_name_quotes_every_non_simple_name() {
-        assert_eq!(quote_field_name("simple_2"), "simple_2");
-        assert_eq!(quote_field_name("a.b"), r#"`a.b`"#);
-        assert_eq!(quote_field_name("a-b"), r#"`a-b`"#);
-        assert_eq!(quote_field_name("1start_digit"), r#"`1start_digit`"#);
-        assert_eq!(quote_field_name("a`b"), r#"`a\`b`"#);
-        assert_eq!(quote_field_name(r"a\b"), r#"`a\\b`"#);
-    }
-
-    #[test]
     fn expand_merge_set_leaves_expands_nested_maps_but_keeps_empty_as_leaf() {
         // #405: a nested plain `Map` becomes dotted field paths; an empty
         // `Map` stays as a leaf so the subtree is replaced with `{}`.
@@ -2163,7 +2108,7 @@ mod tests {
         let query = QueryRef {
             source: QuerySource::Collection("c".parse().unwrap()),
             filters: vec![],
-            order_by: vec![("n".into(), Direction::Asc)],
+            order_by: vec![("n".parse().unwrap(), Direction::Asc)],
             offset: Some(30),
             limit: Some(50),
         };

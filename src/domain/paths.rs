@@ -11,7 +11,10 @@ use crate::value::Text;
 
 mod fields;
 
-pub(crate) use fields::QueryFieldPath;
+pub(crate) use fields::is_simple_field_name;
+#[cfg(feature = "emulator")]
+pub(crate) use fields::quote_field_name;
+pub use fields::QueryFieldPath;
 
 /// Says why a text is not a path or an id.
 #[derive(Debug, Clone, PartialEq, Eq)]

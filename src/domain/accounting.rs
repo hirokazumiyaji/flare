@@ -104,11 +104,11 @@ impl Measure {
                     QuerySource::CollectionGroup(id) => id,
                 });
                 for filter in &query.filters {
-                    node.add_string(&filter.field);
+                    node.add_string(filter.field.as_str());
                 }
                 for (field, _) in &query.order_by {
                     node.cost.nodes += 1;
-                    node.add_string(field);
+                    node.add_string(field.as_str());
                 }
             }
             Value::AuthSession(session) => {
@@ -345,8 +345,8 @@ mod tests {
                         arb_collection().prop_map(QuerySource::Collection),
                         checked("[a-zé]{1,6}").prop_map(QuerySource::CollectionGroup),
                     ],
-                    vec((arb_text(), inner), 0..4),
-                    vec(arb_text(), 0..4),
+                    vec((checked("[a-zé]{1,6}"), inner), 0..4),
+                    vec(checked("[a-zé]{1,6}"), 0..4),
                 )
                     .prop_map(|(source, filters, order_by)| {
                         Value::QueryRef(Shared::from(QueryRef {
@@ -426,10 +426,10 @@ mod tests {
                     });
                     for (field, _) in &query.order_by {
                         self.nodes += 1;
-                        self.strings.push(field.len());
+                        self.strings.push(field.as_str().len());
                     }
                     for filter in &query.filters {
-                        self.strings.push(filter.field.len());
+                        self.strings.push(filter.field.as_str().len());
                         self.visit(&filter.value, depth + 1);
                     }
                 }
