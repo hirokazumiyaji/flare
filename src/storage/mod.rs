@@ -294,88 +294,53 @@ pub trait Storage {
     fn delete(&mut self, path: &str) -> Result<(), Box<dyn Error>>;
 }
 
-// This forwarding implementation makes the same helper useful with a
-// borrowed test backend (`run_script_with_storage(source, &mut storage)`)
-// without forcing callers to give up ownership of their fixture.
-impl<T: Storage + ?Sized> Storage for Box<T> {
-    fn is_available(&self) -> bool {
-        (**self).is_available()
-    }
+/// A host may choose a backend at run time, or lend its own to a runtime.
+macro_rules! forward {
+    ($pointer:ty) => {
+        impl<T: Storage + ?Sized> Storage for $pointer {
+            fn is_available(&self) -> bool {
+                (**self).is_available()
+            }
 
-    fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
-        (**self).set_timeout(timeout)
-    }
-    fn set_max_bytes_size(&mut self, max_bytes_size: Option<usize>) {
-        (**self).set_max_bytes_size(max_bytes_size)
-    }
-    fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
-        (**self).set_shared_memory_budget(budget)
-    }
-    fn supports_backend_timeout(&self) -> bool {
-        (**self).supports_backend_timeout()
-    }
+            fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
+                (**self).set_timeout(timeout)
+            }
+            fn set_max_bytes_size(&mut self, max_bytes_size: Option<usize>) {
+                (**self).set_max_bytes_size(max_bytes_size)
+            }
+            fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
+                (**self).set_shared_memory_budget(budget)
+            }
+            fn supports_backend_timeout(&self) -> bool {
+                (**self).supports_backend_timeout()
+            }
 
-    fn upload(
-        &mut self,
-        path: &str,
-        data: &[u8],
-        content_type: &str,
-    ) -> Result<StorageMetadata, Box<dyn Error>> {
-        (**self).upload(path, data, content_type)
-    }
+            fn upload(
+                &mut self,
+                path: &str,
+                data: &[u8],
+                content_type: &str,
+            ) -> Result<StorageMetadata, Box<dyn Error>> {
+                (**self).upload(path, data, content_type)
+            }
 
-    fn download(&self, path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-        (**self).download(path)
-    }
+            fn download(&self, path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+                (**self).download(path)
+            }
 
-    fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
-        (**self).metadata(path)
-    }
+            fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
+                (**self).metadata(path)
+            }
 
-    fn delete(&mut self, path: &str) -> Result<(), Box<dyn Error>> {
-        (**self).delete(path)
-    }
+            fn delete(&mut self, path: &str) -> Result<(), Box<dyn Error>> {
+                (**self).delete(path)
+            }
+        }
+    };
 }
 
-impl<T: Storage + ?Sized> Storage for &mut T {
-    fn is_available(&self) -> bool {
-        (**self).is_available()
-    }
-
-    fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
-        (**self).set_timeout(timeout)
-    }
-    fn set_max_bytes_size(&mut self, max_bytes_size: Option<usize>) {
-        (**self).set_max_bytes_size(max_bytes_size)
-    }
-    fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
-        (**self).set_shared_memory_budget(budget)
-    }
-    fn supports_backend_timeout(&self) -> bool {
-        (**self).supports_backend_timeout()
-    }
-
-    fn upload(
-        &mut self,
-        path: &str,
-        data: &[u8],
-        content_type: &str,
-    ) -> Result<StorageMetadata, Box<dyn Error>> {
-        (**self).upload(path, data, content_type)
-    }
-
-    fn download(&self, path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-        (**self).download(path)
-    }
-
-    fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
-        (**self).metadata(path)
-    }
-
-    fn delete(&mut self, path: &str) -> Result<(), Box<dyn Error>> {
-        (**self).delete(path)
-    }
-}
+forward!(Box<T>);
+forward!(&mut T);
 
 /// Validate an object name. Unlike `doc()` / `col()`, no segment parity is
 /// imposed: `avatar`, `avatars/alice.png`, and `a/b/c` are all valid.
