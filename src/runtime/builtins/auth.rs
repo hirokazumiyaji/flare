@@ -11,11 +11,9 @@ use crate::value::Value;
 pub fn builtin_auth_sign_up(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    kwargs: BTreeMap<String, Value>,
-    block: Option<&Block>,
+    _kwargs: BTreeMap<String, Value>,
+    _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    rt.state.sensitive_auth_called = true;
-    reject_auth_call_args("auth_sign_up", &args, &kwargs, block)?;
     let email = expect_string(args.first())?;
     let password = expect_string(args.get(1))?;
     // Argument validation happens before the backend runs, matching the
@@ -35,11 +33,9 @@ pub fn builtin_auth_sign_up(
 pub fn builtin_auth_sign_in(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    kwargs: BTreeMap<String, Value>,
-    block: Option<&Block>,
+    _kwargs: BTreeMap<String, Value>,
+    _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    rt.state.sensitive_auth_called = true;
-    reject_auth_call_args("auth_sign_in", &args, &kwargs, block)?;
     let email = expect_string(args.first())?;
     let password = expect_string(args.get(1))?;
     validate_email(email).map_err(auth_validation_err)?;
@@ -60,11 +56,10 @@ fn auth_validation_err(error: AuthError) -> Box<dyn Error> {
 
 pub fn builtin_auth_current_user(
     rt: &mut Evaluator<'_>,
-    args: Vec<Value>,
-    kwargs: BTreeMap<String, Value>,
-    block: Option<&Block>,
+    _args: Vec<Value>,
+    _kwargs: BTreeMap<String, Value>,
+    _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    reject_auth_call_args("auth_current_user", &args, &kwargs, block)?;
     Ok(ExecFlow::Value(
         rt.services
             .auth
@@ -77,34 +72,12 @@ pub fn builtin_auth_current_user(
 
 pub fn builtin_auth_sign_out(
     rt: &mut Evaluator<'_>,
-    args: Vec<Value>,
-    kwargs: BTreeMap<String, Value>,
-    block: Option<&Block>,
+    _args: Vec<Value>,
+    _kwargs: BTreeMap<String, Value>,
+    _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    reject_auth_call_args("auth_sign_out", &args, &kwargs, block)?;
     rt.services.auth.sign_out().map_err(auth_backend_err)?;
     Ok(ExecFlow::Value(Value::Nil))
-}
-
-fn reject_auth_call_args(
-    name: &str,
-    args: &[Value],
-    kwargs: &BTreeMap<String, Value>,
-    block: Option<&Block>,
-) -> Result<(), Box<dyn Error>> {
-    if (name == "auth_current_user" || name == "auth_sign_out") && !args.is_empty() {
-        return Err(format!("{name} does not take arguments").into());
-    }
-    if args.len() > 2 {
-        return Err(format!("{name} takes at most 2 arguments").into());
-    }
-    if !kwargs.is_empty() {
-        return Err(format!("{name} does not accept keyword arguments").into());
-    }
-    if block.is_some() {
-        return Err(format!("{name} does not accept a block").into());
-    }
-    Ok(())
 }
 
 fn auth_backend_err(error: AuthError) -> Box<dyn Error> {

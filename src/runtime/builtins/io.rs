@@ -96,8 +96,7 @@ pub fn builtin_file_write(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path_str = expect_string(args.first())?;
     let path = std::path::Path::new(path_str);
-    let content = args.get(1).ok_or("expected content argument")?;
-    let bytes: &[u8] = match content {
+    let bytes: &[u8] = match &args[1] {
         Value::Str(s) => s.as_bytes(),
         Value::Bytes(b) => b,
         _ => return Err("File.write expects str or bytes content".into()),

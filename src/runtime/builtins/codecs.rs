@@ -245,7 +245,7 @@ pub fn builtin_json_generate(
     kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = args.first().ok_or("expected value argument")?;
+    let val = &args[0];
     let pretty = if let Some(p) = kwargs.get("pretty") {
         p.truthy()
     } else if let Some(p) = args.get(1) {
@@ -462,8 +462,7 @@ pub fn builtin_csv_generate(
     _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = args.first().ok_or("expected array argument")?;
-    let Value::Array(rows) = val else {
+    let Value::Array(rows) = &args[0] else {
         return Err("CSV.generate expects an array".into());
     };
     let max_bytes = rt.state.limits.max_string_bytes;

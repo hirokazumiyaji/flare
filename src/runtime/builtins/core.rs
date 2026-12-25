@@ -29,7 +29,7 @@ pub fn builtin_raise(
     _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = args.first().ok_or("expected 1 argument")?;
+    let val = &args[0];
     Err(UserRaisedError::new(rt.display(val)?).into())
 }
 
@@ -39,7 +39,7 @@ pub fn builtin_to_s(
     _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = args.first().ok_or("expected 1 argument")?;
+    let val = &args[0];
     let res = Value::from(rt.display(val)?);
     rt.check_value(&res)?;
     Ok(ExecFlow::Value(res))
@@ -51,7 +51,7 @@ pub fn builtin_inspect(
     _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = args.first().ok_or("expected 1 argument")?;
+    let val = &args[0];
     let max = rt.limits.max_string_bytes.unwrap_or(usize::MAX);
     let s = val
         .inspect_bounded(usize::MAX, max)
@@ -67,7 +67,7 @@ pub fn builtin_type_of(
     _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = args.first().ok_or("expected 1 argument")?;
+    let val = &args[0];
     let res = Value::from(val.type_name());
     rt.check_value(&res)?;
     Ok(ExecFlow::Value(res))
@@ -79,7 +79,7 @@ pub fn builtin_to_i(
     _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = args.first().ok_or("expected 1 argument")?;
+    let val = &args[0];
     let res = match val {
         Value::Int(i) => Value::Int(*i),
         Value::Str(s) => {
@@ -198,16 +198,11 @@ pub fn builtin_timestamp(
 pub fn builtin_bytes(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    kwargs: BTreeMap<String, Value>,
-    block: Option<&Block>,
+    _kwargs: BTreeMap<String, Value>,
+    _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    if args.len() != 1 || !kwargs.is_empty() || block.is_some() {
-        return Err(BYTES_USAGE.into());
-    }
-    // `args.len() == 1` は上で保証されているので `next()` は必ず `Some`。
-    // 取り出しを下の `match` にまとめ、到達不能な `ok_or` 分岐を作らない。
-    let bytes = match args.into_iter().next() {
-        Some(Value::Str(s)) => {
+    let bytes = match &args[0] {
+        Value::Str(s) => {
             if let Some(max) = rt.limits.max_bytes_size {
                 if s.len() > max {
                     return Err(
@@ -217,7 +212,7 @@ pub fn builtin_bytes(
             }
             s.as_bytes().into()
         }
-        Some(Value::Array(items)) => {
+        Value::Array(items) => {
             if let Some(max) = rt.limits.max_bytes_size {
                 if items.len() > max {
                     return Err(
