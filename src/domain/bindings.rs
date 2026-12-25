@@ -134,7 +134,7 @@ mod tests {
         let value = prop_oneof![
             any::<i64>().prop_map(Value::Int),
             text.clone(),
-            vec(text, 0..5).prop_map(Value::Array),
+            vec(text, 0..5).prop_map(Value::from),
         ];
         prop_oneof![
             1 => Just(Step::EnterBlock),

@@ -17,6 +17,7 @@ use crate::services::Services;
 use crate::storage::{InMemoryStorage, Storage};
 #[cfg(test)]
 use crate::value::QueryRef;
+use crate::value::Shared;
 use crate::value::Value;
 
 pub(crate) mod builtins;
@@ -361,12 +362,12 @@ pub(crate) fn expect_int(v: Option<&Value>) -> Result<i64, Box<dyn Error>> {
 
 pub(crate) fn expect_map(v: Option<Value>) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
     match v {
-        Some(Value::Map(m)) => Ok(m),
+        Some(Value::Map(m)) => Ok(m.into_inner()),
         _ => Err("expected map argument".into()),
     }
 }
 
-pub(crate) fn expect_array(v: Option<&Value>) -> Result<&Vec<Value>, Box<dyn Error>> {
+pub(crate) fn expect_array(v: Option<&Value>) -> Result<&Shared<Vec<Value>>, Box<dyn Error>> {
     match v {
         Some(Value::Array(a)) => Ok(a),
         _ => Err("expected array argument".into()),
@@ -555,7 +556,7 @@ pub(crate) fn eval_binary(l: Value, op: BinOp, r: Value) -> Result<Value, Box<dy
             (Value::Int(a), Value::Int(b)) => int_binop(a, b, |a, b| a.checked_add(b))?,
             (Value::Str(a), Value::Str(b)) => Value::Str(format!("{a}{b}")),
             (Value::Array(mut a), Value::Array(b)) => {
-                a.extend(b);
+                a.make_mut().extend(b.iter().cloned());
                 Value::Array(a)
             }
             (l, r) => {

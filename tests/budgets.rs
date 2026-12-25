@@ -1538,7 +1538,7 @@ fn value_bytes_counts_strings_bytes_and_map_keys() {
     assert_eq!(flare::value_bytes(&value), 15);
     assert_eq!(flare::value_bytes(&Value::Int(1)), 0);
     assert_eq!(
-        flare::value_bytes(&Value::ArrayUnion(vec![Value::Bytes(vec![1, 2])])),
+        flare::value_bytes(&Value::ArrayUnion(vec![Value::Bytes(vec![1, 2])].into())),
         2
     );
 }

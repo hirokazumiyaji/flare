@@ -23,7 +23,7 @@ pub const QUERY_METHODS: &MethodTable = &[
 
 pub fn eval_query_method(
     rt: &mut Evaluator<'_>,
-    mut query: Box<QueryRef>,
+    mut query: QueryRef,
     name: &str,
     mut args: Vec<Value>,
 ) -> Result<Value, Box<dyn Error>> {
@@ -37,19 +37,19 @@ pub fn eval_query_method(
             reject_non_document_value(&field, &value)?;
             validate_query_filter(&field, op, &value)?;
             query.filters.push(QueryFilter { field, op, value });
-            Ok(Value::QueryRef(query))
+            Ok(Value::QueryRef(query.into()))
         }
         "limit" => {
             let n = expect_int(args.first())?;
             let n = usize::try_from(n).map_err(|_| "limit must be >= 0")?;
             query.limit = Some(n);
-            Ok(Value::QueryRef(query))
+            Ok(Value::QueryRef(query.into()))
         }
         "offset" => {
             let n = expect_int(args.first())?;
             let n = usize::try_from(n).map_err(|_| "offset must be >= 0")?;
             query.offset = Some(n);
-            Ok(Value::QueryRef(query))
+            Ok(Value::QueryRef(query.into()))
         }
         "order_by" => {
             let field = normalize_query_field_path(expect_string(args.first())?)?;
@@ -58,7 +58,7 @@ pub fn eval_query_method(
                 None => Direction::Asc,
             };
             query.order_by.push((field, dir));
-            Ok(Value::QueryRef(query))
+            Ok(Value::QueryRef(query.into()))
         }
         "count" => {
             // `order_by` は Firestore では暗黙の存在フィルタで、`get()` と

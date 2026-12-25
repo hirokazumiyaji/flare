@@ -312,7 +312,7 @@ impl FirestoreEmulator {
                 self.get(path)?
             };
             match document {
-                Some(Value::Map(fields)) => Ok(Some(fields)),
+                Some(Value::Map(fields)) => Ok(Some(fields.into_inner())),
                 Some(other) => Err(format!(
                     "document {path} decoded to a non-map value: {}",
                     other.inspect()
@@ -974,7 +974,7 @@ fn run_query_candidates_bounded(
                     exceeded = true;
                     break;
                 }
-                rows.push((rel, fields));
+                rows.push((rel, fields.into_inner()));
             }
             Ok::<_, QueryStreamError>((rows, exceeded))
         },
@@ -1083,7 +1083,7 @@ fn decode_query_documents(
             return Err("query result must be a map".into());
         };
         if super::matches_filters(&rel, &fields, filters, &field_paths, &normalized_values) {
-            out.push((rel, fields));
+            out.push((rel, fields.into_inner()));
         }
     }
     Ok(out)

@@ -325,20 +325,20 @@ const YAML_MERGE_KEY: &str = "<<";
 fn apply_yaml_merge(value: Value, dest: &mut BTreeMap<String, Value>) -> Result<(), String> {
     match value {
         Value::Map(m) => {
-            for (k, v) in m {
+            for (k, v) in m.into_inner() {
                 dest.entry(k).or_insert(v);
             }
             Ok(())
         }
         Value::Array(arr) => {
-            for item in arr {
+            for item in arr.into_inner() {
                 let Value::Map(m) = item else {
                     return Err(format!(
                         "YAML.parse error: merge key << sequence item must be a mapping, got {}",
                         item.type_name()
                     ));
                 };
-                for (k, v) in m {
+                for (k, v) in m.into_inner() {
                     dest.entry(k).or_insert(v);
                 }
             }

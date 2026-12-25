@@ -164,7 +164,7 @@ pub const ARRAY_METHODS: &MethodTable = &[
 
 pub fn eval_array_method(
     rt: &mut Evaluator<'_>,
-    items: Vec<Value>,
+    items: &[Value],
     name: &str,
     args: Vec<Value>,
     block: Option<&Block>,
@@ -179,7 +179,7 @@ pub fn eval_array_method(
             check_block_arity(block, 1)?;
             for item in items {
                 rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item])? {
+                match rt.call_block(block, vec![item.clone()])? {
                     ExecFlow::Value(_) => {}
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                 }
@@ -195,7 +195,7 @@ pub fn eval_array_method(
             let mut budget = TreeBudget::container(rt.limits.value_cost());
             for item in items {
                 rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item])? {
+                match rt.call_block(block, vec![item.clone()])? {
                     ExecFlow::Value(v) => {
                         budget.charge_value(&v)?;
                         out.push(v);
@@ -216,7 +216,7 @@ pub fn eval_array_method(
                 match rt.call_block(block, vec![item.clone()])? {
                     ExecFlow::Value(v) => {
                         if v.truthy() {
-                            out.push(item);
+                            out.push(item.clone());
                         }
                     }
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
@@ -235,7 +235,7 @@ pub fn eval_array_method(
                 match rt.call_block(block, vec![item.clone()])? {
                     ExecFlow::Value(v) => {
                         if !v.truthy() {
-                            out.push(item);
+                            out.push(item.clone());
                         }
                     }
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
@@ -248,9 +248,9 @@ pub fn eval_array_method(
                 return Err(RuntimeError::RequiresBlock("each_with_index".to_string()).into());
             };
             check_block_arity(block, 2)?;
-            for (i, item) in items.into_iter().enumerate() {
+            for (i, item) in items.iter().enumerate() {
                 rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item, Value::Int(i as i64)])? {
+                match rt.call_block(block, vec![item.clone(), Value::Int(i as i64)])? {
                     ExecFlow::Value(_) => {}
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                 }
@@ -264,9 +264,9 @@ pub fn eval_array_method(
             check_block_arity(block, 2)?;
             let mut out = Vec::with_capacity(items.len());
             let mut budget = TreeBudget::container(rt.limits.value_cost());
-            for (i, item) in items.into_iter().enumerate() {
+            for (i, item) in items.iter().enumerate() {
                 rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item, Value::Int(i as i64)])? {
+                match rt.call_block(block, vec![item.clone(), Value::Int(i as i64)])? {
                     ExecFlow::Value(v) => {
                         budget.charge_value(&v)?;
                         out.push(v);
@@ -285,21 +285,21 @@ pub fn eval_array_method(
                 let mut acc = init;
                 for item in items {
                     rt.consume_loop_iteration()?;
-                    match rt.call_block(block, vec![acc, item])? {
+                    match rt.call_block(block, vec![acc, item.clone()])? {
                         ExecFlow::Value(v) => acc = v,
                         ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                     }
                 }
                 Ok(ExecFlow::Value(acc))
             } else {
-                let mut iter = items.into_iter();
+                let mut iter = items.iter();
                 let Some(first) = iter.next() else {
                     return Ok(ExecFlow::Value(Value::Nil));
                 };
-                let mut acc = first;
+                let mut acc = first.clone();
                 for item in iter {
                     rt.consume_loop_iteration()?;
-                    match rt.call_block(block, vec![acc, item])? {
+                    match rt.call_block(block, vec![acc, item.clone()])? {
                         ExecFlow::Value(v) => acc = v,
                         ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
                     }
@@ -317,7 +317,7 @@ pub fn eval_array_method(
                 match rt.call_block(block, vec![item.clone()])? {
                     ExecFlow::Value(v) => {
                         if v.truthy() {
-                            return Ok(ExecFlow::Value(item));
+                            return Ok(ExecFlow::Value(item.clone()));
                         }
                     }
                     ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
@@ -356,7 +356,7 @@ pub fn eval_array_method(
         }
         "len" => Ok(ExecFlow::Value(Value::Int(items.len() as i64))),
         "sort" => {
-            let mut sorted = items;
+            let mut sorted = items.to_vec();
             sort_polling(
                 &mut sorted,
                 |n| poll_wall_clock(rt, n),
@@ -391,12 +391,11 @@ pub fn eval_array_method(
                 |n| poll_wall_clock(rt, n),
                 |(a, _), (b, _)| a.cmp_for_order(b),
             )?;
-            let sorted = keyed.into_iter().map(|(_, item)| item).collect();
+            let sorted = keyed.into_iter().map(|(_, item)| item.clone()).collect();
             Ok(ExecFlow::Value(Value::Array(sorted)))
         }
         "reverse" => {
-            let mut rev = items;
-            rev.reverse();
+            let rev = items.iter().rev().cloned().collect();
             Ok(ExecFlow::Value(Value::Array(rev)))
         }
         "first" => Ok(ExecFlow::Value(
@@ -412,24 +411,24 @@ pub fn eval_array_method(
         "uniq" => {
             let mut out: Vec<Value> = Vec::new();
             let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
-            for (item, work) in items.into_iter().zip(1..) {
+            for (item, work) in items.iter().zip(1..) {
                 poll_wall_clock(rt, work)?;
-                let bucket = seen.entry(value_hash(&item)).or_default();
-                let duplicate = bucket.iter().any(|&index| out[index] == item);
+                let bucket = seen.entry(value_hash(item)).or_default();
+                let duplicate = bucket.iter().any(|&index| out[index] == *item);
                 if !duplicate {
                     bucket.push(out.len());
-                    out.push(item);
+                    out.push(item.clone());
                 }
             }
             Ok(ExecFlow::Value(Value::from(out)))
         }
         "flatten" => {
             let mut out = Vec::new();
-            for (item, work) in items.into_iter().zip(1..) {
+            for (item, work) in items.iter().zip(1..) {
                 poll_wall_clock(rt, work)?;
                 match item {
-                    Value::Array(nested) => out.extend(nested),
-                    other => out.push(other),
+                    Value::Array(nested) => out.extend(nested.iter().cloned()),
+                    other => out.push(other.clone()),
                 }
             }
             Ok(ExecFlow::Value(Value::from(out)))
@@ -441,7 +440,7 @@ pub fn eval_array_method(
             check_block_arity(block, 1)?;
             for item in items {
                 rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item])? {
+                match rt.call_block(block, vec![item.clone()])? {
                     ExecFlow::Value(v) => {
                         if v.truthy() {
                             return Ok(ExecFlow::Value(Value::Bool(true)));
@@ -459,7 +458,7 @@ pub fn eval_array_method(
             check_block_arity(block, 1)?;
             for item in items {
                 rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item])? {
+                match rt.call_block(block, vec![item.clone()])? {
                     ExecFlow::Value(v) => {
                         if !v.truthy() {
                             return Ok(ExecFlow::Value(Value::Bool(false)));
@@ -508,7 +507,7 @@ mod tests {
         let mut runtime = backdated_runtime();
         let err = {
             let mut rt = runtime.evaluator();
-            match eval_array_method(&mut rt, items, name, Vec::new(), block) {
+            match eval_array_method(&mut rt, &items, name, Vec::new(), block) {
                 Ok(_) => panic!("{name} must stop at the wall-clock limit"),
                 Err(err) => err,
             }

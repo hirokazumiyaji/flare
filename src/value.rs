@@ -7,6 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::ast::Stmt;
 use crate::domain::accounting::{cost_of, CostLimits, NodeCost, TreeBudget, ValueCost};
 
+mod shared;
+
+pub use shared::Shared;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Int(i64),
@@ -16,12 +20,12 @@ pub enum Value {
     Bytes(Vec<u8>),
     Bool(bool),
     Nil,
-    Array(Vec<Value>),
-    Map(BTreeMap<String, Value>),
+    Array(Shared<Vec<Value>>),
+    Map(Shared<BTreeMap<String, Value>>),
     Timestamp(Timestamp),
     ServerTimestamp,
-    ArrayUnion(Vec<Value>),
-    ArrayRemove(Vec<Value>),
+    ArrayUnion(Shared<Vec<Value>>),
+    ArrayRemove(Shared<Vec<Value>>),
     DeleteField,
     Increment(i64),
     /// emulator が読んだ flare 外の型(double / geo_point)の表示専用値。
@@ -38,7 +42,7 @@ pub enum Value {
     DocRef(DocRef),
     CollectionRef(CollectionRef),
     CollectionGroupRef(CollectionGroupRef),
-    QueryRef(Box<QueryRef>),
+    QueryRef(Shared<QueryRef>),
     Func(Arc<UserFunc>),
 }
 
@@ -421,13 +425,13 @@ impl<'a> Iterator for ValueChildren<'a> {
 
 impl From<Vec<Value>> for Value {
     fn from(items: Vec<Value>) -> Self {
-        Self::Array(items)
+        Self::Array(items.into())
     }
 }
 
 impl From<BTreeMap<String, Value>> for Value {
     fn from(map: BTreeMap<String, Value>) -> Self {
-        Self::Map(map)
+        Self::Map(map.into())
     }
 }
 
@@ -569,11 +573,9 @@ pub const DEFAULT_MAX_INSPECT_DEPTH: usize = 64;
 
 enum InspectAction<'a> {
     Value(&'a Value, usize),
-    OwnedValue(Box<Value>, usize),
     Str(&'static str),
     String(String),
     EscapedStr(&'a str),
-    OwnedEscapedStr(String),
 }
 
 fn format_leaf_value(val: &Value, out: &mut String, max_bytes: usize) -> Result<bool, usize> {
@@ -751,7 +753,6 @@ fn inspect_loop(
             InspectAction::Str(s) => push_str_checked(out, s, max_bytes)?,
             InspectAction::String(s) => push_str_checked(out, &s, max_bytes)?,
             InspectAction::EscapedStr(s) => write_inspect_str(out, s, max_bytes)?,
-            InspectAction::OwnedEscapedStr(s) => write_inspect_str(out, &s, max_bytes)?,
             InspectAction::Value(val, depth) => {
                 if format_leaf_value(val, out, max_bytes)? {
                     continue;
@@ -829,98 +830,10 @@ fn inspect_loop(
                             ", id_token=<redacted>, refresh_token=<redacted>, expires_at={})",
                             session.expires_at
                         )));
-                        stack.push(InspectAction::OwnedValue(
-                            Box::new(session.user.to_value()),
-                            depth + 1,
-                        ));
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            InspectAction::OwnedValue(val, depth) => {
-                if format_leaf_value(&val, out, max_bytes)? {
-                    continue;
-                }
-                match *val {
-                    Value::Array(items) => {
-                        if items.is_empty() {
-                            push_str_checked(out, "[]", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "[...]", max_bytes)?;
-                        } else {
-                            push_str_checked(out, "[", max_bytes)?;
-                            stack.push(InspectAction::Str("]"));
-                            let len = items.len();
-                            for (i, item) in items.into_iter().enumerate().rev() {
-                                if i + 1 < len {
-                                    stack.push(InspectAction::Str(", "));
-                                }
-                                stack.push(InspectAction::OwnedValue(Box::new(item), depth + 1));
-                            }
-                        }
-                    }
-                    Value::Map(m) => {
-                        if m.is_empty() {
-                            push_str_checked(out, "{}", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "{...}", max_bytes)?;
-                        } else {
-                            push_str_checked(out, "{", max_bytes)?;
-                            stack.push(InspectAction::Str("}"));
-                            let len = m.len();
-                            for (i, (k, v)) in m.into_iter().enumerate().rev() {
-                                if i + 1 < len {
-                                    stack.push(InspectAction::Str(", "));
-                                }
-                                stack.push(InspectAction::OwnedValue(Box::new(v), depth + 1));
-                                stack.push(InspectAction::Str(" => "));
-                                stack.push(InspectAction::OwnedEscapedStr(k));
-                            }
-                        }
-                    }
-                    Value::ArrayUnion(items) => {
-                        if items.is_empty() {
-                            push_str_checked(out, "ArrayUnion([])", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "ArrayUnion([...])", max_bytes)?;
-                        } else {
-                            push_str_checked(out, "ArrayUnion([", max_bytes)?;
-                            stack.push(InspectAction::Str("])"));
-                            let len = items.len();
-                            for (i, item) in items.into_iter().enumerate().rev() {
-                                if i + 1 < len {
-                                    stack.push(InspectAction::Str(", "));
-                                }
-                                stack.push(InspectAction::OwnedValue(Box::new(item), depth + 1));
-                            }
-                        }
-                    }
-                    Value::ArrayRemove(items) => {
-                        if items.is_empty() {
-                            push_str_checked(out, "ArrayRemove([])", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "ArrayRemove([...])", max_bytes)?;
-                        } else {
-                            push_str_checked(out, "ArrayRemove([", max_bytes)?;
-                            stack.push(InspectAction::Str("])"));
-                            let len = items.len();
-                            for (i, item) in items.into_iter().enumerate().rev() {
-                                if i + 1 < len {
-                                    stack.push(InspectAction::Str(", "));
-                                }
-                                stack.push(InspectAction::OwnedValue(Box::new(item), depth + 1));
-                            }
-                        }
-                    }
-                    Value::AuthSession(session) => {
-                        push_str_checked(out, "AuthSession(user=", max_bytes)?;
-                        stack.push(InspectAction::String(format!(
-                            ", id_token=<redacted>, refresh_token=<redacted>, expires_at={})",
-                            session.expires_at
-                        )));
-                        stack.push(InspectAction::OwnedValue(
-                            Box::new(session.user.to_value()),
-                            depth + 1,
+                        let user = session.user.to_value();
+                        let levels_left = max_depth.saturating_sub(depth + 1);
+                        stack.push(InspectAction::String(
+                            user.inspect_bounded(levels_left, max_bytes)?,
                         ));
                     }
                     _ => unreachable!(),
@@ -936,26 +849,21 @@ fn inspect_loop(
 pub fn drop_value_iteratively(value: Value) {
     let mut stack = vec![value];
     while let Some(val) = stack.pop() {
+        // Content that something else still owns does not end here.
         match val {
-            Value::Array(mut items) => {
-                while let Some(child) = items.pop() {
-                    stack.push(child);
-                }
+            Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
+                stack.extend(items.try_into_inner().into_iter().flatten());
             }
-            Value::Map(mut m) => {
-                while let Some((_, child)) = m.pop_first() {
-                    stack.push(child);
-                }
+            Value::Map(map) => {
+                stack.extend(
+                    map.try_into_inner()
+                        .into_iter()
+                        .flat_map(BTreeMap::into_values),
+                );
             }
-            Value::ArrayUnion(mut items) | Value::ArrayRemove(mut items) => {
-                while let Some(child) = items.pop() {
-                    stack.push(child);
-                }
-            }
-            Value::QueryRef(mut q) => {
-                for filter in std::mem::take(&mut q.filters) {
-                    stack.push(filter.value);
-                }
+            Value::QueryRef(query) => {
+                let filters = query.try_into_inner().map(|query| query.filters);
+                stack.extend(filters.into_iter().flatten().map(|filter| filter.value));
             }
             _ => {}
         }
@@ -1074,10 +982,10 @@ mod tests {
         assert_eq!(map_val.inspect_with_depth(1), "{\"a\" => {...}}");
         assert_eq!(map_val.inspect_with_depth(2), "{\"a\" => {\"b\" => 2}}");
 
-        let union_val = Value::ArrayUnion(vec![Value::from(vec![Value::Int(1)])]);
+        let union_val = Value::ArrayUnion(vec![Value::from(vec![Value::Int(1)])].into());
         assert_eq!(union_val.inspect_with_depth(1), "ArrayUnion([[...]])");
 
-        let remove_val = Value::ArrayRemove(vec![Value::from(vec![Value::Int(1)])]);
+        let remove_val = Value::ArrayRemove(vec![Value::from(vec![Value::Int(1)])].into());
         assert_eq!(remove_val.inspect_with_depth(1), "ArrayRemove([[...]])");
     }
 
@@ -1150,7 +1058,7 @@ mod tests {
         for _ in 0..10_000 {
             deep_in_query = Value::from(vec![deep_in_query]);
         }
-        let query_val = Value::QueryRef(Box::new(QueryRef {
+        let query_val = Value::QueryRef(Shared::from(QueryRef {
             source: QuerySource::Collection("users".into()),
             filters: vec![QueryFilter {
                 field: "tags".into(),

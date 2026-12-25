@@ -689,7 +689,7 @@ mod tests {
                     ("plain".to_string(), Value::Int(1)),
                     (
                         "tags".to_string(),
-                        Value::ArrayUnion(vec![Value::Str("x".into())]),
+                        Value::ArrayUnion(vec![Value::Str("x".into())].into()),
                     ),
                 ]),
             }],
@@ -712,7 +712,7 @@ mod tests {
                     ("plain".to_string(), Value::Int(1)),
                     (
                         "tags".to_string(),
-                        Value::ArrayRemove(vec![Value::Str("x".into())]),
+                        Value::ArrayRemove(vec![Value::Str("x".into())].into()),
                     ),
                 ]),
             }],

@@ -19,7 +19,7 @@ pub const MAP_METHODS: &MethodTable = &[
 ];
 
 pub fn eval_map_method(
-    map: BTreeMap<String, Value>,
+    map: &BTreeMap<String, Value>,
     name: &str,
     args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
@@ -60,7 +60,7 @@ pub fn eval_map_method(
                 _ => return Err("merge argument must be a map".into()),
             };
             let mut new_map = map.clone();
-            new_map.extend(other.clone());
+            new_map.extend(other.iter().map(|(k, v)| (k.clone(), v.clone())));
             Ok(ExecFlow::Value(Value::from(new_map)))
         }
         _ => Err(RuntimeError::UnknownMethod {

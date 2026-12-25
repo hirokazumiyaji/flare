@@ -226,10 +226,10 @@ pub fn builtin_bytes(
                 }
             }
             items
-                .into_iter()
+                .iter()
                 .map(|value| match value {
                     Value::Int(byte) => {
-                        u8::try_from(byte).map_err(|_| BYTES_ELEMENT_ERR.to_string())
+                        u8::try_from(*byte).map_err(|_| BYTES_ELEMENT_ERR.to_string())
                     }
                     _ => Err(BYTES_ELEMENT_ERR.to_string()),
                 })
