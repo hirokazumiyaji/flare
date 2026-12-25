@@ -6,7 +6,7 @@ use crate::error::BudgetError;
 use crate::firestore::QueryCandidates;
 use crate::runtime::contract::CallContract;
 use crate::runtime::evaluator::Evaluator;
-use crate::runtime::{backend_err, expect_int, expect_string, reject_non_document_value, wrap_doc};
+use crate::runtime::{backend_err, expect_int, expect_string, wrap_doc};
 use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, Value};
 
 use super::MethodTable;
@@ -31,7 +31,6 @@ pub fn eval_query_method(
             let value = args[2].clone();
             let field: QueryFieldPath = expect_string(args.first())?.parse()?;
             let op = QueryOp::parse(expect_string(args.get(1))?)?;
-            reject_non_document_value(field.as_str(), &value)?;
             query.filters.push(QueryFilter::new(field, op, value)?);
             Ok(Value::QueryRef(query.into()))
         }

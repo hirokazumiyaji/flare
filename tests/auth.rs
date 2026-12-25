@@ -294,17 +294,21 @@ fn auth_builtin_names_cannot_be_redefined() {
 }
 
 #[test]
-fn auth_session_is_not_a_writable_value() {
-    // AuthSession is a runtime-only value: it must not be silently stored or
-    // treated as a plain document payload.
-    let err = run_script(
-        r#"session = auth_sign_up("ivan@example.com", "password")
-set("users/1", {session: session})"#,
-    );
-    assert!(
-        err.is_err(),
-        "storing an AuthSession in a document must fail, got {err:?}"
-    );
+fn neither_a_document_nor_a_query_takes_a_session_or_its_tokens() {
+    for secret in ["s", "s.id_token", "[s]", "{a: [s.refresh_token]}"] {
+        for (call, kind) in [
+            (format!(r#"set("users/1", {{x: {secret}}})"#), "write"),
+            (
+                format!(r#"col("users").where("x", "==", {secret})"#),
+                "query",
+            ),
+        ] {
+            let script = format!("s = auth_sign_up(\"ivan@example.com\", \"password\")\n{call}");
+            let error = run_script(&script).unwrap_err().to_string();
+            let refusal = format!("2:1: unsupported value in {kind}: ");
+            assert!(error.contains(&refusal), "{call}: {error}");
+        }
+    }
 }
 
 #[test]
