@@ -2549,6 +2549,35 @@ get("{path}")"#
 }
 
 #[test]
+fn emulator_document_that_nests_too_deeply_cannot_be_rescued() {
+    if emulator().is_none() {
+        eprintln!("skip: no emulator");
+        return;
+    }
+    let project = std::env::var("FIRESTORE_PROJECT_ID").unwrap_or_else(|_| "demo-flare".into());
+    let collection = test_collection("deep_document");
+    let deep = (0..3).fold(int_value(0), |inner, _| map_value([("n", inner)]));
+    let document = ("document", HashMap::from([("deep".to_string(), deep)]));
+    seed_reference_documents(&project, &collection, [document]);
+
+    for read in [
+        format!(r#"get("{collection}/document")"#),
+        format!(r#"col("{collection}").get()"#),
+        format!(r#"transaction {{ get("{collection}/document") }}"#),
+    ] {
+        let error = run_script_with_firestore_and_limits(
+            &format!(r#"try {{ {read} }} rescue {{ "rescued" }}"#),
+            emulator().unwrap(),
+            RuntimeLimits::default().with_max_value_depth(2),
+        )
+        .unwrap_err();
+        let error = error.downcast_ref::<FlareError>().unwrap();
+        assert_eq!(error.kind, ErrorKind::Budget, "{read}");
+        assert_eq!(error.message, "value nesting limit exceeded (max 2)");
+    }
+}
+
+#[test]
 fn emulator_stops_receiving_a_result_that_is_too_large() {
     if emulator().is_none() {
         eprintln!("skip: no emulator");
