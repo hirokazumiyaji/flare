@@ -88,45 +88,21 @@ pub fn eval_query_method(
 
 /// Count query matches under the result budget.
 ///
-/// The count returns a number, so nothing is materialized for the script, but
-/// counting still walks every match. With a finite budget the backend's
-/// bounded count must stop at `max + 1` candidates and report the budget
-/// marker; the post-check below stays as a defense for backends that only
-/// implement the trait's compatibility fallback.
+/// The script gets only a number, but counting still walks every match.
 pub fn count_query_with_budget(
     rt: &mut Evaluator<'_>,
     query: &QueryRef,
 ) -> Result<i64, Box<dyn Error>> {
     rt.check_wall_clock()?;
-    let max_results = rt.limits.max_query_results;
-    let result = match max_results {
+    let count = match rt.limits.max_query_results {
         Some(max) => rt.services.firestore.count_query_bounded(query, max),
         None => rt.services.firestore.count_query(query),
     };
-    let count = match result {
-        Ok(count) => count,
-        Err(e) => {
-            if let Some(limit) = e.downcast_ref::<QueryResultLimitExceeded>() {
-                rt.usage.max_query_results = rt.usage.max_query_results.max(limit.max_results);
-                return Err(BudgetError::new(limit.to_string()).into());
-            }
-            return Err(backend_err(e));
-        }
-    };
-    rt.check_wall_clock()?;
-    let count = usize::try_from(count)
-        .map_err(|_| "query result is too large to represent as an integer".to_string())?;
-    if let Some(max) = max_results {
-        if count > max {
-            rt.usage.max_query_results = rt.usage.max_query_results.max(max);
-            return Err(
-                BudgetError::new(format!("query result limit exceeded (max {max})")).into(),
-            );
-        }
-    }
-    rt.usage.query_results = rt.usage.query_results.saturating_add(count as u64);
-    rt.usage.max_query_results = rt.usage.max_query_results.max(count);
-    Ok(count as i64)
+    let count = count.map_err(|error| query_error(rt, error))?;
+    let results = usize::try_from(count)
+        .map_err(|_| "query result is too large to represent as an integer")?;
+    charge_results(rt, results)?;
+    Ok(count)
 }
 
 /// Run a query page under the result budget.
@@ -135,45 +111,39 @@ pub fn run_query_with_budget(
     query: &QueryRef,
 ) -> Result<QueryCandidates, Box<dyn Error>> {
     rt.check_wall_clock()?;
-    let max_results = rt.limits.max_query_results;
-    // The bounded hook is the resource boundary: a backend that refuses to
-    // materialize more than `max` rows errors instead of returning a
-    // partial vector. The length check below stays as a defense for legacy
-    // backends that keep the trait's compatibility fallback.
-    let result = match max_results {
+    let rows = match rt.limits.max_query_results {
         Some(max) => rt.services.firestore.run_query_bounded(query, max),
         None => rt.services.firestore.run_query_page(query),
     };
-    let rows = match result {
-        Ok(rows) => rows,
-        Err(e) => {
-            // Budget consumption stays observable on the failure path, but
-            // only for the dedicated marker: a genuine backend error must
-            // not be recorded as a budget failure.
-            if let Some(limit) = e.downcast_ref::<QueryResultLimitExceeded>() {
-                rt.usage.max_query_results = rt.usage.max_query_results.max(limit.max_results);
-                return Err(BudgetError::new(limit.to_string()).into());
-            }
-            return Err(backend_err(e));
-        }
-    };
-    rt.check_wall_clock()?;
-
-    let count = rows.len();
-    if let Some(max) = max_results {
-        if count > max {
-            rt.usage.max_query_results = rt.usage.max_query_results.max(max);
-            return Err(
-                BudgetError::new(format!("query result limit exceeded (max {max})")).into(),
-            );
-        }
-    }
-    rt.usage.query_results = rt.usage.query_results.saturating_add(count as u64);
-    rt.usage.max_query_results = rt.usage.max_query_results.max(count);
+    let rows = rows.map_err(|error| query_error(rt, error))?;
+    charge_results(rt, rows.len())?;
     for (_, fields) in &rows {
         for value in fields.values() {
             rt.check_value(value)?;
         }
     }
     Ok(rows)
+}
+
+fn charge_results(rt: &mut Evaluator<'_>, count: usize) -> Result<(), Box<dyn Error>> {
+    rt.check_wall_clock()?;
+    // A backend that does not know of the limit has returned all results.
+    if let Some(max) = rt.limits.max_query_results.filter(|max| count > *max) {
+        return Err(results_exceeded(rt, max).into());
+    }
+    rt.usage.query_results = rt.usage.query_results.saturating_add(count as u64);
+    rt.usage.max_query_results = rt.usage.max_query_results.max(count);
+    Ok(())
+}
+
+fn query_error(rt: &mut Evaluator<'_>, error: Box<dyn Error>) -> Box<dyn Error> {
+    match error.downcast_ref::<QueryResultLimitExceeded>() {
+        Some(limit) => results_exceeded(rt, limit.max_results).into(),
+        None => backend_err(error),
+    }
+}
+
+fn results_exceeded(rt: &mut Evaluator<'_>, max: usize) -> BudgetError {
+    rt.usage.max_query_results = rt.usage.max_query_results.max(max);
+    BudgetError::exceeded("query result", max)
 }
