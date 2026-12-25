@@ -1,6 +1,7 @@
 //! テスト共有ヘルパー。各 integration test から `mod common;` で使う。
 
 pub mod parity;
+pub mod query_model;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

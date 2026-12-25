@@ -1,3 +1,6 @@
+mod common;
+
+use common::query_model::{arb_case, arb_field_value, arb_scalar, Key};
 use flare::firestore::WriteOp;
 use flare::value::{CollectionGroupRef, Timestamp, Value};
 use flare::{
@@ -114,6 +117,30 @@ proptest! {
             .collect();
         prop_assert_eq!(fs.count_query(&query).unwrap(), expected.len() as i64);
         prop_assert_eq!(paths, expected);
+    }
+
+    /// `tests/firestore_emulator.rs` compares the emulator with the same model.
+    #[test]
+    fn in_memory_queries_agree_with_the_model(case in arb_case("t/1", "items")) {
+        case.check(&mut InMemoryFirestore::default())?;
+    }
+
+    #[test]
+    fn arrays_are_sorted_in_the_order_of_queries(
+        items in prop::collection::vec(arb_field_value(arb_scalar()), 0..24),
+    ) {
+        let mut firestore = InMemoryFirestore::default();
+        let writes = items.iter().enumerate().map(|(index, item)| WriteOp::Set {
+            path: format!("t/{index}"),
+            data: BTreeMap::from([("item".to_string(), item.clone())]),
+            merge: false,
+        });
+        firestore.apply(writes.collect()).unwrap();
+        let script = r#"col("t").get().map { |row| row.item }.sort()"#;
+        let sorted = flare::run_script_with_firestore(script, firestore).unwrap();
+        let mut expected = items;
+        expected.sort_by_key(Key::of);
+        prop_assert_eq!(sorted, Value::from(expected));
     }
 }
 
