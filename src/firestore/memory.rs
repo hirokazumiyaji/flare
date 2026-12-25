@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::{Firestore, QueryCandidates, WriteOp};
 use crate::domain::memory::{document_bytes, MemoryShare, SharedByteBudget};
 use crate::domain::paths::DocumentPath;
+use crate::limits::WallClock;
 use crate::value::{QueryRef, Timestamp, Value};
 
 /// in-memory backend が `server_timestamp()` の request time を取得する時計。
@@ -34,6 +35,7 @@ pub struct InMemoryFirestore {
     request_clock: RequestClock,
     /// The aggregate `document_bytes` of `docs`.
     memory: MemoryShare,
+    wall_clock: Option<WallClock>,
 }
 
 impl Default for InMemoryFirestore {
@@ -59,6 +61,7 @@ impl InMemoryFirestore {
             transaction: None,
             request_clock: Arc::new(clock),
             memory: MemoryShare::default(),
+            wall_clock: None,
         }
     }
 
@@ -71,6 +74,10 @@ impl InMemoryFirestore {
 impl Firestore for InMemoryFirestore {
     fn set_shared_memory_budget(&mut self, budget: SharedByteBudget) {
         self.memory.move_to(budget);
+    }
+
+    fn set_wall_clock(&mut self, clock: Option<WallClock>) {
+        self.wall_clock = clock;
     }
 
     fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
@@ -173,7 +180,8 @@ impl InMemoryFirestore {
     ///
     /// A copy of all documents before every commit made a loop of writes take
     /// quadratic time (#400). So the documents change one by one, and an error
-    /// puts back those that were replaced, also one of the memory limit (#416).
+    /// puts back those that were replaced, also one of the memory limit (#416)
+    /// or of the time.
     fn commit(&mut self, writes: Vec<WriteOp>) -> Result<Replaced, Box<dyn Error>> {
         // Ordinary writes must not depend on a clock that can fail, and all
         // `server_timestamp()` of a commit share one time.
@@ -185,6 +193,9 @@ impl InMemoryFirestore {
         let mut replaced = Vec::with_capacity(writes.len());
         let held = self.memory.held();
         let applied = writes.into_iter().try_for_each(|write| {
+            if let Some(clock) = self.wall_clock {
+                clock.check()?;
+            }
             let bytes =
                 |doc: Option<&DocMap>| doc.map_or(0, |doc| document_bytes(&write.path, doc));
             let old = self.docs.get(&write.path).map(Rc::as_ref);

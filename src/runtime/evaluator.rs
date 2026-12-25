@@ -11,7 +11,7 @@ use crate::error::{
     FlareError, ServiceId, Span,
 };
 use crate::lexer::lex_spanned_with_limits;
-use crate::limits::native_stack_left;
+use crate::limits::{native_stack_left, WallClock};
 use crate::runtime::builtins::{
     is_builtin_name, lookup_global_builtin, lookup_module_builtin, BuiltinSpec,
 };
@@ -129,6 +129,7 @@ impl Evaluator<'_> {
         if let Some(started_at) = self.started_at.take() {
             self.usage.elapsed = started_at.elapsed();
         }
+        self.services.firestore.set_wall_clock(None);
         self.call_depth = 0;
         self.eval_depth = 0;
         self.execution_active = false;
@@ -157,6 +158,8 @@ impl Evaluator<'_> {
         self.call_depth = 0;
         self.eval_depth = 0;
         self.started_at = Some(Instant::now());
+        let clock = self.wall_clock();
+        self.services.firestore.set_wall_clock(clock);
         self.execution_active = true;
         self.sensitive_auth_called = false;
         if !self.repl_mode {
@@ -187,18 +190,18 @@ impl Evaluator<'_> {
         }
     }
 
+    fn wall_clock(&self) -> Option<WallClock> {
+        Some(WallClock {
+            started_at: self.started_at?,
+            limit: self.limits.max_wall_clock?,
+        })
+    }
+
     pub(super) fn check_wall_clock(&self) -> Result<(), Box<dyn Error>> {
-        let Some(limit) = self.limits.max_wall_clock else {
-            return Ok(());
-        };
-        let Some(started_at) = self.started_at else {
-            return Ok(());
-        };
-        let elapsed = started_at.elapsed();
-        if elapsed >= limit {
-            return Err(BudgetError::exceeded("wall-clock", format_duration(limit)).into());
+        match self.wall_clock() {
+            Some(clock) => Ok(clock.check()?),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Check the wall clock now and then.

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::domain::accounting::{CostLimits, Measure};
 #[doc(hidden)]
@@ -527,6 +527,25 @@ impl Default for ParserLimits {
             max_tokens: Some(DEFAULT_MAX_TOKENS),
             max_interpolation_depth: Some(DEFAULT_MAX_INTERPOLATION_DEPTH),
         }
+    }
+}
+
+/// The time that a running script has.
+#[derive(Debug, Clone, Copy)]
+pub struct WallClock {
+    pub(crate) started_at: Instant,
+    pub(crate) limit: Duration,
+}
+
+impl WallClock {
+    /// Fails if the time is over.
+    pub fn check(&self) -> Result<(), BudgetError> {
+        if self.started_at.elapsed() < self.limit {
+            return Ok(());
+        }
+        // `Debug` has the unit that suits the limit: 500µs would be 0ms.
+        let limit = format_args!("{:?}", self.limit);
+        Err(BudgetError::exceeded("wall-clock", limit))
     }
 }
 

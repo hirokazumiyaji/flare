@@ -1072,6 +1072,30 @@ fn a_successful_write_is_never_reported_as_a_timeout() {
 }
 
 #[test]
+fn a_commit_in_memory_stops_when_the_time_is_over() {
+    for block in ["batch", "transaction"] {
+        let mut firestore = InMemoryFirestore::with_clock(|| {
+            std::thread::sleep(SLOW_WRITE);
+            Ok(Timestamp { seconds: 0 })
+        });
+        let limits = RuntimeLimits::default().with_max_wall_clock(LESS_THAN_A_WRITE);
+        let script = format!(
+            r#"{block} {{
+              set("a/slow", {{time: server_timestamp()}})
+              set("a/next", {{}})
+            }}"#
+        );
+        let result = Runtime::with_limits(&mut firestore, limits).run(&script);
+        assert_budget_error(result.unwrap_err(), "wall-clock limit exceeded");
+        let [slow, next] = ["a/slow", "a/next"].map(|path| path.parse().unwrap());
+        assert_eq!(firestore.get(&slow).unwrap(), None, "{block}");
+        // The time was for the script, not for the host.
+        let write = WriteOp::set(next, BTreeMap::new()).unwrap();
+        firestore.apply(vec![write]).unwrap();
+    }
+}
+
+#[test]
 fn the_wall_clock_stops_a_script_that_makes_no_call() {
     let limits = RuntimeLimits::default().with_max_wall_clock(LESS_THAN_A_WRITE);
     let mut rt = Runtime::with_limits(SlowSuccessfulWrite::new(), limits);
