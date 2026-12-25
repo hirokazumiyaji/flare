@@ -47,8 +47,8 @@ meta = storage_metadata("{path}")
         out,
         Value::from(vec![
             Value::Bytes(vec![0, 255, 128, 10, 0]),
-            Value::Str(path.clone()),
-            Value::Str("application/octet-stream".to_string()),
+            Value::from(path.clone()),
+            Value::from("application/octet-stream"),
             Value::Int(5),
         ])
     );

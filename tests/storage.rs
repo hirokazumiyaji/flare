@@ -35,7 +35,7 @@ meta = storage_metadata("avatars/alice.bin")
         out,
         Value::from(vec![
             Value::Bytes(vec![0, 255, 128, 10]),
-            Value::Str("application/octet-stream".to_string()),
+            Value::from("application/octet-stream"),
             Value::Int(4),
             Value::Int(4),
         ])

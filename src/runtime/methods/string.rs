@@ -30,9 +30,9 @@ pub fn eval_string_method(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
         "len" => Ok(ExecFlow::Value(Value::Int(s.chars().count() as i64))),
-        "trim" => Ok(ExecFlow::Value(Value::Str(s.trim().to_string()))),
-        "upcase" => Ok(ExecFlow::Value(Value::Str(s.to_uppercase()))),
-        "downcase" => Ok(ExecFlow::Value(Value::Str(s.to_lowercase()))),
+        "trim" => Ok(ExecFlow::Value(Value::from(s.trim()))),
+        "upcase" => Ok(ExecFlow::Value(Value::from(s.to_uppercase()))),
+        "downcase" => Ok(ExecFlow::Value(Value::from(s.to_lowercase()))),
         "replace" => {
             let from = match args.first() {
                 Some(Value::Str(from)) => from,
@@ -117,7 +117,7 @@ pub fn eval_string_method(
                             .into());
                         }
                     }
-                    parts.push(Value::Str(piece.to_string()));
+                    parts.push(Value::from(piece));
                 }
             }
             Ok(ExecFlow::Value(Value::from(parts)))

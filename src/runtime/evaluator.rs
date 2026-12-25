@@ -726,7 +726,7 @@ impl Evaluator<'_> {
                 }
             }
         }
-        Ok(ExecFlow::Value(Value::Str(out)))
+        Ok(ExecFlow::Value(Value::from(out)))
     }
 
     fn eval_binary_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
@@ -1019,12 +1019,12 @@ impl Evaluator<'_> {
                         ("Runtime", err.to_string(), None)
                     };
                 let mut err_map = BTreeMap::new();
-                err_map.insert("kind".to_string(), Value::Str(kind_str.to_string()));
-                err_map.insert("message".to_string(), Value::Str(message_str));
+                err_map.insert("kind".to_string(), Value::from(kind_str));
+                err_map.insert("message".to_string(), Value::from(message_str));
                 err_map.insert(
                     "code".to_string(),
                     match code {
-                        Some(c) => Value::Str(c),
+                        Some(c) => Value::from(c),
                         None => Value::Nil,
                     },
                 );

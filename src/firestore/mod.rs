@@ -1739,7 +1739,7 @@ mod tests {
             QueryFilter {
                 field: "__name__".to_string(),
                 op: QueryOp::In,
-                value: Value::from(vec![Value::Str("users/a".to_string()), bad.clone()]),
+                value: Value::from(vec![Value::from("users/a"), bad.clone()]),
             },
             QueryFilter {
                 field: "__name__".to_string(),
@@ -1773,7 +1773,7 @@ mod tests {
         let filter = QueryFilter {
             field: "__name__".to_string(),
             op: QueryOp::Eq,
-            value: Value::Str(valid),
+            value: Value::from(valid),
         };
         validate_query_filters(std::slice::from_ref(&filter)).unwrap();
 
@@ -1782,7 +1782,7 @@ mod tests {
         let filter = QueryFilter {
             field: "__name__".to_string(),
             op: QueryOp::Eq,
-            value: Value::Str(format!("{deep}/{}", "y".repeat(MAX_FIELD_NAME_BYTES + 1))),
+            value: Value::from(format!("{deep}/{}", "y".repeat(MAX_FIELD_NAME_BYTES + 1))),
         };
         let err = validate_query_filters(std::slice::from_ref(&filter)).unwrap_err();
         assert!(
@@ -1797,7 +1797,7 @@ mod tests {
             let filter = QueryFilter {
                 field: "__name__".to_string(),
                 op: QueryOp::Eq,
-                value: Value::Str(path.to_string()),
+                value: Value::from(path),
             };
             validate_query_filters(std::slice::from_ref(&filter))
         };
@@ -1998,7 +1998,7 @@ mod tests {
     #[test]
     fn value_size_limit_is_inclusive_and_byte_based() {
         for value in [
-            Value::Str("x".repeat(MAX_VALUE_BYTES)),
+            Value::from("x".repeat(MAX_VALUE_BYTES)),
             Value::Bytes(vec![0; MAX_VALUE_BYTES]),
         ] {
             let fields = BTreeMap::from([("payload".to_string(), value)]);
@@ -2006,10 +2006,10 @@ mod tests {
         }
 
         for value in [
-            Value::Str("x".repeat(MAX_VALUE_BYTES + 1)),
+            Value::from("x".repeat(MAX_VALUE_BYTES + 1)),
             Value::Bytes(vec![0; MAX_VALUE_BYTES + 1]),
             // 文字数ではなく UTF-8 バイト数で判定する。
-            Value::Str("界".repeat(MAX_VALUE_BYTES / 3 + 1)),
+            Value::from("界".repeat(MAX_VALUE_BYTES / 3 + 1)),
         ] {
             let fields = BTreeMap::from([("payload".to_string(), value)]);
             let err = validate_firestore_fields(&fields).unwrap_err();
@@ -2026,19 +2026,19 @@ mod tests {
     fn entity_size_limit_is_inclusive() {
         // 1 + 600,000 + 1 + 448,574 = 1,048,576 (ちょうど上限)。
         let at_limit = BTreeMap::from([
-            ("a".to_string(), Value::Str("x".repeat(600_000))),
+            ("a".to_string(), Value::from("x".repeat(600_000))),
             (
                 "b".to_string(),
-                Value::Str("y".repeat(MAX_ENTITY_BYTES - 600_000 - 2)),
+                Value::from("y".repeat(MAX_ENTITY_BYTES - 600_000 - 2)),
             ),
         ]);
         assert!(validate_firestore_fields(&at_limit).is_ok());
 
         let over = BTreeMap::from([
-            ("a".to_string(), Value::Str("x".repeat(600_000))),
+            ("a".to_string(), Value::from("x".repeat(600_000))),
             (
                 "b".to_string(),
-                Value::Str("y".repeat(MAX_ENTITY_BYTES - 600_000 - 1)),
+                Value::from("y".repeat(MAX_ENTITY_BYTES - 600_000 - 1)),
             ),
         ]);
         let err = validate_firestore_fields(&over).unwrap_err();
@@ -2227,7 +2227,7 @@ mod tests {
             "outer".to_string(),
             Value::from(vec![Value::from(BTreeMap::from([(
                 "inner".to_string(),
-                Value::Str(value.to_string()),
+                Value::from(value),
             )]))]),
         )]))
     }
@@ -2235,10 +2235,7 @@ mod tests {
     fn array_map(value: &str) -> Value {
         Value::from(vec![Value::from(BTreeMap::from([(
             "outer".to_string(),
-            Value::from(BTreeMap::from([(
-                "inner".to_string(),
-                Value::Str(value.to_string()),
-            )])),
+            Value::from(BTreeMap::from([("inner".to_string(), Value::from(value))])),
         )]))])
     }
 
@@ -2386,7 +2383,7 @@ mod tests {
     fn filter_values_are_bounded_for_str_and_bytes() {
         let big_bytes = Value::Bytes(vec![0u8; MAX_QUERY_STRING_BYTES]);
         // ちょうど 1,500 バイトの Str / Bytes はどちらも却下する。
-        let err = validate_query_filters(&[filter(QueryOp::Eq, Value::Str("x".repeat(1500)))])
+        let err = validate_query_filters(&[filter(QueryOp::Eq, Value::from("x".repeat(1500)))])
             .unwrap_err();
         assert!(err.to_string().contains("too large"), "{err}");
         let err = validate_query_filters(&[filter(QueryOp::Eq, big_bytes)]).unwrap_err();

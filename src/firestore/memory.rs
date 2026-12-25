@@ -610,7 +610,7 @@ mod tests {
                 data: BTreeMap::from([
                     ("age".into(), Value::Int(30)),
                     ("ord".into(), Value::Int(3)),
-                    ("payload".into(), Value::Str("c".repeat(64))),
+                    ("payload".into(), Value::from("c".repeat(64))),
                 ]),
                 merge: false,
             },
@@ -619,7 +619,7 @@ mod tests {
                 data: BTreeMap::from([
                     ("age".into(), Value::Int(20)),
                     ("ord".into(), Value::Int(1)),
-                    ("payload".into(), Value::Str("a".repeat(64))),
+                    ("payload".into(), Value::from("a".repeat(64))),
                 ]),
                 merge: false,
             },
@@ -628,7 +628,7 @@ mod tests {
                 data: BTreeMap::from([
                     ("age".into(), Value::Int(25)),
                     ("ord".into(), Value::Int(2)),
-                    ("payload".into(), Value::Str("b".repeat(64))),
+                    ("payload".into(), Value::from("b".repeat(64))),
                 ]),
                 merge: false,
             },
@@ -637,7 +637,7 @@ mod tests {
                 data: BTreeMap::from([
                     ("age".into(), Value::Int(10)),
                     ("ord".into(), Value::Int(0)),
-                    ("payload".into(), Value::Str("s".repeat(64))),
+                    ("payload".into(), Value::from("s".repeat(64))),
                 ]),
                 merge: false,
             },
@@ -784,7 +784,7 @@ mod tests {
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].0, "users/b");
         assert_eq!(page[0].1.get("ord"), Some(&Value::Int(2)));
-        assert_eq!(page[0].1.get("payload"), Some(&Value::Str("b".repeat(64))));
+        assert_eq!(page[0].1.get("payload"), Some(&Value::from("b".repeat(64))));
 
         let bounded = fs.run_query_bounded(&query, 3).unwrap();
         assert_eq!(bounded, page);
@@ -877,12 +877,12 @@ mod tests {
         fs.apply(vec![
             WriteOp::Set {
                 path: "users/a".into(),
-                data: BTreeMap::from([("payload".into(), Value::Str(payload.clone()))]),
+                data: BTreeMap::from([("payload".into(), Value::from(payload.clone()))]),
                 merge: false,
             },
             WriteOp::Set {
                 path: "users/b".into(),
-                data: BTreeMap::from([("payload".into(), Value::Str(payload))]),
+                data: BTreeMap::from([("payload".into(), Value::from(payload))]),
                 merge: false,
             },
         ])

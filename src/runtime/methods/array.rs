@@ -352,7 +352,7 @@ pub fn eval_array_method(
                     BudgetError::new(format!("string size limit exceeded (max {limit})"))
                 })?;
             }
-            Ok(ExecFlow::Value(Value::Str(out)))
+            Ok(ExecFlow::Value(Value::from(out)))
         }
         "len" => Ok(ExecFlow::Value(Value::Int(items.len() as i64))),
         "sort" => {

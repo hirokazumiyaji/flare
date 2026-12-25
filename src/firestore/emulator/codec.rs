@@ -343,7 +343,7 @@ mod tests {
         let Value::Map(m) = decode_document(&doc, RESOURCE_ROOT).unwrap() else {
             panic!();
         };
-        assert_eq!(m.get("a"), Some(&Value::Str("v".to_string())));
+        assert_eq!(m.get("a"), Some(&Value::from("v")));
         assert!(!m.contains_key("__name__"));
     }
 
@@ -514,7 +514,7 @@ mod tests {
         let Value::Map(m) = decode_document(&doc, RESOURCE_ROOT).unwrap() else {
             panic!();
         };
-        assert_eq!(m.get("name"), Some(&Value::Str("a".to_string())));
+        assert_eq!(m.get("name"), Some(&Value::from("a")));
         assert_eq!(
             m.get("score"),
             Some(&Value::Opaque("Double(4.5)".to_string()))

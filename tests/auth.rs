@@ -64,7 +64,7 @@ fn token_fields_project_redacted_values() {
         Value::from(vec![
             Value::RedactedToken("id_token"),
             Value::RedactedToken("refresh_token"),
-            Value::Str("tokens@example.com".to_string()),
+            Value::from("tokens@example.com"),
             Value::Bool(true),
         ])
     );
@@ -82,7 +82,7 @@ fn current_user_tracks_the_session_and_sign_out_clears_it() {
         .unwrap();
     assert_eq!(
         runtime.run("auth_current_user()[\"email\"]").unwrap(),
-        Value::Str("bob@example.com".to_string())
+        Value::from("bob@example.com")
     );
     runtime.run("auth_sign_out()").unwrap();
     assert_eq!(runtime.run("auth_current_user()").unwrap(), Value::Nil);
@@ -103,7 +103,7 @@ fn sign_in_after_sign_out_restores_the_session() {
         .unwrap();
     assert_eq!(
         runtime.run("auth_current_user()[\"email\"]").unwrap(),
-        Value::Str("carol@example.com".to_string())
+        Value::from("carol@example.com")
     );
 }
 
@@ -119,7 +119,7 @@ fn email_is_canonicalized_for_sign_in() {
         .unwrap();
     assert_eq!(
         runtime.run("auth_current_user()[\"email\"]").unwrap(),
-        Value::Str("dave@example.com".to_string())
+        Value::from("dave@example.com")
     );
 }
 
@@ -277,7 +277,7 @@ set("users/1", {session: session})"#,
 fn firestore_scripts_work_without_any_auth_call() {
     // Auth must not regress the Firestore-only surface.
     let out = run_script("set(\"users/1\", {name: \"alice\"})\nget(\"users/1\")").unwrap();
-    assert_eq!(out, map! {"name" => Value::Str("alice".to_string())});
+    assert_eq!(out, map! {"name" => Value::from("alice")});
     assert_eq!(run_script("auth_current_user()").unwrap(), Value::Nil);
 }
 

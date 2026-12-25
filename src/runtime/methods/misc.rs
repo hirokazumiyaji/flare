@@ -29,7 +29,7 @@ pub fn eval_timestamp_method(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
         "to_unix" => Ok(ExecFlow::Value(Value::Int(ts.seconds))),
-        "to_rfc3339" => Ok(ExecFlow::Value(Value::Str(ts.to_rfc3339()?))),
+        "to_rfc3339" => Ok(ExecFlow::Value(Value::from(ts.to_rfc3339()?))),
         "add_seconds" => {
             let seconds = ts
                 .seconds
@@ -57,7 +57,7 @@ pub fn eval_bytes_method(
         "to_str" => {
             let s = String::from_utf8(bytes)
                 .map_err(|e| format!("invalid UTF-8 at byte {}", e.utf8_error().valid_up_to()))?;
-            Ok(ExecFlow::Value(Value::Str(s)))
+            Ok(ExecFlow::Value(Value::from(s)))
         }
         "to_array" => {
             if let Some(max) = rt.limits.max_value_nodes {

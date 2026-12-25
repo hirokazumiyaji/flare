@@ -8,7 +8,7 @@ fn runs_example_scripts_successfully() {
         ("examples/scripts/02_keywords_and_blocks.fl", Value::Int(30)),
         (
             "examples/scripts/03_interpolation.fl",
-            Value::Str("hello flare 3".to_string()),
+            Value::from("hello flare 3"),
         ),
         (
             "examples/scripts/04_timestamp.fl",
@@ -19,10 +19,7 @@ fn runs_example_scripts_successfully() {
             Value::Map(
                 [(
                     "tags".to_string(),
-                    Value::from(vec![
-                        Value::Str("b".to_string()),
-                        Value::Str("c".to_string()),
-                    ]),
+                    Value::from(vec![Value::from("b"), Value::from("c")]),
                 )]
                 .into_iter()
                 .collect(),
@@ -31,7 +28,7 @@ fn runs_example_scripts_successfully() {
         (
             "examples/scripts/07_transaction_batch.fl",
             Value::Map(
-                [("kind".to_string(), Value::Str("done".to_string()))]
+                [("kind".to_string(), Value::from("done"))]
                     .into_iter()
                     .collect(),
             ),
@@ -44,7 +41,7 @@ fn runs_example_scripts_successfully() {
             "examples/scripts/11_storage_crud.fl",
             Value::from(vec![
                 Value::Bytes(vec![0, 255, 128, 10]),
-                Value::Str("application/octet-stream".to_string()),
+                Value::from("application/octet-stream"),
                 Value::Int(4),
             ]),
         ),
@@ -52,7 +49,7 @@ fn runs_example_scripts_successfully() {
             "examples/scripts/12_all_services.fl",
             Value::from(vec![
                 Value::Bool(true),
-                Value::Str("all-services@example.com".to_string()),
+                Value::from("all-services@example.com"),
                 Value::Bytes(b"flare".to_vec()),
             ]),
         ),
@@ -103,10 +100,7 @@ fn runs_query_example_with_expected_shape() {
     let Value::Map(row) = &rows[0] else {
         panic!("expected map row");
     };
-    assert_eq!(
-        row.get("__name__"),
-        Some(&Value::Str("users/2".to_string()))
-    );
+    assert_eq!(row.get("__name__"), Some(&Value::from("users/2")));
     assert_eq!(row.get("age"), Some(&Value::Int(30)));
 }
 
