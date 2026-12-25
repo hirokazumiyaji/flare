@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::ast::{CallArg, ExprKind, FuncParam, StrPiece, UnOp};
 use crate::error::{
     add_call_frame, BackendCategory, BudgetError, CapabilityError, ErrorKind, FlareError,
-    ServiceId, Span, UserRaisedError,
+    ServiceId, Span,
 };
 
 /// Attach the statement's span to an error that has no span yet.
@@ -14,7 +14,7 @@ use crate::error::{
 /// instead of being reported with the enclosing call site later on
 /// (issue #420). Typed errors that already carry a span (`FlareError`,
 /// `BudgetError`, `CapabilityError`) keep it; plain
-/// `RuntimeError`/`UserRaisedError`/others are wrapped into `FlareError`
+/// `RuntimeError`/others are wrapped into `FlareError`
 /// so the next `add_call_frame` sees a `FlareError` with the stmt span.
 fn attach_stmt_span(err: Box<dyn Error>, span: Span) -> Box<dyn Error> {
     match err.downcast::<FlareError>() {
@@ -33,17 +33,7 @@ fn attach_stmt_span(err: Box<dyn Error>, span: Span) -> Box<dyn Error> {
             }
             Err(err) => match err.downcast::<CapabilityError>() {
                 Ok(cerr) => cerr,
-                Err(err) => match err.downcast::<UserRaisedError>() {
-                    Ok(uerr) => {
-                        let user_span = uerr.span;
-                        let mut fe = FlareError::runtime(uerr.message);
-                        fe.span = user_span.or(Some(span));
-                        Box::new(fe)
-                    }
-                    Err(err) => Box::new(
-                        FlareError::new(ErrorKind::Runtime, err.to_string()).with_span(span),
-                    ),
-                },
+                Err(err) => FlareError::runtime(err.to_string()).with_span(span).into(),
             },
         },
     }
@@ -878,9 +868,7 @@ impl Evaluator<'_> {
                 }
 
                 let (kind_str, message_str, code) =
-                    if let Some(uerr) = err.downcast_ref::<UserRaisedError>() {
-                        ("Runtime", uerr.message.clone(), None)
-                    } else if let Some(ferr) = err.downcast_ref::<FlareError>() {
+                    if let Some(ferr) = err.downcast_ref::<FlareError>() {
                         let k = match ferr.kind {
                             ErrorKind::Runtime => "Runtime",
                             ErrorKind::Backend => "Backend",

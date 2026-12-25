@@ -1844,7 +1844,7 @@ fn raised_step_limit_message_is_runtime_not_budget() {
 fn eval_program_and_run_return_the_same_error_type() {
     // `Runtime::eval_program` must normalise failures the same way `run` does,
     // so an embedder that feeds a pre-parsed AST sees FlareError::budget and
-    // FlareError::runtime, not the raw BudgetError / UserRaisedError.
+    // FlareError::runtime, not the raw BudgetError.
     use flare::lexer::lex;
     use flare::parser::Parser;
     let src = "a = 1\nb = 2\nc = 3\nd = 4";

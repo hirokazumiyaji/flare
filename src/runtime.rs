@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::ast::{BinOp, Block, Expr, Stmt};
 use crate::auth::Auth;
 use crate::domain::paths::DocumentPath;
-use crate::error::{BudgetError, CapabilityError, FlareError, ServiceId, Span, UserRaisedError};
+use crate::error::{BudgetError, CapabilityError, FlareError, ServiceId, Span};
 use crate::firestore::{Firestore, WriteOp};
 use crate::limits::{RuntimeLimits, RuntimeUsage};
 use crate::parser::Parser;
@@ -544,25 +544,17 @@ pub(crate) fn attach_span(e: Box<dyn Error>, span: Option<Span>) -> Box<dyn Erro
                 }
                 ferr as Box<dyn Error>
             }
-            Err(e) => match e.downcast::<UserRaisedError>() {
-                Ok(uerr) => {
-                    let err_span = uerr.span.or(Some(span));
-                    FlareError::runtime(uerr.message)
-                        .with_span(err_span.unwrap())
-                        .into()
+            Err(e) => match e.downcast::<BudgetError>() {
+                Ok(berr) => {
+                    let err_span = berr.span.or(Some(span));
+                    let mut ferr = FlareError::budget(berr.message);
+                    ferr.span = err_span;
+                    ferr.frames = berr.frames;
+                    ferr.into()
                 }
-                Err(e) => match e.downcast::<BudgetError>() {
-                    Ok(berr) => {
-                        let err_span = berr.span.or(Some(span));
-                        let mut ferr = FlareError::budget(berr.message);
-                        ferr.span = err_span;
-                        ferr.frames = berr.frames;
-                        ferr.into()
-                    }
-                    Err(e) => storage_runtime_error(&*e, span)
-                        .unwrap_or_else(|| FlareError::runtime(e.to_string()).with_span(span))
-                        .into(),
-                },
+                Err(e) => storage_runtime_error(&*e, span)
+                    .unwrap_or_else(|| FlareError::runtime(e.to_string()).with_span(span))
+                    .into(),
             },
         },
     }
@@ -600,17 +592,9 @@ pub(crate) fn attach_expr_span(e: Box<dyn Error>, span: Span) -> Box<dyn Error> 
                     }
                     berr as Box<dyn Error>
                 }
-                Err(e) => match e.downcast::<UserRaisedError>() {
-                    Ok(mut uerr) => {
-                        if uerr.span.is_none() {
-                            uerr.span = Some(span);
-                        }
-                        uerr as Box<dyn Error>
-                    }
-                    Err(e) => storage_runtime_error(&*e, span)
-                        .unwrap_or_else(|| FlareError::runtime(e.to_string()).with_span(span))
-                        .into(),
-                },
+                Err(e) => storage_runtime_error(&*e, span)
+                    .unwrap_or_else(|| FlareError::runtime(e.to_string()).with_span(span))
+                    .into(),
             },
         },
     }
@@ -619,10 +603,6 @@ pub(crate) fn attach_expr_span(e: Box<dyn Error>, span: Span) -> Box<dyn Error> 
 pub(crate) fn wrap_as_runtime(e: Box<dyn Error>) -> Box<dyn Error> {
     if e.downcast_ref::<FlareError>().is_some() || e.downcast_ref::<CapabilityError>().is_some() {
         e
-    } else if let Some(uerr) = e.downcast_ref::<UserRaisedError>() {
-        let mut ferr = FlareError::runtime(uerr.message.clone());
-        ferr.span = uerr.span;
-        ferr.into()
     } else if let Some(berr) = e.downcast_ref::<BudgetError>() {
         let mut ferr = FlareError::budget(berr.message.clone());
         ferr.span = berr.span;
@@ -890,14 +870,6 @@ mod tests {
         let error_span = Span::new(2, 3);
         let statement_span = Span::new(9, 1);
 
-        let raised: Box<dyn Error> = UserRaisedError::new("raised").with_span(error_span).into();
-        let raised = attach_span(raised, Some(statement_span));
-        let raised = raised
-            .downcast_ref::<FlareError>()
-            .expect("user-raised errors become FlareError");
-        assert_eq!(raised.span, Some(error_span));
-        assert_eq!(raised.message, "raised");
-
         let budget: Box<dyn Error> = BudgetError::new("budget").with_span(error_span).into();
         let budget = attach_span(budget, Some(statement_span));
         let budget = budget
@@ -907,13 +879,6 @@ mod tests {
         assert_eq!(budget.message, "budget");
 
         // Without an inner span the statement span is still used.
-        let raised: Box<dyn Error> = UserRaisedError::new("fallback").into();
-        let raised = attach_span(raised, Some(statement_span));
-        let raised = raised
-            .downcast_ref::<FlareError>()
-            .expect("user-raised errors become FlareError");
-        assert_eq!(raised.span, Some(statement_span));
-
         let budget: Box<dyn Error> = BudgetError::new("fallback budget").into();
         let budget = attach_span(budget, Some(statement_span));
         let budget = budget
