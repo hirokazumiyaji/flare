@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
+use crate::domain::paths::{is_reserved, DocumentPath};
 use crate::limits::ValueLimits;
 use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, QuerySource, Timestamp, Value};
 
@@ -373,63 +374,10 @@ pub(crate) fn validate_firestore_field_name(name: &str) -> Result<(), Box<dyn Er
     // Firestore の予約正規表現 `__.*__`。`__name__` も含め、Map の
     // すべてのネストレベルで拒否する。Datastore 由来の数値 ID
     // (`__id[0-9]+__`)は既存参照として例外的に許可する。
-    if name.len() >= 4
-        && name.starts_with("__")
-        && name.ends_with("__")
-        && !is_legacy_datastore_numeric_id(name)
-    {
+    if is_reserved(name) {
         return Err(format!("field name {name} is reserved").into());
     }
     Ok(())
-}
-
-/// Firestore の ID 固有の制約。パス上のセグメントと単一 ID 引数で共有する。
-///
-/// spec §6 の通り、document ID と collection ID で制約は同一。予約パターン
-/// `__.*__` の検査も document だけを対象にせず両方に適用する(片方だけだと
-/// `col("__meta__")` が通るが `doc("users/__x__")` は弾くというズレが
-/// in-memory / emulator の食い違いの原因になる)。
-///
-/// `__name__` クエリフィルタの document path 検証もここを使うので、
-/// `get` / `doc` / write と name フィルタが同じパスを受け入れる。
-pub(crate) fn validate_firestore_id(id: &str) -> Result<(), &'static str> {
-    if id.is_empty() {
-        return Err("must not be empty");
-    }
-    if id.contains('/') {
-        return Err("must not contain '/'");
-    }
-    if id.len() > MAX_FIELD_NAME_BYTES {
-        return Err("must be at most 1,500 UTF-8 bytes");
-    }
-    if id == "." || id == ".." {
-        return Err("must not be \".\" or \"..\"");
-    }
-    if is_reserved_firestore_id(id) {
-        return Err("must not match the reserved pattern __.*__");
-    }
-    Ok(())
-}
-
-/// Firestore の予約 ID 正規表現 `^__.*__$` 相当。
-///
-/// Datastore 由来の数値 ID(`__id123__` 形式)は既存ドキュメントの参照として
-/// 扱うため例外とする。クエリや参照フィールドで返されたドキュメントを
-/// `get` / `update` / `delete` に渡せなくなるのを避ける。
-pub(crate) fn is_reserved_firestore_id(id: &str) -> bool {
-    if id.len() >= 4 && id.starts_with("__") && id.ends_with("__") {
-        return !is_legacy_datastore_numeric_id(id);
-    }
-    false
-}
-
-/// Datastore 由来の数値エンティティ ID(`__id` + 10進数字 + `__`)かどうか。
-/// 予約パターン `__.*__` の例外として、既存参照の読み書きに使う。
-pub(crate) fn is_legacy_datastore_numeric_id(id: &str) -> bool {
-    let Some(inner) = id.strip_prefix("__id").and_then(|s| s.strip_suffix("__")) else {
-        return false;
-    };
-    !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// 1 つの `set` / `update` data_map を、staging 前に検証する。
@@ -734,7 +682,7 @@ pub(crate) fn validate_query_filter(
             };
             return Err(format!("{op_name} filter is not supported on {field}").into());
         }
-        validate_document_id_filter_value(field, value)?;
+        validate_document_id_filter_value(value)?;
     } else {
         check_query_value_size(field, value)?;
     }
@@ -759,47 +707,25 @@ pub(crate) fn validate_query_filter(
 /// で作った DocRef しか受け付けない。整数や `nil` を渡すと in-memory は
 /// 「一致なし」で終わる一方、emulator は Firestore が document-key フィルタを
 /// 丸ごと拒否するため、両バックエンドがずれる。よって実行前に弾く。
-fn validate_document_id_filter_value(field: &str, value: &Value) -> Result<(), Box<dyn Error>> {
+fn validate_document_id_filter_value(value: &Value) -> Result<(), Box<dyn Error>> {
     match value {
-        Value::Str(path) => validate_document_filter_path(field, path),
-        Value::DocRef(reference) => validate_document_filter_path(field, &reference.path),
+        Value::Str(path) => {
+            DocumentPath::try_from(path.clone())?;
+            Ok(())
+        }
+        Value::DocRef(reference) => {
+            reference.path.parse::<DocumentPath>()?;
+            Ok(())
+        }
         // `in` / `not-in` / `array_contains_any` の配列は中身まで同じ規則を
         // 適用する(要素が 1 つでも reference でなければ拒否)。
-        Value::Array(items) => items
-            .iter()
-            .try_for_each(|item| validate_document_id_filter_value(field, item)),
+        Value::Array(items) => items.iter().try_for_each(validate_document_id_filter_value),
         other => Err(format!(
             "__name__ filter requires a document path string or doc(), got {}",
             other.inspect()
         )
         .into()),
     }
-}
-
-/// document path の形と、各 document ID のサイズを検証する。
-///
-/// `__name__` のフィルタ値は indexed string ではないので 1,500 バイトの
-/// 文字列上限を当てない(パス全体が 1,499 バイトを超えていても、各 ID が
-/// Firestore の制限内なら有効な reference になる)。代わりに Firestore の
-/// document / collection ID と同じ 1,500 UTF-8 バイト制限を ID 単位で課す。
-fn validate_document_filter_path(field: &str, path: &str) -> Result<(), Box<dyn Error>> {
-    let segments: Vec<&str> = path.split('/').collect();
-    // `doc()` / `get()` / write と同じ document path 規則を使う。collection
-    // セグメントも検査する(片側だけ検査すると `doc()` では通らない path が
-    // name フィルタだけ通ってしまう)ので、index で分ける処理はしない。
-    if segments.is_empty() || !segments.len().is_multiple_of(2) {
-        return Err(format!("invalid document path in {field} filter: {path}").into());
-    }
-    // document path の長さ制限も `doc()` / write と共有する。
-    validate_document_path_elements(segments.len() / 2)?;
-    for segment in &segments {
-        validate_firestore_id(segment).map_err(|reason| {
-            format!(
-                "invalid document path in {field} filter: {path} (segment {segment:?}: {reason})"
-            )
-        })?;
-    }
-    Ok(())
 }
 
 /// 値の中の文字列・バイト列を葉としてたどり、各値がクエリの上限未満で

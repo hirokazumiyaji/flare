@@ -1,13 +1,11 @@
 use std::error::Error;
 
 use crate::ast::Block;
+use crate::domain::paths::{CollectionGroupId, CollectionPath, DocumentPath};
 use crate::domain::staging::{BlockKind, Operation, Staging};
 use crate::firestore::{validate_merge_set_expansion, validate_write_data, WriteOp};
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::runtime::{
-    backend_err, expect_doc_path, expect_map, expect_string, validate_collection_group_id,
-    validate_collection_path, validate_doc_path,
-};
+use crate::runtime::{backend_err, expect_doc_path, expect_map, expect_string};
 use crate::value::{CollectionGroupRef, CollectionRef, DocRef, Value};
 
 pub fn builtin_doc(
@@ -15,11 +13,9 @@ pub fn builtin_doc(
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let path = expect_string(args.first())?;
-    validate_doc_path(path)?;
-    Ok(ExecFlow::Value(Value::DocRef(DocRef {
-        path: path.to_string(),
-    })))
+    let path: DocumentPath = expect_string(args.first())?.parse()?;
+    let path = path.to_string();
+    Ok(ExecFlow::Value(Value::DocRef(DocRef { path })))
 }
 
 pub fn builtin_col(
@@ -27,8 +23,7 @@ pub fn builtin_col(
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let path = expect_string(args.first())?;
-    validate_collection_path(path)?;
+    let path: CollectionPath = expect_string(args.first())?.parse()?;
     Ok(ExecFlow::Value(Value::CollectionRef(CollectionRef {
         path: path.to_string(),
     })))
@@ -39,11 +34,9 @@ pub fn builtin_col_group(
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let id = expect_string(args.first())?;
-    validate_collection_group_id(id)?;
-    Ok(ExecFlow::Value(Value::CollectionGroupRef(
-        CollectionGroupRef { id: id.to_string() },
-    )))
+    let id: CollectionGroupId = expect_string(args.first())?.parse()?;
+    let group = CollectionGroupRef { id: id.to_string() };
+    Ok(ExecFlow::Value(Value::CollectionGroupRef(group)))
 }
 
 pub fn builtin_get(
@@ -56,8 +49,8 @@ pub fn builtin_get(
     // Evaluating the argument may have staged a write since the call was checked.
     rt.staging.check(Operation::Get)?;
     let document = match rt.staging {
-        Staging::Transaction(_) => rt.services.firestore.transaction_get(path),
-        _ => rt.services.firestore.get(path),
+        Staging::Transaction(_) => rt.services.firestore.transaction_get(&path),
+        _ => rt.services.firestore.get(&path),
     };
     let v = document.map_err(backend_err)?.unwrap_or(Value::Nil);
     // `get` only reads, so a deadline that fires afterwards cannot invalidate

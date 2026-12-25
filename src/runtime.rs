@@ -6,10 +6,9 @@ use std::time::{Duration, Instant};
 
 use crate::ast::{BinOp, Block, Expr, Stmt};
 use crate::auth::Auth;
+use crate::domain::paths::DocumentPath;
 use crate::error::{BudgetError, CapabilityError, FlareError, ServiceId, Span, UserRaisedError};
-use crate::firestore::{
-    validate_document_path_elements, validate_firestore_id, Firestore, WriteOp,
-};
+use crate::firestore::{Firestore, WriteOp};
 use crate::limits::{RuntimeLimits, RuntimeUsage};
 use crate::parser::Parser;
 use crate::services::ServiceAccess;
@@ -355,99 +354,12 @@ pub(crate) fn expect_array(v: Option<&Value>) -> Result<&Shared<Vec<Value>>, Box
     }
 }
 
-pub(crate) fn expect_doc_path(v: Option<&Value>) -> Result<&str, Box<dyn Error>> {
+pub(crate) fn expect_doc_path(v: Option<&Value>) -> Result<DocumentPath, Box<dyn Error>> {
     match v {
-        Some(Value::Str(s)) => {
-            validate_doc_path(s)?;
-            Ok(s)
-        }
-        Some(Value::DocRef(d)) => {
-            // DocRef は通常 doc() / col().doc() で作られ、その時点で検証済み。
-            // 外部から渡された値でも同じ runtime 制約を適用する。
-            validate_doc_path(&d.path)?;
-            Ok(&d.path)
-        }
+        Some(Value::Str(path)) => Ok(path.clone().try_into()?),
+        Some(Value::DocRef(document)) => Ok(document.path.parse()?),
         _ => Err("expected document path string or doc object".into()),
     }
-}
-
-/// 単一 ID 引数(`col().doc()` / `col_group()`)を検証する。
-pub(crate) fn validate_document_id(id: &str) -> Result<(), Box<dyn Error>> {
-    validate_standalone_id(id, "document id")
-}
-
-pub(crate) fn validate_collection_group_id(id: &str) -> Result<(), Box<dyn Error>> {
-    validate_standalone_id(id, "collection group id")
-}
-
-pub(crate) fn validate_standalone_id(id: &str, kind: &str) -> Result<(), Box<dyn Error>> {
-    // 空文字と `/` は既存の error format を保ちつつ、他の ID 制約も同じ
-    // runtime エラーにする。
-    if id.is_empty() || id.contains('/') {
-        return Err(format!("invalid {kind}: {id}").into());
-    }
-    if let Err(reason) = validate_firestore_id(id) {
-        return Err(format!("invalid {kind}: {id} ({reason})").into());
-    }
-    Ok(())
-}
-
-/// ドキュメントパスは偶数個・コレクションパスは奇数個の非空セグメントで
-/// 構成されていなければならない(`users/1`、`teams/t1/members`)。
-/// 各セグメントは Firestore の document / collection ID 制約も満たす。
-/// runtime 層で検証するため、in-memory / emulator のどちらのバックエンド
-/// でも同じエラーになる。
-pub(crate) fn validate_doc_path(path: &str) -> Result<(), Box<dyn Error>> {
-    validate_path(path, false)
-}
-
-pub(crate) fn validate_collection_path(path: &str) -> Result<(), Box<dyn Error>> {
-    validate_path(path, true)
-}
-
-pub(crate) fn validate_path(path: &str, collection: bool) -> Result<(), Box<dyn Error>> {
-    let segments: Vec<&str> = path.split('/').collect();
-    if segments.iter().any(|s| s.is_empty()) {
-        return Err(format!("invalid path: {path} (empty path segment)").into());
-    }
-    let parity_ok = segments.len() % 2 == if collection { 1 } else { 0 };
-    if !parity_ok {
-        let kind = if collection { "collection" } else { "document" };
-        let expected = if collection { "odd" } else { "even" };
-        return Err(format!(
-            "invalid {kind} path: {path} (expected an {expected} number of segments)"
-        )
-        .into());
-    }
-
-    // Firestore の document path は collection/document のペアを最大 100 個
-    // (document で 200 セグメント)。collection は親 document の 100 ペアに
-    // collection ID を 1 つ加えた 201 セグメントまでを許可する。
-    let elements = if collection {
-        segments.len().saturating_sub(1) / 2
-    } else {
-        segments.len() / 2
-    };
-    validate_document_path_elements(elements)?;
-
-    let path_kind = if collection { "collection" } else { "document" };
-    for (index, segment) in segments.iter().enumerate() {
-        // 偶数番目は collection ID、奇数番目は document ID。ID 制約自体は
-        // 両者で同一(spec §6)だが、エラー文でどのセグメントが不正かを
-        // 区別するため id_kind は残す。
-        let id_kind = if index % 2 == 0 {
-            "collection"
-        } else {
-            "document"
-        };
-        if let Err(reason) = validate_firestore_id(segment) {
-            return Err(format!(
-                "invalid {path_kind} path: {path} (segment {segment:?} is an invalid {id_kind} id: {reason})"
-            )
-            .into());
-        }
-    }
-    Ok(())
 }
 
 /// バックエンドが page 処理済みの候補に相対パスの `__name__` を付ける。
