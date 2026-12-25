@@ -1,177 +1,130 @@
-//! `Value` ⇔ SDK `Value` のコーデック。`__name__` の付与はしない
-//! (`__name__` は runtime が両バックエンド共通で付ける)。
+//! Values and names of documents, as the server has them. The codec does not add
+//! `__name__` to a document: the runtime does so for every backend.
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 
-use gcloud_sdk::google::firestore::v1::{value, ArrayValue, Document, MapValue, Value as SdkValue};
+use gcloud_sdk::google::firestore::v1::value::ValueType;
+use gcloud_sdk::google::firestore::v1::{ArrayValue, Document, MapValue, Value as SdkValue};
 use prost_types::{NullValue, Timestamp as ProtoTimestamp};
 
 use crate::domain::paths::DocumentPath;
-use crate::error::BudgetError;
+use crate::error::check_limit;
 use crate::value::{DocRef, Timestamp, Value};
 
-/// `root` is the start of the name of every document in the database:
-/// `projects/p/databases/(default)/documents`.
-pub(super) fn document_name(root: &str, path: &str) -> String {
-    format!("{root}/{path}")
+pub(super) struct Codec<'a> {
+    /// The start of the name of every document in the database:
+    /// `projects/p/databases/(default)/documents`.
+    pub(super) root: &'a str,
+    /// How deep a value may be nested, so that it cannot overflow the native
+    /// stack. A field of a document has the depth 0.
+    pub(super) max_depth: usize,
 }
 
-/// The path of a document, unless it is in another database.
-pub(super) fn document_path(root: &str, name: &str) -> Option<DocumentPath> {
-    name.strip_prefix(root)?.strip_prefix('/')?.parse().ok()
-}
-
-/// Codec recursion is bounded so a deeply nested value cannot overflow the
-/// native stack. The root field is depth 0, matching `max_value_depth`.
-fn too_deep(max_depth: usize) -> Box<dyn Error> {
-    BudgetError::exceeded("value nesting", max_depth).into()
-}
-
-pub(super) fn encode_array_items_bounded(
-    root: &str,
-    items: &[Value],
-    depth: usize,
-    max_depth: usize,
-) -> Result<Vec<SdkValue>, Box<dyn Error>> {
-    items
-        .iter()
-        .map(|item| encode_field_value_bounded(root, item, depth, max_depth))
-        .collect()
-}
-
-pub(super) fn encode_fields_bounded(
-    root: &str,
-    map: &BTreeMap<String, Value>,
-    depth: usize,
-    max_depth: usize,
-) -> Result<HashMap<String, SdkValue>, Box<dyn Error>> {
-    let mut out = HashMap::new();
-    for (k, v) in map {
-        out.insert(
-            k.clone(),
-            encode_field_value_bounded(root, v, depth, max_depth)?,
-        );
+impl Codec<'_> {
+    pub(super) fn document_name(&self, path: &str) -> String {
+        format!("{}/{path}", self.root)
     }
-    Ok(out)
-}
 
-/// Encodes a value for a document write, refusing to recurse past `max_depth`.
-///
-/// `DocRef` values are encoded as fully qualified `ReferenceValue`s so both
-/// backends can round-trip documents that store references. The shared
-/// write validator already lists them as writable values (spec §6).
-fn encode_field_value_bounded(
-    root: &str,
-    v: &Value,
-    depth: usize,
-    max_depth: usize,
-) -> Result<SdkValue, Box<dyn Error>> {
-    if depth > max_depth {
-        return Err(too_deep(max_depth));
+    /// The path of a document, unless it is in another database.
+    pub(super) fn document_path(&self, name: &str) -> Option<DocumentPath> {
+        let path = name.strip_prefix(self.root)?.strip_prefix('/')?;
+        path.parse().ok()
     }
-    Ok(SdkValue {
-        value_type: Some(match v {
-            Value::Str(s) => value::ValueType::StringValue(s.to_string()),
-            Value::Int(i) => value::ValueType::IntegerValue(*i),
-            Value::Bool(b) => value::ValueType::BooleanValue(*b),
-            Value::Nil => value::ValueType::NullValue(NullValue::NullValue.into()),
-            Value::Timestamp(ts) => value::ValueType::TimestampValue(ProtoTimestamp {
-                seconds: ts.seconds,
+
+    pub(super) fn encode_items(
+        &self,
+        items: &[Value],
+        depth: usize,
+    ) -> Result<ArrayValue, Box<dyn Error>> {
+        let values = items.iter().map(|item| self.encode(item, depth));
+        let values = values.collect::<Result<_, _>>()?;
+        Ok(ArrayValue { values })
+    }
+
+    pub(super) fn encode_fields(
+        &self,
+        fields: &BTreeMap<String, Value>,
+        depth: usize,
+    ) -> Result<HashMap<String, SdkValue>, Box<dyn Error>> {
+        let encoded = fields.iter().map(|(name, value)| {
+            let value = self.encode(value, depth)?;
+            Ok((name.clone(), value))
+        });
+        encoded.collect()
+    }
+
+    fn encode(&self, value: &Value, depth: usize) -> Result<SdkValue, Box<dyn Error>> {
+        check_limit("value nesting", depth, Some(self.max_depth))?;
+        let value_type = match value {
+            Value::Nil => ValueType::NullValue(NullValue::NullValue.into()),
+            Value::Bool(b) => ValueType::BooleanValue(*b),
+            Value::Int(n) => ValueType::IntegerValue(*n),
+            Value::Str(text) => ValueType::StringValue(text.to_string()),
+            Value::Bytes(bytes) => ValueType::BytesValue(bytes.to_vec()),
+            Value::Timestamp(Timestamp { seconds }) => ValueType::TimestampValue(ProtoTimestamp {
+                seconds: *seconds,
                 nanos: 0,
             }),
-            Value::Bytes(bytes) => value::ValueType::BytesValue(bytes.to_vec()),
-            Value::DocRef(doc_ref) => {
-                value::ValueType::ReferenceValue(document_name(root, &doc_ref.path))
-            }
-            Value::Array(items) => value::ValueType::ArrayValue(ArrayValue {
-                values: encode_array_items_bounded(root, items, depth + 1, max_depth)?,
+            Value::DocRef(DocRef { path }) => ValueType::ReferenceValue(self.document_name(path)),
+            Value::Array(items) => ValueType::ArrayValue(self.encode_items(items, depth + 1)?),
+            Value::Map(fields) => ValueType::MapValue(MapValue {
+                fields: self.encode_fields(fields, depth + 1)?,
             }),
-            Value::Map(m) => value::ValueType::MapValue(MapValue {
-                fields: encode_fields_bounded(root, m, depth + 1, max_depth)?,
-            }),
-            _ => return Err(format!("unsupported value in emulator write: {v:?}").into()),
-        }),
-    })
-}
-
-/// Decode a document using the resource root of the Firestore client that
-/// returned it. References outside that root stay `Opaque` instead of being
-/// mistaken for paths in the current database.
-pub(super) fn decode_document_bounded(
-    doc: &Document,
-    root: &str,
-    max_depth: usize,
-) -> Result<Value, Box<dyn Error>> {
-    let mut out = BTreeMap::new();
-    for (k, fv) in &doc.fields {
-        out.insert(
-            k.clone(),
-            decode_field_value_bounded(fv, root, 0, max_depth)?,
-        );
+            _ => return Err(format!("unsupported value in emulator write: {value:?}").into()),
+        };
+        Ok(SdkValue {
+            value_type: Some(value_type),
+        })
     }
-    Ok(Value::from(out))
-}
 
-/// Decode one stored value, refusing to recurse past `max_depth`.
-///
-/// A stored document can be nested far deeper than the runtime's own budget
-/// allows, so the decoder has to stop with an error instead of overflowing the
-/// native stack before any later validation could run.
-fn decode_field_value_bounded(
-    v: &SdkValue,
-    root: &str,
-    depth: usize,
-    max_depth: usize,
-) -> Result<Value, Box<dyn Error>> {
-    if depth > max_depth {
-        return Err(too_deep(max_depth));
+    pub(super) fn decode_document(
+        &self,
+        document: &Document,
+    ) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
+        self.decode_fields(&document.fields, 0)
     }
-    match v
-        .value_type
-        .as_ref()
-        .ok_or("missing Firestore value type")?
-    {
-        value::ValueType::StringValue(s) => Ok(Value::from(s.as_str())),
-        value::ValueType::IntegerValue(n) => Ok(Value::Int(*n)),
-        value::ValueType::BooleanValue(b) => Ok(Value::Bool(*b)),
-        value::ValueType::NullValue(_) => Ok(Value::Nil),
-        value::ValueType::TimestampValue(ts) => Ok(Value::Timestamp(Timestamp {
-            seconds: ts.seconds,
-        })),
-        value::ValueType::BytesValue(bytes) => Ok(Value::Bytes(bytes.as_slice().into())),
-        value::ValueType::ArrayValue(arr) => {
-            let mut out = vec![];
-            for x in &arr.values {
-                out.push(decode_field_value_bounded(x, root, depth + 1, max_depth)?);
+
+    fn decode_fields(
+        &self,
+        fields: &HashMap<String, SdkValue>,
+        depth: usize,
+    ) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
+        let decoded = fields.iter().map(|(name, value)| {
+            let value = self.decode(value, depth)?;
+            Ok((name.clone(), value))
+        });
+        decoded.collect()
+    }
+
+    fn decode(&self, value: &SdkValue, depth: usize) -> Result<Value, Box<dyn Error>> {
+        check_limit("value nesting", depth, Some(self.max_depth))?;
+        let value_type = value.value_type.as_ref();
+        Ok(match value_type.ok_or("missing Firestore value type")? {
+            ValueType::NullValue(_) => Value::Nil,
+            ValueType::BooleanValue(b) => Value::Bool(*b),
+            ValueType::IntegerValue(n) => Value::Int(*n),
+            ValueType::StringValue(text) => Value::from(text.as_str()),
+            ValueType::BytesValue(bytes) => Value::Bytes(bytes.as_slice().into()),
+            ValueType::TimestampValue(ProtoTimestamp { seconds, .. }) => {
+                Value::Timestamp(Timestamp { seconds: *seconds })
             }
-            Ok(Value::from(out))
-        }
-        value::ValueType::MapValue(map) => {
-            let mut out = BTreeMap::new();
-            for (k, fv) in &map.fields {
-                out.insert(
-                    k.clone(),
-                    decode_field_value_bounded(fv, root, depth + 1, max_depth)?,
-                );
+            ValueType::ReferenceValue(name) => match self.document_path(name) {
+                Some(path) => Value::DocRef(DocRef { path }),
+                None => Value::Opaque(format!("Reference({name})")),
+            },
+            ValueType::ArrayValue(array) => {
+                let items = array.values.iter().map(|item| self.decode(item, depth + 1));
+                Value::from(items.collect::<Result<Vec<_>, _>>()?)
             }
-            Ok(Value::from(out))
-        }
-        // flare が持たない型は読めることだけを目標にする。double・
-        // geo_point は表示専用の Opaque にし、bytes は第一級値として
-        // 扱い、reference は現在の resource root と完全一致する場合だけ
-        // 相対パスの DocRef にする。別 project/database の reference は
-        // 元の resource name を保持する。書き戻しは unsupported のまま(§3)。
-        value::ValueType::DoubleValue(f) => Ok(Value::Opaque(format!("Double({f})"))),
-        value::ValueType::GeoPointValue(p) => Ok(Value::Opaque(format!(
-            "GeoPoint({}, {})",
-            p.latitude, p.longitude
-        ))),
-        value::ValueType::ReferenceValue(name) => match document_path(root, name) {
-            Some(path) => Ok(Value::DocRef(DocRef { path })),
-            None => Ok(Value::Opaque(format!("Reference({name})"))),
-        },
-        other => Err(format!("unsupported Firestore field value: {other:?}").into()),
+            ValueType::MapValue(map) => self.decode_fields(&map.fields, depth + 1)?.into(),
+            // Scripts can show these two, but not write them again (spec §3).
+            ValueType::DoubleValue(n) => Value::Opaque(format!("Double({n})")),
+            ValueType::GeoPointValue(point) => {
+                Value::Opaque(format!("GeoPoint({}, {})", point.latitude, point.longitude))
+            }
+            other => return Err(format!("unsupported Firestore field value: {other:?}").into()),
+        })
     }
 }
 
@@ -180,19 +133,23 @@ mod tests {
     use gcloud_sdk::google::r#type::LatLng;
     use proptest::collection::{btree_map, vec};
     use proptest::prelude::*;
-    use value::ValueType;
 
     use super::*;
 
     const ROOT: &str = "projects/p/databases/(default)/documents";
 
+    fn codec(max_depth: usize) -> Codec<'static> {
+        let root = ROOT;
+        Codec { root, max_depth }
+    }
+
     fn encode(value: &Value, max_depth: usize) -> Result<SdkValue, String> {
-        let encoded = encode_field_value_bounded(ROOT, value, 0, max_depth);
+        let encoded = codec(max_depth).encode(value, 0);
         encoded.map_err(|error| error.to_string())
     }
 
     fn decode(stored: &SdkValue, max_depth: usize) -> Result<Value, String> {
-        let decoded = decode_field_value_bounded(stored, ROOT, 0, max_depth);
+        let decoded = codec(max_depth).decode(stored, 0);
         decoded.map_err(|error| error.to_string())
     }
 
@@ -316,8 +273,7 @@ mod tests {
             ..Document::default()
         };
         let fields = BTreeMap::from([("a".to_string(), Value::Int(1))]);
-        let decoded = decode_document_bounded(&document, ROOT, 0).unwrap();
-        assert_eq!(decoded, Value::from(fields));
+        assert_eq!(codec(0).decode_document(&document).unwrap(), fields);
     }
 
     fn arb_value() -> impl Strategy<Value = Value> {

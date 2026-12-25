@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
 use gcloud_sdk::google::firestore::v1::{
-    document_transform, precondition, value, write, ArrayValue, Document, DocumentMask,
-    Precondition, Value as SdkValue, Write,
+    document_transform, precondition, value, write, Document, DocumentMask, Precondition,
+    Value as SdkValue, Write,
 };
 use gcloud_sdk::tonic::{Code, Status};
 
-use super::codec::{document_name, encode_array_items_bounded, encode_fields_bounded};
+use super::codec::Codec;
 use crate::domain::paths::{DocumentPath, UpdateFieldPath};
 use crate::firestore::plan::{Change, Transform};
 use crate::firestore::WriteOp;
@@ -76,12 +76,8 @@ fn uses_field_paths(write: &WriteOp) -> bool {
     }
 }
 
-pub(super) fn build_write(
-    root: &str,
-    write: &WriteOp,
-    max_value_depth: usize,
-) -> Result<Write, Box<dyn Error>> {
-    let name = document_name(root, &write.path);
+pub(super) fn build_write(codec: &Codec, write: &WriteOp) -> Result<Write, Box<dyn Error>> {
+    let name = codec.document_name(&write.path);
     let (values, update_mask, current_document) = match &write.change {
         Change::Delete => {
             return Ok(Write {
@@ -107,14 +103,12 @@ pub(super) fn build_write(
     }
     let document = Document {
         name,
-        fields: encode_fields_bounded(root, &fields, 0, max_value_depth)?,
+        fields: codec.encode_fields(&fields, 0)?,
         create_time: None,
         update_time: None,
     };
-    let transforms = values
-        .transforms
-        .iter()
-        .map(|(path, transform)| encode_field_transform(root, path, transform, max_value_depth));
+    let transforms = values.transforms.iter();
+    let transforms = transforms.map(|(path, sent)| encode_field_transform(codec, path, sent));
     Ok(Write {
         update_mask,
         update_transforms: transforms.collect::<Result<_, _>>()?,
@@ -124,17 +118,12 @@ pub(super) fn build_write(
 }
 
 fn encode_field_transform(
-    root: &str,
+    codec: &Codec,
     path: &UpdateFieldPath,
     transform: &Transform,
-    max_value_depth: usize,
 ) -> Result<document_transform::FieldTransform, Box<dyn Error>> {
     use document_transform::field_transform::{ServerValue, TransformType};
 
-    let array = |items| {
-        let values = encode_array_items_bounded(root, items, 1, max_value_depth);
-        values.map(|values| ArrayValue { values })
-    };
     let transform_type = match transform {
         // The server takes the same time for the whole commit.
         Transform::ServerTimestamp => {
@@ -143,8 +132,12 @@ fn encode_field_transform(
         Transform::Increment(n) => TransformType::Increment(SdkValue {
             value_type: Some(value::ValueType::IntegerValue(*n)),
         }),
-        Transform::ArrayUnion(items) => TransformType::AppendMissingElements(array(items)?),
-        Transform::ArrayRemove(items) => TransformType::RemoveAllFromArray(array(items)?),
+        Transform::ArrayUnion(items) => {
+            TransformType::AppendMissingElements(codec.encode_items(items, 1)?)
+        }
+        Transform::ArrayRemove(items) => {
+            TransformType::RemoveAllFromArray(codec.encode_items(items, 1)?)
+        }
     };
     Ok(document_transform::FieldTransform {
         field_path: path.to_string(),
@@ -154,10 +147,14 @@ fn encode_field_transform(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::limits::DEFAULT_MAX_VALUE_DEPTH;
+    use gcloud_sdk::google::firestore::v1::ArrayValue;
 
-    const ROOT: &str = "projects/p/databases/(default)/documents";
+    use super::*;
+
+    const CODEC: Codec = Codec {
+        root: "projects/p/databases/(default)/documents",
+        max_depth: 4,
+    };
 
     type Fields = BTreeMap<String, Value>;
 
@@ -186,7 +183,7 @@ mod tests {
     }
 
     fn encode(write: WriteOp) -> Write {
-        build_write(ROOT, &write, DEFAULT_MAX_VALUE_DEPTH).unwrap()
+        build_write(&CODEC, &write).unwrap()
     }
 
     #[test]
@@ -239,7 +236,7 @@ mod tests {
             ),
         ] {
             let write = encode(write);
-            let stored = encode_fields_bounded(ROOT, &stored, 0, DEFAULT_MAX_VALUE_DEPTH).unwrap();
+            let stored = CODEC.encode_fields(&stored, 0).unwrap();
             let Some(write::Operation::Update(document)) = &write.operation else {
                 panic!("{write:?}");
             };
@@ -311,11 +308,11 @@ mod tests {
     #[test]
     fn a_value_that_is_too_deep_is_not_encoded() {
         let mut value = Value::Int(1);
-        for _ in 0..20 {
+        for _ in 0..5 {
             value = fields([("n", value)]).into();
         }
         let write = set([("v", value)]);
-        let error = build_write(ROOT, &write, 4).unwrap_err().to_string();
+        let error = build_write(&CODEC, &write).unwrap_err().to_string();
         assert!(error.contains("value nesting limit exceeded"), "{error}");
     }
 
