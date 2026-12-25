@@ -64,7 +64,7 @@ pub use storage::{HttpTransport, StorageHttpTransport};
 pub use value::{
     drop_value_iteratively, validate_value_depth, validate_value_limits,
     validate_value_limits_with_bytes, validate_value_limits_with_sizes, value_bytes, value_nodes,
-    BuiltinModule, Value, DEFAULT_MAX_INSPECT_DEPTH,
+    BuiltinModule, Value,
 };
 
 /// Shortest entry point for embedding flare. Uses [`Services::in_memory`],

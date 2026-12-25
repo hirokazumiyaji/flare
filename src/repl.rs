@@ -565,13 +565,11 @@ fn format_result<F: Firestore, S: Storage>(
     value: &Value,
 ) -> Result<String, Box<dyn Error>> {
     let max_bytes = rt.limits().max_string_bytes.unwrap_or(usize::MAX);
-    value
-        .inspect_bounded(usize::MAX, max_bytes)
-        .map_err(|limit| {
-            BudgetError::new(format!("string size limit exceeded (max {limit})"))
-                .with_span(Span::new(1, 1))
-                .into()
-        })
+    value.inspect_bounded(max_bytes).map_err(|limit| {
+        BudgetError::new(format!("string size limit exceeded (max {limit})"))
+            .with_span(Span::new(1, 1))
+            .into()
+    })
 }
 
 /// Core REPL loop parameterized by input provider, history recorder, and output streams.

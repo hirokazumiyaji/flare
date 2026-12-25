@@ -493,14 +493,8 @@ impl CollectionGroupRef {
     }
 }
 
-/// Default nesting depth ceiling for [`Value::inspect`].
-///
-/// Compound values deeper than this limit are truncated with `[...]` or `{...}`
-/// to prevent unbounded memory growth and stack exhaustion during formatting.
-pub const DEFAULT_MAX_INSPECT_DEPTH: usize = 64;
-
 enum InspectAction<'a> {
-    Value(&'a Value, usize),
+    Value(&'a Value),
     Str(&'static str),
     String(String),
     EscapedStr(&'a str),
@@ -639,20 +633,9 @@ impl Value {
     /// `to_s` に使う。Str はダブルクォート付き、それ以外は素直な文字列表現。
     ///
     /// 再帰呼び出しではなく明示的なヒープスタックで走査するため、
-    /// ネイティブスタックを消費せず、実行時設定された深いネスト値も切り捨てずに
-    /// 安全にフォーマットできます。深さ制限を設けて省略表示したい場合は
-    /// [`Value::inspect_with_depth`] を使用してください。
+    /// ネイティブスタックを消費せず、深いネスト値も安全にフォーマットできます。
     pub fn inspect(&self) -> String {
-        self.inspect_with_depth(usize::MAX)
-    }
-
-    /// `inspect` with a configurable nesting depth limit.
-    ///
-    /// Compound values (Array, Map, ArrayUnion, ArrayRemove) that reach `max_depth`
-    /// truncate their contents to `[...]` or `{...}`. The traversal is iterative
-    /// on the heap to prevent stack overflow even on deeply nested values.
-    pub fn inspect_with_depth(&self, max_depth: usize) -> String {
-        self.inspect_bounded(max_depth, usize::MAX)
+        self.inspect_bounded(usize::MAX)
             .expect("inspect with usize::MAX budget cannot overflow")
     }
 
@@ -662,10 +645,10 @@ impl Value {
     /// `"#{}"` / `raise` / `Array#join` use this to turn a
     /// `string size limit exceeded` into a budget error before the full
     /// inflated representation is materialized.
-    pub fn inspect_bounded(&self, max_depth: usize, max_bytes: usize) -> Result<String, usize> {
+    pub fn inspect_bounded(&self, max_bytes: usize) -> Result<String, usize> {
         let mut out = String::new();
-        let mut stack = vec![InspectAction::Value(self, 0)];
-        inspect_loop(&mut out, &mut stack, max_depth, max_bytes)?;
+        let mut stack = vec![InspectAction::Value(self)];
+        inspect_loop(&mut out, &mut stack, max_bytes)?;
         Ok(out)
     }
 }
@@ -673,7 +656,6 @@ impl Value {
 fn inspect_loop(
     out: &mut String,
     stack: &mut Vec<InspectAction<'_>>,
-    max_depth: usize,
     max_bytes: usize,
 ) -> Result<(), usize> {
     while let Some(action) = stack.pop() {
@@ -681,7 +663,7 @@ fn inspect_loop(
             InspectAction::Str(s) => push_str_checked(out, s, max_bytes)?,
             InspectAction::String(s) => push_str_checked(out, &s, max_bytes)?,
             InspectAction::EscapedStr(s) => write_inspect_str(out, s, max_bytes)?,
-            InspectAction::Value(val, depth) => {
+            InspectAction::Value(val) => {
                 if format_leaf_value(val, out, max_bytes)? {
                     continue;
                 }
@@ -689,8 +671,6 @@ fn inspect_loop(
                     Value::Array(items) => {
                         if items.is_empty() {
                             push_str_checked(out, "[]", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "[...]", max_bytes)?;
                         } else {
                             push_str_checked(out, "[", max_bytes)?;
                             stack.push(InspectAction::Str("]"));
@@ -698,15 +678,13 @@ fn inspect_loop(
                                 if i + 1 < items.len() {
                                     stack.push(InspectAction::Str(", "));
                                 }
-                                stack.push(InspectAction::Value(item, depth + 1));
+                                stack.push(InspectAction::Value(item));
                             }
                         }
                     }
                     Value::Map(m) => {
                         if m.is_empty() {
                             push_str_checked(out, "{}", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "{...}", max_bytes)?;
                         } else {
                             push_str_checked(out, "{", max_bytes)?;
                             stack.push(InspectAction::Str("}"));
@@ -714,7 +692,7 @@ fn inspect_loop(
                                 if i + 1 < m.len() {
                                     stack.push(InspectAction::Str(", "));
                                 }
-                                stack.push(InspectAction::Value(v, depth + 1));
+                                stack.push(InspectAction::Value(v));
                                 stack.push(InspectAction::Str(" => "));
                                 stack.push(InspectAction::EscapedStr(k));
                             }
@@ -723,8 +701,6 @@ fn inspect_loop(
                     Value::ArrayUnion(items) => {
                         if items.is_empty() {
                             push_str_checked(out, "ArrayUnion([])", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "ArrayUnion([...])", max_bytes)?;
                         } else {
                             push_str_checked(out, "ArrayUnion([", max_bytes)?;
                             stack.push(InspectAction::Str("])"));
@@ -732,15 +708,13 @@ fn inspect_loop(
                                 if i + 1 < items.len() {
                                     stack.push(InspectAction::Str(", "));
                                 }
-                                stack.push(InspectAction::Value(item, depth + 1));
+                                stack.push(InspectAction::Value(item));
                             }
                         }
                     }
                     Value::ArrayRemove(items) => {
                         if items.is_empty() {
                             push_str_checked(out, "ArrayRemove([])", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "ArrayRemove([...])", max_bytes)?;
                         } else {
                             push_str_checked(out, "ArrayRemove([", max_bytes)?;
                             stack.push(InspectAction::Str("])"));
@@ -748,7 +722,7 @@ fn inspect_loop(
                                 if i + 1 < items.len() {
                                     stack.push(InspectAction::Str(", "));
                                 }
-                                stack.push(InspectAction::Value(item, depth + 1));
+                                stack.push(InspectAction::Value(item));
                             }
                         }
                     }
@@ -759,10 +733,7 @@ fn inspect_loop(
                             session.expires_at
                         )));
                         let user = session.user.to_value();
-                        let levels_left = max_depth.saturating_sub(depth + 1);
-                        stack.push(InspectAction::String(
-                            user.inspect_bounded(levels_left, max_bytes)?,
-                        ));
+                        stack.push(InspectAction::String(user.inspect_bounded(max_bytes)?));
                     }
                     _ => unreachable!(),
                 }
@@ -860,7 +831,7 @@ impl Value {
         match self {
             Value::Str(s) if s.len() > max_bytes => Err(max_bytes),
             Value::Str(s) => Ok(s.to_string()),
-            other => other.inspect_bounded(usize::MAX, max_bytes),
+            other => other.inspect_bounded(max_bytes),
         }
     }
 
@@ -876,9 +847,7 @@ impl Value {
             }
             other => {
                 let remaining = max_bytes.saturating_sub(out.len());
-                let s = other
-                    .inspect_bounded(usize::MAX, remaining)
-                    .map_err(|_| max_bytes)?;
+                let s = other.inspect_bounded(remaining).map_err(|_| max_bytes)?;
                 if out.len().saturating_add(s.len()) > max_bytes {
                     return Err(max_bytes);
                 }
@@ -895,58 +864,6 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn inspect_truncates_at_max_depth() {
-        let nested_array = Value::from(vec![Value::from(vec![Value::from(vec![Value::Int(1)])])]);
-        assert_eq!(nested_array.inspect_with_depth(2), "[[[...]]]");
-        assert_eq!(nested_array.inspect_with_depth(1), "[[...]]");
-        assert_eq!(nested_array.inspect_with_depth(0), "[...]");
-        assert_eq!(nested_array.inspect_with_depth(3), "[[[1]]]");
-
-        let mut inner_map = BTreeMap::new();
-        inner_map.insert("b".to_string(), Value::Int(2));
-        let mut outer_map = BTreeMap::new();
-        outer_map.insert("a".to_string(), Value::from(inner_map));
-        let map_val = Value::from(outer_map);
-        assert_eq!(map_val.inspect_with_depth(1), "{\"a\" => {...}}");
-        assert_eq!(map_val.inspect_with_depth(2), "{\"a\" => {\"b\" => 2}}");
-
-        let union_val = Value::ArrayUnion(vec![Value::from(vec![Value::Int(1)])].into());
-        assert_eq!(union_val.inspect_with_depth(1), "ArrayUnion([[...]])");
-
-        let remove_val = Value::ArrayRemove(vec![Value::from(vec![Value::Int(1)])].into());
-        assert_eq!(remove_val.inspect_with_depth(1), "ArrayRemove([[...]])");
-    }
-
-    #[test]
-    fn inspect_empty_containers_are_not_truncated() {
-        let empty_arr = Value::from(vec![Value::from(vec![])]);
-        assert_eq!(empty_arr.inspect_with_depth(1), "[[]]");
-
-        let mut outer_map = BTreeMap::new();
-        outer_map.insert("a".to_string(), Value::from(BTreeMap::new()));
-        let empty_map = Value::from(outer_map);
-        assert_eq!(empty_map.inspect_with_depth(1), "{\"a\" => {}}");
-    }
-
-    #[test]
-    fn inspect_does_not_truncate_accepted_values_beyond_default_depth() {
-        // A value 70 levels deep (allowed when runtime limit is configured higher or unlimited)
-        // should not be truncated by inspect(), keeping full-output behavior.
-        let mut val = Value::Int(1);
-        for _ in 0..70 {
-            val = Value::from(vec![val]);
-        }
-        let inspected = val.inspect();
-        assert!(!inspected.contains("[...]"));
-        assert!(inspected.contains("1"));
-        assert_eq!(inspected.len(), 141); // 70 * '[' + '1' + 70 * ']'
-
-        // But inspect_with_depth can still truncate when explicitly requested.
-        let truncated = val.inspect_with_depth(DEFAULT_MAX_INSPECT_DEPTH);
-        assert!(truncated.contains("[...]"));
-    }
-
-    #[test]
     fn deeply_nested_values_inspect_and_drop_without_stack_overflow() {
         // Construct deeply nested values (10,000 levels deep) which would
         // overflow the native thread stack if inspect() or drop were recursive.
@@ -955,15 +872,11 @@ mod tests {
             deep_array = Value::from(vec![deep_array]);
         }
 
-        let inspected = deep_array.inspect();
-        assert!(inspected.starts_with("[[[[[[["));
-        assert!(inspected.ends_with("]]]]]]]"));
-        assert!(inspected.contains("42"));
-        assert!(!inspected.contains("[...]"));
-
-        let truncated = deep_array.inspect_with_depth(DEFAULT_MAX_INSPECT_DEPTH);
-        assert!(truncated.contains("[...]"));
-
+        let brackets = |bracket: &str| bracket.repeat(10_000);
+        assert_eq!(
+            deep_array.inspect(),
+            format!("{}42{}", brackets("["), brackets("]"))
+        );
         drop_value_iteratively(deep_array);
 
         let mut deep_map = Value::Int(100);
@@ -973,13 +886,9 @@ mod tests {
             deep_map = Value::from(m);
         }
 
-        let map_inspected = deep_map.inspect();
-        assert!(map_inspected.contains("100"));
-        assert!(!map_inspected.contains("{...}"));
-
-        let truncated_map = deep_map.inspect_with_depth(DEFAULT_MAX_INSPECT_DEPTH);
-        assert!(truncated_map.contains("{...}"));
-
+        assert!(deep_map
+            .inspect()
+            .ends_with(&format!("100{}", brackets("}"))));
         drop_value_iteratively(deep_map);
 
         let mut deep_in_query = Value::Int(1);
