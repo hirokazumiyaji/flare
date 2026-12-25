@@ -748,6 +748,8 @@ fn history_file_directory_is_rejected_without_chmodding_it() {
     // The low-level helper rejects the directory before chmodding it.
     let err = ensure_file_0600(&history_dir).unwrap_err();
     assert!(err.to_string().contains("directory"), "{err}");
+    let err = ensure_file_0600(&nested.join("secret.txt/history")).unwrap_err();
+    assert!(err.to_string().contains("cannot inspect"), "{err}");
     let mode = std::fs::metadata(&history_dir)
         .unwrap()
         .permissions()
