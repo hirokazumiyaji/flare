@@ -700,7 +700,7 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
             })
             .map_err(|error| match self.max_bytes_size {
                 Some(max) if is_too_large(&*error) => {
-                    BudgetError::new(format!("bytes size limit exceeded (max {max})")).into()
+                    BudgetError::exceeded("bytes size", max).into()
                 }
                 _ => error,
             })

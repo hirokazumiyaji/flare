@@ -215,7 +215,7 @@ impl CostLimits {
         next: ValueCost,
     ) -> Result<ValueCost, Box<dyn Error>> {
         let error = |unit: &str, LimitExceeded { max }| {
-            BudgetError::new(format!("{} {unit} limit exceeded (max {max})", self.name))
+            BudgetError::exceeded(&format!("{} {unit}", self.name), max)
         };
         Ok(ValueCost {
             bytes: resized_total(used.bytes, previous.bytes, next.bytes, self.bytes)

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crate::ast::{CallArg, ExprKind, FuncParam, StrPiece, UnOp};
 use crate::error::{
-    add_call_frame, BackendCategory, BudgetError, CapabilityError, ErrorKind, FlareError,
-    ServiceId, Span, UserRaisedError,
+    add_call_frame, check_limit, BackendCategory, BudgetError, CapabilityError, ErrorKind,
+    FlareError, ServiceId, Span, UserRaisedError,
 };
 
 /// Attach the statement's span to an error that has no span yet.
@@ -289,11 +289,7 @@ impl Evaluator<'_> {
         };
         let elapsed = started_at.elapsed();
         if elapsed >= limit {
-            return Err(BudgetError::new(format!(
-                "wall-clock limit exceeded (max {})",
-                format_duration(limit)
-            ))
-            .into());
+            return Err(BudgetError::exceeded("wall-clock", format_duration(limit)).into());
         }
         Ok(())
     }
@@ -304,7 +300,7 @@ impl Evaluator<'_> {
         }
         if let Some(max) = self.limits.max_steps {
             if self.usage.steps >= max {
-                return Err(BudgetError::new(format!("step limit exceeded (max {max})")).into());
+                return Err(BudgetError::exceeded("step", max).into());
             }
         }
         self.usage.steps = self.usage.steps.saturating_add(1);
@@ -317,9 +313,7 @@ impl Evaluator<'_> {
         }
         if let Some(max) = self.limits.max_loop_iterations {
             if self.usage.loop_iterations >= max {
-                return Err(
-                    BudgetError::new(format!("loop iteration limit exceeded (max {max})")).into(),
-                );
+                return Err(BudgetError::exceeded("loop iteration", max).into());
             }
         }
         self.usage.loop_iterations = self.usage.loop_iterations.saturating_add(1);
@@ -331,9 +325,7 @@ impl Evaluator<'_> {
         self.check_wall_clock()?;
         if let Some(max) = self.limits.max_call_depth {
             if self.call_depth >= max {
-                return Err(
-                    BudgetError::new(format!("call depth limit exceeded (max {max})")).into(),
-                );
+                return Err(BudgetError::exceeded("call depth", max).into());
             }
         }
         self.call_depth = self.call_depth.saturating_add(1);
@@ -360,10 +352,7 @@ impl Evaluator<'_> {
         self.check_native_stack()?;
         if let Some(max) = self.limits.max_eval_depth {
             if self.eval_depth >= max {
-                return Err(BudgetError::new(format!(
-                    "evaluation nesting limit exceeded (max {max})"
-                ))
-                .into());
+                return Err(BudgetError::exceeded("evaluation nesting", max).into());
             }
         }
         self.eval_depth = self.eval_depth.saturating_add(1);
@@ -756,14 +745,8 @@ impl Evaluator<'_> {
                 };
                 if *op == BinOp::Add {
                     if let (Value::Str(a), Value::Str(b)) = (&l, &r) {
-                        if let Some(max) = self.limits.max_string_bytes {
-                            if a.len().saturating_add(b.len()) > max {
-                                return Err(BudgetError::new(format!(
-                                    "string size limit exceeded (max {max})"
-                                ))
-                                .into());
-                            }
-                        }
+                        let bytes = a.len().saturating_add(b.len());
+                        check_limit("string size", bytes, self.limits.max_string_bytes)?;
                     }
                 }
                 eval_binary(l, *op, r).map(ExecFlow::Value)

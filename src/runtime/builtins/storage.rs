@@ -1,7 +1,7 @@
 use std::error::Error;
 
 use crate::ast::Block;
-use crate::error::BudgetError;
+use crate::error::check_limit;
 use crate::runtime::backend_err;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::storage::{validate_content_type, validate_storage_path};
@@ -36,11 +36,7 @@ pub fn builtin_storage_download(
     let path = expect_storage_path(args.first())?;
     validate_storage_path(path)?;
     let bytes = rt.services.storage.download(path).map_err(backend_err)?;
-    if let Some(max) = rt.limits.max_bytes_size {
-        if bytes.len() > max {
-            return Err(BudgetError::new(format!("bytes size limit exceeded (max {max})")).into());
-        }
-    }
+    check_limit("bytes size", bytes.len(), rt.limits.max_bytes_size)?;
     Ok(ExecFlow::Value(Value::Bytes(bytes.into())))
 }
 

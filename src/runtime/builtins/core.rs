@@ -2,7 +2,7 @@ use std::error::Error;
 use std::io::Write;
 
 use crate::ast::Block;
-use crate::error::{BudgetError, UserRaisedError};
+use crate::error::{check_limit, BudgetError, UserRaisedError};
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::{
     expect_array, expect_int, parse_timestamp_arg, BYTES_ELEMENT_ERR, BYTES_USAGE,
@@ -131,14 +131,8 @@ pub fn builtin_range(
         usize::try_from(steps).map_err(|_| "range count exceeds addressable size")?
     };
 
-    let total_nodes = count.saturating_add(1);
-    if let Some(limit) = rt.state.limits.max_value_nodes {
-        if total_nodes > limit {
-            return Err(
-                BudgetError::new(format!("value node limit exceeded (max {limit})")).into(),
-            );
-        }
-    }
+    let nodes = count.saturating_add(1);
+    check_limit("value node", nodes, rt.limits.max_value_nodes)?;
 
     let mut items = Vec::with_capacity(count);
     let mut cur = start;
@@ -190,23 +184,11 @@ pub fn builtin_bytes(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let bytes = match &args[0] {
         Value::Str(s) => {
-            if let Some(max) = rt.limits.max_bytes_size {
-                if s.len() > max {
-                    return Err(
-                        BudgetError::new(format!("bytes size limit exceeded (max {max})")).into(),
-                    );
-                }
-            }
+            check_limit("bytes size", s.len(), rt.limits.max_bytes_size)?;
             s.as_bytes().into()
         }
         Value::Array(items) => {
-            if let Some(max) = rt.limits.max_bytes_size {
-                if items.len() > max {
-                    return Err(
-                        BudgetError::new(format!("bytes size limit exceeded (max {max})")).into(),
-                    );
-                }
-            }
+            check_limit("bytes size", items.len(), rt.limits.max_bytes_size)?;
             items
                 .iter()
                 .map(|value| match value {
