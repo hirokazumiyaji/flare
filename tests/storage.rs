@@ -143,7 +143,7 @@ fn fake_transport_can_drive_the_emulator_contract() {
 }
 
 #[test]
-fn storage_emulator_rejects_response_exceeding_max_bytes_budget() {
+fn an_object_over_the_limit_cannot_be_rescued_on_the_emulator_either() {
     struct HugeTransport;
     impl StorageTransport for HugeTransport {
         fn send(
@@ -161,10 +161,10 @@ fn storage_emulator_rejects_response_exceeding_max_bytes_budget() {
         limits,
     );
     let err = runtime
-        .run("storage_download(\"file.bin\")")
+        .run(r#"try { storage_download("file.bin") } rescue |e| { "rescued" }"#)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("response body size exceeds limit"), "{err}");
+    assert!(err.contains("bytes size limit exceeded (max 100)"), "{err}");
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn runtime_set_limits_updates_storage_emulator_limits() {
         .run("storage_download(\"file.bin\")")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("response body size exceeds limit"), "{err}");
+    assert!(err.contains("bytes size limit exceeded (max 100)"), "{err}");
 
     // Disabling limits via set_limits allows downloads of any size.
     runtime.set_limits(flare::limits::RuntimeLimits::unlimited());
