@@ -3146,6 +3146,27 @@ fn file_read_accepts_a_file_redirected_to_standard_input() {
     assert!(stdout.contains("redirected"), "{out:?}");
 }
 
+#[test]
+fn file_write_reaches_the_standard_streams_wherever_they_go() {
+    let script = r#"puts("a")
+File.write("/dev/stdout", "b\n")
+puts("c")
+File.write("/dev/stderr", "d\n")"#;
+    let mut command = Command::new(FL_EXE);
+    command.args(["--quiet", "-e", script]);
+    let piped = command.output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&piped.stdout), "a\nb\nc\n");
+    assert_eq!(String::from_utf8_lossy(&piped.stderr), "d\n");
+
+    let dir = tempfile::tempdir().unwrap();
+    let [out, err] = ["out", "err"].map(|name| dir.path().join(name));
+    let create = |path| std::fs::File::create(path).unwrap();
+    command.stdout(create(&out)).stderr(create(&err));
+    assert!(command.status().unwrap().success());
+    assert_eq!(std::fs::read_to_string(out).unwrap(), "a\nb\nc\n");
+    assert_eq!(std::fs::read_to_string(err).unwrap(), "d\n");
+}
+
 /// The path names a file or a FIFO, and changes while it is being opened.
 #[cfg(unix)]
 #[test]
