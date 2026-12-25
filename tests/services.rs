@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::rc::Rc;
 use std::time::Duration;
@@ -422,31 +423,28 @@ fn firestore_timeout_override_applies_only_to_firestore() {
 }
 
 #[test]
-fn rescue_map_exposes_capability_code_for_unavailable_services() {
-    let out = run_script_with_services(
-        r#"try { auth_sign_in("missing@example.com", "password") } rescue |e| { e }"#,
-        Services::empty(ProjectConfig::default()),
-    )
-    .unwrap();
-    let Value::Map(m) = out else {
-        panic!("expected Map");
-    };
-    assert_eq!(m.get("kind"), Some(&Value::Str("Runtime".into())));
-    assert_eq!(
-        m.get("code"),
-        Some(&Value::Str("capability/auth-unavailable".into()))
-    );
-
-    let out = run_script_with_services(
-        r#"try { storage_download("x/y") } rescue |e| { e }"#,
-        Services::empty(ProjectConfig::default()),
-    )
-    .unwrap();
-    let Value::Map(m) = out else {
-        panic!("expected Map");
-    };
-    assert_eq!(
-        m.get("code"),
-        Some(&Value::Str("capability/storage-unavailable".into()))
-    );
+fn rescue_says_which_service_is_unavailable() {
+    for (call, service, code) in [
+        (r#"get("a/b")"#, "Firestore", "firestore-unavailable"),
+        ("auth_current_user()", "Auth", "auth-unavailable"),
+        (r#"storage_download("x")"#, "Storage", "storage-unavailable"),
+        (r#"File.read("x")"#, "IO", "io-unavailable"),
+    ] {
+        let error = run_script_with_services(
+            &format!("try {{ {call} }} rescue |e| {{ e }}"),
+            Services::empty(ProjectConfig::default()),
+        );
+        let expected = BTreeMap::from([
+            ("kind".to_string(), Value::from("Runtime")),
+            (
+                "message".to_string(),
+                Value::from(format!("service unavailable: {service}")),
+            ),
+            (
+                "code".to_string(),
+                Value::from(format!("capability/{code}")),
+            ),
+        ]);
+        assert_eq!(error.unwrap(), Value::from(expected));
+    }
 }

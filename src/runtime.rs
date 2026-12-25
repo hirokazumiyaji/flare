@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::ast::{BinOp, Block, Expr, Stmt};
 use crate::auth::Auth;
 use crate::domain::paths::DocumentPath;
-use crate::error::{BudgetError, CapabilityError, FlareError, ServiceId, Span};
+use crate::error::{BudgetError, FlareError, ServiceId, Span};
 use crate::firestore::{Firestore, WriteOp};
 use crate::limits::{RuntimeLimits, RuntimeUsage};
 use crate::parser::Parser;
@@ -523,100 +523,6 @@ pub(crate) fn backend_err(e: Box<dyn Error>) -> Box<dyn Error> {
     FlareError::backend(e.to_string()).into()
 }
 
-/// eval 失敗時にトップレベル文の位置を付与する。既に span を持つ
-/// FlareError (lex/parse/backendで付与済み)はそのまま通し、
-/// span なしの FlareError と String 系エラーは Runtime として包む。
-pub(crate) fn attach_span(e: Box<dyn Error>, span: Option<Span>) -> Box<dyn Error> {
-    let Some(span) = span else {
-        return wrap_as_runtime(e);
-    };
-    match e.downcast::<CapabilityError>() {
-        Ok(mut capability) => {
-            if capability.span.is_none() {
-                capability.span = Some(span);
-            }
-            capability as Box<dyn Error>
-        }
-        Err(e) => match e.downcast::<FlareError>() {
-            Ok(mut ferr) => {
-                if ferr.span.is_none() {
-                    ferr.span = Some(span);
-                }
-                ferr as Box<dyn Error>
-            }
-            Err(e) => match e.downcast::<BudgetError>() {
-                Ok(berr) => {
-                    let err_span = berr.span.or(Some(span));
-                    let mut ferr = FlareError::budget(berr.message);
-                    ferr.span = err_span;
-                    ferr.frames = berr.frames;
-                    ferr.into()
-                }
-                Err(e) => storage_runtime_error(&*e, span)
-                    .unwrap_or_else(|| FlareError::runtime(e.to_string()).with_span(span))
-                    .into(),
-            },
-        },
-    }
-}
-
-/// Keep the `BackendCategory::Storage` sub-category when an argument
-/// validation failure bubbles up to the top. Without this, the rescue
-/// `code` would be `nil` for `storage/invalid-path` and friends.
-fn storage_runtime_error(err: &(dyn Error + 'static), span: Span) -> Option<FlareError> {
-    let serr = err.downcast_ref::<crate::storage::StorageError>()?;
-    let mut ferr = FlareError::runtime(serr.to_string()).with_span(span);
-    ferr.backend = Some(crate::error::BackendCategory::Storage(serr.kind));
-    Some(ferr)
-}
-
-pub(crate) fn attach_expr_span(e: Box<dyn Error>, span: Span) -> Box<dyn Error> {
-    match e.downcast::<CapabilityError>() {
-        Ok(mut capability) => {
-            if capability.span.is_none() {
-                capability.span = Some(span);
-            }
-            capability as Box<dyn Error>
-        }
-        Err(e) => match e.downcast::<FlareError>() {
-            Ok(mut ferr) => {
-                if ferr.span.is_none() {
-                    ferr.span = Some(span);
-                }
-                ferr as Box<dyn Error>
-            }
-            Err(e) => match e.downcast::<BudgetError>() {
-                Ok(mut berr) => {
-                    if berr.span.is_none() {
-                        berr.span = Some(span);
-                    }
-                    berr as Box<dyn Error>
-                }
-                Err(e) => storage_runtime_error(&*e, span)
-                    .unwrap_or_else(|| FlareError::runtime(e.to_string()).with_span(span))
-                    .into(),
-            },
-        },
-    }
-}
-
-pub(crate) fn wrap_as_runtime(e: Box<dyn Error>) -> Box<dyn Error> {
-    if e.downcast_ref::<FlareError>().is_some() || e.downcast_ref::<CapabilityError>().is_some() {
-        e
-    } else if let Some(berr) = e.downcast_ref::<BudgetError>() {
-        let mut ferr = FlareError::budget(berr.message.clone());
-        ferr.span = berr.span;
-        ferr.frames = berr.frames.clone();
-        ferr.into()
-    } else if let Some(serr) = e.downcast_ref::<crate::storage::StorageError>() {
-        let mut ferr = FlareError::runtime(serr.to_string());
-        ferr.backend = Some(crate::error::BackendCategory::Storage(serr.kind));
-        ferr.into()
-    } else {
-        FlareError::runtime(e.to_string()).into()
-    }
-}
-
 pub(crate) enum ExecFlow {
     Value(Value),
     Return(Value),
@@ -863,29 +769,6 @@ mod tests {
         fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
-    }
-
-    #[test]
-    fn attach_span_prefers_the_error_span_over_the_statement_span() {
-        let error_span = Span::new(2, 3);
-        let statement_span = Span::new(9, 1);
-
-        let budget: Box<dyn Error> = BudgetError::new("budget").with_span(error_span).into();
-        let budget = attach_span(budget, Some(statement_span));
-        let budget = budget
-            .downcast_ref::<FlareError>()
-            .expect("budget errors become FlareError");
-        assert_eq!(budget.span, Some(error_span));
-        assert_eq!(budget.message, "budget");
-
-        // Without an inner span the statement span is still used.
-        let budget: Box<dyn Error> = BudgetError::new("fallback budget").into();
-        let budget = attach_span(budget, Some(statement_span));
-        let budget = budget
-            .downcast_ref::<FlareError>()
-            .expect("budget errors become FlareError");
-        assert_eq!(budget.span, Some(statement_span));
-        assert_eq!(budget.message, "fallback budget");
     }
 
     #[test]
