@@ -3,9 +3,9 @@ use std::error::Error;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::{prepare_query_filters, validate_write_op, Firestore, WriteOp};
+use super::{validate_write_op, within_budget, Firestore, PreparedQuery, QueryCandidates, WriteOp};
 use crate::domain::memory::{document_bytes, MemoryShare, SharedByteBudget};
-use crate::value::{QueryRef, QuerySource, Timestamp, Value};
+use crate::value::{QueryRef, Timestamp, Value};
 
 /// in-memory backend が `server_timestamp()` の request time を取得する時計。
 ///
@@ -105,137 +105,48 @@ impl Firestore for InMemoryFirestore {
         apply_writes_in_place(&mut self.docs, writes, &mut request_time, &mut self.memory)
     }
 
-    fn run_query(&self, query: &QueryRef) -> Result<super::QueryCandidates, Box<dyn Error>> {
-        let prepared = validate_query(query)?;
-        Ok(self
-            .candidates(&query.source)
-            .filter(|(path, doc)| {
-                super::matches_filters(
-                    path,
-                    doc,
-                    &query.filters,
-                    &prepared.field_paths,
-                    &prepared.normalized_values,
-                )
-            })
+    fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
+        let prepared = PreparedQuery::new(query)?;
+        let matches = self.matches(&prepared);
+        Ok(matches
             .map(|(path, doc)| (path.clone(), doc.clone()))
             .collect())
     }
 
-    fn run_query_page(&self, query: &QueryRef) -> Result<super::QueryCandidates, Box<dyn Error>> {
-        // Validate filter values, filter paths and order_by paths before the
-        // `limit(0)` short-circuit so every query method rejects the same
-        // malformed queries (#559).
-        let prepared = validate_query(query)?;
-        // `limit(0)` is an empty page on both backends: it returns before any
-        // candidate is scanned and is therefore exempt from the query-result
-        // budget (spec §7 / §13).
+    fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
+        self.run_query_bounded(query, usize::MAX)
+    }
+
+    /// Only the documents of the page are copied.
+    fn run_query_bounded(
+        &self,
+        query: &QueryRef,
+        max_results: usize,
+    ) -> Result<QueryCandidates, Box<dyn Error>> {
+        let prepared = PreparedQuery::new(query)?;
         if query.limit == Some(0) {
-            return Ok(vec![]);
+            return Ok(Vec::new());
         }
-        let rows = super::page_borrowed_candidates(
-            self.candidates(&query.source).filter(|(path, doc)| {
-                super::matches_filters(
-                    path,
-                    doc,
-                    &query.filters,
-                    &prepared.field_paths,
-                    &prepared.normalized_values,
-                )
-            }),
-            query,
-            &prepared.order_by,
-        );
-        Ok(rows
+        let matches = within_budget(self.matches(&prepared), max_results);
+        let page = prepared.page(matches.collect::<Result<_, _>>()?);
+        Ok(page
             .into_iter()
             .map(|(path, doc)| (path.clone(), doc.clone()))
             .collect())
     }
 
     fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
-        let prepared = validate_query(query)?;
-        Ok(self
-            .candidates(&query.source)
-            .filter(|(path, doc)| {
-                super::matches_filters(
-                    path,
-                    doc,
-                    &query.filters,
-                    &prepared.field_paths,
-                    &prepared.normalized_values,
-                ) && super::candidate_has_order_fields(doc, &prepared.order_by)
-            })
-            .count() as i64)
+        self.count_query_bounded(query, usize::MAX)
     }
 
-    /// Count with the query-result budget applied to the scan. The count is
-    /// computed from borrowed candidates, so the first match beyond
-    /// `max_results` is neither cloned nor retained.
-    ///
-    /// The budget is consumed by every filter-matching candidate, before the
-    /// implicit existence filter of `order_by`; the returned count is the
-    /// subset that also has every `order_by` field, so unpaged
-    /// `get().len() == count()` holds whenever both finish within budget
-    /// (spec §7 / §13).
     fn count_query_bounded(
         &self,
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        let prepared = validate_query(query)?;
-        count_candidates_bounded(
-            self.candidates(&query.source).filter(|(path, doc)| {
-                super::matches_filters(
-                    path,
-                    doc,
-                    &query.filters,
-                    &prepared.field_paths,
-                    &prepared.normalized_values,
-                )
-            }),
-            &prepared.order_by,
-            max_results,
-        )
-    }
-
-    /// The budget bounds the **matching candidates** the backend walks, not the
-    /// page the script receives: `limit` / `offset` shape the page afterwards,
-    /// so a `limit(3)` query over 20 matches still succeeds while the scan
-    /// stays bounded.  One store pass collects borrowed matches (and rejects as
-    /// soon as the budget is exceeded) so payloads are cloned only for the
-    /// page that survives ordering and offset/limit.
-    fn run_query_bounded(
-        &self,
-        query: &QueryRef,
-        max_results: usize,
-    ) -> Result<super::QueryCandidates, Box<dyn Error>> {
-        let prepared = validate_query(query)?;
-        // Same short-circuit as `run_query_page` (and the emulator): a zero
-        // limit is an empty page, not a scan that happens to return nothing.
-        if query.limit == Some(0) {
-            return Ok(vec![]);
-        }
-        let mut matched = Vec::new();
-        for (path, doc) in self.candidates(&query.source).filter(|(path, doc)| {
-            super::matches_filters(
-                path,
-                doc,
-                &query.filters,
-                &prepared.field_paths,
-                &prepared.normalized_values,
-            )
-        }) {
-            matched.push((path, doc));
-            if matched.len() > max_results {
-                return Err(super::query_result_limit_error(max_results));
-            }
-        }
-        Ok(
-            super::page_borrowed_candidates(matched.into_iter(), query, &prepared.order_by)
-                .into_iter()
-                .map(|(path, doc)| (path.clone(), doc.clone()))
-                .collect(),
-        )
+        let prepared = PreparedQuery::new(query)?;
+        let matches = self.matches(&prepared);
+        prepared.count(matches.map(|(_, doc)| doc), max_results)
     }
 
     fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
@@ -287,81 +198,15 @@ impl Firestore for InMemoryFirestore {
 }
 
 impl InMemoryFirestore {
-    /// ソースに属するドキュメント候補を列挙する。フィルタはバックエンド
-    /// 共通の matcher、順序・offset/limit・`__name__` は runtime が適用する。
-    fn candidates<'a>(
+    fn matches<'a>(
         &'a self,
-        source: &'a QuerySource,
-    ) -> impl Iterator<Item = (&'a String, &'a DocMap)> + 'a {
+        query: &'a PreparedQuery,
+    ) -> impl Iterator<Item = (&'a String, &'a DocMap)> {
         self.docs
             .iter()
-            .filter(move |(path, _)| match source {
-                QuerySource::Collection(collection) => is_direct_child(collection, path),
-                QuerySource::CollectionGroup(id) => path_in_group(id, path),
-            })
             .map(|(path, doc)| (path, doc.as_ref()))
+            .filter(|(path, doc)| query.covers(path) && query.matches(path, doc))
     }
-}
-
-/// Prepared predicates for one `QueryRef`: parsed filter paths, normalized
-/// filter values, and parsed `order_by` clauses.  All three are produced by
-/// the shared validator so every query method shares one up-front pass and
-/// rejects the same malformed inputs even when it short-circuits (for
-/// example `limit(0)`; #559).
-struct PreparedQuery {
-    field_paths: Vec<super::QueryFieldPath>,
-    normalized_values: Vec<Option<Value>>,
-    order_by: Vec<(super::QueryFieldPath, super::Direction)>,
-}
-
-/// Validate a query's filter values, filter paths, and `order_by` paths.
-fn validate_query(query: &QueryRef) -> Result<PreparedQuery, Box<dyn Error>> {
-    super::validate_query_filters(&query.filters)?;
-    let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
-    let order_by = super::parse_order_by(query)?;
-    Ok(PreparedQuery {
-        field_paths,
-        normalized_values,
-        order_by,
-    })
-}
-
-/// Count matching candidates while enforcing the query-result budget.
-///
-/// The scan stops at the first filter-matching candidate beyond `max_results`;
-/// candidates are only borrowed, so a counting query never clones a payload
-/// and never walks the rest of the store after the excess is proven.
-///
-/// The budget is consumed by every filter-matching candidate (before the
-/// `order_by` existence filter), and the returned count is the subset that
-/// also has every `order_by` field — so unpaged `get().len() == count()`
-/// holds whenever both finish within budget (#560).
-fn count_candidates_bounded<'a>(
-    candidates: impl Iterator<Item = (&'a String, &'a DocMap)>,
-    order_by: &[(super::QueryFieldPath, super::Direction)],
-    max_results: usize,
-) -> Result<i64, Box<dyn Error>> {
-    let mut scanned = 0usize;
-    let mut counted = 0usize;
-    for (_, doc) in candidates {
-        scanned += 1;
-        if scanned > max_results {
-            return Err(super::query_result_limit_error(max_results));
-        }
-        if super::candidate_has_order_fields(doc, order_by) {
-            counted += 1;
-        }
-    }
-    i64::try_from(counted).map_err(|_| "query count overflow".into())
-}
-
-fn is_direct_child(collection: &str, doc_path: &str) -> bool {
-    let prefix = format!("{collection}/");
-    doc_path.starts_with(&prefix) && !doc_path[prefix.len()..].contains('/')
-}
-
-fn path_in_group(id: &str, doc_path: &str) -> bool {
-    doc_path.rsplit('/').nth(1) == Some(id)
 }
 
 /// Apply a batch of writes to `docs` in place with a per-path undo log.
@@ -600,7 +445,7 @@ fn lookup_field_path<'a>(map: Option<&'a DocMap>, segments: &[&str]) -> Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::{Direction, QueryFilter, QueryOp};
+    use crate::value::{Direction, QueryFilter, QueryOp, QuerySource};
 
     fn seed_ordered_users() -> InMemoryFirestore {
         let mut fs = InMemoryFirestore::default();
@@ -827,9 +672,16 @@ mod tests {
         fs.apply(writes).unwrap();
 
         let mut polls = 0usize;
-        let source = QuerySource::Collection("users".to_string());
-        let candidates = fs.candidates(&source).inspect(|_| polls += 1);
-        let err = count_candidates_bounded(candidates, &[], 2).unwrap_err();
+        let query = QueryRef {
+            source: QuerySource::Collection("users".to_string()),
+            filters: vec![],
+            order_by: vec![],
+            offset: None,
+            limit: None,
+        };
+        let prepared = PreparedQuery::new(&query).unwrap();
+        let matches = fs.matches(&prepared).inspect(|_| polls += 1);
+        let err = prepared.count(matches.map(|(_, doc)| doc), 2).unwrap_err();
         assert!(
             err.to_string()
                 .contains("query result limit exceeded (max 2)"),

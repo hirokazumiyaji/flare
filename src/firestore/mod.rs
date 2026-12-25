@@ -15,12 +15,13 @@ pub use emulator::{
 pub use memory::{InMemoryFirestore, RequestClock};
 pub use unavailable::UnavailableFirestore;
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, Timestamp, Value};
+use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, QuerySource, Timestamp, Value};
 
 use limits::{
     MAX_DOCUMENT_PATH_ELEMENTS, MAX_ENTITY_BYTES, MAX_FIELD_NAME_BYTES, MAX_FIELD_PATH_BYTES,
@@ -841,6 +842,7 @@ fn check_query_value_size(field: &str, value: &Value) -> Result<(), Box<dyn Erro
 /// 比較演算子は `Value::cmp_for_where` が規定する同型比較だけを受け付ける。
 /// `order_by` の全順序 (`Value::cmp_for_order`) とは別の契約である。
 /// parse 済みの field path と、`__name__` フィルタ値の正規化結果。
+#[cfg(feature = "emulator")]
 pub(crate) type PreparedFilters = (Vec<QueryFieldPath>, Vec<Option<Value>>);
 
 /// `__name__` を含むクエリの前処理。field path を 1 回だけ parse し、
@@ -848,6 +850,7 @@ pub(crate) type PreparedFilters = (Vec<QueryFieldPath>, Vec<Option<Value>>);
 ///
 /// parse に失敗した field path は両バックエンドが同じエラーで弾く(呼び出し
 /// 側が parse の失敗を返す)。クエリごとに 1 度だけ呼べばよい。
+#[cfg(feature = "emulator")]
 pub(crate) fn prepare_query_filters(
     filters: &[QueryFilter],
 ) -> Result<PreparedFilters, Box<dyn Error>> {
@@ -868,6 +871,7 @@ pub(crate) fn prepare_query_filters(
 }
 
 /// 共有 matcher。`prepared` は [`prepare_query_filters`] の戻り値。
+#[cfg(feature = "emulator")]
 pub(crate) fn matches_filters(
     path: &str,
     doc: &BTreeMap<String, Value>,
@@ -916,6 +920,7 @@ pub(crate) fn matches_filters(
     )
 }
 
+#[cfg(feature = "emulator")]
 fn matches_document_name_filter(
     path: &str,
     filter: &QueryFilter,
@@ -952,6 +957,7 @@ fn matches_document_name_filter(
     }
 }
 
+#[cfg(feature = "emulator")]
 fn compare_where_values(
     actual: Option<&Value>,
     filter: &Value,
@@ -1340,23 +1346,6 @@ pub(crate) fn apply_query_shape(
     rows
 }
 
-pub(crate) fn page_borrowed_candidates<'a>(
-    candidates: impl Iterator<Item = (&'a String, &'a BTreeMap<String, Value>)>,
-    query: &QueryRef,
-    order_by: &[(QueryFieldPath, Direction)],
-) -> Vec<(&'a String, &'a BTreeMap<String, Value>)> {
-    let mut rows: Vec<_> = candidates.collect();
-    if order_by.is_empty() {
-        rows.sort_by(|a, b| a.0.cmp(b.0));
-    } else {
-        rows.retain(|(_, doc)| candidate_has_order_fields(doc, order_by));
-        rows.sort_by(|a, b| compare_query_candidates(a.0, a.1, b.0, b.1, order_by));
-    }
-    let skip = query.offset.unwrap_or(0);
-    let limit = query.limit.unwrap_or(usize::MAX);
-    rows.into_iter().skip(skip).take(limit).collect()
-}
-
 /// `order_by` の field path を 1 回だけ parse する。
 ///
 /// 正規化済みの spelling(`` `a-b` `` など)をそのまま document に探すと
@@ -1412,6 +1401,179 @@ pub(crate) fn compare_query_candidates(
         }
     }
     a_path.cmp(b_path)
+}
+
+/// A query after its parts have been checked. Every query method starts with
+/// one, so all of them refuse the same queries and select the same documents:
+/// the rules of the server are not used, they differ for `null`, for values of
+/// different types, and for values that Flare cannot represent.
+pub(crate) struct PreparedQuery<'a> {
+    query: &'a QueryRef,
+    filters: Vec<PreparedFilter>,
+    order_by: Vec<(QueryFieldPath, Direction)>,
+}
+
+struct PreparedFilter {
+    field: QueryFieldPath,
+    op: QueryOp,
+    operand: Value,
+}
+
+impl PreparedFilter {
+    fn new(filter: &QueryFilter) -> Result<Self, Box<dyn Error>> {
+        let field = QueryFieldPath::parse(&filter.field)?;
+        let operand = match field.is_document_id() {
+            true => normalize_document_id_filter_value(&filter.value),
+            false => filter.value.clone(),
+        };
+        Ok(Self {
+            field,
+            op: filter.op,
+            operand,
+        })
+    }
+
+    /// Whether the filter selects a document with this `value` in the field.
+    /// No filter selects a document without the field.
+    fn selects(&self, value: &Value) -> bool {
+        fn items(value: &Value) -> &[Value] {
+            match value {
+                Value::Array(items) => items,
+                _ => &[],
+            }
+        }
+        let operand = &self.operand;
+        let compares =
+            |accept: fn(Ordering) -> bool| value.cmp_for_where(operand).is_some_and(accept);
+        match self.op {
+            QueryOp::Eq => value == operand,
+            QueryOp::Ne => value != operand,
+            QueryOp::Gt => compares(Ordering::is_gt),
+            QueryOp::Ge => compares(Ordering::is_ge),
+            QueryOp::Lt => compares(Ordering::is_lt),
+            QueryOp::Le => compares(Ordering::is_le),
+            QueryOp::In => items(operand).contains(value),
+            QueryOp::NotIn => !items(operand)
+                .iter()
+                .any(|item| item == value || *item == Value::Nil),
+            QueryOp::ArrayContains => items(value).contains(operand),
+            QueryOp::ArrayContainsAny => items(value)
+                .iter()
+                .any(|item| items(operand).contains(item)),
+        }
+    }
+}
+
+impl<'a> PreparedQuery<'a> {
+    pub(crate) fn new(query: &'a QueryRef) -> Result<Self, Box<dyn Error>> {
+        validate_query_filters(&query.filters)?;
+        let filters = query.filters.iter().map(PreparedFilter::new);
+        let order_by = query
+            .order_by
+            .iter()
+            .map(|(field, direction)| Ok((QueryFieldPath::parse(field)?, *direction)));
+        Ok(Self {
+            query,
+            filters: filters.collect::<Result<_, _>>()?,
+            order_by: order_by.collect::<Result<_, Box<dyn Error>>>()?,
+        })
+    }
+
+    /// Whether a document with this path is in the collection, or in one of
+    /// the collection group.
+    pub(crate) fn covers(&self, path: &str) -> bool {
+        let (collection, _) = path.rsplit_once('/').unwrap_or_default();
+        match &self.query.source {
+            QuerySource::Collection(source) => collection == source,
+            QuerySource::CollectionGroup(id) => collection.rsplit('/').next() == Some(id),
+        }
+    }
+
+    /// Whether the filters select a document.
+    pub(crate) fn matches(&self, path: &str, fields: &BTreeMap<String, Value>) -> bool {
+        self.filters.iter().all(|filter| {
+            if filter.field.is_document_id() {
+                return filter.selects(&Value::from(path));
+            }
+            let value = filter.field.lookup(fields);
+            value.is_some_and(|value| filter.selects(value))
+        })
+    }
+
+    /// `order_by` also selects: a document without one of its fields has no
+    /// place in the order.
+    pub(crate) fn has_order_fields(&self, fields: &BTreeMap<String, Value>) -> bool {
+        self.order_by
+            .iter()
+            .all(|(field, _)| field.is_document_id() || field.lookup(fields).is_some())
+    }
+
+    /// Documents that are equal in every field of `order_by` are in the order
+    /// of their paths.
+    fn compare(
+        &self,
+        (left_path, left): (&str, &BTreeMap<String, Value>),
+        (right_path, right): (&str, &BTreeMap<String, Value>),
+    ) -> Ordering {
+        let by_path = left_path.cmp(right_path);
+        for (field, direction) in &self.order_by {
+            let ordering = match (field.lookup(left), field.lookup(right)) {
+                _ if field.is_document_id() => by_path,
+                (Some(left), Some(right)) => left.cmp_for_order(right),
+                _ => unreachable!("a document without the field was not dropped"),
+            };
+            match direction {
+                _ if ordering.is_eq() => {}
+                Direction::Asc => return ordering,
+                Direction::Desc => return ordering.reverse(),
+            }
+        }
+        by_path
+    }
+
+    /// How many of `matches` the script would get without `offset` and
+    /// `limit`.
+    pub(crate) fn count<'f>(
+        &self,
+        matches: impl IntoIterator<Item = &'f BTreeMap<String, Value>>,
+        max_results: usize,
+    ) -> Result<i64, Box<dyn Error>> {
+        within_budget(matches, max_results).try_fold(0, |count, fields| {
+            Ok(count + i64::from(self.has_order_fields(fields?)))
+        })
+    }
+
+    /// The documents of `matches` that the script gets.
+    pub(crate) fn page<P, D>(&self, mut matches: Vec<(P, D)>) -> Vec<(P, D)>
+    where
+        P: Borrow<String>,
+        D: Borrow<BTreeMap<String, Value>>,
+    {
+        matches.retain(|(_, fields)| self.has_order_fields(fields.borrow()));
+        matches.sort_by(|left, right| {
+            self.compare(
+                (left.0.borrow(), left.1.borrow()),
+                (right.0.borrow(), right.1.borrow()),
+            )
+        });
+        let page = matches.into_iter().skip(self.query.offset.unwrap_or(0));
+        page.take(self.query.limit.unwrap_or(usize::MAX)).collect()
+    }
+}
+
+/// All of `matches`, unless there are more than `max_results`: the first one
+/// too many is an error, and none is asked for after it.
+pub(crate) fn within_budget<T>(
+    matches: impl IntoIterator<Item = T>,
+    max_results: usize,
+) -> impl Iterator<Item = Result<T, Box<dyn Error>>> {
+    matches
+        .into_iter()
+        .enumerate()
+        .map(move |(index, matched)| match index < max_results {
+            true => Ok(matched),
+            false => Err(query_result_limit_error(max_results)),
+        })
 }
 
 pub trait Firestore {
