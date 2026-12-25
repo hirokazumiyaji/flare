@@ -831,7 +831,7 @@ The hierarchical submodule structure `IO.File` is implemented through runtime mo
 | `File.write(path, content)` / `IO.write(path, content)` | Int | Shorthand aliases for `IO.File.write(path, content)`. |
 
 #### Security and Resource Limits
-- `RuntimeLimits.max_file_io_bytes` (default 10 MiB, CLI `--max-file-io-bytes`) bounds file reads and writes. Oversized reads are stopped before allocating excessive memory.
+- `RuntimeLimits.max_file_io_bytes` (default 10 MiB, CLI `--max-file-io-bytes`) bounds file reads and writes. Beyond it they fail with `file size limit exceeded (max N)`, which `rescue` cannot catch, before a large file is read into memory or anything is written.
 - `Services` provides `UnavailableIO` for sandboxed or embedded environments where local file access is forbidden. Invoking any file IO function returns `CapabilityError(ServiceId::IO)` before evaluating argument side effects.
 
 #### Atomic Writes and Special Files

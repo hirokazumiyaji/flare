@@ -11,15 +11,10 @@ pub use unavailable::UnavailableIO;
 #[allow(deprecated)]
 pub use unavailable::UnavailableIo;
 
-use crate::error::BudgetError;
+use crate::error::{check_limit, BudgetError};
 
-/// Build the shared `BudgetError` returned when an IO call would exceed
-/// `max_file_io_bytes`. Centralising it keeps the diagnostic text (and the
-/// typed error) identical across every backend.
-pub(crate) fn file_io_budget_error(limit: usize) -> BudgetError {
-    BudgetError::new(format!(
-        "resource limit exceeded: max file io bytes ({limit})"
-    ))
+fn check_file_size(bytes: usize, max_bytes: Option<usize>) -> Result<(), BudgetError> {
+    check_limit("file size", bytes, max_bytes)
 }
 
 pub trait Io {

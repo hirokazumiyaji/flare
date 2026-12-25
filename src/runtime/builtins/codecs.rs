@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
@@ -8,21 +8,13 @@ use serde::ser::{Error as _SerError, Serialize, Serializer};
 
 use crate::ast::Block;
 use crate::domain::accounting::{CostLimits, Measure, TreeBudget, ValueCost};
-use crate::error::BudgetError;
+use crate::error::{check_limit, BudgetError};
 use crate::limits::{native_stack_levels, RuntimeLimits};
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::expect_string;
 use crate::value::Value;
 
-use super::io::{promote_resource_limit, validate_value_budget, BoundedWriter};
-
-fn map_csv_error(e: csv::Error) -> Box<dyn Error> {
-    let message = format!("CSV.generate error: {e}");
-    match e.into_kind() {
-        csv::ErrorKind::Io(io_err) => promote_resource_limit(io_err.into()),
-        _ => message.into(),
-    }
-}
+use super::io::{promote_resource_limit, validate_value_budget};
 
 /// Counts a document against the limits while it is read, so that a short text
 /// cannot build a huge value (§13, §17.2).
@@ -47,11 +39,7 @@ impl ParseBudget {
     pub(super) fn value(&mut self, value: &Value) -> Result<(), Box<dyn Error>> {
         let measure = Measure::of(value);
         let depth = self.depth.saturating_add(measure.depth);
-        if let Some(max) = self.max_depth.filter(|max| depth > *max) {
-            return Err(
-                BudgetError::new(format!("value nesting limit exceeded (max {max})")).into(),
-            );
-        }
+        check_limit("value nesting", depth, self.max_depth)?;
         if depth > self.stack_levels {
             return Err(BudgetError::new("native stack limit exceeded").into());
         }
@@ -251,36 +239,42 @@ pub fn builtin_json_generate(
         } else {
             serde_json::to_writer(out, &JsonValue(val))
         };
-        result.map_err(map_json_generate_error)
+        // The error of serde does not give out the error of the writer.
+        Ok(result.map_err(std::io::Error::from)?)
     })
 }
 
 /// The text that `write` produces, within the limits on strings and values.
 pub(super) fn generated(
     rt: &Evaluator<'_>,
-    write: impl FnOnce(&mut BoundedWriter<Vec<u8>>) -> Result<(), Box<dyn Error>>,
+    write: impl FnOnce(&mut LimitedWriter) -> Result<(), Box<dyn Error>>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let mut out = BoundedWriter::new(
-        Vec::new(),
-        rt.state.limits.max_string_bytes,
-        "resource limit exceeded: string size limit exceeded (max {})",
-    );
+    let mut out = LimitedWriter {
+        content: Vec::new(),
+        max_bytes: rt.limits.max_string_bytes,
+    };
     write(&mut out).map_err(promote_resource_limit)?;
-    let text = Value::from(String::from_utf8(out.into_inner())?);
+    let text = Value::from(String::from_utf8(out.content)?);
     validate_value_budget(rt, &text)?;
     Ok(ExecFlow::Value(text))
 }
 
-fn map_json_generate_error(e: serde_json::Error) -> Box<dyn Error> {
-    if e.is_io() {
-        BudgetError::new(e.to_string()).into()
-    } else {
-        let msg = e.to_string();
-        if msg.starts_with("cannot convert ") {
-            msg.into()
-        } else {
-            format!("JSON.generate error: {msg}").into()
-        }
+/// Stops a generator as soon as its text exceeds the limit on strings.
+pub(super) struct LimitedWriter {
+    content: Vec<u8>,
+    max_bytes: Option<usize>,
+}
+
+impl std::io::Write for LimitedWriter {
+    fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+        let bytes = self.content.len().saturating_add(piece.len());
+        check_limit("string size", bytes, self.max_bytes).map_err(std::io::Error::other)?;
+        self.content.extend_from_slice(piece);
+        Ok(piece.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -449,61 +443,63 @@ pub fn builtin_csv_generate(
     let Value::Array(rows) = &args[0] else {
         return Err("CSV.generate expects an array".into());
     };
-    let max_bytes = rt.state.limits.max_string_bytes;
-    let mut wtr = csv::Writer::from_writer(BoundedWriter::new(
-        Vec::new(),
-        max_bytes,
-        "resource limit exceeded: string size limit exceeded (max {})",
-    ));
-
-    if !rows.is_empty() {
-        if let Value::Map(_) = &rows[0] {
-            let mut headers = Vec::new();
-            let mut seen = std::collections::BTreeSet::new();
-            for row in rows {
-                let Value::Map(map) = row else {
-                    return Err(
-                        "CSV.generate with map rows requires all elements to be maps".into(),
-                    );
-                };
-                for k in map.keys() {
-                    if seen.insert(k.clone()) {
-                        headers.push(k.clone());
-                    }
-                }
+    generated(rt, |out| {
+        let mut writer = csv::Writer::from_writer(out);
+        match rows.first() {
+            Some(Value::Map(_)) => write_csv_maps(&mut writer, rows)?,
+            Some(Value::Array(_)) => write_csv_arrays(&mut writer, rows)?,
+            Some(_) => {
+                return Err("CSV.generate expects an array of maps or array of arrays".into())
             }
-            wtr.write_record(&headers).map_err(map_csv_error)?;
-            for row in rows {
-                let Value::Map(map) = row else { unreachable!() };
-                let record = headers
-                    .iter()
-                    .map(|h| csv_cell(map.get(h).unwrap_or(&Value::Nil)))
-                    .collect::<Result<Vec<_>, _>>()?;
-                wtr.write_record(&record).map_err(map_csv_error)?;
-            }
-        } else if let Value::Array(_) = &rows[0] {
-            for row in rows {
-                let Value::Array(cols) = row else {
-                    return Err(
-                        "CSV.generate with array rows requires all elements to be arrays".into(),
-                    );
-                };
-                let record = cols.iter().map(csv_cell).collect::<Result<Vec<_>, _>>()?;
-                wtr.write_record(&record).map_err(map_csv_error)?;
-            }
-        } else {
-            return Err("CSV.generate expects an array of maps or array of arrays".into());
+            None => {}
         }
-    }
+        Ok(writer.flush()?)
+    })
+}
 
-    let bounded = wtr
-        .into_inner()
-        .map_err(|e| promote_resource_limit(Box::new(e.into_error())))?;
-    let bytes = bounded.into_inner();
-    let text = String::from_utf8(bytes).map_err(|e| format!("CSV.generate error: {e}"))?;
-    let result = Value::from(text);
-    validate_value_budget(rt, &result)?;
-    Ok(ExecFlow::Value(result))
+fn write_csv_maps(
+    writer: &mut csv::Writer<impl std::io::Write>,
+    rows: &[Value],
+) -> Result<(), Box<dyn Error>> {
+    let mut headers = Vec::new();
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let Value::Map(map) = row else {
+            return Err("CSV.generate with map rows requires all elements to be maps".into());
+        };
+        headers.extend(map.keys().filter(|name| seen.insert(*name)));
+    }
+    writer.write_record(&headers).map_err(csv_error)?;
+    for row in rows {
+        let Value::Map(map) = row else { unreachable!() };
+        let cells = headers
+            .iter()
+            .map(|name| csv_cell(map.get(*name).unwrap_or(&Value::Nil)));
+        let record = cells.collect::<Result<Vec<_>, _>>()?;
+        writer.write_record(&record).map_err(csv_error)?;
+    }
+    Ok(())
+}
+
+fn write_csv_arrays(
+    writer: &mut csv::Writer<impl std::io::Write>,
+    rows: &[Value],
+) -> Result<(), Box<dyn Error>> {
+    for row in rows {
+        let Value::Array(cells) = row else {
+            return Err("CSV.generate with array rows requires all elements to be arrays".into());
+        };
+        let record = cells.iter().map(csv_cell).collect::<Result<Vec<_>, _>>()?;
+        writer.write_record(&record).map_err(csv_error)?;
+    }
+    Ok(())
+}
+
+fn csv_error(error: csv::Error) -> Box<dyn Error> {
+    if error.is_io_error() {
+        return error.into();
+    }
+    format!("CSV.generate error: {error}").into()
 }
 
 /// What JSON and YAML write for a value that they have no form for.
