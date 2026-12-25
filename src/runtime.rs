@@ -534,150 +534,51 @@ pub(crate) fn eval_index(base: &Value, index: Value) -> Result<Value, Box<dyn Er
     }
 }
 
+/// Apply an operator to operands that are both evaluated. `&&` and `||` do not
+/// get here.
 pub(crate) fn eval_binary(l: Value, op: BinOp, r: Value) -> Result<Value, Box<dyn Error>> {
-    Ok(match op {
-        BinOp::Add => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => int_binop(a, b, |a, b| a.checked_add(b))?,
-            (Value::Str(a), Value::Str(b)) => Value::from(format!("{a}{b}")),
-            (Value::Array(mut a), Value::Array(b)) => {
-                a.make_mut().extend(b.iter().cloned());
-                Value::Array(a)
-            }
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for +: {} and {}",
+    match (l, op, r) {
+        (l, BinOp::Eq, r) => Ok(Value::Bool(l == r)),
+        (l, BinOp::Ne, r) => Ok(Value::Bool(l != r)),
+        (Value::Int(a), BinOp::Add, Value::Int(b)) => int_result(a.checked_add(b)),
+        (Value::Str(a), BinOp::Add, Value::Str(b)) => Ok(Value::from(format!("{a}{b}"))),
+        (Value::Array(mut a), BinOp::Add, Value::Array(b)) => {
+            a.make_mut().extend(b.iter().cloned());
+            Ok(Value::Array(a))
+        }
+        (Value::Int(a), BinOp::Sub, Value::Int(b)) => int_result(a.checked_sub(b)),
+        (Value::Timestamp(a), BinOp::Sub, Value::Timestamp(b)) => {
+            int_result(a.seconds.checked_sub(b.seconds))
+        }
+        (Value::Int(a), BinOp::Mul, Value::Int(b)) => int_result(a.checked_mul(b)),
+        (Value::Int(_), BinOp::Div | BinOp::Rem, Value::Int(0)) => Err("division by zero".into()),
+        (Value::Int(a), BinOp::Div, Value::Int(b)) => int_result(a.checked_div(b)),
+        (Value::Int(a), BinOp::Rem, Value::Int(b)) => int_result(a.checked_rem(b)),
+        (l, op, r) => {
+            // A `where` can order Bool values, a script cannot.
+            let ordering = match l {
+                Value::Bool(_) => None,
+                _ => l.cmp_for_where(&r),
+            };
+            match (op, ordering) {
+                (BinOp::Lt, Some(ordering)) => Ok(Value::Bool(ordering.is_lt())),
+                (BinOp::Le, Some(ordering)) => Ok(Value::Bool(ordering.is_le())),
+                (BinOp::Gt, Some(ordering)) => Ok(Value::Bool(ordering.is_gt())),
+                (BinOp::Ge, Some(ordering)) => Ok(Value::Bool(ordering.is_ge())),
+                _ => Err(format!(
+                    "unsupported operands for {}: {} and {}",
+                    op.symbol(),
                     l.type_name(),
                     r.type_name()
                 )
-                .into())
+                .into()),
             }
-        },
-        BinOp::Sub => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => int_binop(a, b, |a, b| a.checked_sub(b))?,
-            (Value::Timestamp(a), Value::Timestamp(b)) => {
-                int_binop(a.seconds, b.seconds, |a, b| a.checked_sub(b))?
-            }
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for -: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Mul => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => int_binop(a, b, |a, b| a.checked_mul(b))?,
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for *: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Div => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => {
-                if b == 0 {
-                    return Err("division by zero".into());
-                }
-                int_binop(a, b, |a, b| a.checked_div(b))?
-            }
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for /: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Rem => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => {
-                if b == 0 {
-                    return Err("division by zero".into());
-                }
-                int_binop(a, b, |a, b| a.checked_rem(b))?
-            }
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for %: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Eq => Value::Bool(l == r),
-        BinOp::Ne => Value::Bool(l != r),
-        BinOp::Gt => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => Value::Bool(a > b),
-            (Value::Timestamp(a), Value::Timestamp(b)) => Value::Bool(a.seconds > b.seconds),
-            (Value::Bytes(a), Value::Bytes(b)) => Value::Bool(a > b),
-            (Value::Str(a), Value::Str(b)) => Value::Bool(a > b),
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for >: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Lt => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => Value::Bool(a < b),
-            (Value::Timestamp(a), Value::Timestamp(b)) => Value::Bool(a.seconds < b.seconds),
-            (Value::Bytes(a), Value::Bytes(b)) => Value::Bool(a < b),
-            (Value::Str(a), Value::Str(b)) => Value::Bool(a < b),
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for <: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Ge => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => Value::Bool(a >= b),
-            (Value::Timestamp(a), Value::Timestamp(b)) => Value::Bool(a.seconds >= b.seconds),
-            (Value::Bytes(a), Value::Bytes(b)) => Value::Bool(a >= b),
-            (Value::Str(a), Value::Str(b)) => Value::Bool(a >= b),
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for >=: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Le => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => Value::Bool(a <= b),
-            (Value::Timestamp(a), Value::Timestamp(b)) => Value::Bool(a.seconds <= b.seconds),
-            (Value::Bytes(a), Value::Bytes(b)) => Value::Bool(a <= b),
-            (Value::Str(a), Value::Str(b)) => Value::Bool(a <= b),
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for <=: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        // `eval_expr` が `And` / `Or` を短絡評価して返すため、ここには到達しない。
-        BinOp::And | BinOp::Or => unreachable!("And/Or are short-circuited in eval_expr"),
-    })
+        }
+    }
 }
 
-pub(crate) fn int_binop(
-    a: i64,
-    b: i64,
-    f: impl Fn(i64, i64) -> Option<i64>,
-) -> Result<Value, Box<dyn Error>> {
-    f(a, b)
+fn int_result(result: Option<i64>) -> Result<Value, Box<dyn Error>> {
+    result
         .map(Value::Int)
         .ok_or_else(|| "integer overflow".into())
 }
