@@ -120,7 +120,7 @@ fn evals_def_and_call() {
 #[test]
 fn set_requires_map_and_get_returns_map() {
     let out = run_script("set(doc(\"users/u1\"), {name: \"alice\"})\nget(\"users/u1\")").unwrap();
-    assert_eq!(out, map! {"name" => Value::Str("alice".to_string())});
+    assert_eq!(out, map! {"name" => Value::from("alice")});
 }
 
 #[test]
@@ -219,8 +219,8 @@ fn supports_array_union_remove_and_update() {
     assert_eq!(
         out,
         map! {"tags" => Value::from(vec![
-            Value::Str("b".to_string()),
-            Value::Str("c".to_string()),
+            Value::from("b"),
+            Value::from("c"),
         ])}
     );
 }
@@ -230,11 +230,7 @@ fn supports_array_literal() {
     let out = run_script("[1, 2, \"\"]").unwrap();
     assert_eq!(
         out,
-        Value::from(vec![
-            Value::Int(1),
-            Value::Int(2),
-            Value::Str("".to_string())
-        ])
+        Value::from(vec![Value::Int(1), Value::Int(2), Value::from("")])
     );
 }
 
@@ -318,7 +314,7 @@ b = bytes([102, 105, 114, 101])
             Value::Bool(true),
             Value::Bool(true),
             Value::Bool(true),
-            Value::Str("payload=Bytes(00ff)".to_string()),
+            Value::from("payload=Bytes(00ff)"),
         ])
     );
 
@@ -361,7 +357,7 @@ fn bytes_to_str_and_to_array_round_trip_and_reject_bad_utf8() {
     // 空 Bytes も往復する。
     assert_eq!(
         run_script(r#"bytes([]).to_str()"#).unwrap(),
-        Value::Str(String::new())
+        Value::from(String::new())
     );
     assert_eq!(
         run_script(r#"bytes("").to_array()"#).unwrap(),
@@ -415,15 +411,12 @@ set("files/c", {data: bytes([0, 255, 1])})
             "parts" => Value::from(vec![Value::Bytes(b"hi".to_vec()), Value::Bytes(vec![128])]),
             "meta" => map! {"checksum" => Value::Bytes(vec![1, 2])},
         },
-        Value::from(vec![Value::Str("files/a".to_string())]),
+        Value::from(vec![Value::from("files/a")]),
+        Value::from(vec![Value::from("files/b"), Value::from("files/c")]),
         Value::from(vec![
-            Value::Str("files/b".to_string()),
-            Value::Str("files/c".to_string()),
-        ]),
-        Value::from(vec![
-            Value::Str("files/a".to_string()),
-            Value::Str("files/c".to_string()),
-            Value::Str("files/b".to_string()),
+            Value::from("files/a"),
+            Value::from("files/c"),
+            Value::from("files/b"),
         ]),
     ]);
     assert_eq!(out, expected);
@@ -576,7 +569,7 @@ result = base()[index()]
     let out = run_in(&mut runtime, source).unwrap();
     assert_eq!(
         out,
-        Value::from(vec![Value::Int(20), Value::Str("base,index".to_string())])
+        Value::from(vec![Value::Int(20), Value::from("base,index")])
     );
 }
 
@@ -987,16 +980,13 @@ fn query_limit_is_deterministic_by_path() {
     let Value::Map(row) = &rows[0] else {
         panic!("expected map row");
     };
-    assert_eq!(
-        row.get("__name__"),
-        Some(&Value::Str("users/qa".to_string()))
-    );
+    assert_eq!(row.get("__name__"), Some(&Value::from("users/qa")));
 }
 
 #[test]
 fn supports_ruby_style_string_interpolation() {
     let out = run_script("name = \"fire\"\n\"hello #{name} #{1 + 2}\"").unwrap();
-    assert_eq!(out, Value::Str("hello fire 3".to_string()));
+    assert_eq!(out, Value::from("hello fire 3"));
 }
 
 #[test]
@@ -1230,7 +1220,7 @@ fn where_rejects_unsupported_operator() {
 #[test]
 fn escaped_interpolation_stays_literal() {
     let out = run_script("\"a \\#{1} b\"").unwrap();
-    assert_eq!(out, Value::Str("a #{1} b".to_string()));
+    assert_eq!(out, Value::from("a #{1} b"));
 }
 
 #[test]
@@ -1254,16 +1244,13 @@ fn supports_map_and_array_index_access() {
         "m = {name: \"alice\", nested: {a: [1, 2]}}\n[m[\"name\"], m[\"nested\"][\"a\"][1]]",
     )
     .unwrap();
-    assert_eq!(
-        out,
-        Value::from(vec![Value::Str("alice".to_string()), Value::Int(2)])
-    );
+    assert_eq!(out, Value::from(vec![Value::from("alice"), Value::Int(2)]));
 }
 
 #[test]
 fn map_dot_access_returns_key_value() {
     let out = run_script("m = {name: \"alice\"}\nm.name").unwrap();
-    assert_eq!(out, Value::Str("alice".to_string()));
+    assert_eq!(out, Value::from("alice"));
 }
 
 #[test]
@@ -1366,7 +1353,7 @@ fn query_rows_support_index_access_including_dunder_name() {
     .unwrap();
     assert_eq!(
         out,
-        Value::from(vec![Value::Str("users/ix1".to_string()), Value::Int(2),])
+        Value::from(vec![Value::from("users/ix1"), Value::Int(2),])
     );
 }
 
@@ -1864,7 +1851,7 @@ fn multiline_nested_literals_parse() {
         "rows = [\n  {\n    name: \"a\",\n    tags: [\"x\", \"y\"],\n  },\n]\nrows[0][\"tags\"][1]",
     )
     .unwrap();
-    assert_eq!(out, Value::Str("y".to_string()));
+    assert_eq!(out, Value::from("y"));
 }
 
 #[test]
@@ -2549,7 +2536,7 @@ fn valid_subcollection_paths_still_work() {
         "set(\"teams/t1/members/m1\", {n: 1})\ncol(\"teams/t1/members\").get()[0][\"__name__\"]",
     )
     .unwrap();
-    assert_eq!(out, Value::Str("teams/t1/members/m1".to_string()));
+    assert_eq!(out, Value::from("teams/t1/members/m1"));
     let out = run_script("col(\"users\").doc(\"1\")").unwrap();
     assert!(matches!(out, Value::DocRef(_)));
 }
@@ -2657,7 +2644,7 @@ fn update_supports_dotted_field_paths_like_firestore() {
         out,
         map! {
             "profile" => map! {
-                "name" => Value::Str("b".to_string()),
+                "name" => Value::from("b"),
                 "age" => Value::Int(2)
             },
             "n" => Value::Int(5)
@@ -2728,13 +2715,7 @@ fn dotted_update_supports_nested_array_union() {
         "set(\"users/fp5\", {profile: {tags: [\"a\"]}})\nupdate(\"users/fp5\", {\"profile.tags\": array_union([\"b\"])})\nget(\"users/fp5\")[\"profile\"][\"tags\"]",
     )
     .unwrap();
-    assert_eq!(
-        out,
-        Value::from(vec![
-            Value::Str("a".to_string()),
-            Value::Str("b".to_string())
-        ])
-    );
+    assert_eq!(out, Value::from(vec![Value::from("a"), Value::from("b")]));
 }
 
 #[test]
@@ -2897,12 +2878,12 @@ set("users/qfp2", {"a-b": 9, "a.b": 8, profile: {age: 1}})
     assert_eq!(
         out,
         Value::from(vec![
-            Value::Str("users/qfp1".to_string()),
-            Value::Str("users/qfp1".to_string()),
-            Value::Str("users/qfp1".to_string()),
+            Value::from("users/qfp1"),
+            Value::from("users/qfp1"),
+            Value::from("users/qfp1"),
             Value::Int(1),
             Value::Int(1),
-            Value::Str("users/qfp1".to_string()),
+            Value::from("users/qfp1"),
         ])
     );
 }
@@ -3185,14 +3166,14 @@ fn interpolation_handles_braces_inside_nested_strings() {
     // トークン単位で `#{...}` を切り出すため、中の文字列リテラル内の
     // `{` `}` に惑わされない(旧実装の文字単位カウントでは壊れたケース)。
     let out = run_script("\"#{\"}\" + \"}\"}\"").unwrap();
-    assert_eq!(out, Value::Str("}}".to_string()));
+    assert_eq!(out, Value::from("}}"));
     let out = run_script("\"#{{a: 1}[\"a\"]}\"").unwrap();
-    assert_eq!(out, Value::Str("1".to_string()));
+    assert_eq!(out, Value::from("1"));
     let out = run_script("\"#{\"a{b}c\"}\"").unwrap();
-    assert_eq!(out, Value::Str("a{b}c".to_string()));
+    assert_eq!(out, Value::from("a{b}c"));
     // 複数補間・式の組み合わせも従来どおり。
     let out = run_script("m = {k: \"v\"}\n\"#{m[\"k\"]}-#{1 + 2}\"").unwrap();
-    assert_eq!(out, Value::Str("v-3".to_string()));
+    assert_eq!(out, Value::from("v-3"));
 }
 
 #[test]
@@ -3218,7 +3199,7 @@ fn inspect_and_to_s_follow_ruby_style() {
     assert_eq!(out.inspect(), "\"\\#{1}\"");
     // 補間は to_s 形式。
     let out = run_script("\"v=#{[1, 2]}\"").unwrap();
-    assert_eq!(out, Value::Str("v=[1, 2]".to_string()));
+    assert_eq!(out, Value::from("v=[1, 2]"));
     // 参照型は path / id をエスケープ・クォートする。
     let out = run_script("doc(\"users/1\")").unwrap();
     assert_eq!(out.inspect(), "#<DocRef path=\"users/1\">");
@@ -3720,9 +3701,9 @@ fn timestamp_comparison_diff_and_rfc3339() {
     );
     // RFC3339 出力(UTC)。
     let out = run_script("timestamp(0).to_rfc3339()").unwrap();
-    assert_eq!(out, Value::Str("1970-01-01T00:00:00+00:00".to_string()));
+    assert_eq!(out, Value::from("1970-01-01T00:00:00+00:00"));
     let out = run_script("timestamp(\"2026-02-01T00:00:00+09:00\").to_rfc3339()").unwrap();
-    assert_eq!(out, Value::Str("2026-01-31T15:00:00+00:00".to_string()));
+    assert_eq!(out, Value::from("2026-01-31T15:00:00+00:00"));
     // RFC3339 の 4 桁年(0000..=9999)の範囲外はエラー。
     let err = run_script("timestamp(253402300800).to_rfc3339()").unwrap_err();
     assert!(format!("{err}").contains("timestamp out of range"), "{err}");
@@ -3886,9 +3867,9 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     assert_eq!(
         out,
         Value::from(vec![
-            Value::Str("users/ob2".to_string()),
-            Value::Str("users/ob3".to_string()),
-            Value::Str("users/ob1".to_string()),
+            Value::from("users/ob2"),
+            Value::from("users/ob3"),
+            Value::from("users/ob1"),
         ])
     );
     let out = run_script(&format!(
@@ -3898,9 +3879,9 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     assert_eq!(
         out,
         Value::from(vec![
-            Value::Str("users/ob1".to_string()),
-            Value::Str("users/ob2".to_string()),
-            Value::Str("users/ob3".to_string()),
+            Value::from("users/ob1"),
+            Value::from("users/ob2"),
+            Value::from("users/ob3"),
         ])
     );
     // 複数 order_by は順に適用される(name の降順で ob3 が先)。
@@ -3911,9 +3892,9 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     assert_eq!(
         out,
         Value::from(vec![
-            Value::Str("users/ob3".to_string()),
-            Value::Str("users/ob2".to_string()),
-            Value::Str("users/ob1".to_string()),
+            Value::from("users/ob3"),
+            Value::from("users/ob2"),
+            Value::from("users/ob1"),
         ])
     );
     // __name__ によるソートは全ドキュメントを対象にし、パス順で並ぶ。
@@ -3924,10 +3905,10 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     assert_eq!(
         out,
         Value::from(vec![
-            Value::Str("users/ob4".to_string()),
-            Value::Str("users/ob3".to_string()),
-            Value::Str("users/ob2".to_string()),
-            Value::Str("users/ob1".to_string()),
+            Value::from("users/ob4"),
+            Value::from("users/ob3"),
+            Value::from("users/ob2"),
+            Value::from("users/ob1"),
         ])
     );
     // ドット区切りのネストしたフィールドパスでのソートと where
@@ -3938,16 +3919,13 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     .unwrap();
     assert_eq!(
         out,
-        Value::from(vec![
-            Value::Str("nested/n2".to_string()),
-            Value::Str("nested/n1".to_string()),
-        ])
+        Value::from(vec![Value::from("nested/n2"), Value::from("nested/n1"),])
     );
     let out = run_script(&format!(
         "{setup_nested}\ncol(\"nested\").where(\"profile.age\", \">=\", 20).get().map {{ |r| r[\"__name__\"] }}"
     ))
     .unwrap();
-    assert_eq!(out, Value::from(vec![Value::Str("nested/n1".to_string())]));
+    assert_eq!(out, Value::from(vec![Value::from("nested/n1")]));
     // dir を省略するとデフォルトで "asc" になる。
     let out_default = run_script(&format!(
         "{setup}\ncol(\"users\").order_by(\"age\").get().map {{ |r| r[\"__name__\"] }}"
@@ -3956,9 +3934,9 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     assert_eq!(
         out_default,
         Value::from(vec![
-            Value::Str("users/ob2".to_string()),
-            Value::Str("users/ob3".to_string()),
-            Value::Str("users/ob1".to_string()),
+            Value::from("users/ob2"),
+            Value::from("users/ob3"),
+            Value::from("users/ob1"),
         ])
     );
     // 不正な向きは呼び出し時にエラー。
@@ -4448,16 +4426,13 @@ fn documented_values_and_direct_transforms_remain_writable() {
         panic!("expected document map");
     };
     assert_eq!(fields.get("int"), Some(&Value::Int(1)));
-    assert_eq!(fields.get("str"), Some(&Value::Str("s".to_string())));
+    assert_eq!(fields.get("str"), Some(&Value::from("s")));
     assert_eq!(fields.get("bool"), Some(&Value::Bool(true)));
     assert_eq!(fields.get("nil"), Some(&Value::Nil));
     assert!(matches!(fields.get("ts"), Some(Value::Timestamp(_))));
     assert_eq!(
         fields.get("tags"),
-        Some(&Value::from(vec![
-            Value::Str("a".to_string()),
-            Value::Str("b".to_string())
-        ]))
+        Some(&Value::from(vec![Value::from("a"), Value::from("b")]))
     );
     assert_eq!(fields.get("items"), Some(&Value::from(vec![])));
     assert!(!fields.contains_key("remove_me"));
@@ -4526,13 +4501,13 @@ fn array_extended_methods_work() {
 
     // join
     let out = run_script("[\"a\", \"b\", \"c\"].join(\",\")").unwrap();
-    assert_eq!(out, Value::Str("a,b,c".to_string()));
+    assert_eq!(out, Value::from("a,b,c"));
     let out = run_script("[\"a\", \"b\"].join()").unwrap();
-    assert_eq!(out, Value::Str("ab".to_string()));
+    assert_eq!(out, Value::from("ab"));
     let out = run_script("[1, 2, 3].join(\"-\")").unwrap();
-    assert_eq!(out, Value::Str("1-2-3".to_string()));
+    assert_eq!(out, Value::from("1-2-3"));
     let out = run_script("[].join(\",\")").unwrap();
-    assert_eq!(out, Value::Str("".to_string()));
+    assert_eq!(out, Value::from(""));
 
     // Early return from block in filter / find
     let out = run_script(
@@ -4592,21 +4567,17 @@ fn string_extended_methods_and_indexing_work() {
     let out = run_script("\"a,b,c\".split(\",\")").unwrap();
     assert_eq!(
         out,
-        Value::from(vec![
-            Value::Str("a".to_string()),
-            Value::Str("b".to_string()),
-            Value::Str("c".to_string()),
-        ])
+        Value::from(vec![Value::from("a"), Value::from("b"), Value::from("c"),])
     );
     let out = run_script("\"hello\".split(\"\")").unwrap();
     assert_eq!(
         out,
         Value::from(vec![
-            Value::Str("h".to_string()),
-            Value::Str("e".to_string()),
-            Value::Str("l".to_string()),
-            Value::Str("l".to_string()),
-            Value::Str("o".to_string()),
+            Value::from("h"),
+            Value::from("e"),
+            Value::from("l"),
+            Value::from("l"),
+            Value::from("o"),
         ])
     );
 
@@ -4632,7 +4603,7 @@ fn string_extended_methods_and_indexing_work() {
 
     // trim
     let out = run_script("\"  hello world  \\n\".trim()").unwrap();
-    assert_eq!(out, Value::Str("hello world".to_string()));
+    assert_eq!(out, Value::from("hello world"));
 
     // len
     let out = run_script("\"hello\".len()").unwrap();
@@ -4645,15 +4616,15 @@ fn string_extended_methods_and_indexing_work() {
     assert_eq!(
         out,
         Value::from(vec![
-            Value::Str("h".to_string()),
-            Value::Str("e".to_string()),
-            Value::Str("o".to_string()),
+            Value::from("h"),
+            Value::from("e"),
+            Value::from("o"),
             Value::Nil,
             Value::Nil,
         ])
     );
     let out = run_script("\"こんにちは\"[1]").unwrap();
-    assert_eq!(out, Value::Str("ん".to_string()));
+    assert_eq!(out, Value::from("ん"));
 
     // invalid index type
     let err = run_script("\"hello\"[\"foo\"]").unwrap_err();
@@ -4707,11 +4678,8 @@ m = {name: "alice", age: 30}
     assert_eq!(
         out,
         Value::from(vec![
-            Value::from(vec![
-                Value::Str("age".to_string()),
-                Value::Str("name".to_string())
-            ]),
-            Value::from(vec![Value::Int(30), Value::Str("alice".to_string())]),
+            Value::from(vec![Value::from("age"), Value::from("name")]),
+            Value::from(vec![Value::Int(30), Value::from("alice")]),
             Value::Bool(true),
             Value::Bool(false),
             Value::Int(2),
@@ -4738,7 +4706,7 @@ m = {}
 
     // property access still works
     let out = run_script("m = {name: \"bob\"}\nm.name").unwrap();
-    assert_eq!(out, Value::Str("bob".to_string()));
+    assert_eq!(out, Value::from("bob"));
 
     // argument errors
     let err = run_script("{a: 1}.keys(1)").unwrap_err();
@@ -5110,7 +5078,7 @@ fn if_and_while_expressions_work() {
     assert_eq!(out, Value::from(vec![Value::Int(1), Value::Int(4)]));
 
     let out = run_script("m = {val: if true { \"yes\" } else { \"no\" }}\nm[\"val\"]").unwrap();
-    assert_eq!(out, Value::Str("yes".to_string()));
+    assert_eq!(out, Value::from("yes"));
 
     // while as expression returns nil when not executed
     let out = run_script("x = while false { 1 }\nx").unwrap();
@@ -5226,11 +5194,7 @@ fn modulo_operator_and_array_concatenation_work() {
     let out = run_script("[1] + [\"a\", true]").unwrap();
     assert_eq!(
         out,
-        Value::from(vec![
-            Value::Int(1),
-            Value::Str("a".to_string()),
-            Value::Bool(true)
-        ])
+        Value::from(vec![Value::Int(1), Value::from("a"), Value::Bool(true)])
     );
 
     let err = run_script("[1] + 2").unwrap_err();
@@ -5814,8 +5778,8 @@ fn array_extended_methods_issue_182() {
             Value::Bool(true),
             Value::Int(1),
             Value::Int(2),
-            Value::Str("a".to_string()),
-            Value::Str("b".to_string()),
+            Value::from("a"),
+            Value::from("b"),
             Value::from(vec![Value::Int(1)]),
         ])
     );
@@ -5865,9 +5829,9 @@ items.sort_by { |item| item.score }.map { |item| item.name }
     assert_eq!(
         out,
         Value::from(vec![
-            Value::Str("cherry".to_string()),
-            Value::Str("banana".to_string()),
-            Value::Str("apple".to_string()),
+            Value::from("cherry"),
+            Value::from("banana"),
+            Value::from("apple"),
         ])
     );
 
@@ -5887,7 +5851,7 @@ test_sort_by_return()
 "#,
     )
     .unwrap();
-    assert_eq!(out, Value::Str("early".to_string()));
+    assert_eq!(out, Value::from("early"));
 
     // reverse()
     let out = run_script("[1, 2, 3].reverse()").unwrap();
@@ -5974,7 +5938,7 @@ test_sort_by_return()
     );
     assert_eq!(
         run_script("\"abcdef\".slice(4294967296, 2)").unwrap(),
-        Value::Str(String::new())
+        Value::from(String::new())
     );
     assert_eq!(
         run_script("[1, 2, 3].slice(1, 4294967296)").unwrap(),
@@ -5982,7 +5946,7 @@ test_sort_by_return()
     );
     assert_eq!(
         run_script("\"abcdef\".slice(1, 4294967296)").unwrap(),
-        Value::Str("bcdef".to_string())
+        Value::from("bcdef")
     );
 
     // any { |x| ... } and all { |x| ... }
@@ -6066,39 +6030,39 @@ fn str_extended_methods_issue_182() {
     // upcase and downcase
     assert_eq!(
         run_script(r#""hello World!".upcase()"#).unwrap(),
-        Value::Str("HELLO WORLD!".to_string())
+        Value::from("HELLO WORLD!")
     );
     assert_eq!(
         run_script(r#""HELLO World!".downcase()"#).unwrap(),
-        Value::Str("hello world!".to_string())
+        Value::from("hello world!")
     );
 
     // replace
     assert_eq!(
         run_script(r#""banana".replace("a", "o")"#).unwrap(),
-        Value::Str("bonono".to_string())
+        Value::from("bonono")
     );
     assert_eq!(
         run_script(r#""hello".replace("xyz", "abc")"#).unwrap(),
-        Value::Str("hello".to_string())
+        Value::from("hello")
     );
 
     // slice
     assert_eq!(
         run_script(r#""hello world".slice(6, 5)"#).unwrap(),
-        Value::Str("world".to_string())
+        Value::from("world")
     );
     assert_eq!(
         run_script(r#""hello world".slice(0, 5)"#).unwrap(),
-        Value::Str("hello".to_string())
+        Value::from("hello")
     );
     assert_eq!(
         run_script(r#""hello".slice(10, 2)"#).unwrap(),
-        Value::Str("".to_string())
+        Value::from("")
     );
     assert_eq!(
         run_script(r#""こんにちは".slice(1, 3)"#).unwrap(),
-        Value::Str("んにち".to_string())
+        Value::from("んにち")
     );
 
     // slice validations
@@ -6206,8 +6170,8 @@ m.entries()
     assert_eq!(
         out,
         Value::from(vec![
-            Value::from(vec![Value::Str("a".to_string()), Value::Int(1)]),
-            Value::from(vec![Value::Str("b".to_string()), Value::Int(2)]),
+            Value::from(vec![Value::from("a"), Value::Int(1)]),
+            Value::from(vec![Value::from("b"), Value::Int(2)]),
         ])
     );
     assert_eq!(run_script("{}.entries()").unwrap(), Value::from(vec![]));
@@ -6515,7 +6479,7 @@ fn issue_184_map_dot_access_does_not_shadow_methods_and_distinguishes_syntax() {
     // 2. Parenthesized access calls the method
     assert_eq!(
         run_script("{keys: 1}.keys()").unwrap(),
-        Value::from(vec![Value::Str("keys".to_string())])
+        Value::from(vec![Value::from("keys")])
     );
     assert_eq!(
         run_script("{values: 1}.values()").unwrap(),
@@ -6570,10 +6534,7 @@ fn issue_184_map_dot_access_does_not_shadow_methods_and_distinguishes_syntax() {
     // 7. Chained field access and method calls
     assert_eq!(
         run_script("m = {a: {keys: 42}}\n[m.a.keys, m.a.keys()]").unwrap(),
-        Value::from(vec![
-            Value::Int(42),
-            Value::from(vec![Value::Str("keys".to_string())])
-        ])
+        Value::from(vec![Value::Int(42), Value::from(vec![Value::from("keys")])])
     );
 }
 
