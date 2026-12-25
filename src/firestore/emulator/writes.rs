@@ -609,7 +609,7 @@ mod tests {
 
     #[test]
     fn nest_field_paths_handles_twenty_thousand_segments_iteratively() {
-        // The shared `validate_field_path` rejects paths over 20 segments
+        // `UpdateFieldPath` rejects paths over 20 segments
         // before this helper runs, but the nesting loop itself must not
         // recurse into a native stack overflow (#315).
         let key = vec!["a"; 20_000].join(".");

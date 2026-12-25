@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use super::InvalidPath;
-use crate::firestore::limits::MAX_FIELD_PATH_BYTES;
+use super::{is_reserved, InvalidPath};
+use crate::firestore::limits::{MAX_FIELD_NAME_BYTES, MAX_FIELD_PATH_BYTES, MAX_FIELD_PATH_NAMES};
 use crate::value::Value;
 
 /// Stands for the path of the document where a query names a field.
@@ -83,14 +83,70 @@ impl FromStr for QueryFieldPath {
                 "__name__ is a document-name pseudo-field and cannot be nested",
             ));
         }
-        let quoted: Vec<_> = names.iter().map(|name| quote_field_name(name)).collect();
-        let text = quoted.join(".");
-        if text.len() >= MAX_FIELD_PATH_BYTES {
-            return Err(InvalidPath(format!(
-                "property path is longer than {MAX_FIELD_PATH_BYTES} bytes."
-            )));
-        }
+        let text = spell(&names);
+        check_length(&text)?;
         Ok(Self { names, text })
+    }
+}
+
+/// The field that a write changes: `age`, or `address.city` for one in a Map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpdateFieldPath(Vec<String>);
+
+impl UpdateFieldPath {
+    /// A field of the document itself, whatever its name looks like.
+    pub(crate) fn from_name(name: &str) -> Result<Self, InvalidPath> {
+        check_field_name(name)?;
+        Ok(Self(vec![name.to_string()]))
+    }
+
+    /// The field `name` in the Map at this path.
+    pub(crate) fn child(&self, name: &str) -> Result<Self, InvalidPath> {
+        let names = self.0.iter().map(String::as_str);
+        Self::from_names(&format!("{self}.{name}"), names.chain([name]))
+    }
+
+    fn from_names<'a>(
+        text: &str,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Result<Self, InvalidPath> {
+        let invalid = |reason| InvalidPath(format!("invalid field path: {text} ({reason})"));
+        check_length(text)?;
+        let mut checked = Vec::new();
+        for name in names {
+            if checked.len() == MAX_FIELD_PATH_NAMES {
+                return Err(invalid(format!(
+                    "field path must have at most {MAX_FIELD_PATH_NAMES} segments"
+                )));
+            }
+            if !is_simple_field_name(name) {
+                return Err(invalid(format!(
+                    "segment {name:?} must match [A-Za-z_][A-Za-z0-9_]*"
+                )));
+            }
+            check_field_name(name)?;
+            checked.push(name.to_string());
+        }
+        Ok(Self(checked))
+    }
+
+    pub(crate) fn names(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl FromStr for UpdateFieldPath {
+    type Err = InvalidPath;
+
+    /// There are no backticks here, so every name has to be a simple one.
+    fn from_str(text: &str) -> Result<Self, InvalidPath> {
+        Self::from_names(text, text.split('.'))
+    }
+}
+
+impl fmt::Display for UpdateFieldPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&spell(&self.0))
     }
 }
 
@@ -117,8 +173,34 @@ fn value_at<'a>(fields: &'a BTreeMap<String, Value>, names: &[String]) -> Option
     }
 }
 
+/// Firestore refuses 1,500 bytes too, although it says "longer".
+fn check_length(path: &str) -> Result<(), InvalidPath> {
+    if path.len() >= MAX_FIELD_PATH_BYTES {
+        return Err(InvalidPath(format!(
+            "property path is longer than {MAX_FIELD_PATH_BYTES} bytes."
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a name that no field can have, in a document or in a Map.
+pub(crate) fn check_field_name(name: &str) -> Result<(), InvalidPath> {
+    let message = if name.is_empty() {
+        "The property.name is the empty string.".to_string()
+    } else if name.len() > MAX_FIELD_NAME_BYTES {
+        format!(
+            "invalid field name: {name:?} is too large (maximum {MAX_FIELD_NAME_BYTES} UTF-8 bytes)"
+        )
+    } else if is_reserved(name) {
+        format!("field name {name} is reserved")
+    } else {
+        return Ok(());
+    };
+    Err(InvalidPath(message))
+}
+
 /// Whether Firestore needs no backticks around the name.
-pub(crate) fn is_simple_field_name(name: &str) -> bool {
+fn is_simple_field_name(name: &str) -> bool {
     let is_word = |char: char| char.is_ascii_alphanumeric() || char == '_';
     let starts_with_digit = name.starts_with(|char: char| char.is_ascii_digit());
     !name.is_empty() && !starts_with_digit && name.chars().all(is_word)
@@ -130,6 +212,11 @@ pub(crate) fn quote_field_name(name: &str) -> String {
         true => name.to_string(),
         false => format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`")),
     }
+}
+
+fn spell(names: &[String]) -> String {
+    let quoted: Vec<_> = names.iter().map(|name| quote_field_name(name)).collect();
+    quoted.join(".")
 }
 
 #[cfg(test)]
@@ -212,5 +299,70 @@ mod tests {
             let path: QueryFieldPath = path.parse().unwrap();
             assert_eq!(path.lookup(&fields), expected.as_ref(), "{path}");
         }
+    }
+
+    #[test]
+    fn a_written_path_has_simple_names() {
+        let names = |count: usize| vec!["a"; count].join(".");
+        let long = |bytes: usize| "x".repeat(bytes);
+        for text in ["a", "_a1.B", "__id7__.a", &names(20), &long(1499)] {
+            let path: UpdateFieldPath = text.parse().unwrap();
+            assert_eq!(path.names().join("."), text);
+            assert_eq!(path.to_string(), text);
+        }
+        let not_simple =
+            |name: &str| format!("(segment {name:?} must match [A-Za-z_][A-Za-z0-9_]*)");
+        for (text, reason) in [
+            ("", not_simple("")),
+            ("a..b", not_simple("")),
+            ("a.1b", not_simple("1b")),
+            ("a-b.c", not_simple("a-b")),
+            ("`a`", not_simple("`a`")),
+            ("é", not_simple("é")),
+            (
+                &names(21),
+                "(field path must have at most 20 segments)".into(),
+            ),
+        ] {
+            let error = text.parse::<UpdateFieldPath>().unwrap_err();
+            let expected = format!("invalid field path: {text} {reason}");
+            assert_eq!(error.to_string(), expected);
+        }
+        for (text, expected) in [
+            ("a.__b__", "field name __b__ is reserved"),
+            (&long(1500), "property path is longer than 1500 bytes."),
+        ] {
+            let error = text.parse::<UpdateFieldPath>().unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn a_field_of_the_document_may_have_any_name() {
+        for (name, spelled) in [("a", "a"), ("a.b", "`a.b`"), ("1`", r"`1\``")] {
+            let path = UpdateFieldPath::from_name(name).unwrap();
+            assert_eq!(path.names(), [name]);
+            assert_eq!(path.to_string(), spelled);
+        }
+        assert!(UpdateFieldPath::from_name(&"x".repeat(1500)).is_ok());
+        let long = "x".repeat(1501);
+        let too_large =
+            format!("invalid field name: {long:?} is too large (maximum 1500 UTF-8 bytes)");
+        for (name, expected) in [
+            ("", "The property.name is the empty string."),
+            ("__a__", "field name __a__ is reserved"),
+            (&long, &too_large),
+        ] {
+            let error = UpdateFieldPath::from_name(name).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn a_field_in_a_map_has_one_more_name() {
+        let path: UpdateFieldPath = "a.b".parse().unwrap();
+        assert_eq!(path.child("c"), "a.b.c".parse());
+        let error = path.child("c.d").unwrap_err().to_string();
+        assert!(error.starts_with("invalid field path: a.b.c.d (segment \"c.d\" "));
     }
 }
