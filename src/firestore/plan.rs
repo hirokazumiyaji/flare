@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
-use super::{check_fields, validate_firestore_document_depth, validate_firestore_entity_size};
+use super::{check_fields, validate_firestore_entity_size};
 use crate::domain::memory::{record_bytes, value_bytes};
 use crate::domain::paths::{DocumentPath, UpdateFieldPath};
 use crate::value::{Shared, Timestamp, Value};
@@ -147,7 +147,6 @@ impl WriteOp {
             path.write(&mut document, Some(value))?;
         }
         validate_firestore_entity_size(&document)?;
-        validate_firestore_document_depth(&document)?;
         Ok(Some(document))
     }
 }
@@ -255,8 +254,12 @@ impl Transform {
 
 #[cfg(test)]
 mod tests {
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
     use super::*;
     use crate::domain::memory::document_bytes;
+    use crate::firestore::limits::MAX_MAP_NESTING_LEVELS;
 
     type Make = fn(DocumentPath, BTreeMap<String, Value>) -> Result<WriteOp, Box<dyn Error>>;
 
@@ -341,5 +344,45 @@ mod tests {
         }
         let nothing = document_bytes(&path, &BTreeMap::new());
         assert_eq!(WriteOp::delete(path).bytes(), nothing);
+    }
+
+    /// How many Maps are in each other. An array is not a level.
+    fn levels(value: &Value) -> usize {
+        match value {
+            Value::Map(fields) => 1 + fields.values().map(levels).max().unwrap_or(0),
+            Value::Array(items) => items.iter().map(levels).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    proptest! {
+        /// A write is checked without the document that it is for. This is
+        /// enough, because it knows where in the document its values will be.
+        #[test]
+        fn no_write_makes_a_document_too_deep(
+            writes in vec((0..3usize, vec("[ab]", 1..=20), 0..=20usize, 0..3usize), 1..8),
+        ) {
+            let mut document = BTreeMap::new();
+            for (function, names, depth, kind) in writes {
+                let value = (0..depth).fold(Value::Int(1), |value, _| {
+                    BTreeMap::from([("a".to_string(), value)]).into()
+                });
+                let value = match kind {
+                    0 => value,
+                    1 => vec![value].into(),
+                    _ => Value::ArrayUnion(vec![value].into()),
+                };
+                let function = [WriteOp::set as Make, WriteOp::merge, WriteOp::update][function];
+                let data = BTreeMap::from([(names.join("."), value)]);
+                let written = function("c/d".parse().unwrap(), data)
+                    .and_then(|write| write.apply(Some(&document), || Ok(Timestamp { seconds: 0 })));
+                if let Ok(Some(written)) = written {
+                    document = written;
+                }
+                for value in document.values() {
+                    prop_assert!(levels(value) <= MAX_MAP_NESTING_LEVELS);
+                }
+            }
+        }
     }
 }

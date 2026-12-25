@@ -161,45 +161,6 @@ fn value_bytes(value: &Value) -> usize {
     }
 }
 
-/// 保存後の document 全体に対して Map のネスト段数を再検査する。
-///
-/// `update` / merge `set` は payload の検証(キーのセグメント数から depth を
-/// 開始する)と、既存 document とマージした後の構造が同じとは限らない。
-/// in-memory は entity サイズと同じく、確定した document に対しても
-/// defense in depth の検査を行う。エラー文言は payload 検証と同一。
-pub(crate) fn validate_firestore_document_depth(
-    fields: &BTreeMap<String, Value>,
-) -> Result<(), Box<dyn Error>> {
-    for (name, value) in fields {
-        validate_map_depth(value, 0, name)?;
-    }
-    Ok(())
-}
-
-/// Map のネスト段数だけを再帰的に検査する。document 直下の field が持つ Map
-/// を 1 段目とし、Array は段数を増やさない。エラーは root field 名を使う。
-fn validate_map_depth(value: &Value, map_depth: usize, root: &str) -> Result<(), Box<dyn Error>> {
-    match value {
-        Value::Map(fields) => {
-            let depth = map_depth + 1;
-            if depth > MAX_MAP_NESTING_LEVELS {
-                return Err(format!("Property {root} contains an invalid nested entity.").into());
-            }
-            for value in fields.values() {
-                validate_map_depth(value, depth, root)?;
-            }
-            Ok(())
-        }
-        Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
-            for item in items {
-                validate_map_depth(item, map_depth, root)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
 /// Refuses data that Firestore does not write. `parse` says what the keys are.
 fn check_fields(
     data: BTreeMap<String, Value>,
@@ -658,19 +619,6 @@ mod tests {
         // replacement set の "p.q" はリテラルのフィールド名なので、値の Map は
         // document 直下の 1 段目から数える。20 段でも許可される。
         assert!(WriteOp::set(path(), data(max)).is_ok());
-    }
-
-    #[test]
-    fn merged_document_depth_is_rechecked() {
-        let at_limit = BTreeMap::from([("p".to_string(), nested_map(MAX_MAP_NESTING_LEVELS))]);
-        assert!(validate_firestore_document_depth(&at_limit).is_ok());
-
-        let over = BTreeMap::from([("p".to_string(), nested_map(MAX_MAP_NESTING_LEVELS + 1))]);
-        let err = validate_firestore_document_depth(&over).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Property p contains an invalid nested entity."
-        );
     }
 
     fn shaped_page_query() -> QueryRef {

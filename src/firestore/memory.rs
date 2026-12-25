@@ -611,43 +611,6 @@ mod tests {
         );
     }
 
-    fn nested_map(levels: usize) -> Value {
-        let mut value = Value::Int(1);
-        for _ in 0..levels {
-            value = Value::from(BTreeMap::from([("a".to_string(), value)]));
-        }
-        value
-    }
-
-    #[test]
-    fn update_rechecks_the_merged_document_depth() {
-        use crate::firestore::limits::MAX_MAP_NESTING_LEVELS;
-
-        let mut fs = InMemoryFirestore::default();
-        // payload 検証を迂回して store に入った深すぎる document を模す。
-        // (通常の write では payload 検証が先に拒否する。)
-        let mut store = |path: &str, depth| {
-            let fields = BTreeMap::from([("p".to_string(), nested_map(depth))]);
-            fs.memory.resize(0, document_bytes(path, &fields)).unwrap();
-            fs.docs.insert(doc(path), Rc::new(fields));
-        };
-        store("users/deep", MAX_MAP_NESTING_LEVELS + 1);
-        store("users/ok", MAX_MAP_NESTING_LEVELS);
-        let err = fs.apply(vec![update_doc("users/deep", 1)]).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Property p contains an invalid nested entity."
-        );
-        // 失敗した write は document を変更しない。
-        let Value::Map(fields) = fs.get(&doc("users/deep")).unwrap().unwrap() else {
-            panic!("document must be a map");
-        };
-        assert!(!fields.contains_key("n"), "{fields:?}");
-
-        // 上限ちょうどの document は更新できる。
-        fs.apply(vec![update_doc("users/ok", 1)]).unwrap();
-    }
-
     #[test]
     fn limit_zero_with_valid_query_still_returns_empty_within_zero_budget() {
         // #559 regression: with legal paths, `limit(0)` on `run_query_page` /
