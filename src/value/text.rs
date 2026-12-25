@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// Scripts count in characters. How many there are is counted once; text with
 /// as many characters as bytes is ASCII, so each of its characters can be
 /// found without walking over the ones before it.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Text {
     text: Arc<str>,
     chars: usize,

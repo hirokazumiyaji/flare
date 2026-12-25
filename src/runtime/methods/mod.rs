@@ -1,11 +1,12 @@
 use std::error::Error;
 
 use crate::ast::Block;
+use crate::domain::paths::CollectionPath;
 use crate::runtime::builtins::universal_value_builtin;
 use crate::runtime::contract::CallContract;
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::runtime::{checked_array_index, expect_string, validate_document_id};
+use crate::runtime::{checked_array_index, expect_string};
 use crate::value::{DocRef, Value};
 
 pub mod array;
@@ -141,11 +142,11 @@ pub fn eval_method_call(
 
     match receiver {
         Value::CollectionRef(collection) if name == "doc" => {
-            let id = expect_string(args.first())?;
-            validate_document_id(id)?;
-            Ok(ExecFlow::Value(Value::DocRef(DocRef {
-                path: format!("{}/{}", collection.path, id),
-            })))
+            let collection: CollectionPath = collection.path.parse()?;
+            let path = collection
+                .document(expect_string(args.first())?)?
+                .to_string();
+            Ok(ExecFlow::Value(Value::DocRef(DocRef { path })))
         }
         Value::CollectionRef(collection) => {
             query::eval_query_method(rt, collection.to_query(), name, args).map(ExecFlow::Value)
