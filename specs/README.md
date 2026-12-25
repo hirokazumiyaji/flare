@@ -7,6 +7,7 @@ bug hides in the order of events.
 |---|---|---|
 | `transaction.qnt` | `batch` and `transaction` (`docs/spec.md` §8): staged writes, `rescue`, commits without an answer, rollbacks that fail | 3 steps |
 | `budget.qnt` | the memory that the in-memory stores and staged writes count together (§13): what a refusal changes, and what a rollback releases | 5 steps |
+| `bindings.qnt` | the variables of a script and what their values count together (§13): what the end of a scope and a refusal release | 5 steps |
 
 `docs/spec.md` is right where a model disagrees with it. Whoever changes a rule
 there changes the model in the same pull request.
@@ -22,11 +23,12 @@ Java 21.
 - `scripts/check-specs.sh` checks types, runs the scenarios, and looks for a
   history that violates an invariant: all short ones with Apalache, as many steps
   as the table says, then 10,000 random ones of 10 steps. For every broken variant
-  of a model (`module transaction_mut_…`) it has to find one. This takes about 4
+  of a model (`module transaction_mut_…`) it has to find one. This takes about 5
   minutes. Apalache does not finish one step more within 8.
 - `scripts/gen-traces.sh` writes what happens in the scenarios and in four random
   runs of 20 steps to `specs/traces/`, one state per line. The seeds are fixed,
-  so a second run changes nothing.
+  so a second run changes nothing. `bindings.qnt` has no traces, because the
+  property test in `src/domain/bindings.rs` compares the code with the same model.
 
 ## Replaying the traces
 
@@ -123,3 +125,33 @@ What the model leaves out:
   `src/domain/accounting.rs` compare it with a simpler one.
 - Steps, loop iterations and query results: their counters only grow while a
   script runs, so nothing can be released twice or be forgotten.
+
+## `bindings.qnt`
+
+| Action | In the code |
+|---|---|
+| `enter` | `Bindings::enter_block`, `Bindings::enter_function` |
+| `leave` | `Bindings::leave` |
+| `bind` | `Bindings::bind` for an assignment, a parameter, or the error of a `rescue` |
+| `setLimits` | `Runtime::set_limits` between two scripts |
+
+| State | In the code |
+|---|---|
+| `scopes` | the scopes of `Bindings`, the global one first |
+| `live` | `Bindings::live`, a `ValueCost` |
+| `limits` | `max_live_binding_nodes` and `max_live_binding_bytes` |
+| `lastAction`, `ok` | the last step, and whether it succeeded |
+| `globalBefore`, `growth` | only for the invariants: the global scope before the last step, and what that step wanted to add |
+
+| Invariant | Broken by |
+|---|---|
+| `I_live`: what is counted is the sum of all variables | `excludes_references`, `leave_releases_one_scope`, `rebind_keeps_previous`, `refused_nodes_keep_bytes` |
+| `I_within_limits`: whatever counts more leaves the total within the limits | `compare_just_new_value` |
+| `I_refusal_changes_nothing`: after a refusal, the global variables are the same as before | `refused_value_stays_bound` |
+| `I_only_growth_is_refused`: a smaller value fits even above lowered limits | `shrink_also_refused` |
+
+What the model leaves out:
+
+- There are two names, three scopes, and three sizes for nodes and for bytes.
+- Which variables a function sees.
+- How a value gets its size, as in `budget.qnt`.

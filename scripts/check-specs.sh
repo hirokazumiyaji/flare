@@ -44,6 +44,15 @@ checks=(
   "violate run    budget_mut_rescue_keeps_bytes                        I_ledger"
   "violate run    budget_mut_refused_commit_keeps_fitted               I_refusal_changes_nothing"
   "violate run    budget_mut_release_staged_twice                      I_no_underflow"
+  "ok      verify:5 bindings_ok                                        inv"
+  "ok      run    bindings_ok                                          inv"
+  "violate run    bindings_mut_excludes_references                     I_live"
+  "violate run    bindings_mut_leave_releases_one_scope                I_live"
+  "violate run    bindings_mut_rebind_keeps_previous                   I_live"
+  "violate run    bindings_mut_refused_nodes_keep_bytes                I_live"
+  "violate run    bindings_mut_refused_value_stays_bound               I_refusal_changes_nothing"
+  "violate run    bindings_mut_compare_just_new_value                  I_within_limits"
+  "violate run    bindings_mut_shrink_also_refused                     I_only_growth_is_refused"
 )
 
 t0=$(date +%s)
