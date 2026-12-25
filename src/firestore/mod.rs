@@ -28,6 +28,8 @@ use limits::{
     MAX_ENTITY_BYTES, MAX_FIELD_NAME_BYTES, MAX_FIELD_PATH_BYTES, MAX_MAP_NESTING_LEVELS,
     MAX_TIMESTAMP_SECONDS, MAX_VALUE_BYTES, MIN_TIMESTAMP_SECONDS,
 };
+pub use plan::WriteOp;
+
 use plan::Transform;
 
 /// Firestore の 1 フィールドパスの最大セグメント数。`update` / merge `set` の
@@ -297,14 +299,7 @@ pub(crate) fn validate_firestore_writable_value(value: &Value) -> Result<(), Box
 /// ドキュメント / Map の全フィールドを、バックエンド共通で検証する。
 /// フィールド名と値の両方を再帰的に検査し、フィールド transform の
 /// ネストもここで両バックエンドに同じ規則を適用する。
-#[cfg(test)]
-pub(crate) fn validate_firestore_fields(
-    fields: &BTreeMap<String, Value>,
-) -> Result<(), Box<dyn Error>> {
-    validate_firestore_fields_with_keys(fields, false)
-}
-
-fn validate_firestore_fields_with_keys(
+fn validate_firestore_fields(
     fields: &BTreeMap<String, Value>,
     keys_are_paths: bool,
 ) -> Result<(), Box<dyn Error>> {
@@ -324,16 +319,6 @@ fn validate_firestore_fields_with_keys(
     }
     validate_firestore_entity_size(fields)?;
     Ok(())
-}
-
-/// 1 つの `WriteOp` に対する検証 dispatch。in-memory と emulator は
-/// 同じ helper を使い、variant を追加したときの検証漏れを防ぐ。
-pub(crate) fn validate_write_op(op: &WriteOp) -> Result<(), Box<dyn Error>> {
-    match op {
-        WriteOp::Set { data, merge, .. } => validate_firestore_fields_with_keys(data, *merge),
-        WriteOp::Update { data, .. } => validate_firestore_fields_with_keys(data, true),
-        WriteOp::Delete { .. } => Ok(()),
-    }
 }
 
 /// Firestore の MapValue / Document.fields のキーとして使える名前か検証する。
@@ -393,11 +378,18 @@ pub(crate) fn validate_no_overlapping_paths<'a>(
 
 /// write data を通常の値・transform・削除に分ける。update / merge では
 /// Firestore と同じく「削除 → 通常値 → transform」の順に適用する。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct WriteValues {
     pub(crate) plain: BTreeMap<String, Value>,
     pub(crate) transforms: Vec<(String, Transform)>,
     pub(crate) deletes: Vec<String>,
+}
+
+impl WriteValues {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        let transformed = self.transforms.iter().map(|(key, _)| key);
+        self.plain.keys().chain(&self.deletes).chain(transformed)
+    }
 }
 
 pub(crate) fn split_write_values(data: &BTreeMap<String, Value>) -> WriteValues {
@@ -622,59 +614,6 @@ pub(crate) fn remove_at_field_path(
         None => Ok(()),
         Some(Value::Map(inner)) => remove_at_field_path(inner.make_mut(), rest),
         Some(_) => Err(format!("cannot update field path: field {first:?} is not a map").into()),
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum WriteOp {
-    Set {
-        path: DocumentPath,
-        data: BTreeMap<String, Value>,
-        merge: bool,
-    },
-    Update {
-        path: DocumentPath,
-        data: BTreeMap<String, Value>,
-    },
-    Delete {
-        path: DocumentPath,
-    },
-}
-
-impl WriteOp {
-    /// Puts `data` in the place of the document. Its keys are names of fields.
-    pub fn set(path: DocumentPath, data: BTreeMap<String, Value>) -> Result<Self, Box<dyn Error>> {
-        let merge = false;
-        Self::Set { path, data, merge }.checked()
-    }
-
-    /// Writes the fields in `data` and keeps the others of the document. The
-    /// keys are field paths like `address.city`. A Map in `data` is not a value
-    /// but has more fields, unless it is empty.
-    pub fn merge(
-        path: DocumentPath,
-        data: BTreeMap<String, Value>,
-    ) -> Result<Self, Box<dyn Error>> {
-        let merge = true;
-        Self::Set { path, data, merge }.checked()
-    }
-
-    /// Writes the fields in `data`, whose keys are field paths, to a document
-    /// that has to exist.
-    pub fn update(
-        path: DocumentPath,
-        data: BTreeMap<String, Value>,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::Update { path, data }.checked()
-    }
-
-    pub fn delete(path: DocumentPath) -> Self {
-        Self::Delete { path }
-    }
-
-    fn checked(self) -> Result<Self, Box<dyn Error>> {
-        plan::WritePlan::new(self.clone())?;
-        Ok(self)
     }
 }
 
@@ -1028,6 +967,10 @@ mod tests {
         }
     }
 
+    fn check(fields: &BTreeMap<String, Value>) -> Result<(), Box<dyn Error>> {
+        WriteOp::set("c/d".parse().unwrap(), fields.clone()).map(drop)
+    }
+
     #[test]
     fn value_validator_rejects_only_directly_nested_arrays() {
         let direct = Value::from(vec![Value::from(vec![Value::Int(1)])]);
@@ -1084,7 +1027,7 @@ mod tests {
             "values".to_string(),
             Value::ArrayRemove(vec![Value::Opaque("Double(1.5)".to_string())].into()),
         )]);
-        let err = validate_firestore_fields(&fields).unwrap_err();
+        let err = check(&fields).unwrap_err();
         assert!(
             format!("{err}").contains("unsupported value in write"),
             "{err}"
@@ -1098,21 +1041,21 @@ mod tests {
                 .into(),
             ),
         )]);
-        assert!(validate_firestore_fields(&fields).is_ok());
+        assert!(check(&fields).is_ok());
         // Bytes は第一級の保存可能値。transform 要素でも許可する。
         let fields = BTreeMap::from([(
             "values".to_string(),
             Value::ArrayUnion(vec![Value::Bytes(vec![1, 2].into())].into()),
         )]);
-        assert!(validate_firestore_fields(&fields).is_ok());
+        assert!(check(&fields).is_ok());
     }
 
     #[test]
     fn legacy_datastore_numeric_field_names_are_accepted() {
         let fields = BTreeMap::from([("__id123__".to_string(), Value::Int(1))]);
-        assert!(validate_firestore_fields(&fields).is_ok());
+        assert!(check(&fields).is_ok());
         let fields = BTreeMap::from([("__reserved__".to_string(), Value::Int(1))]);
-        let err = validate_firestore_fields(&fields).unwrap_err();
+        let err = check(&fields).unwrap_err();
         assert!(format!("{err}").contains("reserved"), "{err}");
     }
 
@@ -1122,7 +1065,7 @@ mod tests {
             "values".to_string(),
             Value::ArrayUnion(vec![Value::from(vec![Value::Int(1)])].into()),
         )]);
-        let err = validate_firestore_fields(&fields).unwrap_err();
+        let err = check(&fields).unwrap_err();
         assert!(format!("{err}").contains("Nested arrays"), "{err}");
 
         let valid = BTreeMap::from([(
@@ -1135,7 +1078,7 @@ mod tests {
                 .into(),
             ),
         )]);
-        assert!(validate_firestore_fields(&valid).is_ok());
+        assert!(check(&valid).is_ok());
     }
 
     fn nested_map(levels: usize) -> Value {
@@ -1153,7 +1096,7 @@ mod tests {
             Value::Bytes(vec![0; MAX_VALUE_BYTES].into()),
         ] {
             let fields = BTreeMap::from([("payload".to_string(), value)]);
-            assert!(validate_firestore_fields(&fields).is_ok());
+            assert!(check(&fields).is_ok());
         }
 
         for value in [
@@ -1163,7 +1106,7 @@ mod tests {
             Value::from("界".repeat(MAX_VALUE_BYTES / 3 + 1)),
         ] {
             let fields = BTreeMap::from([("payload".to_string(), value)]);
-            let err = validate_firestore_fields(&fields).unwrap_err();
+            let err = check(&fields).unwrap_err();
             assert_eq!(
                 err.to_string(),
                 format!(
@@ -1183,7 +1126,7 @@ mod tests {
                 Value::from("y".repeat(MAX_ENTITY_BYTES - 600_000 - 2)),
             ),
         ]);
-        assert!(validate_firestore_fields(&at_limit).is_ok());
+        assert!(check(&at_limit).is_ok());
 
         let over = BTreeMap::from([
             ("a".to_string(), Value::from("x".repeat(600_000))),
@@ -1192,7 +1135,7 @@ mod tests {
                 Value::from("y".repeat(MAX_ENTITY_BYTES - 600_000 - 1)),
             ),
         ]);
-        let err = validate_firestore_fields(&over).unwrap_err();
+        let err = check(&over).unwrap_err();
         assert_eq!(
             err.to_string(),
             format!("maximum entity size is {MAX_ENTITY_BYTES} bytes")
@@ -1202,10 +1145,10 @@ mod tests {
     #[test]
     fn map_nesting_limit_is_twenty_levels() {
         let at_limit = BTreeMap::from([("root".to_string(), nested_map(MAX_MAP_NESTING_LEVELS))]);
-        assert!(validate_firestore_fields(&at_limit).is_ok());
+        assert!(check(&at_limit).is_ok());
 
         let over = BTreeMap::from([("root".to_string(), nested_map(MAX_MAP_NESTING_LEVELS + 1))]);
-        let err = validate_firestore_fields(&over).unwrap_err();
+        let err = check(&over).unwrap_err();
         // emulator と同じく document 直下の field 名を報告する。
         assert_eq!(
             err.to_string(),
@@ -1262,7 +1205,7 @@ mod tests {
         for seconds in [MIN_TIMESTAMP_SECONDS, MAX_TIMESTAMP_SECONDS, 0] {
             let fields =
                 BTreeMap::from([("t".to_string(), Value::Timestamp(Timestamp { seconds }))]);
-            assert!(validate_firestore_fields(&fields).is_ok());
+            assert!(check(&fields).is_ok());
         }
 
         for seconds in [
@@ -1273,7 +1216,7 @@ mod tests {
         ] {
             let fields =
                 BTreeMap::from([("t".to_string(), Value::Timestamp(Timestamp { seconds }))]);
-            let err = validate_firestore_fields(&fields).unwrap_err();
+            let err = check(&fields).unwrap_err();
             assert_eq!(
                 err.to_string(),
                 "Timestamp seconds exceeds limit for field \"t\"."

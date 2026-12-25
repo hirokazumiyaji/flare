@@ -1,11 +1,10 @@
 //! The `batch` or `transaction` block a script is in, and the writes that wait
 //! for its end.
 
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use super::memory::{document_bytes, MemoryShare, SharedByteBudget};
+use super::memory::{MemoryShare, SharedByteBudget};
 use crate::error::BackendByteLimitExceeded;
 use crate::firestore::WriteOp;
 
@@ -160,30 +159,20 @@ impl StagedWrites {
     }
 
     pub(crate) fn push(&mut self, write: WriteOp) -> Result<(), BackendByteLimitExceeded> {
-        self.memory.resize(0, write_bytes(&write))?;
+        self.memory.resize(0, write.bytes())?;
         self.writes.push(write);
         Ok(())
     }
 
     /// Forget every write after the first `len`.
     pub(crate) fn truncate(&mut self, len: usize) {
-        let forgotten: usize = self.writes.drain(len..).map(|w| write_bytes(&w)).sum();
+        let forgotten: usize = self.writes.drain(len..).map(|w| w.bytes()).sum();
         self.memory.hold_unchecked(self.memory.held() - forgotten);
     }
 
     /// Hand the writes over, which no longer count from here on.
     pub(crate) fn into_writes(self) -> Vec<WriteOp> {
         self.writes
-    }
-}
-
-/// A write takes as much memory as the document it carries.
-fn write_bytes(write: &WriteOp) -> usize {
-    match write {
-        WriteOp::Set { path, data, .. } | WriteOp::Update { path, data } => {
-            document_bytes(path, data)
-        }
-        WriteOp::Delete { path } => document_bytes(path, &BTreeMap::new()),
     }
 }
 
@@ -194,6 +183,7 @@ mod tests {
     use super::Backend::{Idle, TransactionOpen};
     use super::BlockKind::{Batch, Transaction};
     use super::*;
+    use crate::domain::memory::record_bytes;
     use crate::domain::paths::DocumentPath;
 
     /// The open block, how many writes it has staged, and the backend.
@@ -243,7 +233,7 @@ mod tests {
             for step in steps {
                 if let Some(path) = step {
                     let path: DocumentPath = path.parse().unwrap();
-                    let bytes = document_bytes(&path, &BTreeMap::new());
+                    let bytes = record_bytes([path.len()]);
                     let fits = writes.memory.held() + bytes <= max;
                     let staged = writes.push(WriteOp::delete(path.clone()));
                     prop_assert_eq!(staged.is_ok(), fits);
@@ -252,13 +242,10 @@ mod tests {
                     paths.truncate(paths.len() / 2);
                     writes.truncate(paths.len());
                 }
-                let bytes = paths.iter().map(|path| document_bytes(path, &BTreeMap::new()));
+                let bytes = paths.iter().map(|path| record_bytes([path.len()]));
                 prop_assert_eq!(writes.memory.held(), bytes.sum::<usize>());
             }
-            let left = writes.into_writes().into_iter().map(|write| match write {
-                WriteOp::Delete { path } => path,
-                other => unreachable!("{other:?}"),
-            });
+            let left = writes.into_writes().into_iter().map(|write| write.path);
             prop_assert_eq!(left.collect::<Vec<_>>(), paths);
         }
     }

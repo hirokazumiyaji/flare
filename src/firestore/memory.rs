@@ -3,7 +3,6 @@ use std::error::Error;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::plan::WritePlan;
 use super::{Firestore, QueryCandidates, WriteOp};
 use crate::domain::memory::{document_bytes, MemoryShare, SharedByteBudget};
 use crate::domain::paths::DocumentPath;
@@ -223,22 +222,18 @@ fn apply_writes_in_place(
     request_time: &mut RequestTime<'_>,
     memory: &mut MemoryShare,
 ) -> Result<Replaced, Box<dyn Error>> {
-    let plans: Vec<_> = writes
-        .into_iter()
-        .map(WritePlan::new)
-        .collect::<Result<_, _>>()?;
-    let mut undo = Vec::with_capacity(plans.len());
+    let mut undo = Vec::with_capacity(writes.len());
     let held_before = memory.held();
-    let applied = plans.into_iter().try_for_each(|plan| {
-        let bytes = |doc: Option<&DocMap>| doc.map_or(0, |doc| document_bytes(&plan.path, doc));
-        let prev = docs.get(&plan.path).map(Rc::as_ref);
-        let next = plan.apply(prev, &mut || request_time.get().cloned())?;
+    let applied = writes.into_iter().try_for_each(|write| {
+        let bytes = |doc: Option<&DocMap>| doc.map_or(0, |doc| document_bytes(&write.path, doc));
+        let prev = docs.get(&write.path).map(Rc::as_ref);
+        let next = write.apply(prev, || request_time.get().cloned())?;
         memory.resize(bytes(prev), bytes(next.as_ref()))?;
         let prev = match next {
-            Some(doc) => docs.insert(plan.path.clone(), Rc::new(doc)),
-            None => docs.remove(&plan.path),
+            Some(doc) => docs.insert(write.path.clone(), Rc::new(doc)),
+            None => docs.remove(&write.path),
         };
-        undo.push((plan.path, prev));
+        undo.push((write.path, prev));
         Ok(())
     });
     if let Err(error) = applied {
