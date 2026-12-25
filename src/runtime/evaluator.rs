@@ -1551,6 +1551,7 @@ fn backend_code(backend: Option<BackendCategory>) -> Option<String> {
             StorageErrorKind::NotFound => "storage/not-found",
             StorageErrorKind::PermissionDenied => "storage/permission-denied",
             StorageErrorKind::InvalidMetadata => "storage/invalid-metadata",
+            StorageErrorKind::TooLarge => "storage/too-large",
             StorageErrorKind::Backend => "storage/backend",
         },
         BackendCategory::Firestore => return Some("firestore/backend".into()),

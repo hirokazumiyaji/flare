@@ -171,6 +171,8 @@ pub enum StorageErrorKind {
     NotFound,
     PermissionDenied,
     InvalidMetadata,
+    /// The backend's reply is longer than the caller accepts.
+    TooLarge,
     Backend,
 }
 
@@ -183,6 +185,7 @@ impl fmt::Display for StorageErrorKind {
             Self::NotFound => "not-found",
             Self::PermissionDenied => "permission-denied",
             Self::InvalidMetadata => "invalid-metadata",
+            Self::TooLarge => "too-large",
             Self::Backend => "backend",
         };
         f.write_str(name)
@@ -241,6 +244,10 @@ impl StorageError {
 
     pub fn invalid_metadata(message: impl Into<String>) -> Self {
         Self::new(StorageErrorKind::InvalidMetadata, message)
+    }
+
+    pub fn too_large(message: impl Into<String>) -> Self {
+        Self::new(StorageErrorKind::TooLarge, message)
     }
 
     pub fn backend(message: impl Into<String>) -> Self {

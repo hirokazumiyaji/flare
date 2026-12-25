@@ -31,7 +31,11 @@ pub const STORAGE_HEADER_ALLOWANCE_BYTES: usize = 64 * 1024;
 
 use serde_json::Value as JsonValue;
 
-use super::{validate_content_type, validate_storage_path, Storage, StorageError, StorageMetadata};
+use super::{
+    validate_content_type, validate_storage_path, Storage, StorageError, StorageErrorKind,
+    StorageMetadata,
+};
+use crate::error::BudgetError;
 
 /// A request made by [`StorageEmulator`]. Paths are already URL escaped and
 /// do not include the emulator host.
@@ -582,12 +586,18 @@ impl<T: StorageTransport> StorageEmulator<T> {
 /// request.
 fn check_body_size(body: &[u8], limit: Option<usize>) -> Result<(), StorageError> {
     match limit {
-        Some(max) if body.len() > max => Err(StorageError::backend(format!(
+        Some(max) if body.len() > max => Err(StorageError::too_large(format!(
             "storage emulator response body size exceeds limit: {} (max {max})",
             body.len()
         ))),
         _ => Ok(()),
     }
+}
+
+fn is_too_large(error: &(dyn Error + 'static)) -> bool {
+    error
+        .downcast_ref::<StorageError>()
+        .is_some_and(|error| error.kind == StorageErrorKind::TooLarge)
 }
 
 #[derive(Clone, Copy)]
@@ -683,9 +693,17 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
                 .max_bytes_size
                 .map(|max| max.max(DEFAULT_MAX_STORAGE_METADATA_BYTES)),
         };
-        let object = self.send_checked(&request, path, StorageOp::Download)?.body;
-        check_body_size(&object, self.max_bytes_size)?;
-        Ok(object)
+        self.send_checked(&request, path, StorageOp::Download)
+            .and_then(|response| {
+                check_body_size(&response.body, self.max_bytes_size)?;
+                Ok(response.body)
+            })
+            .map_err(|error| match self.max_bytes_size {
+                Some(max) if is_too_large(&*error) => {
+                    BudgetError::new(format!("bytes size limit exceeded (max {max})")).into()
+                }
+                _ => error,
+            })
     }
 
     fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
@@ -967,7 +985,7 @@ impl ChunkedBodyScan {
                     })?;
                     if let Some(max) = self.max_body_bytes {
                         if self.decoded_len.saturating_add(size) > max {
-                            return Err(StorageError::backend(format!(
+                            return Err(StorageError::too_large(format!(
                                 "storage emulator chunked response size exceeds limit (max {max} bytes)"
                             )));
                         }
@@ -1044,7 +1062,7 @@ impl HttpResponseRecv {
     ) -> Result<bool, StorageError> {
         if let Some(max_response_bytes) = max_response_bytes {
             if self.raw.len().saturating_add(chunk.len()) > max_response_bytes {
-                return Err(StorageError::backend(format!(
+                return Err(StorageError::too_large(format!(
                     "storage emulator response size limit exceeded (max {max_response_bytes} bytes)",
                 )));
             }
@@ -1099,7 +1117,7 @@ impl HttpResponseRecv {
                 let body = &self.raw[body_start..];
                 if let Some(max) = self.max_body_bytes {
                     if body.len() > max {
-                        return Err(StorageError::backend(format!(
+                        return Err(StorageError::too_large(format!(
                             "storage emulator response body size exceeds limit: {} (max {max})",
                             body.len()
                         )));
@@ -1236,7 +1254,7 @@ fn body_framing_from_headers(
     })?;
     if let Some(max) = max_body_bytes {
         if length > max {
-            return Err(StorageError::backend(format!(
+            return Err(StorageError::too_large(format!(
                 "storage emulator response Content-Length exceeds limit: {length} (max {max})"
             )));
         }
@@ -1260,7 +1278,7 @@ fn materialize_body(
         BodyFraming::UntilClose => {
             if let Some(max) = max_body_bytes {
                 if body.len() > max {
-                    return Err(StorageError::backend(format!(
+                    return Err(StorageError::too_large(format!(
                         "storage emulator response body size exceeds limit: {} (max {max})",
                         body.len()
                     )));
@@ -1313,7 +1331,6 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::StorageErrorKind;
 
     struct FakeTransport {
         requests: RefCell<Vec<StorageRequest>>,
@@ -1560,16 +1577,6 @@ mod tests {
     fn percent_encoding_preserves_unicode_and_slash_separation() {
         assert_eq!(percent_encode("a/b c"), "a%2Fb%20c");
         assert_eq!(percent_encode("é"), "%C3%A9");
-    }
-
-    #[test]
-    fn fake_transport_response_exceeding_max_bytes_size_is_rejected() {
-        let transport = FakeTransport::new(vec![StorageResponse::new(200, vec![0xaa; 100])]);
-        let emulator = StorageEmulator::with_transport("p", transport)
-            .unwrap()
-            .with_max_bytes_size(50);
-        let err = emulator.download("test.bin").unwrap_err().to_string();
-        assert!(err.contains("response body size exceeds limit"), "{err}");
     }
 
     #[test]
@@ -1995,17 +2002,6 @@ mod tests {
     }
 
     #[test]
-    fn download_still_enforces_object_body_budget() {
-        let transport = FakeTransport::new(vec![StorageResponse::new(200, vec![0xaa; 8])]);
-        let emulator = StorageEmulator::with_transport("p", transport)
-            .unwrap()
-            .with_max_bytes_size(4);
-        let err = emulator.download("test.bin").unwrap_err().to_string();
-        assert!(err.contains("response body size exceeds limit"), "{err}");
-        assert!(err.contains("max 4"), "{err}");
-    }
-
-    #[test]
     fn http_storage_transport_rejects_remote_host() {
         let err = HttpStorageTransport::new("192.168.1.1:9199").unwrap_err();
         assert!(
@@ -2254,6 +2250,41 @@ mod tests {
         let error = emulator.download("a.bin").unwrap_err();
         let error = error.downcast_ref::<StorageError>().unwrap();
         assert_eq!(error.kind, StorageErrorKind::NotFound);
+    }
+
+    #[test]
+    fn an_object_over_the_limit_is_a_budget_error() {
+        let Some(listener) = bind_local_listener() else {
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3000000\r\n\r\n");
+        });
+        let refused_by_the_transport = StorageEmulator::new_unconnected(address.to_string(), "p")
+            .unwrap()
+            .with_max_bytes_size(2_000_000)
+            .download("a.bin")
+            .unwrap_err();
+        server.join().unwrap();
+        let transport = FakeTransport::new(vec![StorageResponse::new(200, vec![0; 5])]);
+        let refused_afterwards = StorageEmulator::with_transport("p", transport)
+            .unwrap()
+            .with_max_bytes_size(4)
+            .download("a.bin")
+            .unwrap_err();
+        for (error, message) in [
+            (
+                refused_by_the_transport,
+                "bytes size limit exceeded (max 2000000)",
+            ),
+            (refused_afterwards, "bytes size limit exceeded (max 4)"),
+        ] {
+            assert!(error.is::<BudgetError>(), "{error}");
+            assert_eq!(error.to_string(), message);
+        }
     }
 
     #[test]
