@@ -10,13 +10,11 @@ use gcloud_sdk::google::firestore::v1::GetDocumentRequest;
 use gcloud_sdk::tonic::Request;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
-use super::path;
 use crate::error::FlareError;
 
 pub(super) struct EmulatorClient {
     pub(super) db: FirestoreDb,
     pub(super) runtime: Runtime,
-    pub(super) project_id: String,
     /// `None` means that the runtime explicitly disabled the per-operation
     /// deadline. The constructor chooses the initial value and `Runtime` may
     /// replace it when it applies `RuntimeLimits::backend_timeout`.
@@ -105,7 +103,7 @@ pub(super) fn connect(
     // rejects reserved collection ids (`__name__`, `__reserved__`) with
     // INVALID_ARGUMENT, which is a configuration error rather than a
     // successful "no such document".
-    let probe_name = path::document_name(project_id, &format!("{}/probe", PROBE_COLLECTION));
+    let probe_name = format!("{}/{PROBE_COLLECTION}/probe", db.get_documents_path());
     let probe = {
         let db = &db;
         async move {
@@ -147,7 +145,6 @@ pub(super) fn connect(
     Ok(EmulatorClient {
         db,
         runtime,
-        project_id: project_id.to_string(),
         operation_timeout,
     })
 }
