@@ -126,25 +126,29 @@ fn to_document_paths(value: Value) -> Result<Value, Box<dyn Error>> {
     }
 }
 
-/// Firestore compares only the beginning of a longer text or byte sequence, so
-/// it refuses one in a filter.
+/// Refuses what a script cannot write to a document: a filter with it would
+/// find nothing, and the script would not know why.
 fn check_operand(field: &str, value: &Value) -> Result<(), Box<dyn Error>> {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
-        let length = match value {
-            Value::Str(text) => text.len(),
-            Value::Bytes(bytes) => bytes.len(),
-            _ => 0,
-        };
-        if length >= MAX_QUERY_STRING_BYTES {
-            return Err(format!("value for {field} is too large to be used in a query").into());
-        }
         match value {
-            Value::Timestamp(timestamp) => check_timestamp(timestamp, field)?,
+            Value::Nil | Value::Bool(_) | Value::Int(_) | Value::DocRef(_) => {}
+            Value::Str(text) => check_length(field, text.len())?,
+            Value::Bytes(bytes) => check_length(field, bytes.len())?,
+            Value::Timestamp(time) => check_timestamp(time, field)?,
             Value::Array(items) => pending.extend(items.iter()),
             Value::Map(fields) => pending.extend(fields.values()),
-            _ => {}
+            _ => return Err(format!("unsupported value in query: {}", value.inspect()).into()),
         }
+    }
+    Ok(())
+}
+
+/// Firestore compares only the beginning of a longer text or byte sequence, so
+/// it refuses one in a filter.
+fn check_length(field: &str, bytes: usize) -> Result<(), Box<dyn Error>> {
+    if bytes >= MAX_QUERY_STRING_BYTES {
+        return Err(format!("value for {field} is too large to be used in a query").into());
     }
     Ok(())
 }
@@ -341,7 +345,7 @@ mod tests {
 
     #[test]
     fn a_refusal_says_what_is_wrong() {
-        use QueryOp::{ArrayContains, ArrayContainsAny, Eq, In, Ne, NotIn};
+        use QueryOp::{ArrayContains, ArrayContainsAny, Eq, In, Lt, Ne, NotIn};
         let large = || Value::from("界".repeat(500));
         let ones = |length| list(vec![Value::Int(1); length]);
         let too_large = "value for f is too large to be used in a query";
@@ -358,6 +362,18 @@ mod tests {
                 "Timestamp seconds exceeds limit for field \"f\".",
             ),
             ("f", In, large(), too_large),
+            (
+                "f",
+                Lt,
+                Value::ServerTimestamp,
+                "unsupported value in query: ServerTimestamp",
+            ),
+            (
+                "f",
+                In,
+                list([map(list([Value::Opaque("Double(1.5)".into())]))]),
+                "unsupported value in query: Double(1.5)",
+            ),
             ("f", In, map(ones(1)), "in filter requires an array value"),
             (
                 "f",

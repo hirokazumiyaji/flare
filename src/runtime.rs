@@ -368,36 +368,6 @@ pub(crate) fn checked_array_index<T: TryFrom<i64>>(index: i64) -> Option<T> {
     T::try_from(index).ok()
 }
 
-/// Reject values that carry Auth secrets before they can reach any backend.
-///
-/// Only the secret-bearing Auth variants are checked here.  Broader
-/// "writable value" validation (issue #67) is deliberately left to the
-/// Firestore layer so this check stays a small, security-focused guard.
-pub(crate) fn reject_non_document_value(field: &str, value: &Value) -> Result<(), Box<dyn Error>> {
-    match value {
-        Value::AuthSession(_) => Err(format!(
-            "cannot write auth session to field {field:?}: auth sessions are runtime-only values"
-        )
-        .into()),
-        Value::RedactedToken(_) => Err(format!(
-            "cannot write auth token to field {field:?}: auth tokens are runtime-only values"
-        )
-        .into()),
-        Value::Module(module) => Err(format!(
-            "cannot write module value to field {field:?}: {} is runtime-only",
-            module.name()
-        )
-        .into()),
-        Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => items
-            .iter()
-            .try_for_each(|item| reject_non_document_value(field, item)),
-        Value::Map(map) => map
-            .values()
-            .try_for_each(|item| reject_non_document_value(field, item)),
-        _ => Ok(()),
-    }
-}
-
 /// What `value.name` and `value["name"]` read, if the value has fields at all.
 fn field(value: &Value, name: &str) -> Option<Value> {
     match value {
