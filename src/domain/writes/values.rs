@@ -139,3 +139,144 @@ fn size(value: &Value) -> usize {
         _ => 8,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::DocRef;
+
+    fn fields<const N: usize>(fields: [(&str, Value); N]) -> BTreeMap<String, Value> {
+        fields.map(|(name, value)| (name.to_string(), value)).into()
+    }
+
+    fn map<const N: usize>(content: [(&str, Value); N]) -> Value {
+        fields(content).into()
+    }
+
+    fn nested_map(levels: usize) -> Value {
+        (0..levels).fold(Value::Int(1), |value, _| map([("a", value)]))
+    }
+
+    /// Checks a document that has these fields.
+    fn check_all<const N: usize>(content: [(&str, Value); N]) -> Result<(), String> {
+        let checked = check_fields(fields(content), UpdateFieldPath::from_name);
+        checked.map(drop).map_err(|error| error.to_string())
+    }
+
+    fn check(value: Value) -> Result<(), String> {
+        check_all([("v", value)])
+    }
+
+    #[test]
+    fn a_field_holds_only_what_firestore_stores() {
+        let one = || Value::Int(1);
+        let list = |value| Value::from(vec![value]);
+        let union = |value| Value::ArrayUnion(vec![value].into());
+        let remove = |value| Value::ArrayRemove(vec![value].into());
+        let text = |bytes| Value::from("x".repeat(bytes));
+        let time = |seconds| Value::Timestamp(Timestamp { seconds });
+        let reference = "users/1".parse().unwrap();
+        let reference = Value::DocRef(DocRef { path: reference });
+        let bytes = |length| Value::Bytes(vec![0; length].into());
+        let max = MAX_VALUE_BYTES;
+
+        for value in [
+            Value::Nil,
+            Value::Bool(true),
+            reference.clone(),
+            union(reference),
+            union(bytes(2)),
+            text(max),
+            bytes(max),
+            time(0),
+            time(MIN_TIMESTAMP_SECONDS),
+            time(MAX_TIMESTAMP_SECONDS),
+            // A Map between two arrays: they are not nested.
+            list(map([("a", list(one()))])),
+            union(map([("a", list(one()))])),
+            map([("a", list(map([("b", list(one()))])))]),
+            map([("__id123__", one())]),
+            nested_map(MAX_MAP_NESTING_LEVELS),
+            // An array is not a level.
+            list(nested_map(MAX_MAP_NESTING_LEVELS)),
+        ] {
+            assert_eq!(check(value), Ok(()));
+        }
+
+        let double = || Value::Opaque("Double(1.5)".to_string());
+        let too_long = |field: &str| {
+            format!("The value of property {field:?} is longer than {MAX_VALUE_BYTES} bytes.")
+        };
+        let no_time = |field: &str| format!("Timestamp seconds exceeds limit for field {field:?}.");
+        let unsupported = || format!("unsupported value in write: {}", double().inspect());
+        let nested_array = || "Nested arrays are not allowed".to_string();
+        let nested_transform = || "field transforms cannot be nested".to_string();
+        let too_deep = || "Property v contains an invalid nested entity.".to_string();
+        let reserved = |name: &str| format!("field name {name} is reserved");
+        let no_name = || "The property.name is the empty string.".to_string();
+        for (value, error) in [
+            (list(list(one())), nested_array()),
+            (union(list(one())), nested_array()),
+            (double(), unsupported()),
+            (map([("a", double())]), unsupported()),
+            (remove(double()), unsupported()),
+            (list(Value::ServerTimestamp), nested_transform()),
+            (list(union(one())), nested_transform()),
+            (remove(Value::DeleteField), nested_transform()),
+            (map([("a", Value::Increment(1))]), nested_transform()),
+            (map([("", one())]), no_name()),
+            (map([("__name__", one())]), reserved("__name__")),
+            (list(map([("__a__", one())])), reserved("__a__")),
+            (nested_map(MAX_MAP_NESTING_LEVELS + 1), too_deep()),
+            (text(max + 1), too_long("v")),
+            (bytes(max + 1), too_long("v")),
+            // The length is in bytes, not in characters.
+            (Value::from("界".repeat(max / 3 + 1)), too_long("v")),
+            (union(text(max + 1)), too_long("v[]")),
+            (list(map([("a", text(max + 1))])), too_long("v[].a")),
+            // The path to the value has nothing of the one before it.
+            (
+                map([("a", list(one())), ("b", time(i64::MAX))]),
+                no_time("v.b"),
+            ),
+            (time(MIN_TIMESTAMP_SECONDS - 1), no_time("v")),
+            (time(MAX_TIMESTAMP_SECONDS + 1), no_time("v")),
+            (time(i64::MIN), no_time("v")),
+        ] {
+            assert_eq!(check(value), Err(error));
+        }
+    }
+
+    #[test]
+    fn a_document_has_a_maximum_size() {
+        let two = || vec![Value::Int(1), Value::Bool(true)].into();
+        let reference = "users/1".parse().unwrap();
+        for (value, size) in [
+            (Value::Nil, 0),
+            (Value::DeleteField, 0),
+            (Value::Bool(true), 1),
+            (Value::Int(1), 8),
+            (Value::Increment(1), 8),
+            (Value::ServerTimestamp, 8),
+            (Value::Timestamp(Timestamp { seconds: 1 }), 8),
+            (Value::from("é"), 2),
+            (Value::Bytes(vec![0; 3].into()), 3),
+            (Value::DocRef(DocRef { path: reference }), 7),
+            (map([("ab", Value::Int(1))]), 10),
+            (Value::Array(two()), 9),
+            (Value::ArrayUnion(two()), 9),
+            (Value::ArrayRemove(two()), 9),
+        ] {
+            // One text cannot have all bytes that are left.
+            let rest = MAX_ENTITY_BYTES - "vab".len() - 600_000 - size;
+            let with = |rest| {
+                let texts = [600_000, rest].map(|bytes| Value::from("x".repeat(bytes)));
+                let [a, b] = texts;
+                check_all([("v", value.clone()), ("a", a), ("b", b)])
+            };
+            assert_eq!(with(rest), Ok(()), "{value:?}");
+            let error = "maximum entity size is 1048576 bytes".to_string();
+            assert_eq!(with(rest + 1), Err(error), "{value:?}");
+        }
+    }
+}

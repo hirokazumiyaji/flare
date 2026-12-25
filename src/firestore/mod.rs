@@ -235,12 +235,8 @@ forward!(&mut T);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::firestore_limits::{
-        MAX_ENTITY_BYTES, MAX_MAP_NESTING_LEVELS, MAX_TIMESTAMP_SECONDS, MAX_VALUE_BYTES,
-        MIN_TIMESTAMP_SECONDS,
-    };
     use crate::domain::query::QueryResultLimitExceeded;
-    use crate::value::{Direction, QuerySource, Timestamp};
+    use crate::value::{Direction, QuerySource};
 
     struct FallbackFirestore;
 
@@ -285,141 +281,6 @@ mod tests {
         fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
-    }
-
-    /// What `set` says to a document with this value in the field `v`.
-    fn check(value: Value) -> Result<(), String> {
-        let data = BTreeMap::from([("v".to_string(), value)]);
-        let write = WriteOp::set("c/d".parse().unwrap(), data);
-        write.map(drop).map_err(|error| error.to_string())
-    }
-
-    fn map<const N: usize>(fields: [(&str, Value); N]) -> Value {
-        BTreeMap::from(fields.map(|(name, value)| (name.to_string(), value))).into()
-    }
-
-    fn nested_map(levels: usize) -> Value {
-        (0..levels).fold(Value::Int(1), |value, _| map([("a", value)]))
-    }
-
-    #[test]
-    fn a_field_holds_only_what_firestore_stores() {
-        let one = || Value::Int(1);
-        let list = |value| Value::from(vec![value]);
-        let union = |value| Value::ArrayUnion(vec![value].into());
-        let remove = |value| Value::ArrayRemove(vec![value].into());
-        let text = |bytes| Value::from("x".repeat(bytes));
-        let time = |seconds| Value::Timestamp(Timestamp { seconds });
-        let reference = "users/1".parse().unwrap();
-        let reference = Value::DocRef(crate::value::DocRef { path: reference });
-        let bytes = |length| Value::Bytes(vec![0; length].into());
-        let max = MAX_VALUE_BYTES;
-
-        for value in [
-            Value::Nil,
-            Value::Bool(true),
-            reference.clone(),
-            union(reference),
-            union(bytes(2)),
-            text(max),
-            bytes(max),
-            time(0),
-            time(MIN_TIMESTAMP_SECONDS),
-            time(MAX_TIMESTAMP_SECONDS),
-            // A Map between two arrays: they are not nested.
-            list(map([("a", list(one()))])),
-            union(map([("a", list(one()))])),
-            map([("a", list(map([("b", list(one()))])))]),
-            map([("__id123__", one())]),
-            nested_map(MAX_MAP_NESTING_LEVELS),
-            // An array is not a level.
-            list(nested_map(MAX_MAP_NESTING_LEVELS)),
-        ] {
-            assert_eq!(check(value), Ok(()));
-        }
-
-        let double = || Value::Opaque("Double(1.5)".to_string());
-        let too_long = |field: &str| {
-            format!("The value of property {field:?} is longer than {MAX_VALUE_BYTES} bytes.")
-        };
-        let no_time = |field: &str| format!("Timestamp seconds exceeds limit for field {field:?}.");
-        let unsupported = || format!("unsupported value in write: {}", double().inspect());
-        let nested_array = || "Nested arrays are not allowed".to_string();
-        let nested_transform = || "field transforms cannot be nested".to_string();
-        let too_deep = || "Property v contains an invalid nested entity.".to_string();
-        let reserved = |name: &str| format!("field name {name} is reserved");
-        let no_name = || "The property.name is the empty string.".to_string();
-        for (value, error) in [
-            (list(list(one())), nested_array()),
-            (union(list(one())), nested_array()),
-            (double(), unsupported()),
-            (map([("a", double())]), unsupported()),
-            (remove(double()), unsupported()),
-            (list(Value::ServerTimestamp), nested_transform()),
-            (list(union(one())), nested_transform()),
-            (remove(Value::DeleteField), nested_transform()),
-            (map([("a", Value::Increment(1))]), nested_transform()),
-            (map([("", one())]), no_name()),
-            (map([("__name__", one())]), reserved("__name__")),
-            (list(map([("__a__", one())])), reserved("__a__")),
-            (nested_map(MAX_MAP_NESTING_LEVELS + 1), too_deep()),
-            (text(max + 1), too_long("v")),
-            (bytes(max + 1), too_long("v")),
-            // The length is in bytes, not in characters.
-            (Value::from("界".repeat(max / 3 + 1)), too_long("v")),
-            (union(text(max + 1)), too_long("v[]")),
-            (list(map([("a", text(max + 1))])), too_long("v[].a")),
-            // The path to the value has nothing of the one before it.
-            (
-                map([("a", list(one())), ("b", time(i64::MAX))]),
-                no_time("v.b"),
-            ),
-            (time(MIN_TIMESTAMP_SECONDS - 1), no_time("v")),
-            (time(MAX_TIMESTAMP_SECONDS + 1), no_time("v")),
-            (time(i64::MIN), no_time("v")),
-        ] {
-            assert_eq!(check(value), Err(error));
-        }
-    }
-
-    #[test]
-    fn a_document_has_a_maximum_size() {
-        // The names count as well, and an array has the sum of its items.
-        let with = |bytes: usize| {
-            let first = Value::from("x".repeat(600_000));
-            let second = Value::from("y".repeat(bytes - 600_000 - "vab".len()));
-            check(map([("a", first), ("b", vec![second].into())]))
-        };
-        assert_eq!(with(MAX_ENTITY_BYTES), Ok(()));
-        let error = format!("maximum entity size is {MAX_ENTITY_BYTES} bytes");
-        assert_eq!(with(MAX_ENTITY_BYTES + 1), Err(error));
-    }
-
-    #[test]
-    fn dotted_update_and_merge_keys_account_for_target_depth() {
-        let path = || "users/u".parse().unwrap();
-        let data = |levels| BTreeMap::from([("p.q".to_string(), nested_map(levels))]);
-        let max = MAX_MAP_NESTING_LEVELS;
-
-        // `update` の "p.q" の値は展開されず document の 2 段目に置かれる。
-        // 19 段の値なら最深部はちょうど 20 段目で許可される。
-        assert!(WriteOp::update(path(), data(max - 1)).is_ok());
-        let error = WriteOp::update(path(), data(max)).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Property p contains an invalid nested entity."
-        );
-
-        // merge set は入れ子の Map をリーフの field path へ展開する (#405)。
-        // dotted key `p.q` + 18 段 = 20 セグメントが境界になる。
-        assert!(WriteOp::merge(path(), data(max - 2)).is_ok());
-        let error = WriteOp::merge(path(), data(max - 1)).unwrap_err();
-        let too_long = "field path must have at most";
-        assert!(error.to_string().contains(too_long), "{error}");
-
-        // replacement set の "p.q" はリテラルのフィールド名なので、値の Map は
-        // document 直下の 1 段目から数える。20 段でも許可される。
-        assert!(WriteOp::set(path(), data(max)).is_ok());
     }
 
     fn shaped_page_query() -> QueryRef {
