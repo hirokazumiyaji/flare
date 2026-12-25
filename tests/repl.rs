@@ -26,6 +26,7 @@ fn is_complete_input_detects_delimiters_and_strings() {
     assert!(is_complete_input("[\n  1,\n  2\n]"));
     assert!(is_complete_input("{\n  a: 1,\n  b: 2\n}"));
     assert!(is_complete_input("puts(\n  1,\n  2\n)"));
+    assert!(is_complete_input("puts(1))")); // an error, and more lines do not help
 
     // Issue #385 / #427: continuations must match the parser. The REPL
     // treats a trailing `.` or binary operator as incomplete so the next
@@ -98,7 +99,7 @@ fn runtime_repl_mode_top_level_while_rebinds_counter() {
 fn repl_stream_runs_statements_preserves_state_and_handles_errors() {
     let mut rt = Runtime::new(InMemoryFirestore::default());
 
-    let input = b"a = 10\nb = a * 2\nb + 5\nundefined_var\nfn mul(x, y) {\n  x * y\n}\nmul(3, 4)\nexit\nignored_after_exit = 99\n";
+    let input = b"a = 10\n  \nb = a * 2\nb + 5\nundefined_var\nfn mul(x, y) {\n  x * y\n}\nmul(3, 4)\nexit\nignored_after_exit = 99\n";
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
 
@@ -141,7 +142,7 @@ fn repl_stream_hints_at_stray_continuations_without_waiting() {
     // The hint tells the author the previous line has already run and how
     // to keep the construct on one line, without the REPL buffering the next
     // physical line (piped drivers would hang).
-    let input = b"[1, 2, 3]\n.len()\nif false { 1 }\nelse { 2 }\nrescue |e| { 2 }\n";
+    let input = b"[1, 2, 3]\n.len()\nif false { 1 }\nelse { 2 }\nrescue |e| { 2 }\nelsewhere\n";
     let mut rt = Runtime::new(InMemoryFirestore::default());
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -150,8 +151,8 @@ fn repl_stream_hints_at_stray_continuations_without_waiting() {
     let err_lines: Vec<&str> = std::str::from_utf8(&stderr).unwrap().lines().collect();
     assert_eq!(
         err_lines.len(),
-        6,
-        "one error line and one hint per stray clause, got {err_lines:?}"
+        7,
+        "one error line and one hint per stray clause, and an error without one, got {err_lines:?}"
     );
     assert!(
         err_lines[0].contains("unexpected token: `.`"),
@@ -272,6 +273,11 @@ fn repl_completion_handles_unicode_and_cursor_boundaries() {
     let line = "x = \"こんにちは\" + pu";
     let (start, matches) = helper.complete(line, line.len(), &ctx).unwrap();
     assert_eq!(&line[start..], "pu");
+    assert!(matches.iter().any(|m| m.display == "puts"));
+
+    // Only the name before the cursor counts
+    let (start, matches) = helper.complete("pu + x", 2, &ctx).unwrap();
+    assert_eq!(start, 0);
     assert!(matches.iter().any(|m| m.display == "puts"));
 
     // Cursor landing inside multibyte character does not panic

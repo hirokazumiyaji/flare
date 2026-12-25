@@ -905,6 +905,11 @@ fn json_and_yaml_generate_outputs_are_byte_identical_to_the_previous_dom() {
             "nested:\n  m:\n    k:\n    - 1\n    - 2\n  n: null\n",
             "YAML nested containers + null",
         ),
+        (
+            r#"YAML.generate({"b": bytes([0, 255]), "e": bytes([]), "l": [], "m": {}})"#,
+            "b:\n- 0\n- 255\ne: []\nl: []\nm: {}\n",
+            "YAML Bytes and empty containers in a map",
+        ),
     ];
     for (script, expected, label) in cases {
         let res = run_script(script).unwrap();
@@ -937,6 +942,7 @@ fn yaml_generate_quotes_a_string_only_where_a_reader_needs_it() {
         ("?a", "?a"),
         ("yes", "yes"),
         ("1_000", "1_000"),
+        ("0abc", "0abc"),
         ("2026-12-25", "2026-12-25"),
         ("", "''"),
         (" a", "' a'"),
@@ -985,6 +991,7 @@ fn yaml_generate_nests_in_block_style() {
         "empty": [[], {}],
         "items": [1, [2, [3]], {"a": 4, "b": [5], "c": {"d": null}}],
         "names": {(short.as_str()): 1, (long.as_str()): 2},
+        "nested": {"a": {"b": {"x\ny": 1}}},
         "x\ny": [1, 2],
         "x\rz": {"a": 1, "b": [true]},
     });
@@ -1005,6 +1012,13 @@ names:
   {short}: 1
   ? {long}
   : 2
+nested:
+  a:
+    b:
+      ? |-
+        x
+        y
+      : 1
 ? |-
   x
   y

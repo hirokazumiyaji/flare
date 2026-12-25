@@ -12,9 +12,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flare::runtime::Runtime;
 use flare::{
-    run_script, AuthError, AuthErrorKind, BackendCategory, ErrorKind, FlareError, InMemoryAuth,
-    Services, Value, DEFAULT_ID_TOKEN_TTL_SECONDS,
+    run_script, AuthError, AuthErrorKind, AuthToken, BackendCategory, ErrorKind, FlareError,
+    InMemoryAuth, Services, Value, DEFAULT_ID_TOKEN_TTL_SECONDS,
 };
+
+#[test]
+fn a_token_is_shown_only_when_a_host_asks_for_it() {
+    let token = AuthToken::new("secret");
+    assert_eq!(format!("{token} {token:?}"), "<redacted> <redacted>");
+    assert_eq!(token.expose(), "secret");
+    assert!(!token.is_empty());
+    assert!(AuthToken::new("").is_empty());
+}
 
 #[test]
 fn sign_up_returns_session_with_redacted_tokens() {
