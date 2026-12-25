@@ -57,9 +57,8 @@ use crate::runtime::builtins::{
     is_builtin_name, lookup_global_builtin, lookup_module_builtin, BuiltinSpec,
 };
 use crate::runtime::contract::{
-    check_block_arity, keyword_names, positional_arg_count, validate_call_contract,
-    validate_func_params, validate_unique_keywords, validate_unique_params,
-    validate_user_call_contract, BlockPolicy,
+    keyword_names, positional_arg_count, validate_call_contract, validate_func_params,
+    validate_unique_keywords, validate_user_call_contract,
 };
 use crate::runtime::error::RuntimeError;
 use crate::runtime::methods::{
@@ -1042,9 +1041,7 @@ impl Evaluator<'_> {
             Value::AuthSession(session) => Ok(auth_session_field(&session, name)),
             Value::Module(module) => {
                 if let Some(spec) = lookup_module_builtin(module, name) {
-                    if spec.contract.positional.max == 0
-                        && spec.contract.block == BlockPolicy::Forbidden
-                    {
+                    if spec.contract.positional.max == 0 && spec.contract.block.is_none() {
                         if let Some(service) = spec.required_service {
                             self.require_service(service)?;
                         }
@@ -1324,19 +1321,17 @@ impl Evaluator<'_> {
         // call_block や batch/transaction のブロックから直接来た Return だけ。
         result.map(|flow| ExecFlow::Value(flow.into_value()))
     }
-    pub(super) fn call_block(
+
+    /// Runs `block` with as many of `args` as it has parameters. The contract
+    /// of the call has checked that they are enough.
+    pub(super) fn call_block<const N: usize>(
         &mut self,
         block: &Block,
-        args: Vec<Value>,
+        args: [Value; N],
     ) -> Result<ExecFlow, Box<dyn Error>> {
-        check_block_arity(block, args.len())?;
+        debug_assert!(block.params.len() <= N);
         self.check_native_stack()?;
         let scope = ScopeGuard::block(self);
-        // `ast::Block` is public with public fields, so a hand-built Block (via
-        // the public `eval_program`) can carry duplicate params even though the
-        // parser now rejects them. Without this, the only remaining path into
-        // duplicates reported a misleading "reassignment is not allowed: <name>".
-        validate_unique_params(&block.params, "block")?;
         for (param, value) in block.params.iter().zip(args) {
             scope.runtime.set_var(param, value)?;
         }
@@ -1346,6 +1341,7 @@ impl Evaluator<'_> {
         drop(scope);
         result
     }
+
     pub(super) fn get_var(&self, name: &str) -> Option<&Value> {
         self.bindings.get(name)
     }

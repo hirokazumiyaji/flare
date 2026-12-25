@@ -189,7 +189,7 @@ If an arithmetic operation (`+`, `-`, `*`, `/`, `%`) on Int values exceeds the i
 
 ### Expression Evaluation Order for Calls
 
-- Reject duplicate keywords before evaluating the receiver. Then resolve the receiver exactly once, validate the call contract and service/context requirements, and only then evaluate arguments. A function call without a receiver also validates duplicate keywords and its call contract before evaluating arguments.
+- Reject duplicate keywords before evaluating the receiver. Then resolve the receiver exactly once, validate the call contract (the number of arguments, the names of keywords, and the block with the number of its parameters) and service/context requirements, and only then evaluate arguments. A function call without a receiver also validates duplicate keywords and its call contract before evaluating arguments.
 - Evaluate arguments, positional and keyword alike, **from left to right in source order**. The parser preserves them as one ordered sequence and allows them to be interleaved. Evaluate each argument expression exactly once.
 - Evaluation order and parameter binding order are separate. In a function call, positional values fill parameters from left to right first; keywords then fill matching parameters by name. Thus, for `fn f(b, a) { ... }`, `f(a: first(), second())` evaluates `first()` then `second()`, but binds the positional value to `b` and the keyword value to `a`.
 - If evaluating a receiver or argument expression fails, return that error without evaluating the remaining expressions. If receiver evaluation or receiver type validation fails, later argument side effects do not occur. If the receiver succeeds and a later argument fails, side effects already caused by evaluating the receiver remain.

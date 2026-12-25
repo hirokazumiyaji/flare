@@ -185,7 +185,10 @@ pub fn eval_method_call(
         Value::QueryRef(query) => {
             query::eval_query_method(rt, query.into_inner(), name, args).map(ExecFlow::Value)
         }
-        Value::Array(items) => array::eval_array_method(rt, &items, name, args, block),
+        Value::Array(items) => match block {
+            Some(block) => array::eval_array_block_method(rt, &items, name, args, block),
+            None => array::eval_array_method(rt, &items, name, args),
+        },
         Value::Timestamp(ts) => misc::eval_timestamp_method(ts, name, args),
         Value::Bytes(bytes) => misc::eval_bytes_method(rt, &bytes, name),
         Value::Map(map) => map::eval_map_method(&map, name, args),
@@ -199,7 +202,6 @@ pub fn eval_method_call(
 mod tests {
     use super::*;
     use crate::run_script;
-    use crate::runtime::contract::BlockPolicy;
 
     #[test]
     fn every_listed_method_is_implemented() {
@@ -216,10 +218,9 @@ mod tests {
         ] {
             for (name, contract) in table {
                 let args = vec!["0"; contract.positional.min].join(", ");
-                let block = match contract.block {
-                    BlockPolicy::Required => " { 0 }",
-                    BlockPolicy::Forbidden => "",
-                };
+                let block = contract.block.map_or(String::new(), |params| {
+                    format!(" {{ |{}| 0 }}", ["a", "b"][..params.max].join(", "))
+                });
                 let script = format!("({receiver}).{name}({args}){block}");
                 if let Err(error) = run_script(&script) {
                     let error = error.to_string();
