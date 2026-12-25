@@ -1,19 +1,19 @@
 //! One HTTP/1.1 request for each connection.
 
 use std::error::Error;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Take, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use super::{
-    HttpResponseRecv, StorageRequest, StorageResponse, StorageTransport,
-    STORAGE_HEADER_ALLOWANCE_BYTES,
-};
+use super::{check_body_size, StorageRequest, StorageResponse, StorageTransport};
 use crate::storage::StorageError;
 
 /// Without it, an unreachable host fails after the minutes that the operating
 /// system waits for an answer.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The status line and the headers together, or the line before a chunk.
+const MAX_HEAD_BYTES: u64 = 64 * 1024;
 
 /// Minimal HTTP transport for `FIREBASE_STORAGE_EMULATOR_HOST` (which is an
 /// HTTP endpoint, normally `127.0.0.1:9199`).
@@ -95,18 +95,8 @@ impl StorageTransport for HttpStorageTransport {
             .write_all(head.as_bytes())
             .and_then(|()| connection.write_all(&request.body))
             .map_err(|error| io_error("request", error))?;
-        let limit = request.response_body_limit;
-        let max_response = limit.map(|max| max.saturating_add(STORAGE_HEADER_ALLOWANCE_BYTES));
-        let mut recv = HttpResponseRecv::new(limit);
-        let mut buffer = [0; 8192];
-        loop {
-            let read = connection.read(&mut buffer);
-            let read = read.map_err(|error| io_error("response read", error))?;
-            if read == 0 || recv.push(&buffer[..read], max_response)? {
-                break;
-            }
-        }
-        Ok(recv.finish()?)
+        let response = read_response(BufReader::new(connection), request.response_body_limit)?;
+        Ok(response)
     }
 
     fn set_timeout(&mut self, timeout: Option<Duration>) {
@@ -156,12 +146,164 @@ fn io_error(action: &str, error: io::Error) -> StorageError {
     })
 }
 
+fn invalid(what: impl std::fmt::Display) -> StorageError {
+    StorageError::backend(format!("invalid storage emulator response: {what}"))
+}
+
+/// Stops at the end of the response, as the server may keep the connection
+/// open, or as soon as the body gets longer than `body_limit`.
+fn read_response(
+    mut reader: impl BufRead,
+    body_limit: Option<usize>,
+) -> Result<StorageResponse, StorageError> {
+    let mut head = reader.by_ref().take(MAX_HEAD_BYTES);
+    let status_line = read_line(&mut head)?;
+    let mut words = status_line.split(' ');
+    let version = words.next().filter(|word| word.starts_with("HTTP/"));
+    let status = words.next().and_then(|word| word.parse().ok());
+    let (Some(_), Some(status)) = (version, status) else {
+        return Err(invalid(format!("status line {status_line:?}")));
+    };
+    let mut headers = vec![];
+    loop {
+        let line = read_line(&mut head)?;
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(invalid(format!("header {line:?}")));
+        };
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    let body = read_body(reader, &headers, body_limit)?;
+    Ok(StorageResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn read_body(
+    mut reader: impl BufRead,
+    headers: &[(String, String)],
+    limit: Option<usize>,
+) -> Result<Vec<u8>, StorageError> {
+    let values = |name: &str| -> Vec<&str> {
+        let same_name = headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+        same_name.map(|(_, value)| value.as_str()).collect()
+    };
+    let codings = values("Transfer-Encoding");
+    let lengths = values("Content-Length");
+    let mut body = vec![];
+    match (&codings[..], &lengths[..]) {
+        ([], []) => {
+            let most = limit.map_or(u64::MAX, |max| (max as u64).saturating_add(1));
+            let rest = reader.take(most).read_to_end(&mut body);
+            rest.map_err(|error| io_error("response read", error))?;
+            check_body_size(body.len(), limit)?;
+        }
+        ([], [length]) => {
+            let length = length
+                .parse()
+                .map_err(|error| invalid(format!("Content-Length {length:?}: {error}")))?;
+            read_exactly(&mut reader, length, limit, &mut body)?;
+        }
+        ([], _) => return Err(invalid("more than one Content-Length header")),
+        ([coding], _) if coding.eq_ignore_ascii_case("chunked") => loop {
+            let line = read_line(&mut reader.by_ref().take(MAX_HEAD_BYTES))?;
+            let size = line.split(';').next().unwrap_or_default().trim();
+            let size = usize::from_str_radix(size, 16)
+                .map_err(|error| invalid(format!("chunk size {size:?}: {error}")))?;
+            if size == 0 {
+                break;
+            }
+            read_exactly(&mut reader, size, limit, &mut body)?;
+            if !read_line(&mut reader.by_ref().take(MAX_HEAD_BYTES))?.is_empty() {
+                return Err(invalid("a chunk is longer than its size"));
+            }
+        },
+        _ => {
+            let codings = codings.join(", ");
+            return Err(invalid(format!(
+                "unsupported Transfer-Encoding {codings:?}"
+            )));
+        }
+    }
+    Ok(body)
+}
+
+fn read_line(reader: &mut Take<impl BufRead>) -> Result<String, StorageError> {
+    let mut line = vec![];
+    reader
+        .read_until(b'\n', &mut line)
+        .map_err(|error| io_error("response read", error))?;
+    if line.pop() != Some(b'\n') {
+        return Err(match reader.limit() {
+            0 => invalid(format!("more than {MAX_HEAD_BYTES} bytes of headers")),
+            _ => invalid("it is incomplete"),
+        });
+    }
+    if line.pop() != Some(b'\r') {
+        return Err(invalid("a line does not end with CRLF"));
+    }
+    String::from_utf8(line).map_err(invalid)
+}
+
+/// Add the next `length` bytes to `body`.
+fn read_exactly(
+    reader: &mut impl BufRead,
+    length: usize,
+    limit: Option<usize>,
+    body: &mut Vec<u8>,
+) -> Result<(), StorageError> {
+    let expected = body.len().saturating_add(length);
+    check_body_size(expected, limit)?;
+    reader
+        .take(length as u64)
+        .read_to_end(body)
+        .map_err(|error| io_error("response read", error))?;
+    match body.len() == expected {
+        true => Ok(()),
+        false => Err(invalid("it is incomplete")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
 
     use super::*;
+
+    #[test]
+    fn the_body_ends_where_the_headers_say() {
+        let accepted = [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef", "abcdef"),
+            ("HTTP/1.1 200 OK\r\ncontent-length:3\r\n\r\nabcdef", "abc"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ""),
+            ("HTTP/1.1 200 OK\r\n\r\nabc\r\n\r\ndef", "abc\r\n\r\ndef"),
+            ("HTTP/1.0 200\r\n\r\n", ""),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nA;x=y\r\n0123456789\r\n0\r\n\r\nrest",
+                "abc0123456789",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\ntransfer-encoding:  CHUNKED \r\nContent-Length: 1\r\n\r\n2\r\n\r\n\r\n0\r\n",
+                "\r\n",
+            ),
+        ];
+        for (raw, body) in accepted {
+            // The network decides in which pieces a response arrives.
+            for capacity in 1..=raw.len() {
+                let pieces = BufReader::with_capacity(capacity, raw.as_bytes());
+                let response = read_response(pieces, None).unwrap();
+                assert_eq!(response.status, 200, "{raw:?}");
+                assert_eq!(response.body, body.as_bytes(), "{raw:?}");
+            }
+        }
+    }
 
     /// A server that hands its only connection to `answer`.
     fn serve<T: Send + 'static>(
