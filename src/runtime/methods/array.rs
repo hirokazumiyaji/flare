@@ -6,10 +6,9 @@ use std::hash::{Hash, Hasher};
 
 use crate::ast::Block;
 use crate::domain::accounting::TreeBudget;
-use crate::error::BudgetError;
 use crate::runtime::contract::CallContract;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::value::Value;
+use crate::value::{LimitedText, Value};
 
 use super::{slice_bounds, MethodTable};
 
@@ -296,23 +295,14 @@ pub fn eval_array_method(
                 Some(_) => return Err("join separator must be a string".into()),
                 None => "",
             };
-            let max = rt.limits.max_string_bytes.unwrap_or(usize::MAX);
-            let mut out = String::new();
+            let mut text = LimitedText::new(rt.limits.max_string_bytes);
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
-                    if out.len().saturating_add(sep.len()) > max {
-                        return Err(BudgetError::new(format!(
-                            "string size limit exceeded (max {max})"
-                        ))
-                        .into());
-                    }
-                    out.push_str(sep);
+                    text.push_str(sep)?;
                 }
-                item.write_display_bounded(&mut out, max).map_err(|limit| {
-                    BudgetError::new(format!("string size limit exceeded (max {limit})"))
-                })?;
+                text.push(item)?;
             }
-            Ok(ExecFlow::Value(Value::from(out)))
+            Ok(ExecFlow::Value(Value::from(text.into_string())))
         }
         "len" => Ok(ExecFlow::Value(Value::Int(items.len() as i64))),
         "sort" => {

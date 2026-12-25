@@ -8,9 +8,11 @@ use crate::ast::Stmt;
 use crate::domain::accounting::Measure;
 use crate::error::check_limit;
 
+mod inspect;
 mod shared;
 mod text;
 
+pub(crate) use inspect::LimitedText;
 pub use shared::Shared;
 pub use text::Text;
 
@@ -641,11 +643,9 @@ impl Value {
 
     /// `inspect` that stops as soon as the output exceeds `max_bytes`.
     ///
-    /// Callers in the CLI/REPL result display and in `to_s` / `inspect` /
-    /// `"#{}"` / `raise` / `Array#join` use this to turn a
-    /// `string size limit exceeded` into a budget error before the full
-    /// inflated representation is materialized.
-    pub fn inspect_bounded(&self, max_bytes: usize) -> Result<String, usize> {
+    /// [`Value::inspect_within`] and [`LimitedText`] turn this into a budget
+    /// error before the full inflated representation is materialized.
+    fn inspect_bounded(&self, max_bytes: usize) -> Result<String, usize> {
         let mut out = String::new();
         let mut stack = vec![InspectAction::Value(self)];
         inspect_loop(&mut out, &mut stack, max_bytes)?;
@@ -819,41 +819,6 @@ impl fmt::Display for Value {
         match self {
             Value::Str(s) => write!(f, "{s}"),
             other => write!(f, "{}", other.inspect()),
-        }
-    }
-}
-
-impl Value {
-    /// `Display`-style conversion that stops once the output exceeds
-    /// `max_bytes`. Used by `to_s` / `"#{}"` / `raise` / `Array#join` so an
-    /// oversized value never allocates its full inflated representation.
-    pub fn display_bounded(&self, max_bytes: usize) -> Result<String, usize> {
-        match self {
-            Value::Str(s) if s.len() > max_bytes => Err(max_bytes),
-            Value::Str(s) => Ok(s.to_string()),
-            other => other.inspect_bounded(max_bytes),
-        }
-    }
-
-    /// Append `display_bounded` output to `out`, propagating the budget.
-    pub fn write_display_bounded(&self, out: &mut String, max_bytes: usize) -> Result<(), usize> {
-        match self {
-            Value::Str(s) => {
-                if out.len().saturating_add(s.len()) > max_bytes {
-                    return Err(max_bytes);
-                }
-                out.push_str(s);
-                Ok(())
-            }
-            other => {
-                let remaining = max_bytes.saturating_sub(out.len());
-                let s = other.inspect_bounded(remaining).map_err(|_| max_bytes)?;
-                if out.len().saturating_add(s.len()) > max_bytes {
-                    return Err(max_bytes);
-                }
-                out.push_str(&s);
-                Ok(())
-            }
         }
     }
 }

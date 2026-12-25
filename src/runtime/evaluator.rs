@@ -62,7 +62,7 @@ use crate::runtime::contract::{
 use crate::runtime::error::RuntimeError;
 use crate::runtime::methods::{eval_method_call, method_call_label, method_contract};
 use crate::services::ServiceAccess;
-use crate::value::{self, BuiltinModule, UserFunc};
+use crate::value::{self, BuiltinModule, LimitedText, UserFunc};
 
 use super::state::RuntimeState;
 use super::*;
@@ -537,10 +537,9 @@ impl Evaluator<'_> {
 
     /// `to_s` of `value`, within the string limit.
     pub(super) fn display(&self, value: &Value) -> Result<String, BudgetError> {
-        let max = self.limits.max_string_bytes.unwrap_or(usize::MAX);
-        value
-            .display_bounded(max)
-            .map_err(|limit| BudgetError::new(format!("string size limit exceeded (max {limit})")))
+        let mut text = LimitedText::new(self.limits.max_string_bytes);
+        text.push(value)?;
+        Ok(text.into_string())
     }
 
     /// Validate that a staged write carries only document-representable
@@ -679,33 +678,20 @@ impl Evaluator<'_> {
         let ExprKind::StrInterp(pieces) = &expr.kind else {
             unreachable!()
         };
-        let mut out = String::new();
+        let mut text = LimitedText::new(self.limits.max_string_bytes);
         for piece in pieces {
             match piece {
-                StrPiece::Lit(s) => {
-                    if let Some(max) = self.limits.max_string_bytes {
-                        if out.len().saturating_add(s.len()) > max {
-                            return Err(BudgetError::new(format!(
-                                "string size limit exceeded (max {max})"
-                            ))
-                            .into());
-                        }
-                    }
-                    out.push_str(s);
-                }
+                StrPiece::Lit(literal) => text.push_str(literal)?,
                 StrPiece::Expr(e) => {
                     let v = match self.eval_expr(e)? {
                         ExecFlow::Value(v) => v,
                         flow @ ExecFlow::Return(_) => return Ok(flow),
                     };
-                    let max = self.limits.max_string_bytes.unwrap_or(usize::MAX);
-                    v.write_display_bounded(&mut out, max).map_err(|limit| {
-                        BudgetError::new(format!("string size limit exceeded (max {limit})"))
-                    })?;
+                    text.push(&v)?;
                 }
             }
         }
-        Ok(ExecFlow::Value(Value::from(out)))
+        Ok(ExecFlow::Value(Value::from(text.into_string())))
     }
 
     fn eval_binary_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
