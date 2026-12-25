@@ -42,7 +42,6 @@ pub enum RuntimeError {
         max: usize,
         actual: usize,
     },
-    UnsupportedMethodReceiver,
     UnknownMethod {
         receiver: String,
         name: String,
@@ -121,7 +120,6 @@ impl fmt::Display for RuntimeError {
                     )
                 }
             },
-            Self::UnsupportedMethodReceiver => write!(f, "unsupported method receiver"),
             Self::UnknownMethod { receiver, name } => {
                 write!(f, "unknown {receiver} method: {name}")
             }

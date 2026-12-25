@@ -5,7 +5,6 @@ use crate::firestore::{
     normalize_query_field_path, validate_query_filter, QueryCandidates, QueryResultLimitExceeded,
 };
 use crate::runtime::contract::CallContract;
-use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::Evaluator;
 use crate::runtime::{backend_err, expect_int, expect_string, reject_non_document_value, wrap_doc};
 use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, Value};
@@ -83,11 +82,7 @@ pub fn eval_query_method(
             rt.check_value(&result)?;
             Ok(result)
         }
-        _ => Err(RuntimeError::UnknownMethod {
-            receiver: "query".to_string(),
-            name: name.to_string(),
-        }
-        .into()),
+        _ => unreachable!("no contract for {name}"),
     }
 }
 

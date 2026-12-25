@@ -1,6 +1,5 @@
 use std::error::Error;
 
-use crate::auth::AuthSession;
 use crate::error::BudgetError;
 use crate::runtime::contract::CallContract;
 use crate::runtime::error::RuntimeError;
@@ -38,11 +37,7 @@ pub fn eval_timestamp_method(
             check_timestamp_range(seconds)?;
             Ok(ExecFlow::Value(Value::Timestamp(Timestamp { seconds })))
         }
-        _ => Err(RuntimeError::UnknownMethod {
-            receiver: "timestamp".to_string(),
-            name: name.to_string(),
-        }
-        .into()),
+        _ => unreachable!("no contract for {name}"),
     }
 }
 
@@ -50,7 +45,6 @@ pub fn eval_bytes_method(
     rt: &mut Evaluator<'_>,
     bytes: &[u8],
     name: &str,
-    _args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
         "len" => Ok(ExecFlow::Value(Value::Int(bytes.len() as i64))),
@@ -72,22 +66,6 @@ pub fn eval_bytes_method(
                 bytes.iter().map(|b| Value::Int(i64::from(*b))).collect(),
             )))
         }
-        _ => Err(RuntimeError::UnknownMethod {
-            receiver: "bytes".to_string(),
-            name: name.to_string(),
-        }
-        .into()),
+        _ => unreachable!("no contract for {name}"),
     }
-}
-
-pub fn eval_auth_session_method(
-    _session: &AuthSession,
-    name: &str,
-    _args: Vec<Value>,
-) -> Result<ExecFlow, Box<dyn Error>> {
-    Err(RuntimeError::UnknownMethod {
-        receiver: "auth session".to_string(),
-        name: name.to_string(),
-    }
-    .into())
 }
