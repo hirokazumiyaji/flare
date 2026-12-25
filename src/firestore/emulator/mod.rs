@@ -19,7 +19,6 @@ use gcloud_sdk::google::firestore::v1::{
 };
 use gcloud_sdk::tonic::{Code, Request};
 
-use super::plan::WritePlan;
 use super::{Firestore, QueryCandidates, WriteOp};
 use crate::domain::accounting::TreeBudget;
 use crate::domain::paths::DocumentPath;
@@ -300,7 +299,7 @@ impl FirestoreEmulator {
         self.client.operation_timeout
     }
 
-    /// Check the writes of one commit and encode them.
+    /// Encode the writes of one commit.
     ///
     /// The Firestore emulator replaces a non-Map intermediate value with a Map,
     /// while the in-memory backend rejects it (spec §6). The adapter therefore
@@ -308,17 +307,13 @@ impl FirestoreEmulator {
     /// transaction, and the transaction snapshot inside one. Documents that no
     /// write needs to inspect are never read.
     fn prepare_writes(&self, writes: Vec<WriteOp>) -> Result<Vec<Write>, Box<dyn Error>> {
-        let plans: Vec<_> = writes
-            .into_iter()
-            .map(WritePlan::new)
-            .collect::<Result<_, _>>()?;
-        let sdk_writes = plans
+        let sdk_writes = writes
             .iter()
-            .map(|plan| {
-                writes::build_write(&self.client.project_id, plan, self.value_limits.max_depth)
+            .map(|write| {
+                writes::build_write(&self.client.project_id, write, self.value_limits.max_depth)
             })
             .collect::<Result<_, _>>()?;
-        writes::validate_write_plans(&plans, |path| {
+        writes::check_intermediate_fields(&writes, |path| {
             let document = if self.transaction_id.is_some() {
                 self.transaction_get(path)?
             } else {

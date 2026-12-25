@@ -35,19 +35,26 @@ pub(crate) fn record_bytes(lengths: impl IntoIterator<Item = usize>) -> usize {
 /// Estimated heap bytes of the document `fields` stored at `path`.
 pub(crate) fn document_bytes(path: &str, fields: &BTreeMap<String, Value>) -> usize {
     let names = fields.keys().map(String::len);
-    let mut total = record_bytes(names.chain([path.len()]));
-    for field in fields.values() {
-        for_each_value(field, |value| {
-            let content = match value {
-                Value::Map(map) => {
-                    record_bytes(map.keys().map(String::len)).saturating_add(SHARED_BYTES)
-                }
-                Value::Array(_) | Value::ArrayUnion(_) | Value::ArrayRemove(_) => SHARED_BYTES,
-                other => Measure::of_node(other).cost.bytes,
-            };
-            total = total.saturating_add(SLOT_BYTES).saturating_add(content);
-        });
-    }
+    let values = fields.values().map(value_bytes);
+    values.fold(
+        record_bytes(names.chain([path.len()])),
+        usize::saturating_add,
+    )
+}
+
+/// Estimated heap bytes of a value and of all that is in it.
+pub(crate) fn value_bytes(value: &Value) -> usize {
+    let mut total = 0usize;
+    for_each_value(value, |value| {
+        let content = match value {
+            Value::Map(map) => {
+                record_bytes(map.keys().map(String::len)).saturating_add(SHARED_BYTES)
+            }
+            Value::Array(_) | Value::ArrayUnion(_) | Value::ArrayRemove(_) => SHARED_BYTES,
+            other => Measure::of_node(other).cost.bytes,
+        };
+        total = total.saturating_add(SLOT_BYTES).saturating_add(content);
+    });
     total
 }
 

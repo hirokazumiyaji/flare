@@ -16,8 +16,8 @@ use super::client;
 use super::codec::encode_fields_bounded;
 use super::path::document_name;
 use crate::domain::paths::{quote_field_name, DocumentPath};
-use crate::firestore::plan::{Change, WritePlan};
-use crate::firestore::{insert_at_field_path, Transform, WriteValues};
+use crate::firestore::plan::Change;
+use crate::firestore::{insert_at_field_path, Transform, WriteOp, WriteValues};
 use crate::value::{Timestamp, Value};
 
 pub(super) fn commit_writes(
@@ -116,8 +116,8 @@ fn write_target(write: &Write) -> Option<String> {
 /// `read` は検証に対象 document が必要になったときだけ呼ばれる。同じ
 /// batch / transaction commit 内の後続 write は、先行 write の結果に対して
 /// 検証する。
-pub(super) fn validate_write_plans<F>(
-    plans: &[WritePlan],
+pub(super) fn check_intermediate_fields<F>(
+    writes: &[WriteOp],
     mut read: F,
 ) -> Result<(), Box<dyn Error>>
 where
@@ -125,53 +125,46 @@ where
 {
     // dotted field path が 1 つもなければ中間 Map の判定は不要なので、
     // 余計な read RPC を発行しない。
-    if !plans.iter().any(uses_field_paths) {
+    if !writes.iter().any(uses_field_paths) {
         return Ok(());
     }
 
     // document path → projected state (`None` は存在しない)。
     let mut projected: BTreeMap<&DocumentPath, Option<BTreeMap<String, Value>>> = BTreeMap::new();
-    for plan in plans {
-        let current = match projected.remove(&plan.path) {
+    for write in writes {
+        let current = match projected.remove(&write.path) {
             Some(state) => state,
-            None if matches!(plan.change, Change::Merge { .. }) => read(&plan.path)?,
+            None if matches!(write.change, Change::Merge { .. }) => read(&write.path)?,
             None => None,
         };
         // The server sets the time. Here it only has to be a Timestamp.
-        let next = plan.apply(current.as_ref(), &mut || Ok(Timestamp { seconds: 0 }))?;
-        projected.insert(&plan.path, next);
+        let next = write.apply(current.as_ref(), || Ok(Timestamp { seconds: 0 }))?;
+        projected.insert(&write.path, next);
     }
     Ok(())
 }
 
 /// 中間フィールドを持つ (dotted) field path を含むか。
-fn uses_field_paths(plan: &WritePlan) -> bool {
-    match &plan.change {
-        Change::Merge { values, .. } => {
-            let transformed = values.transforms.iter().map(|(path, _)| path);
-            let mut paths = values
-                .plain
-                .keys()
-                .chain(&values.deletes)
-                .chain(transformed);
-            paths.any(|path| path.contains('.'))
-        }
+fn uses_field_paths(write: &WriteOp) -> bool {
+    match &write.change {
+        Change::Merge { values, .. } => values.keys().any(|path| path.contains('.')),
         Change::Replace(_) | Change::Delete => false,
     }
 }
 
 pub(super) fn build_write(
     project_id: &str,
-    plan: &WritePlan,
+    write: &WriteOp,
     max_value_depth: usize,
 ) -> Result<Write, Box<dyn Error>> {
-    match &plan.change {
+    match &write.change {
         Change::Delete => Ok(Write {
             update_mask: None,
             update_transforms: vec![],
             current_document: None,
             operation: Some(write::Operation::Delete(document_name(
-                project_id, &plan.path,
+                project_id,
+                &write.path,
             ))),
         }),
         Change::Replace(values) => {
@@ -193,16 +186,20 @@ pub(super) fn build_write(
                 )?,
                 current_document: None,
                 operation: Some(write::Operation::Update(Document {
-                    name: document_name(project_id, &plan.path),
+                    name: document_name(project_id, &write.path),
                     fields,
                     create_time: None,
                     update_time: None,
                 })),
             })
         }
-        Change::Merge { values, must_exist } => {
-            build_masked_write(project_id, &plan.path, values, *must_exist, max_value_depth)
-        }
+        Change::Merge { values, must_exist } => build_masked_write(
+            project_id,
+            &write.path,
+            values,
+            *must_exist,
+            max_value_depth,
+        ),
     }
 }
 
@@ -323,7 +320,6 @@ fn encode_field_transform(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::firestore::WriteOp;
     use crate::limits::DEFAULT_MAX_VALUE_DEPTH;
 
     type Fields = BTreeMap<String, Value>;
@@ -353,8 +349,7 @@ mod tests {
     }
 
     fn encode(write: WriteOp) -> Write {
-        let plan = WritePlan::new(write).unwrap();
-        build_write("p", &plan, DEFAULT_MAX_VALUE_DEPTH).unwrap()
+        build_write("p", &write, DEFAULT_MAX_VALUE_DEPTH).unwrap()
     }
 
     #[test]
@@ -479,8 +474,8 @@ mod tests {
         for _ in 0..20 {
             value = fields([("n", value)]).into();
         }
-        let plan = WritePlan::new(set([("v", value)])).unwrap();
-        let error = build_write("p", &plan, 4).unwrap_err().to_string();
+        let write = set([("v", value)]);
+        let error = build_write("p", &write, 4).unwrap_err().to_string();
         assert!(error.contains("value nesting limit exceeded"), "{error}");
     }
 
@@ -510,10 +505,8 @@ mod tests {
     /// Checks a commit of `writes` to a document with the fields `current`, and
     /// counts how often it is read.
     fn check(writes: Vec<WriteOp>, current: Option<Fields>) -> (Result<(), String>, usize) {
-        let plans = writes.into_iter().map(WritePlan::new);
-        let plans: Vec<_> = plans.collect::<Result<_, _>>().unwrap();
         let mut reads = 0;
-        let result = validate_write_plans(&plans, |_| {
+        let result = check_intermediate_fields(&writes, |_| {
             reads += 1;
             Ok(current.clone())
         });

@@ -4,11 +4,12 @@
 //! `Runtime` kind and a source position -- never a panic, a stack overflow, or
 //! a hang.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use flare::firestore::{Firestore, QueryCandidates, WriteOp};
 use flare::runtime::Runtime;
-use flare::value::QueryRef;
+use flare::value::{QueryRef, Timestamp};
 use flare::{DocumentPath, ErrorKind, FlareError, InMemoryFirestore, RuntimeLimits, Value};
 
 fn runtime_with(limits: RuntimeLimits) -> Runtime<InMemoryFirestore> {
@@ -944,36 +945,31 @@ fn external_asts_are_depth_checked_before_evaluation() {
 /// succeeds, so a post-write deadline check would report a persistent write as
 /// a timeout.
 struct SlowSuccessfulWrite {
-    stored: std::collections::BTreeMap<DocumentPath, Value>,
+    stored: BTreeMap<DocumentPath, BTreeMap<String, Value>>,
 }
 
 impl SlowSuccessfulWrite {
     fn new() -> Self {
         Self {
-            stored: std::collections::BTreeMap::new(),
+            stored: BTreeMap::new(),
         }
     }
 }
 
 impl Firestore for SlowSuccessfulWrite {
     fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn std::error::Error>> {
-        Ok(self.stored.get(path).cloned())
+        Ok(self.stored.get(path).cloned().map(Value::from))
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(Duration::from_millis(30));
-        for op in writes {
-            match op {
-                WriteOp::Set { path, data, .. } => {
-                    self.stored.insert(path, Value::from(data));
-                }
-                WriteOp::Update { path, data, .. } => {
-                    self.stored.insert(path, Value::from(data));
-                }
-                WriteOp::Delete { path } => {
-                    self.stored.remove(&path);
-                }
-            }
+        for write in writes {
+            let current = self.stored.get(write.path());
+            let now = || Ok(Timestamp { seconds: 0 });
+            match write.apply(current, now)? {
+                Some(document) => self.stored.insert(write.path().clone(), document),
+                None => self.stored.remove(write.path()),
+            };
         }
         Ok(())
     }
