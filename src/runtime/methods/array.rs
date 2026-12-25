@@ -326,8 +326,7 @@ pub fn eval_array_method(
             Ok(ExecFlow::Value(Value::Nil))
         }
         "contains" => {
-            let target = args.first().ok_or("contains requires 1 argument")?;
-            let found = items.iter().any(|item| item == target);
+            let found = items.contains(&args[0]);
             Ok(ExecFlow::Value(Value::Bool(found)))
         }
         "join" => {

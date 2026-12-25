@@ -25,11 +25,11 @@ pub fn eval_query_method(
     rt: &mut Evaluator<'_>,
     mut query: QueryRef,
     name: &str,
-    mut args: Vec<Value>,
+    args: Vec<Value>,
 ) -> Result<Value, Box<dyn Error>> {
     match name {
         "where" => {
-            let value = args.pop().ok_or("where requires value")?;
+            let value = args[2].clone();
             // Field path は正規化してから保存する。in-memory の lookup と
             // emulator の wire 表現が同じ spelling を共有する。
             let field = normalize_query_field_path(expect_string(args.first())?)?;
