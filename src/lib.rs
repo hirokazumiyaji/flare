@@ -55,9 +55,9 @@ pub use limits::{
 #[cfg(feature = "cli")]
 pub use repl::ReplOptions;
 pub use storage::{
-    parse_http_response, parse_http_response_with_limit, HttpStorageTransport, InMemoryStorage,
-    Storage, StorageEmulator, StorageError, StorageErrorKind, StorageMetadata, StorageRequest,
-    StorageResponse, StorageTransport, UnavailableStorage,
+    HttpStorageTransport, InMemoryStorage, Storage, StorageEmulator, StorageError,
+    StorageErrorKind, StorageMetadata, StorageRequest, StorageResponse, StorageTransport,
+    UnavailableStorage,
 };
 pub use value::{
     drop_value_iteratively, validate_value_depth, validate_value_limits,

@@ -5,8 +5,7 @@ mod memory;
 mod unavailable;
 
 pub use emulator::{
-    parse_http_response, parse_http_response_with_limit, HttpStorageTransport, StorageEmulator,
-    StorageRequest, StorageResponse, StorageTransport,
+    HttpStorageTransport, StorageEmulator, StorageRequest, StorageResponse, StorageTransport,
 };
 pub use memory::InMemoryStorage;
 pub use unavailable::UnavailableStorage;
