@@ -218,7 +218,7 @@ mod tests {
     use crate::auth::AuthUser;
     use crate::value::{
         validate_value_limits_with_bytes, CollectionGroupRef, CollectionRef, Direction, DocRef,
-        QueryFilter, QueryOp, QueryRef, Timestamp,
+        QueryFilter, QueryOp, QueryRef, Shared, Timestamp,
     };
     use proptest::collection::{btree_map, vec};
     use proptest::prelude::*;
@@ -270,10 +270,10 @@ mod tests {
         ];
         leaf.prop_recursive(4, 48, 6, |inner| {
             prop_oneof![
-                vec(inner.clone(), 0..6).prop_map(Value::Array),
-                vec(inner.clone(), 0..6).prop_map(Value::ArrayUnion),
-                vec(inner.clone(), 0..6).prop_map(Value::ArrayRemove),
-                btree_map(arb_text(), inner.clone(), 0..6).prop_map(Value::Map),
+                vec(inner.clone(), 0..6).prop_map(Value::from),
+                vec(inner.clone(), 0..6).prop_map(|items| Value::ArrayUnion(items.into())),
+                vec(inner.clone(), 0..6).prop_map(|items| Value::ArrayRemove(items.into())),
+                btree_map(arb_text(), inner.clone(), 0..6).prop_map(Value::from),
                 (
                     arb_text(),
                     any::<bool>(),
@@ -281,7 +281,7 @@ mod tests {
                     vec(arb_text(), 0..4),
                 )
                     .prop_map(|(source, grouped, filters, order_by)| {
-                        Value::QueryRef(Box::new(QueryRef {
+                        Value::QueryRef(Shared::from(QueryRef {
                             source: if grouped {
                                 QuerySource::CollectionGroup(source)
                             } else {

@@ -41,16 +41,16 @@ fn arb_value() -> impl Strategy<Value = Value> {
         |inner| {
             prop_oneof![
                 prop::collection::btree_map(arb_field_name(), inner.clone(), 0..8)
-                    .prop_map(Value::Map),
+                    .prop_map(Value::from),
                 prop::collection::vec(
                     prop_oneof![
                         arb_leaf_value(),
                         prop::collection::btree_map(arb_field_name(), inner, 0..8)
-                            .prop_map(Value::Map)
+                            .prop_map(Value::from)
                     ],
                     0..8
                 )
-                .prop_map(Value::Array),
+                .prop_map(Value::from),
             ]
         },
     )

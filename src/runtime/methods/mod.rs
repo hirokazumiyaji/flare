@@ -249,20 +249,18 @@ fn eval_method_call_unchecked(
             })))
         }
         Value::CollectionRef(collection) => {
-            query::eval_query_method(rt, Box::new(collection.to_query()), name, args)
-                .map(ExecFlow::Value)
+            query::eval_query_method(rt, collection.to_query(), name, args).map(ExecFlow::Value)
         }
         Value::CollectionGroupRef(group) => {
-            query::eval_query_method(rt, Box::new(group.to_query()), name, args)
-                .map(ExecFlow::Value)
+            query::eval_query_method(rt, group.to_query(), name, args).map(ExecFlow::Value)
         }
         Value::QueryRef(query) => {
-            query::eval_query_method(rt, query, name, args).map(ExecFlow::Value)
+            query::eval_query_method(rt, query.into_inner(), name, args).map(ExecFlow::Value)
         }
-        Value::Array(items) => array::eval_array_method(rt, items, name, args, block),
+        Value::Array(items) => array::eval_array_method(rt, &items, name, args, block),
         Value::Timestamp(ts) => misc::eval_timestamp_method(ts, name, args),
         Value::Bytes(bytes) => misc::eval_bytes_method(rt, bytes, name, args),
-        Value::Map(map) => map::eval_map_method(map, name, args),
+        Value::Map(map) => map::eval_map_method(&map, name, args),
         Value::Str(s) => string::eval_string_method(rt, s, name, args),
         Value::AuthSession(ref session) => misc::eval_auth_session_method(session, name, args),
         Value::Int(n) => int::eval_int_method(rt, n, name, args, block),

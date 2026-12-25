@@ -1118,7 +1118,7 @@ fn expand_merge_set_into(
                 Value::Map(m) => m,
                 _ => unreachable!(),
             };
-            for (child_key, child_value) in map {
+            for (child_key, child_value) in map.into_inner() {
                 if !is_simple_field_name(&child_key) {
                     return Err(format!(
                         "invalid field path: {path}.{child_key} (segment {child_key:?} must match [A-Za-z_][A-Za-z0-9_]*)"
@@ -1225,7 +1225,7 @@ pub(crate) fn insert_at_field_path(
             current.insert((*segment).to_string(), Value::from(BTreeMap::new()));
         }
         current = match current.get_mut(*segment).expect("just inserted or present") {
-            Value::Map(inner) => inner,
+            Value::Map(inner) => inner.make_mut(),
             _ => {
                 return Err(
                     format!("cannot update field path: field {segment:?} is not a map").into(),
@@ -1252,7 +1252,7 @@ pub(crate) fn remove_at_field_path(
     }
     match map.get_mut(*first) {
         None => Ok(()),
-        Some(Value::Map(inner)) => remove_at_field_path(inner, rest),
+        Some(Value::Map(inner)) => remove_at_field_path(inner.make_mut(), rest),
         Some(_) => Err(format!("cannot update field path: field {first:?} is not a map").into()),
     }
 }
@@ -1931,7 +1931,7 @@ mod tests {
         // 直接保持するため許可する(emulator の write codec が拒否する)。
         let fields = BTreeMap::from([(
             "values".to_string(),
-            Value::ArrayRemove(vec![Value::Opaque("Double(1.5)".to_string())]),
+            Value::ArrayRemove(vec![Value::Opaque("Double(1.5)".to_string())].into()),
         )]);
         let err = validate_firestore_fields(&fields).unwrap_err();
         assert!(
@@ -1940,15 +1940,18 @@ mod tests {
         );
         let fields = BTreeMap::from([(
             "values".to_string(),
-            Value::ArrayUnion(vec![Value::DocRef(crate::value::DocRef {
-                path: "users/1".to_string(),
-            })]),
+            Value::ArrayUnion(
+                vec![Value::DocRef(crate::value::DocRef {
+                    path: "users/1".to_string(),
+                })]
+                .into(),
+            ),
         )]);
         assert!(validate_firestore_fields(&fields).is_ok());
         // Bytes は第一級の保存可能値。transform 要素でも許可する。
         let fields = BTreeMap::from([(
             "values".to_string(),
-            Value::ArrayUnion(vec![Value::Bytes(vec![1, 2])]),
+            Value::ArrayUnion(vec![Value::Bytes(vec![1, 2])].into()),
         )]);
         assert!(validate_firestore_fields(&fields).is_ok());
     }
@@ -1966,17 +1969,20 @@ mod tests {
     fn transform_arguments_use_array_aware_validation() {
         let fields = BTreeMap::from([(
             "values".to_string(),
-            Value::ArrayUnion(vec![Value::from(vec![Value::Int(1)])]),
+            Value::ArrayUnion(vec![Value::from(vec![Value::Int(1)])].into()),
         )]);
         let err = validate_firestore_fields(&fields).unwrap_err();
         assert!(format!("{err}").contains("Nested arrays"), "{err}");
 
         let valid = BTreeMap::from([(
             "values".to_string(),
-            Value::ArrayUnion(vec![Value::from(BTreeMap::from([(
-                "items".to_string(),
-                Value::from(vec![Value::Int(1)]),
-            )]))]),
+            Value::ArrayUnion(
+                vec![Value::from(BTreeMap::from([(
+                    "items".to_string(),
+                    Value::from(vec![Value::Int(1)]),
+                )]))]
+                .into(),
+            ),
         )]);
         assert!(validate_firestore_fields(&valid).is_ok());
     }

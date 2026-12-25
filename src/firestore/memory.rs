@@ -493,19 +493,19 @@ fn apply_update_map(
         let resolved = match v {
             Value::ArrayUnion(values) => {
                 let mut arr = match base {
-                    Some(Value::Array(a)) => a.clone(),
+                    Some(Value::Array(a)) => a.to_vec(),
                     _ => vec![],
                 };
-                for item in values {
-                    if !arr.contains(&item) {
-                        arr.push(item);
+                for item in &values {
+                    if !arr.contains(item) {
+                        arr.push(item.clone());
                     }
                 }
                 Value::from(arr)
             }
             Value::ArrayRemove(values) => {
                 let arr = match base {
-                    Some(Value::Array(a)) => a.clone(),
+                    Some(Value::Array(a)) => a.to_vec(),
                     _ => vec![],
                 };
                 Value::Array(arr.into_iter().filter(|v| !values.contains(v)).collect())
@@ -541,19 +541,19 @@ fn resolve_sentinel_map(
         let resolved = match v {
             Value::ArrayUnion(values) => {
                 let mut arr = match base() {
-                    Some(Value::Array(a)) => a.clone(),
+                    Some(Value::Array(a)) => a.to_vec(),
                     _ => vec![],
                 };
-                for item in values {
-                    if !arr.contains(&item) {
-                        arr.push(item);
+                for item in &values {
+                    if !arr.contains(item) {
+                        arr.push(item.clone());
                     }
                 }
                 Value::from(arr)
             }
             Value::ArrayRemove(values) => {
                 let arr = match base() {
-                    Some(Value::Array(a)) => a.clone(),
+                    Some(Value::Array(a)) => a.to_vec(),
                     _ => vec![],
                 };
                 Value::Array(arr.into_iter().filter(|v| !values.contains(v)).collect())

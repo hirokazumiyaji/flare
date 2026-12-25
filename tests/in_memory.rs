@@ -1298,6 +1298,47 @@ fn array_index_conversion_is_checked_at_integer_boundaries() {
     }
 }
 
+/// #568: every read of a variable used to copy the whole value, so a loop over
+/// a large one took quadratic time.
+#[test]
+fn a_value_is_never_copied_on_its_way_through_a_script() {
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    rt.set_repl_mode(true);
+    rt.run(
+        r#"
+fn same(x) { x }
+fn first_of(x, y = nil) { x }
+array = [1, 2, 3]
+map = {k: 1}
+"#,
+    )
+    .unwrap();
+    let mut address = |script: &str| match rt.run(script).unwrap() {
+        Value::Array(items) => items.as_ptr() as usize,
+        Value::Map(map) => &map["k"] as *const Value as usize,
+        other => panic!("{script}: {other:?}"),
+    };
+    for name in ["array", "map"] {
+        let original = address(name);
+        for script in [
+            format!("copy_of_{name} = {name}"),
+            format!("copy_of_{name}"),
+            format!("same({name})"),
+            format!("first_of({name})"),
+            format!("first_of(y: 1, x: {name})"),
+            format!("[{name}][0]"),
+            format!("[{name}].last()"),
+            format!("{{a: {name}}}.a"),
+            format!("[{name}].map {{ |x| x }}[0]"),
+            format!("[{name}].filter {{ |x| x == {name} }}[0]"),
+            format!("nil || {name}"),
+            format!("if true {{ {name} }}"),
+        ] {
+            assert_eq!(address(&script), original, "{script}");
+        }
+    }
+}
+
 #[test]
 fn index_type_mismatch_is_an_error() {
     let err = run_script("[1, 2][\"a\"]").unwrap_err();
