@@ -6,8 +6,8 @@ use std::error::Error;
 
 use granit_parser::{Event, Parser, ScalarStyle, StrInput, Tag};
 
-use super::super::codecs::ParseBudget;
-use super::{not_an_integer, resolve};
+use super::super::codecs::{not_an_integer, ParseBudget};
+use super::resolve;
 use crate::ast::Block;
 use crate::error::BudgetError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
