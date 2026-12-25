@@ -86,10 +86,6 @@ impl AuthError {
             Self::InvalidResponse(_) => AuthErrorKind::InvalidResponse,
         }
     }
-
-    pub fn is(&self, kind: AuthErrorKind) -> bool {
-        self.kind() == kind
-    }
 }
 
 impl fmt::Display for AuthError {
@@ -349,16 +345,18 @@ const MAX_PASSWORD_CHARS: usize = 4096;
 
 pub fn validate_email(email: &str) -> Result<String, AuthError> {
     let email = email.trim();
-    if email.is_empty() || email.len() > MAX_EMAIL_BYTES || email.chars().any(char::is_whitespace) {
-        return Err(AuthError::InvalidEmail);
+    match email.split_once('@') {
+        Some((local, domain))
+            if !local.is_empty()
+                && domain.contains('.')
+                && !domain.contains('@')
+                && !email.contains(char::is_whitespace)
+                && email.len() <= MAX_EMAIL_BYTES =>
+        {
+            Ok(email.to_lowercase())
+        }
+        _ => Err(AuthError::InvalidEmail),
     }
-    let mut parts = email.split('@');
-    let local = parts.next().unwrap_or_default();
-    let domain = parts.next().unwrap_or_default();
-    if local.is_empty() || domain.is_empty() || parts.next().is_some() || !domain.contains('.') {
-        return Err(AuthError::InvalidEmail);
-    }
-    Ok(email.to_lowercase())
 }
 
 pub fn validate_password(password: &str) -> Result<(), AuthError> {

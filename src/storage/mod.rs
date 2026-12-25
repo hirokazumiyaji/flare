@@ -340,32 +340,22 @@ macro_rules! forward {
 forward!(Box<T>);
 forward!(&mut T);
 
-/// Content types are kept deliberately small and deterministic for MVP. A
-/// media type may include parameters (`; charset=utf-8`); the essence and
-/// control characters are validated, while optional parameter whitespace is
-/// allowed.
+/// A media type such as `image/png`, with at most one parameter, such as
+/// `text/plain; charset=utf-8`. Nobody checks what the parameter says.
 pub fn validate_content_type(content_type: &str) -> Result<(), Box<dyn Error>> {
-    let trimmed = content_type.trim();
-    if trimmed.is_empty() {
-        return Err(StorageError::invalid_content_type(content_type).into());
-    }
-    if content_type != trimmed || !trimmed.is_ascii() || trimmed.chars().any(|c| c.is_control()) {
-        return Err(StorageError::invalid_content_type(content_type).into());
-    }
-    let Some((essence, parameters)) = trimmed.split_once(';') else {
-        if !trimmed.chars().any(char::is_whitespace) && is_media_essence(trimmed) {
-            return Ok(());
+    let valid = match content_type.split_once(';') {
+        None => is_media_essence(content_type),
+        Some((essence, parameter)) => {
+            is_media_essence(essence)
+                && !parameter.trim().is_empty()
+                && parameter.trim_end() == parameter
+                && !parameter.contains(|c: char| c == ';' || c.is_control() || !c.is_ascii())
         }
-        return Err(StorageError::invalid_content_type(content_type).into());
     };
-    if essence.chars().any(char::is_whitespace)
-        || !is_media_essence(essence)
-        || parameters.trim().is_empty()
-        || parameters.contains(';')
-    {
-        return Err(StorageError::invalid_content_type(content_type).into());
+    match valid {
+        true => Ok(()),
+        false => Err(StorageError::invalid_content_type(content_type).into()),
     }
-    Ok(())
 }
 
 /// A media-type essence is exactly one `type/subtype` pair whose parts are

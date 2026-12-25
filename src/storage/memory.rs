@@ -93,18 +93,6 @@ impl Storage for InMemoryStorage {
     }
 }
 
-impl InMemoryStorage {
-    /// Number of stored objects. This is useful for tests but is not exposed
-    /// as a script API (listing is outside the MVP).
-    pub fn len(&self) -> usize {
-        self.objects.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.objects.is_empty()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,7 +117,7 @@ mod tests {
             metadata
         );
         storage.delete(&at("avatars/alice.bin")).unwrap();
-        assert!(storage.is_empty());
+        assert!(storage.objects.is_empty());
     }
 
     #[test]
@@ -177,6 +165,6 @@ mod tests {
             format!("{err}").contains("invalid storage content type"),
             "{err}"
         );
-        assert!(storage.is_empty());
+        assert!(storage.objects.is_empty());
     }
 }

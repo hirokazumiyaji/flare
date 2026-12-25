@@ -222,10 +222,6 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         self.state.repl_mode = enabled;
     }
 
-    pub fn repl_mode(&self) -> bool {
-        self.state.repl_mode
-    }
-
     /// Whether the last `run` called a function or method that takes a password,
     /// going by its name. The REPL then leaves its input out of the history,
     /// because a function can hide such a call.
@@ -440,8 +436,7 @@ pub(crate) fn eval_binary(l: Value, op: BinOp, r: Value) -> Result<Value, Box<dy
                 (BinOp::Gt, Some(ordering)) => Ok(Value::Bool(ordering.is_gt())),
                 (BinOp::Ge, Some(ordering)) => Ok(Value::Bool(ordering.is_ge())),
                 _ => Err(format!(
-                    "unsupported operands for {}: {} and {}",
-                    op.symbol(),
+                    "unsupported operands for {op}: {} and {}",
                     l.type_name(),
                     r.type_name()
                 )

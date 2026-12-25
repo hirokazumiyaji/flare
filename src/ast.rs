@@ -109,26 +109,6 @@ pub enum BinOp {
     Or,
 }
 
-impl BinOp {
-    pub(crate) fn symbol(self) -> &'static str {
-        match self {
-            Self::Add => "+",
-            Self::Sub => "-",
-            Self::Mul => "*",
-            Self::Div => "/",
-            Self::Rem => "%",
-            Self::Eq => "==",
-            Self::Ne => "!=",
-            Self::Gt => ">",
-            Self::Lt => "<",
-            Self::Ge => ">=",
-            Self::Le => "<=",
-            Self::And => "&&",
-            Self::Or => "||",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnOp {
     Not,
@@ -188,16 +168,6 @@ impl fmt::Display for BinOp {
             Self::Le => "<=",
             Self::And => "&&",
             Self::Or => "||",
-        };
-        write!(f, "{s}")
-    }
-}
-
-impl fmt::Display for UnOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Not => "!",
-            Self::Neg => "-",
         };
         write!(f, "{s}")
     }
