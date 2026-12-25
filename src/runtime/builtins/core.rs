@@ -2,7 +2,7 @@ use std::error::Error;
 use std::io::Write;
 
 use crate::ast::Block;
-use crate::error::{check_limit, BudgetError, UserRaisedError};
+use crate::error::{check_limit, UserRaisedError};
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::{
     expect_array, expect_int, parse_timestamp_arg, BYTES_ELEMENT_ERR, BYTES_USAGE,
@@ -47,11 +47,7 @@ pub fn builtin_inspect(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = &args[0];
-    let max = rt.limits.max_string_bytes.unwrap_or(usize::MAX);
-    let s = val
-        .inspect_bounded(max)
-        .map_err(|limit| BudgetError::new(format!("string size limit exceeded (max {limit})")))?;
-    let res = Value::from(s);
+    let res = Value::from(val.inspect_within(rt.limits.max_string_bytes)?);
     rt.check_value(&res)?;
     Ok(ExecFlow::Value(res))
 }

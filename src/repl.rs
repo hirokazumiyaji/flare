@@ -11,7 +11,7 @@ use rustyline::history::FileHistory;
 use rustyline::validate::Validator;
 use rustyline::{Config, Context, Editor, Helper};
 
-use crate::error::{BudgetError, Span};
+use crate::error::Span;
 use crate::firestore::Firestore;
 use crate::lexer::{lex_spanned_with_limits, Token};
 use crate::limits::ParserLimits;
@@ -564,12 +564,9 @@ fn format_result<F: Firestore, S: Storage>(
     rt: &Runtime<F, S>,
     value: &Value,
 ) -> Result<String, Box<dyn Error>> {
-    let max_bytes = rt.limits().max_string_bytes.unwrap_or(usize::MAX);
-    value.inspect_bounded(max_bytes).map_err(|limit| {
-        BudgetError::new(format!("string size limit exceeded (max {limit})"))
-            .with_span(Span::new(1, 1))
-            .into()
-    })
+    value
+        .inspect_within(rt.limits().max_string_bytes)
+        .map_err(|error| error.with_span(Span::new(1, 1)).into())
 }
 
 /// Core REPL loop parameterized by input provider, history recorder, and output streams.
