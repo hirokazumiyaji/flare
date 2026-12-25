@@ -1218,6 +1218,8 @@ fn validation_failures_still_mark_the_runtime_call_sensitive() {
         r#"Auth.sign_in("not-an-email", "correct-horse-battery-staple")"#,
         r#"auth_sign_up("victim@example.com", 12345)"#,
         r#"Auth.sign_up("victim@example.com")"#,
+        r#"Auth.sign_in(email: "victim@example.com", email: "correct-horse-battery-staple")"#,
+        r#"Auht.sign_in("victim@example.com", "correct-horse-battery-staple")"#,
     ];
     for script in cases {
         assert!(rt.run(script).is_err(), "{script} must fail validation");

@@ -2,9 +2,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::ast::Block;
-use crate::error::ServiceId;
-use crate::runtime::builtins::{lookup_module_builtin, universal_value_builtin};
-use crate::runtime::contract::{validate_call_contract, CallContract};
+use crate::runtime::builtins::universal_value_builtin;
+use crate::runtime::contract::CallContract;
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::{checked_array_index, expect_string, validate_document_id};
@@ -87,7 +86,10 @@ const UNIVERSAL_METHODS: &MethodTable = &[
 const COLLECTION_METHODS: &MethodTable = &[("doc", CallContract::exact(1))];
 
 /// What a call of the method `name` of `receiver` may pass.
-fn method_contract(receiver: &Value, name: &str) -> Result<CallContract, RuntimeError> {
+pub fn method_contract(
+    receiver: &Value,
+    name: &str,
+) -> Result<&'static CallContract, RuntimeError> {
     let tables: &[&MethodTable] = match receiver {
         Value::CollectionRef(_) => &[COLLECTION_METHODS, query::QUERY_METHODS],
         Value::CollectionGroupRef(_) | Value::QueryRef(_) => &[query::QUERY_METHODS],
@@ -103,7 +105,7 @@ fn method_contract(receiver: &Value, name: &str) -> Result<CallContract, Runtime
         .iter()
         .chain([&UNIVERSAL_METHODS])
         .flat_map(|table| table.iter())
-        .find_map(|(method, contract)| (*method == name).then_some(*contract))
+        .find_map(|(method, contract)| (*method == name).then_some(contract))
         .ok_or_else(|| unknown_method(receiver, name))
 }
 
@@ -126,37 +128,7 @@ pub fn value_method_names() -> Vec<&'static str> {
     names
 }
 
-pub fn validate_method_call(
-    receiver: &Value,
-    name: &str,
-    positional_len: usize,
-    kwargs: &BTreeMap<String, Value>,
-    block: Option<&Block>,
-) -> Result<(), Box<dyn Error>> {
-    validate_call_contract(
-        &method_call_label(receiver, name),
-        positional_len,
-        kwargs,
-        block,
-        method_contract(receiver, name)?,
-    )
-}
-
-pub fn required_service_for_method(receiver: &Value, name: &str) -> Option<ServiceId> {
-    match receiver {
-        Value::CollectionRef(_) | Value::CollectionGroupRef(_) | Value::QueryRef(_)
-            if name == "get" || name == "count" =>
-        {
-            Some(ServiceId::Firestore)
-        }
-        Value::Module(module) => {
-            lookup_module_builtin(*module, name).and_then(|spec| spec.required_service)
-        }
-        _ => None,
-    }
-}
-
-/// Calls a method after `validate_method_call` has accepted the call.
+/// Calls a method that `method_contract` knows, with what the contract allows.
 pub fn eval_method_call(
     rt: &mut Evaluator<'_>,
     receiver: Value,
