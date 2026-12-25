@@ -50,9 +50,9 @@ fn attach_stmt_span(err: Box<dyn Error>, span: Span) -> Box<dyn Error> {
 }
 use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::domain::bindings::{Bindings, ScopeMark};
+use crate::domain::staging::{BlockKind, Operation, Staging};
 use crate::firestore::QueryResultLimitExceeded;
 use crate::runtime::builtins::auth::auth_session_field;
-use crate::runtime::builtins::storage::forbid_storage_in_batch_or_transaction;
 use crate::runtime::builtins::{
     is_builtin_name, lookup_global_builtin, lookup_module_builtin, BuiltinSpec,
 };
@@ -129,18 +129,18 @@ impl Drop for ScopeGuard<'_, '_> {
     }
 }
 
-/// Restores the caller's `exec` and scope depth when a staged batch/transaction
+/// Restores the caller's `staging` and scope depth when a staged batch/transaction
 /// block exits, including panic unwind. On the success path `take_writes`
 /// extracts the staged writes and leaves Drop to discard the staged scopes.
 struct StagedBlockGuard<'guard, 'runtime> {
     runtime: &'guard mut Evaluator<'runtime>,
-    prev: Option<ExecCtx>,
+    prev: Option<Staging>,
     mark: ScopeMark,
 }
 
 impl<'guard, 'runtime> StagedBlockGuard<'guard, 'runtime> {
-    fn enter(runtime: &'guard mut Evaluator<'runtime>, ctx: ExecCtx) -> Self {
-        let prev = std::mem::replace(&mut runtime.exec, ctx);
+    fn enter(runtime: &'guard mut Evaluator<'runtime>, staging: Staging) -> Self {
+        let prev = std::mem::replace(&mut runtime.staging, staging);
         let mark = runtime.bindings.enter_block();
         Self {
             runtime,
@@ -154,9 +154,9 @@ impl<'guard, 'runtime> StagedBlockGuard<'guard, 'runtime> {
             .prev
             .take()
             .expect("staged block writes taken more than once");
-        match std::mem::replace(&mut self.runtime.exec, prev) {
-            ExecCtx::Batch(staged) | ExecCtx::Transaction(staged) => staged.into_writes(),
-            ExecCtx::Normal => unreachable!("exec ctx changed inside batch/transaction"),
+        match std::mem::replace(&mut self.runtime.staging, prev) {
+            Staging::Batch(staged) | Staging::Transaction(staged) => staged.into_writes(),
+            Staging::Normal => unreachable!("staging changed inside batch/transaction"),
         }
     }
 }
@@ -165,10 +165,10 @@ impl Drop for StagedBlockGuard<'_, '_> {
     fn drop(&mut self) {
         self.runtime.bindings.leave(self.mark);
         if let Some(prev) = self.prev.take() {
-            let staged = std::mem::replace(&mut self.runtime.exec, prev);
+            let staged = std::mem::replace(&mut self.runtime.staging, prev);
             // A panic skipped the caller's abort path. Clear the backend txn
             // so the next begin does not see "already in transaction".
-            if matches!(staged, ExecCtx::Transaction(_)) {
+            if matches!(staged, Staging::Transaction(_)) {
                 self.runtime.abort_transaction_best_effort();
             }
         }
@@ -562,33 +562,25 @@ impl Evaluator<'_> {
         Ok(ExecFlow::Value(last))
     }
 
-    /// `exec` をステージング用 ctx に差し替え、子スコープでブロックを評価する。
-    /// ブロックの成否にかかわらず元の ctx とスコープへ戻し、ステージされた
+    /// `staging` を差し替え、子スコープでブロックを評価する。
+    /// ブロックの成否にかかわらず元の状態とスコープへ戻し、ステージされた
     /// writes を返す。
     ///
-    /// A backend panic must not leave the staged `exec` or the child scope
+    /// A backend panic must not leave the block or the child scope
     /// frame behind: the next `run` reuses this Runtime. An open transaction
     /// is aborted on unwind so the next begin does not inherit it.
     pub(super) fn run_staged_block(
         &mut self,
-        ctx: ExecCtx,
+        staging: Staging,
         body: &[Stmt],
     ) -> (Result<ExecFlow, Box<dyn Error>>, Vec<WriteOp>) {
         // batch / transaction は呼び出し元を読める字句的な子スコープで
         // 評価する。ブロック内で定義した変数・関数は外へ漏れず、成功・
         // ランタイムエラー/backend エラーのどちらでも同じスコープを片付ける。
-        let mut guard = StagedBlockGuard::enter(self, ctx);
+        let mut guard = StagedBlockGuard::enter(self, staging);
         let flow = guard.runtime.eval_block(body);
         let writes = guard.take_writes();
         (flow, writes)
-    }
-
-    pub(super) fn forbid_query_in_batch_or_transaction(&self) -> Result<(), Box<dyn Error>> {
-        match self.exec {
-            ExecCtx::Batch(_) => Err(RuntimeError::QueryInBatch.into()),
-            ExecCtx::Transaction(_) => Err(RuntimeError::QueryInTransaction.into()),
-            ExecCtx::Normal => Ok(()),
-        }
     }
 
     /// Abort is cleanup, not the error being reported by a transaction.
@@ -642,8 +634,8 @@ impl Evaluator<'_> {
                 reject_non_document_value(field, value)?;
             }
         }
-        match &mut self.exec {
-            ExecCtx::Normal => {
+        match self.staging.writes_mut() {
+            None => {
                 self.check_wall_clock()?;
                 let result = self.services.firestore.apply(vec![op]).map_err(backend_err);
                 // A write that already persisted must not be turned into a
@@ -652,7 +644,7 @@ impl Evaluator<'_> {
                 // backend deadline configured in `with_limits`.
                 result
             }
-            ExecCtx::Batch(staged) | ExecCtx::Transaction(staged) => {
+            Some(staged) => {
                 staged.push(op).map_err(BudgetError::from)?;
                 Ok(())
             }
@@ -1046,10 +1038,7 @@ impl Evaluator<'_> {
         else {
             unreachable!()
         };
-        let staged_before = match &self.exec {
-            ExecCtx::Batch(staged) | ExecCtx::Transaction(staged) => staged.len(),
-            ExecCtx::Normal => 0,
-        };
+        let staged_before = self.staging.writes_mut().map_or(0, |staged| staged.len());
         let scope = ScopeGuard::block(self);
         let try_result = scope.runtime.eval_block(try_body);
         drop(scope);
@@ -1063,7 +1052,7 @@ impl Evaluator<'_> {
                 // Discard any staged Firestore writes buffered during the failed try body,
                 // preserving writes staged before entering try. Unstaged side effects (e.g., File I/O)
                 // are outside the transaction buffer and cannot be rolled back.
-                if let ExecCtx::Batch(staged) | ExecCtx::Transaction(staged) = &mut self.exec {
+                if let Some(staged) = self.staging.writes_mut() {
                     staged.truncate(staged_before);
                 }
 
@@ -1261,7 +1250,11 @@ impl Evaluator<'_> {
             if let Some(service) = required_service {
                 self.require_service(service)?;
             }
-            self.validate_call_context(receiver_value.as_ref(), name, spec)?;
+            // Before the arguments are evaluated: a call that the open block
+            // does not allow must not have their side effects.
+            if let Some(operation) = staging_operation(receiver_value.as_ref(), name, spec) {
+                self.staging.check(operation)?;
+            }
 
             // `args` is one ordered sequence; splitting it into
             // positional/keyword collections for binding must not change
@@ -1337,48 +1330,6 @@ impl Evaluator<'_> {
             }
         }
         Ok(ControlFlow::Continue((argv, kw)))
-    }
-
-    fn validate_call_context(
-        &self,
-        receiver: Option<&Value>,
-        name: &str,
-        spec: Option<BuiltinSpec>,
-    ) -> Result<(), Box<dyn Error>> {
-        if matches!(
-            spec.and_then(|spec| spec.module),
-            Some(BuiltinModule::Storage)
-        ) {
-            return forbid_storage_in_batch_or_transaction(self);
-        }
-        let is_staging_call = spec.is_some_and(|spec| {
-            spec.module == Some(BuiltinModule::Firestore)
-                && matches!(spec.method, "batch" | "transaction")
-        });
-        if is_staging_call && !matches!(self.exec, ExecCtx::Normal) {
-            return Err(RuntimeError::NestedStaging(name.to_string()).into());
-        }
-        if matches!(name, "get" | "count")
-            && matches!(
-                receiver,
-                Some(Value::CollectionRef(_) | Value::CollectionGroupRef(_) | Value::QueryRef(_))
-            )
-        {
-            return self.forbid_query_in_batch_or_transaction();
-        }
-        let is_document_get = spec.is_some_and(|spec| {
-            spec.module == Some(BuiltinModule::Firestore) && spec.method == "get"
-        });
-        if is_document_get {
-            match &self.exec {
-                ExecCtx::Batch(_) => return Err(RuntimeError::GetInBatch.into()),
-                ExecCtx::Transaction(staged) if !staged.is_empty() => {
-                    return Err(RuntimeError::GetAfterWriteInTransaction.into());
-                }
-                _ => {}
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn eval_call(
@@ -1521,6 +1472,28 @@ impl Evaluator<'_> {
 
 fn is_sensitive_auth_builtin(spec: BuiltinSpec) -> bool {
     spec.module == Some(BuiltinModule::Auth) && matches!(spec.method, "sign_in" | "sign_up")
+}
+
+/// What a call does that not every block allows.
+fn staging_operation(
+    receiver: Option<&Value>,
+    name: &str,
+    spec: Option<BuiltinSpec>,
+) -> Option<Operation> {
+    let Some(spec) = spec else {
+        let is_query = matches!(
+            receiver,
+            Some(Value::CollectionRef(_) | Value::CollectionGroupRef(_) | Value::QueryRef(_))
+        );
+        return (is_query && matches!(name, "get" | "count")).then_some(Operation::Query);
+    };
+    match (spec.module?, spec.method) {
+        (BuiltinModule::Storage, _) => Some(Operation::Storage),
+        (BuiltinModule::Firestore, "batch") => Some(Operation::Open(BlockKind::Batch)),
+        (BuiltinModule::Firestore, "transaction") => Some(Operation::Open(BlockKind::Transaction)),
+        (BuiltinModule::Firestore, "get") => Some(Operation::Get),
+        _ => None,
+    }
 }
 
 /// Map a typed backend sub-category to the `rescue` code string. Script

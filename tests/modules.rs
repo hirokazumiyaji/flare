@@ -269,24 +269,26 @@ receiver().len(x: argument(), x: argument())
 
 #[test]
 fn execution_context_errors_precede_argument_side_effects() {
-    let mut runtime = Runtime::from_services(Services::in_memory());
-    let err = runtime
-        .run(
-            r#"
-fn path() {
-  Auth.sign_up("context@example.com", "secret1")
-  "object"
-}
-Firestore.transaction { Storage.download(path()) }
-"#,
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("storage APIs are not allowed inside transaction"),
-        "{err}"
-    );
-    assert_eq!(runtime.run("Auth.current_user()").unwrap(), Value::Nil);
+    for (block, refusal) in [
+        (
+            "Firestore.transaction { Storage.download(path()) }",
+            "storage APIs are not allowed inside transaction",
+        ),
+        (
+            "Firestore.batch { Firestore.get(path()) }",
+            "get is not allowed inside batch",
+        ),
+        (
+            "transaction { set(\"a/b\", {})\n get(path()) }",
+            "get is not allowed after the first write in a transaction",
+        ),
+    ] {
+        let mut runtime = Runtime::from_services(Services::in_memory());
+        let path = "fn path() { Auth.sign_up(\"context@example.com\", \"secret1\")\n \"a/b\" }";
+        let err = runtime.run(&format!("{path}\n{block}")).unwrap_err();
+        assert!(err.to_string().contains(refusal), "{err}");
+        assert_eq!(runtime.run("Auth.current_user()").unwrap(), Value::Nil);
+    }
 }
 
 #[test]

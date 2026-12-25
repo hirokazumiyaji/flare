@@ -3,9 +3,8 @@ use std::error::Error;
 
 use crate::ast::Block;
 use crate::error::BudgetError;
-use crate::runtime::error::RuntimeError;
+use crate::runtime::backend_err;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::runtime::{backend_err, ExecCtx};
 use crate::storage::{validate_content_type, validate_storage_path};
 use crate::value::Value;
 
@@ -15,7 +14,6 @@ pub fn builtin_storage_upload(
     kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    forbid_storage_in_batch_or_transaction(rt)?;
     reject_unknown_kwargs("storage_upload", &kwargs, &["content_type"])?;
     if args.len() > 3 {
         return Err("storage_upload expects path, bytes, and optional content_type".into());
@@ -49,7 +47,6 @@ pub fn builtin_storage_download(
     kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    forbid_storage_in_batch_or_transaction(rt)?;
     reject_storage_kwargs("storage_download", &kwargs)?;
     expect_storage_arity("storage_download", &args, 1)?;
     let path = expect_storage_path(args.first())?;
@@ -69,7 +66,6 @@ pub fn builtin_storage_metadata(
     kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    forbid_storage_in_batch_or_transaction(rt)?;
     reject_storage_kwargs("storage_metadata", &kwargs)?;
     expect_storage_arity("storage_metadata", &args, 1)?;
     let path = expect_storage_path(args.first())?;
@@ -87,21 +83,12 @@ pub fn builtin_storage_delete(
     kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    forbid_storage_in_batch_or_transaction(rt)?;
     reject_storage_kwargs("storage_delete", &kwargs)?;
     expect_storage_arity("storage_delete", &args, 1)?;
     let path = expect_storage_path(args.first())?;
     validate_storage_path(path)?;
     rt.services.storage.delete(path).map_err(backend_err)?;
     Ok(ExecFlow::Value(Value::Nil))
-}
-
-pub fn forbid_storage_in_batch_or_transaction(rt: &Evaluator<'_>) -> Result<(), Box<dyn Error>> {
-    match rt.exec {
-        ExecCtx::Batch(_) => Err(RuntimeError::StorageInBatch.into()),
-        ExecCtx::Transaction(_) => Err(RuntimeError::StorageInTransaction.into()),
-        ExecCtx::Normal => Ok(()),
-    }
 }
 
 fn reject_storage_kwargs(

@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::ast::Block;
-use crate::domain::staging::StagedWrites;
+use crate::domain::staging::{Operation, StagedWrites, Staging};
 use crate::firestore::{validate_merge_set_expansion, validate_write_data, WriteOp};
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::{
     backend_err, expect_doc_path, expect_map, expect_string, validate_collection_group_id,
-    validate_collection_path, validate_doc_path, ExecCtx,
+    validate_collection_path, validate_doc_path,
 };
 use crate::value::{CollectionGroupRef, CollectionRef, DocRef, Value};
 
@@ -59,26 +59,13 @@ pub fn builtin_get(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_doc_path(args.first())?;
     rt.check_wall_clock()?;
-    let v = match &rt.exec {
-        ExecCtx::Batch(_) => {
-            return Err(RuntimeError::GetInBatch.into());
-        }
-        ExecCtx::Transaction(staged) if !staged.is_empty() => {
-            return Err(RuntimeError::GetAfterWriteInTransaction.into());
-        }
-        ExecCtx::Transaction(_) => rt
-            .services
-            .firestore
-            .transaction_get(path)
-            .map_err(backend_err)?
-            .unwrap_or(Value::Nil),
-        ExecCtx::Normal => rt
-            .services
-            .firestore
-            .get(path)
-            .map_err(backend_err)?
-            .unwrap_or(Value::Nil),
+    // Evaluating the argument may have staged a write since the call was checked.
+    rt.staging.check(Operation::Get)?;
+    let document = match rt.staging {
+        Staging::Transaction(_) => rt.services.firestore.transaction_get(path),
+        _ => rt.services.firestore.get(path),
     };
+    let v = document.map_err(backend_err)?.unwrap_or(Value::Nil);
     // `get` only reads, so a deadline that fires afterwards cannot invalidate
     // work the script already observed.
     rt.check_wall_clock()?;
@@ -148,7 +135,7 @@ pub fn builtin_batch(
         return Err(RuntimeError::BlockTakesNoParameters("batch".to_string()).into());
     }
     let staged = StagedWrites::new(rt.backend_memory.clone());
-    let (flow, writes) = rt.run_staged_block(ExecCtx::Batch(staged), &stmts.body);
+    let (flow, writes) = rt.run_staged_block(Staging::Batch(staged), &stmts.body);
     let flow = flow?;
     rt.check_wall_clock()?;
     // `apply` は永続書き込みなので、ここでは wall-clock を再検査しない。
@@ -188,7 +175,7 @@ pub fn builtin_transaction(
         return Err(e);
     }
     let staged = StagedWrites::new(rt.backend_memory.clone());
-    let (flow, writes) = rt.run_staged_block(ExecCtx::Transaction(staged), &stmts.body);
+    let (flow, writes) = rt.run_staged_block(Staging::Transaction(staged), &stmts.body);
     match flow {
         Ok(flow) => {
             // commit 前の budget 超過でも transaction を開いたままにしない。
