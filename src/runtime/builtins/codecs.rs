@@ -530,16 +530,16 @@ pub fn builtin_json_generate(
     };
     generated(rt, |out| {
         let result = if pretty {
-            serde_json::to_writer_pretty(out, &Generated(val, "JSON"))
+            serde_json::to_writer_pretty(out, &JsonValue(val))
         } else {
-            serde_json::to_writer(out, &Generated(val, "JSON"))
+            serde_json::to_writer(out, &JsonValue(val))
         };
         result.map_err(map_json_generate_error)
     })
 }
 
 /// The text that `write` produces, within the limits on strings and values.
-fn generated(
+pub(super) fn generated(
     rt: &Evaluator<'_>,
     write: impl FnOnce(&mut BoundedWriter<Vec<u8>>) -> Result<(), Box<dyn Error>>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
@@ -849,28 +849,8 @@ fn strip_serde_location(msg: &str) -> &str {
     msg
 }
 
-pub fn builtin_yaml_generate(
-    rt: &mut Evaluator<'_>,
-    args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
-    _block: Option<&Block>,
-) -> Result<ExecFlow, Box<dyn Error>> {
-    let value = args.first().ok_or("expected value argument")?;
-    generated(rt, |out| {
-        serde_yaml::to_writer(out, &Generated(value, "YAML")).map_err(|e| {
-            let message = e.to_string();
-            // serde_yaml hides the type of the error that the writer returned.
-            if message.contains("resource limit exceeded") {
-                BudgetError::new(message).into()
-            } else {
-                message.into()
-            }
-        })
-    })
-}
-
 /// What JSON and YAML write for a value that they have no form for.
-fn portable(value: &Value) -> Cow<'_, Value> {
+pub(super) fn portable(value: &Value) -> Cow<'_, Value> {
     Cow::Owned(match value {
         Value::Timestamp(time) => time
             .to_rfc3339()
@@ -885,31 +865,25 @@ fn portable(value: &Value) -> Cow<'_, Value> {
     })
 }
 
-/// A value and the name of the format that it is written in.
-struct Generated<'a>(&'a Value, &'static str);
+struct JsonValue<'a>(&'a Value);
 
-impl Serialize for Generated<'_> {
+impl Serialize for JsonValue<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Self(value, format) = *self;
-        match &*portable(value) {
+        match &*portable(self.0) {
             Value::Nil => serializer.serialize_unit(),
             Value::Bool(flag) => serializer.serialize_bool(*flag),
             Value::Int(number) => serializer.serialize_i64(*number),
             Value::Str(text) => serializer.serialize_str(text),
             Value::Bytes(bytes) => serializer.collect_seq(bytes.iter()),
             Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
-                serializer.collect_seq(items.iter().map(|item| Generated(item, format)))
+                serializer.collect_seq(items.iter().map(JsonValue))
             }
-            Value::Map(entries) => serializer.collect_map(
-                entries
-                    .iter()
-                    .map(|(name, value)| (name, Generated(value, format))),
-            ),
+            Value::Map(entries) => {
+                serializer.collect_map(entries.iter().map(|(name, value)| (name, JsonValue(value))))
+            }
             other => {
                 let kind = other.type_name();
-                Err(S::Error::custom(format!(
-                    "cannot convert {kind} to {format}"
-                )))
+                Err(S::Error::custom(format!("cannot convert {kind} to JSON")))
             }
         }
     }

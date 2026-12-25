@@ -2,7 +2,9 @@ mod common;
 
 use common::query_model::{arb_case, arb_field_value, arb_scalar, Key};
 use common::script_model::{Counters, Documents, Failure, Script};
-use common::value_model::{arb_input, arb_json, arb_text, size, to_json, Size, EXPRESSIONS};
+use common::value_model::{
+    arb_input, arb_json, arb_json_with, arb_text, size, to_json, Size, EXPRESSIONS,
+};
 use flare::firestore::{QueryCandidates, WriteOp};
 use flare::value::{CollectionGroupRef, QueryRef, Timestamp, Value};
 use flare::{
@@ -264,6 +266,20 @@ proptest! {
             let message = format!("{format}.parse error: duplicate map key \"{key}\"");
             prop_assert_eq!(error.unwrap(), Value::from(vec!["Runtime".into(), message.into()]));
         }
+    }
+
+    /// Texts of characters that YAML gives a meaning, or cannot hold as they are.
+    #[test]
+    fn yaml_parse_reads_what_yaml_generate_writes(
+        value in arb_json_with(
+            "(~|null|true|[0-9]e9|0x1|[-?:,\\[\\]{}#&*!|>'\"%@`.+01a\u{e9} \n\t\r\u{1}\u{85}\u{a0}\u{2028}\u{feff}\u{1f600}]){0,4}",
+        ),
+    ) {
+        let io = InMemoryIo::new();
+        io.insert("value", to_json(&value).to_string());
+        let script = r#"YAML.parse(YAML.generate(JSON.parse(File.read("value"))))"#;
+        let services = Services::in_memory().with_io(io);
+        prop_assert_eq!(run_script_with_services(script, services).unwrap(), value);
     }
 
     #[test]
