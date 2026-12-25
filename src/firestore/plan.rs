@@ -9,11 +9,12 @@ use super::{
     split_write_values, validate_firestore_document_depth, validate_firestore_entity_size,
     validate_write_op, WriteOp, WriteValues,
 };
+use crate::domain::paths::DocumentPath;
 use crate::value::{Shared, Timestamp, Value};
 
 #[derive(Debug)]
 pub(crate) struct WritePlan {
-    pub(crate) path: String,
+    pub(crate) path: DocumentPath,
     pub(crate) change: Change,
 }
 

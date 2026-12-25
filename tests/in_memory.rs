@@ -13,7 +13,7 @@ use flare::run_script_with_firestore;
 use flare::run_script_with_limits;
 use flare::runtime::Runtime;
 use flare::value::Timestamp;
-use flare::{InMemoryFirestore, RuntimeLimits, Value};
+use flare::{DocumentPath, InMemoryFirestore, RuntimeLimits, Value};
 
 /// 同じ `Runtime` で複数スクリプトを続けて評価する(状態保持のテスト用)。
 fn run_in(
@@ -5735,7 +5735,7 @@ fn try_rescue_catches_backend_errors_with_budget_phrases() {
         inner: InMemoryFirestore,
     }
     impl flare::firestore::Firestore for ErroringFirestore {
-        fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        fn get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             Err("resource limit exceeded: firestore quota exhausted".into())
         }
         fn apply(
@@ -5753,7 +5753,10 @@ fn try_rescue_catches_backend_errors_with_budget_phrases() {
         fn begin_transaction(&mut self) -> Result<(), Box<dyn std::error::Error>> {
             self.inner.begin_transaction()
         }
-        fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        fn transaction_get(
+            &self,
+            path: &DocumentPath,
+        ) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             self.inner.transaction_get(path)
         }
         fn commit_transaction(

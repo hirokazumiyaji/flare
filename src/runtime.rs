@@ -362,11 +362,10 @@ pub(crate) fn expect_doc_path(v: Option<&Value>) -> Result<DocumentPath, Box<dyn
     }
 }
 
-/// バックエンドが page 処理済みの候補に相対パスの `__name__` を付ける。
-pub(crate) fn wrap_doc(path: &str, doc: &BTreeMap<String, Value>) -> Value {
-    let mut out = doc.clone();
-    out.insert("__name__".to_string(), Value::from(path));
-    Value::from(out)
+/// What a query gives a script for a document.
+pub(crate) fn wrap_doc(path: DocumentPath, mut fields: BTreeMap<String, Value>) -> Value {
+    fields.insert("__name__".to_string(), Value::Str(path.into()));
+    Value::from(fields)
 }
 
 /// Convert an array index to the host index type. Generic over `T` so a test
@@ -688,7 +687,7 @@ mod tests {
     }
 
     impl Firestore for FailingCommitFirestore {
-        fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
         fn apply(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -707,7 +706,7 @@ mod tests {
             self.in_tx = true;
             Ok(())
         }
-        fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn transaction_get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
         fn commit_transaction(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -850,7 +849,7 @@ mod tests {
     struct PanicQueryFirestore;
 
     impl Firestore for PanicQueryFirestore {
-        fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
         fn apply(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -865,7 +864,7 @@ mod tests {
         fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
-        fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn transaction_get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
         fn commit_transaction(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -963,7 +962,7 @@ mod tests {
     }
 
     impl Firestore for PanicInTransactionFirestore {
-        fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
         fn apply(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -982,7 +981,7 @@ mod tests {
             self.in_tx = true;
             Ok(())
         }
-        fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn transaction_get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             assert_ne!(self.panics_in, "get");
             Ok(None)
         }

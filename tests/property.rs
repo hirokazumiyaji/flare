@@ -11,7 +11,7 @@ use flare::{
     run_script_with_services, ErrorKind, FlareError, InMemoryAuth, InMemoryIo, InMemoryStorage,
     Runtime, RuntimeLimits, Services,
 };
-use flare::{Firestore, InMemoryFirestore};
+use flare::{DocumentPath, Firestore, InMemoryFirestore};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -71,7 +71,7 @@ fn arb_map_value() -> impl Strategy<Value = BTreeMap<String, Value>> {
 struct RequiredMethodsOnly(InMemoryFirestore);
 
 impl Firestore for RequiredMethodsOnly {
-    fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         self.0.get(path)
     }
 
@@ -87,7 +87,10 @@ impl Firestore for RequiredMethodsOnly {
         self.0.begin_transaction()
     }
 
-    fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    fn transaction_get(
+        &self,
+        path: &DocumentPath,
+    ) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         self.0.transaction_get(path)
     }
 
@@ -108,14 +111,14 @@ proptest! {
     fn prop_in_memory_firestore_round_trip(data in arb_map_value()) {
         let mut fs = InMemoryFirestore::default();
         fs.apply(vec![WriteOp::Set {
-            path: "test_col/test_doc".to_string(),
+            path: "test_col/test_doc".parse().unwrap(),
             data: data.clone(),
             merge: false,
         }])
         .expect("in-memory set must succeed");
 
         let retrieved = fs
-            .get("test_col/test_doc")
+            .get(&"test_col/test_doc".parse().unwrap())
             .expect("in-memory get must succeed")
             .expect("document must exist");
 
@@ -137,7 +140,7 @@ proptest! {
         let mut expected = Vec::new();
         for (collection, document) in levels {
             segments.extend([collection, document]);
-            let path = segments.join("/");
+            let path: DocumentPath = segments.join("/").parse().unwrap();
             if collection == "items" {
                 expected.push(path.clone());
             }
@@ -330,7 +333,7 @@ proptest! {
     ) {
         let mut firestore = InMemoryFirestore::default();
         let writes = items.iter().enumerate().map(|(index, item)| WriteOp::Set {
-            path: format!("t/{index}"),
+            path: format!("t/{index}").parse().unwrap(),
             data: BTreeMap::from([("item".to_string(), item.clone())]),
             merge: false,
         });

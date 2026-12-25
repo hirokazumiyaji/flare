@@ -11,7 +11,7 @@ use crate::error::BackendByteLimitExceeded;
 
 type Path = Vec<String>;
 type Leaves = BTreeMap<Path, Value>;
-type Documents = BTreeMap<String, Leaves>;
+type Documents = BTreeMap<DocumentPath, Leaves>;
 
 fn arb_write() -> impl Strategy<Value = WriteOp> {
     let scalar = prop_oneof![
@@ -38,7 +38,8 @@ fn arb_write() -> impl Strategy<Value = WriteOp> {
     // Few paths, so that the writes meet each other.
     let key = prop_oneof![4 => "[ab](\\.[ab])?", 1 => "[ab](\\.[ab]){2}"];
     let data = btree_map(key, field, 0..4);
-    ("users/[ab]", data, 0..8).prop_map(|(path, data, kind)| match kind {
+    let path = "users/[ab]".prop_map(|path| path.parse().unwrap());
+    (path, data, 0..8).prop_map(|(path, data, kind)| match kind {
         0 => WriteOp::Delete { path },
         1..=2 => WriteOp::Set {
             path,

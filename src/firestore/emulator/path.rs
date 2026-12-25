@@ -2,6 +2,8 @@
 
 use std::error::Error;
 
+use crate::domain::paths::DocumentPath;
+
 /// この adapter が接続する database id。
 ///
 /// resource name を組み立てる `document_root` / `document_name` と、デコード時に
@@ -34,12 +36,12 @@ pub(super) fn relative_document_name_for(
     name: &str,
     project_id: &str,
     database_id: &str,
-) -> Result<String, Box<dyn Error>> {
+) -> Result<DocumentPath, Box<dyn Error>> {
     let (project, database, relative) = parse_resource_name(name)?;
     if project != project_id || database != database_id {
         return Err(format!("document belongs to another project/database: {name}").into());
     }
-    Ok(relative.to_string())
+    Ok(relative.parse()?)
 }
 
 /// `projects/{p}/databases/{db}/documents/{relative}` を 1 回だけ走査して分解する。

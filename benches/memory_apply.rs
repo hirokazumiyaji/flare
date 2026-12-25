@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use flare::firestore::{Firestore, InMemoryFirestore, WriteOp};
 use flare::value::Value;
+use flare::DocumentPath;
 
 /// Fixed document count so HashMap entry cloning is equal on both sides.
 /// Payload size is the variable: a deep clone of every doc would scale with
@@ -21,14 +22,14 @@ fn seed_unrelated(
     let payload = "x".repeat(payload_bytes);
     let mut writes: Vec<WriteOp> = (0..DOCUMENT_COUNT)
         .map(|index| WriteOp::Set {
-            path: format!("items/{index:05}"),
+            path: format!("items/{index:05}").parse().unwrap(),
             data: BTreeMap::from([("payload".to_string(), Value::from(payload.clone()))]),
             merge: false,
         })
         .collect();
     // Tiny target so make_mut cost stays constant across payload sizes.
     writes.push(WriteOp::Set {
-        path: "target/doc".into(),
+        path: "target/doc".parse().unwrap(),
         data: BTreeMap::from([("n".to_string(), Value::Int(0))]),
         merge: false,
     });
@@ -36,11 +37,11 @@ fn seed_unrelated(
 }
 
 fn time_target_updates(firestore: &mut InMemoryFirestore) -> Duration {
-    let path = "target/doc";
+    let path: DocumentPath = "target/doc".parse().unwrap();
     for _ in 0..WARMUP {
         firestore
             .apply(vec![WriteOp::Update {
-                path: path.into(),
+                path: path.clone(),
                 data: BTreeMap::from([("n".to_string(), Value::Int(1))]),
             }])
             .unwrap();
@@ -49,13 +50,13 @@ fn time_target_updates(firestore: &mut InMemoryFirestore) -> Duration {
     let mut total = Duration::ZERO;
     for sample in 0..SAMPLES {
         let write = vec![WriteOp::Update {
-            path: path.into(),
+            path: path.clone(),
             data: BTreeMap::from([("n".to_string(), Value::Int(sample as i64 + 2))]),
         }];
         let started = Instant::now();
         firestore.apply(black_box(write)).unwrap();
         total += started.elapsed();
-        let Value::Map(doc) = firestore.get(path).unwrap().unwrap() else {
+        let Value::Map(doc) = firestore.get(&path).unwrap().unwrap() else {
             panic!("expected map document");
         };
         assert_eq!(doc.get("n"), Some(&Value::Int(sample as i64 + 2)));

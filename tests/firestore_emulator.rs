@@ -652,7 +652,7 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
     };
     let page = emulator().unwrap().run_query_page(&local_only).unwrap();
     assert_eq!(page.len(), 1);
-    assert_eq!(page[0].0, expected_name);
+    assert_eq!(page[0].0.as_str(), expected_name);
 
     let local_script = format!(
         r#"col("{collection}").where("tags", "array_contains", "z").limit(1).get().map {{ |r| r["__name__"] }}"#
@@ -689,7 +689,7 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
         .run_query_page(&server_filterable)
         .unwrap();
     assert_eq!(server_page.len(), 1);
-    assert_eq!(server_page[0].0, expected_name);
+    assert_eq!(server_page[0].0.as_str(), expected_name);
 
     let server_script = format!(
         r#"col("{collection}").where("kind", "==", "match").limit(1).get().map {{ |r| r["__name__"] }}"#

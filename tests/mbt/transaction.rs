@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use flare::firestore::{QueryCandidates, WriteOp};
 use flare::value::{QueryRef, Timestamp};
 use flare::{
-    Firestore, FlareError, InMemoryFirestore, Io, Runtime, RuntimeLimits, Services, Value,
+    DocumentPath, Firestore, FlareError, InMemoryFirestore, Io, Runtime, RuntimeLimits, Services,
+    Value,
 };
 use serde_json::{json, Value as Json};
 
@@ -88,7 +89,7 @@ impl<F: Firestore> Replay<F> {
         if let Some(write) = self.next("WriteByOthers") {
             let value = Value::Int(write["v"].as_i64().unwrap());
             let write = WriteOp::Set {
-                path: path(&self.backend.collection, write),
+                path: path(&self.backend.collection, write).parse().unwrap(),
                 data: BTreeMap::from([("v".to_string(), value)]),
                 merge: false,
             };
@@ -115,7 +116,7 @@ impl<F: Firestore> Replay<F> {
         let mut actual = vec![result.to_string()];
         for (name, document) in state["docs"].as_object().unwrap() {
             let path = format!("{}/{name}", self.backend.collection);
-            let stored = self.backend.store.get(&path).unwrap();
+            let stored = self.backend.store.get(&path.parse().unwrap()).unwrap();
             let stored = stored.unwrap_or(Value::Nil).inspect();
             expected.push(self.document(document, &stored));
             actual.push(stored);
@@ -170,7 +171,7 @@ impl<F: Firestore> Clone for Shared<F> {
 }
 
 impl<F: Firestore> Firestore for Shared<F> {
-    fn get(&self, path: &str) -> Result<Option<Value>> {
+    fn get(&self, path: &DocumentPath) -> Result<Option<Value>> {
         self.0.borrow().backend.store.get(path)
     }
 
@@ -192,7 +193,7 @@ impl<F: Firestore> Firestore for Shared<F> {
         Ok(())
     }
 
-    fn transaction_get(&self, path: &str) -> Result<Option<Value>> {
+    fn transaction_get(&self, path: &DocumentPath) -> Result<Option<Value>> {
         self.0.borrow().backend.store.transaction_get(path)
     }
 

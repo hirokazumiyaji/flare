@@ -15,6 +15,7 @@ use tokio::runtime::Runtime;
 use super::client;
 use super::codec::encode_fields_bounded;
 use super::path::document_name;
+use crate::domain::paths::DocumentPath;
 use crate::firestore::plan::{Change, WritePlan};
 use crate::firestore::{insert_at_field_path, quote_field_name, Transform, WriteValues};
 use crate::value::{Timestamp, Value};
@@ -120,7 +121,7 @@ pub(super) fn validate_write_plans<F>(
     mut read: F,
 ) -> Result<(), Box<dyn Error>>
 where
-    F: FnMut(&str) -> Result<Option<BTreeMap<String, Value>>, Box<dyn Error>>,
+    F: FnMut(&DocumentPath) -> Result<Option<BTreeMap<String, Value>>, Box<dyn Error>>,
 {
     // dotted field path が 1 つもなければ中間 Map の判定は不要なので、
     // 余計な read RPC を発行しない。
@@ -129,9 +130,9 @@ where
     }
 
     // document path → projected state (`None` は存在しない)。
-    let mut projected: BTreeMap<&str, Option<BTreeMap<String, Value>>> = BTreeMap::new();
+    let mut projected: BTreeMap<&DocumentPath, Option<BTreeMap<String, Value>>> = BTreeMap::new();
     for plan in plans {
-        let current = match projected.remove(plan.path.as_str()) {
+        let current = match projected.remove(&plan.path) {
             Some(state) => state,
             None if matches!(plan.change, Change::Merge { .. }) => read(&plan.path)?,
             None => None,
@@ -349,7 +350,7 @@ mod tests {
             data = Value::from(BTreeMap::from([("n".to_string(), data)]));
         }
         let op = WriteOp::Set {
-            path: "users/deep".to_string(),
+            path: "users/deep".parse().unwrap(),
             data: BTreeMap::from([("v".to_string(), data)]),
             merge: false,
         };
@@ -365,7 +366,7 @@ mod tests {
         let writes = writes(
             "p",
             &[WriteOp::Update {
-                path: "users/d1".to_string(),
+                path: "users/d1".parse().unwrap(),
                 data: BTreeMap::from([
                     ("gone".to_string(), Value::DeleteField),
                     ("kept".to_string(), Value::Int(1)),
@@ -392,7 +393,7 @@ mod tests {
         let writes = writes(
             "p",
             &[WriteOp::Set {
-                path: "users/d2".to_string(),
+                path: "users/d2".parse().unwrap(),
                 data: BTreeMap::from([("gone".to_string(), Value::DeleteField)]),
                 merge: true,
             }],
@@ -412,14 +413,14 @@ mod tests {
     fn masked_writes_reject_overlapping_paths_before_rpc() {
         for op in [
             WriteOp::Update {
-                path: "users/overlap".to_string(),
+                path: "users/overlap".parse().unwrap(),
                 data: BTreeMap::from([
                     ("a".to_string(), Value::DeleteField),
                     ("a.b".to_string(), Value::Int(1)),
                 ]),
             },
             WriteOp::Set {
-                path: "users/overlap".to_string(),
+                path: "users/overlap".parse().unwrap(),
                 merge: true,
                 data: BTreeMap::from([
                     ("a".to_string(), Value::Int(1)),
@@ -438,7 +439,7 @@ mod tests {
         let err = writes(
             "p",
             &[WriteOp::Set {
-                path: "users/d3".to_string(),
+                path: "users/d3".parse().unwrap(),
                 data: BTreeMap::from([("gone".to_string(), Value::DeleteField)]),
                 merge: false,
             }],
@@ -455,7 +456,7 @@ mod tests {
         let writes = write_ops_to_sdk_writes(
             "p",
             &[WriteOp::Set {
-                path: "users/quoted".to_string(),
+                path: "users/quoted".parse().unwrap(),
                 merge: false,
                 data: BTreeMap::from([
                     ("1start_digit".to_string(), Value::Increment(1)),
@@ -492,7 +493,7 @@ mod tests {
         let writes = writes(
             "p",
             &[WriteOp::Update {
-                path: "users/i1".to_string(),
+                path: "users/i1".parse().unwrap(),
                 data: BTreeMap::from([("count".to_string(), Value::Increment(5))]),
             }],
         )
@@ -516,7 +517,7 @@ mod tests {
         let writes = writes(
             "p",
             &[WriteOp::Update {
-                path: "c/d".to_string(),
+                path: "c/d".parse().unwrap(),
                 data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
             }],
         )
@@ -536,12 +537,12 @@ mod tests {
             "p",
             &[
                 WriteOp::Set {
-                    path: "users/present".to_string(),
+                    path: "users/present".parse().unwrap(),
                     data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
                     merge: false,
                 },
                 WriteOp::Update {
-                    path: "users/missing".to_string(),
+                    path: "users/missing".parse().unwrap(),
                     data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
                 },
             ],
@@ -560,7 +561,7 @@ mod tests {
         let writes = writes(
             "p",
             &[WriteOp::Update {
-                path: "users/missing".to_string(),
+                path: "users/missing".parse().unwrap(),
                 data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
             }],
         )
@@ -581,7 +582,7 @@ mod tests {
         let writes = writes(
             "p",
             &[WriteOp::Update {
-                path: "c/d".to_string(),
+                path: "c/d".parse().unwrap(),
                 data: BTreeMap::from([
                     ("plain".to_string(), Value::Int(1)),
                     (
@@ -603,7 +604,7 @@ mod tests {
         let writes = writes(
             "p",
             &[WriteOp::Set {
-                path: "c/d".to_string(),
+                path: "c/d".parse().unwrap(),
                 merge: true,
                 data: BTreeMap::from([
                     ("plain".to_string(), Value::Int(1)),
@@ -624,7 +625,7 @@ mod tests {
         let writes = writes(
             "p",
             &[WriteOp::Set {
-                path: "c/d".to_string(),
+                path: "c/d".parse().unwrap(),
                 merge: true,
                 data: BTreeMap::from([("updated_at".to_string(), Value::ServerTimestamp)]),
             }],
@@ -651,7 +652,7 @@ mod tests {
             let err = write_ops_to_sdk_writes(
                 "p",
                 &[WriteOp::Set {
-                    path: "users/invalid".to_string(),
+                    path: "users/invalid".parse().unwrap(),
                     data,
                     merge: false,
                 }],
@@ -665,7 +666,7 @@ mod tests {
     #[test]
     fn delete_write_uses_sdk_delete_operation() {
         let plan = WritePlan::new(WriteOp::Delete {
-            path: "users/a?b".to_string(),
+            path: "users/a?b".parse().unwrap(),
         })
         .unwrap();
         let write = build_write("p", &plan, crate::limits::DEFAULT_MAX_VALUE_DEPTH).unwrap();
@@ -703,20 +704,20 @@ mod tests {
         let current = Some(document([("a", Value::Int(1))]));
         let cases = [
             WriteOp::Update {
-                path: "users/dot".to_string(),
+                path: "users/dot".parse().unwrap(),
                 data: BTreeMap::from([("a.b".to_string(), Value::Int(2))]),
             },
             WriteOp::Set {
-                path: "users/dot".to_string(),
+                path: "users/dot".parse().unwrap(),
                 data: BTreeMap::from([("a.b".to_string(), Value::Int(2))]),
                 merge: true,
             },
             WriteOp::Update {
-                path: "users/dot".to_string(),
+                path: "users/dot".parse().unwrap(),
                 data: BTreeMap::from([("a.b".to_string(), Value::DeleteField)]),
             },
             WriteOp::Set {
-                path: "users/dot".to_string(),
+                path: "users/dot".parse().unwrap(),
                 data: BTreeMap::from([("a.b".to_string(), Value::DeleteField)]),
                 merge: true,
             },
@@ -737,7 +738,7 @@ mod tests {
         // 中間が無い update は Map を作る。
         let (result, reads) = validate(
             &[WriteOp::Update {
-                path: "users/dot".to_string(),
+                path: "users/dot".parse().unwrap(),
                 data: BTreeMap::from([("a.b".to_string(), Value::Int(2))]),
             }],
             Some(document([("n", Value::Int(1))])),
@@ -748,7 +749,7 @@ mod tests {
         // update は存在しない document をエラーにする (in-memory と同じ文言)。
         let (result, _) = validate(
             &[WriteOp::Update {
-                path: "users/missing".to_string(),
+                path: "users/missing".parse().unwrap(),
                 data: BTreeMap::from([("a.b".to_string(), Value::Int(2))]),
             }],
             None,
@@ -761,7 +762,7 @@ mod tests {
         // merge set は存在しない document を空の Map として作る。
         let (result, reads) = validate(
             &[WriteOp::Set {
-                path: "users/missing".to_string(),
+                path: "users/missing".parse().unwrap(),
                 data: BTreeMap::from([("a.b".to_string(), Value::Int(2))]),
                 merge: true,
             }],
@@ -773,7 +774,7 @@ mod tests {
         // 中間が無い delete_field は no-op。
         let (result, _) = validate(
             &[WriteOp::Update {
-                path: "users/dot".to_string(),
+                path: "users/dot".parse().unwrap(),
                 data: BTreeMap::from([("missing.deep".to_string(), Value::DeleteField)]),
             }],
             Some(document([("a", Value::Int(1))])),
@@ -785,21 +786,21 @@ mod tests {
     fn field_path_free_writes_issue_no_read() {
         for op in [
             WriteOp::Update {
-                path: "users/leaf".to_string(),
+                path: "users/leaf".parse().unwrap(),
                 data: BTreeMap::from([("a".to_string(), Value::Int(2))]),
             },
             WriteOp::Set {
-                path: "users/leaf".to_string(),
+                path: "users/leaf".parse().unwrap(),
                 data: BTreeMap::from([("a".to_string(), Value::Int(2))]),
                 merge: true,
             },
             WriteOp::Set {
-                path: "users/leaf".to_string(),
+                path: "users/leaf".parse().unwrap(),
                 data: BTreeMap::from([("a.b".to_string(), Value::Int(2))]),
                 merge: false,
             },
             WriteOp::Delete {
-                path: "users/leaf".to_string(),
+                path: "users/leaf".parse().unwrap(),
             },
         ] {
             let (result, reads) = validate(std::slice::from_ref(&op), None);
@@ -814,12 +815,12 @@ mod tests {
         let (result, reads) = validate(
             &[
                 WriteOp::Set {
-                    path: "users/p".to_string(),
+                    path: "users/p".parse().unwrap(),
                     data: BTreeMap::from([("a".to_string(), Value::from(BTreeMap::new()))]),
                     merge: false,
                 },
                 WriteOp::Update {
-                    path: "users/p".to_string(),
+                    path: "users/p".parse().unwrap(),
                     data: BTreeMap::from([("a.b".to_string(), Value::Int(1))]),
                 },
             ],
@@ -834,12 +835,12 @@ mod tests {
         let (result, reads) = validate(
             &[
                 WriteOp::Set {
-                    path: "users/p".to_string(),
+                    path: "users/p".parse().unwrap(),
                     data: BTreeMap::from([("a".to_string(), Value::Int(1))]),
                     merge: false,
                 },
                 WriteOp::Update {
-                    path: "users/p".to_string(),
+                    path: "users/p".parse().unwrap(),
                     data: BTreeMap::from([("a.b".to_string(), Value::Int(1))]),
                 },
             ],
@@ -855,12 +856,12 @@ mod tests {
         let (result, reads) = validate(
             &[
                 WriteOp::Set {
-                    path: "users/p".to_string(),
+                    path: "users/p".parse().unwrap(),
                     data: BTreeMap::from([("a".to_string(), Value::from(BTreeMap::new()))]),
                     merge: true,
                 },
                 WriteOp::Update {
-                    path: "users/p".to_string(),
+                    path: "users/p".parse().unwrap(),
                     data: BTreeMap::from([("a.b".to_string(), Value::Int(1))]),
                 },
             ],
@@ -873,10 +874,10 @@ mod tests {
         let (result, _) = validate(
             &[
                 WriteOp::Delete {
-                    path: "users/p".to_string(),
+                    path: "users/p".parse().unwrap(),
                 },
                 WriteOp::Update {
-                    path: "users/p".to_string(),
+                    path: "users/p".parse().unwrap(),
                     data: BTreeMap::from([("a.b".to_string(), Value::Int(1))]),
                 },
             ],
@@ -891,10 +892,10 @@ mod tests {
         let (result, _) = validate(
             &[
                 WriteOp::Delete {
-                    path: "users/p".to_string(),
+                    path: "users/p".parse().unwrap(),
                 },
                 WriteOp::Set {
-                    path: "users/p".to_string(),
+                    path: "users/p".parse().unwrap(),
                     data: BTreeMap::from([("a.b".to_string(), Value::Int(1))]),
                     merge: true,
                 },
@@ -910,7 +911,7 @@ mod tests {
         // delete がスカラーの a を取り除いてから transform が Map を作る。
         let (result, _) = validate(
             &[WriteOp::Update {
-                path: "users/dot".to_string(),
+                path: "users/dot".parse().unwrap(),
                 data: BTreeMap::from([
                     ("a".to_string(), Value::DeleteField),
                     ("a.b".to_string(), Value::Increment(1)),
@@ -925,7 +926,7 @@ mod tests {
     fn plain_write_then_transform_on_descendant_is_rejected_like_in_memory() {
         let (result, _) = validate(
             &[WriteOp::Update {
-                path: "users/dot".to_string(),
+                path: "users/dot".parse().unwrap(),
                 data: BTreeMap::from([
                     ("a".to_string(), Value::Int(2)),
                     ("a.b".to_string(), Value::Increment(1)),
@@ -946,7 +947,7 @@ mod tests {
             Value::from(BTreeMap::from([("b".to_string(), Value::Int(2))])),
         )]);
         let op = WriteOp::Set {
-            path: "users/dot".to_string(),
+            path: "users/dot".parse().unwrap(),
             data: nested_map,
             merge: true,
         };
@@ -969,7 +970,7 @@ mod tests {
             )])),
         )]);
         let op = WriteOp::Set {
-            path: "users/dot".to_string(),
+            path: "users/dot".parse().unwrap(),
             data: nested_child,
             merge: true,
         };

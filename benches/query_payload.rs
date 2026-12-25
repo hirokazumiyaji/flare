@@ -16,7 +16,7 @@ fn main() {
     let payload = "x".repeat(PAYLOAD_BYTES);
     let writes = (0..DOCUMENT_COUNT)
         .map(|index| WriteOp::Set {
-            path: format!("items/{index:05}"),
+            path: format!("items/{index:05}").parse().unwrap(),
             data: BTreeMap::from([
                 ("active".to_string(), Value::Bool(true)),
                 ("payload".to_string(), Value::from(payload.clone())),

@@ -27,8 +27,8 @@ use crate::limits::ValueLimits;
 use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, QuerySource, Timestamp, Value};
 
 use limits::{
-    MAX_DOCUMENT_PATH_ELEMENTS, MAX_ENTITY_BYTES, MAX_FIELD_NAME_BYTES, MAX_FIELD_PATH_BYTES,
-    MAX_IN_FILTER_VALUES, MAX_MAP_NESTING_LEVELS, MAX_NOT_IN_FILTER_VALUES, MAX_QUERY_STRING_BYTES,
+    MAX_ENTITY_BYTES, MAX_FIELD_NAME_BYTES, MAX_FIELD_PATH_BYTES, MAX_IN_FILTER_VALUES,
+    MAX_MAP_NESTING_LEVELS, MAX_NOT_IN_FILTER_VALUES, MAX_QUERY_STRING_BYTES,
     MAX_TIMESTAMP_SECONDS, MAX_VALUE_BYTES, MIN_TIMESTAMP_SECONDS,
 };
 use plan::Transform;
@@ -332,31 +332,11 @@ fn validate_firestore_fields_with_keys(
 /// 1 つの `WriteOp` に対する検証 dispatch。in-memory と emulator は
 /// 同じ helper を使い、variant を追加したときの検証漏れを防ぐ。
 pub(crate) fn validate_write_op(op: &WriteOp) -> Result<(), Box<dyn Error>> {
-    let path = match op {
-        WriteOp::Set { path, .. } | WriteOp::Update { path, .. } | WriteOp::Delete { path } => path,
-    };
-    // path は collection/document のペアを最大 100 個。runtime の `doc()` 系
-    // 検証と同じ helper を backend 境界でも通し、trait を直接使う呼び出し側にも
-    // 同じ制限を適用する。
-    validate_document_path_elements(path.split('/').count() / 2)?;
     match op {
         WriteOp::Set { data, merge, .. } => validate_firestore_fields_with_keys(data, *merge),
         WriteOp::Update { data, .. } => validate_firestore_fields_with_keys(data, true),
         WriteOp::Delete { .. } => Ok(()),
     }
-}
-
-/// document path の collection/document ペア数上限(100 ペア = 200 セグメント)を
-/// 検証する。runtime の `validate_doc_path` / `validate_collection_path`、
-/// `__name__` フィルタ、backend の write 境界が同じ文言を共有する。
-pub(crate) fn validate_document_path_elements(elements: usize) -> Result<(), Box<dyn Error>> {
-    if elements > MAX_DOCUMENT_PATH_ELEMENTS {
-        return Err(format!(
-            "Key path is too long. Cannot exceed {MAX_DOCUMENT_PATH_ELEMENTS} elements."
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Firestore の MapValue / Document.fields のキーとして使える名前か検証する。
@@ -1053,16 +1033,16 @@ pub(crate) fn remove_at_field_path(
 #[derive(Debug, Clone)]
 pub enum WriteOp {
     Set {
-        path: String,
+        path: DocumentPath,
         data: BTreeMap<String, Value>,
         merge: bool,
     },
     Update {
-        path: String,
+        path: DocumentPath,
         data: BTreeMap<String, Value>,
     },
     Delete {
-        path: String,
+        path: DocumentPath,
     },
 }
 
@@ -1070,7 +1050,7 @@ pub enum WriteOp {
 /// 順序・offset/limit と結果行への `__name__` 付与は未適用(runtime が行う)。
 /// `run_query` は順序付けしない互換パスでもある。ただし `__name__` を対象と
 /// する filter 自体は backend の共有 matcher が相対パスに対して評価する。
-pub type QueryCandidates = Vec<(String, BTreeMap<String, Value>)>;
+pub type QueryCandidates = Vec<(DocumentPath, BTreeMap<String, Value>)>;
 
 /// Marker error used when a backend would materialize more query candidates
 /// than the runtime's query budget permits.
@@ -1203,10 +1183,10 @@ impl<'a> PreparedQuery<'a> {
     }
 
     /// Whether the filters select a document.
-    pub(crate) fn matches(&self, path: &str, fields: &BTreeMap<String, Value>) -> bool {
+    pub(crate) fn matches(&self, path: &DocumentPath, fields: &BTreeMap<String, Value>) -> bool {
         self.filters.iter().all(|filter| {
             if filter.field.is_document_id() {
-                return filter.selects(&Value::from(path));
+                return filter.selects(&Value::Str(path.clone().into()));
             }
             let value = filter.field.lookup(fields);
             value.is_some_and(|value| filter.selects(value))
@@ -1225,7 +1205,7 @@ impl<'a> PreparedQuery<'a> {
     /// of their paths.
     fn compare<P, D>(&self, (left_path, left): &(P, D), (right_path, right): &(P, D)) -> Ordering
     where
-        P: Borrow<String>,
+        P: Borrow<DocumentPath>,
         D: Borrow<BTreeMap<String, Value>>,
     {
         let by_path = left_path.borrow().cmp(right_path.borrow());
@@ -1263,7 +1243,7 @@ impl<'a> PreparedQuery<'a> {
         max_results: usize,
     ) -> Result<Vec<(P, D)>, Box<dyn Error>>
     where
-        P: Borrow<String>,
+        P: Borrow<DocumentPath>,
         D: Borrow<BTreeMap<String, Value>>,
     {
         let mut page = Page::new(self);
@@ -1286,7 +1266,7 @@ pub(crate) struct Page<'a, P, D> {
     rows: Vec<(P, D)>,
 }
 
-impl<'a, P: Borrow<String>, D: Borrow<BTreeMap<String, Value>>> Page<'a, P, D> {
+impl<'a, P: Borrow<DocumentPath>, D: Borrow<BTreeMap<String, Value>>> Page<'a, P, D> {
     pub(crate) fn new(query: &'a PreparedQuery<'a>) -> Self {
         let offset = query.query.offset.unwrap_or(0);
         let limit = query.query.limit.unwrap_or(usize::MAX);
@@ -1339,7 +1319,7 @@ pub trait Firestore {
         true
     }
 
-    fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>>;
+    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>>;
     /// Apply writes atomically: either all writes persist or none do.
     /// All `ServerTimestamp` sentinels in this call use one request time.
     ///
@@ -1452,7 +1432,7 @@ pub trait Firestore {
     /// while the transaction is open; accepted ordinary writes are not rolled
     /// back by commit or abort.
     fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>>;
-    fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>>;
+    fn transaction_get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>>;
     /// Commit transaction writes atomically onto the current store. An empty
     /// write list closes the transaction without changing the store. A failed
     /// preparation or commit must leave the transaction available to
@@ -1475,7 +1455,7 @@ impl<T: Firestore + ?Sized> Firestore for Box<T> {
     fn is_available(&self) -> bool {
         (**self).is_available()
     }
-    fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         (**self).get(path)
     }
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -1519,7 +1499,7 @@ impl<T: Firestore + ?Sized> Firestore for Box<T> {
     fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
         (**self).begin_transaction()
     }
-    fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn transaction_get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         (**self).transaction_get(path)
     }
     fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -1534,7 +1514,7 @@ impl<T: Firestore + ?Sized> Firestore for &mut T {
     fn is_available(&self) -> bool {
         (**self).is_available()
     }
-    fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         (**self).get(path)
     }
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -1578,7 +1558,7 @@ impl<T: Firestore + ?Sized> Firestore for &mut T {
     fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
         (**self).begin_transaction()
     }
-    fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn transaction_get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         (**self).transaction_get(path)
     }
     fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -1728,7 +1708,7 @@ mod tests {
     struct FallbackFirestore;
 
     impl Firestore for FallbackFirestore {
-        fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
 
@@ -1739,15 +1719,15 @@ mod tests {
         fn run_query(&self, _query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
             Ok(vec![
                 (
-                    "users/b".to_string(),
+                    "users/b".parse().unwrap(),
                     BTreeMap::from([("ord".to_string(), Value::Int(1))]),
                 ),
                 (
-                    "users/c".to_string(),
+                    "users/c".parse().unwrap(),
                     BTreeMap::from([("ord".to_string(), Value::Int(2))]),
                 ),
                 (
-                    "users/a".to_string(),
+                    "users/a".parse().unwrap(),
                     BTreeMap::from([("ord".to_string(), Value::Int(1))]),
                 ),
             ])
@@ -1757,7 +1737,7 @@ mod tests {
             Ok(())
         }
 
-        fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn transaction_get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
 
@@ -1967,7 +1947,7 @@ mod tests {
         // 19 段の値なら最深部はちょうど 20 段目で許可される。
         let update_at_limit = MAX_MAP_NESTING_LEVELS - 1;
         assert!(validate_write_op(&WriteOp::Update {
-            path: "users/u".to_string(),
+            path: "users/u".parse().unwrap(),
             data: data(update_at_limit),
         })
         .is_ok());
@@ -1977,13 +1957,13 @@ mod tests {
         // セグメントになり validate_field_path が拒否する。
         let merge_at_limit = MAX_MAP_NESTING_LEVELS - 2;
         assert!(plan::WritePlan::new(WriteOp::Set {
-            path: "users/u".to_string(),
+            path: "users/u".parse().unwrap(),
             data: data(merge_at_limit),
             merge: true,
         })
         .is_ok());
         let err = plan::WritePlan::new(WriteOp::Set {
-            path: "users/u".to_string(),
+            path: "users/u".parse().unwrap(),
             data: data(merge_at_limit + 1),
             merge: true,
         })
@@ -1995,7 +1975,7 @@ mod tests {
 
         // 20 段の値は update でも 21 段目になるため dotted key では迂回できない。
         let err = validate_write_op(&WriteOp::Update {
-            path: "users/u".to_string(),
+            path: "users/u".parse().unwrap(),
             data: data(MAX_MAP_NESTING_LEVELS),
         })
         .unwrap_err();
@@ -2007,7 +1987,7 @@ mod tests {
         // replacement set の "p.q" はリテラルのフィールド名なので、値の Map は
         // document 直下の 1 段目から数える。20 段でも許可される。
         assert!(validate_write_op(&WriteOp::Set {
-            path: "users/u".to_string(),
+            path: "users/u".parse().unwrap(),
             data: data(MAX_MAP_NESTING_LEVELS),
             merge: false,
         })
@@ -2072,16 +2052,6 @@ mod tests {
                 format!("property path is longer than {MAX_FIELD_PATH_BYTES} bytes.")
             );
         }
-    }
-
-    #[test]
-    fn document_path_element_limit_is_100_pairs() {
-        assert!(validate_document_path_elements(MAX_DOCUMENT_PATH_ELEMENTS).is_ok());
-        let err = validate_document_path_elements(MAX_DOCUMENT_PATH_ELEMENTS + 1).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("Key path is too long. Cannot exceed {MAX_DOCUMENT_PATH_ELEMENTS} elements.")
-        );
     }
 
     #[test]
@@ -2176,7 +2146,7 @@ mod tests {
         let query = shaped_page_query();
         let page = firestore.run_query_page(&query).unwrap();
         assert_eq!(page.len(), 1);
-        assert_eq!(page[0].0, "users/b");
+        assert_eq!(page[0].0.as_str(), "users/b");
         assert_eq!(firestore.count_query(&query).unwrap(), 3);
     }
 
@@ -2186,7 +2156,7 @@ mod tests {
         let query = shaped_page_query();
         let page = firestore.run_query_bounded(&query, 10).unwrap();
         assert_eq!(page.len(), 1);
-        assert_eq!(page[0].0, "users/b");
+        assert_eq!(page[0].0.as_str(), "users/b");
     }
 
     #[test]
@@ -2216,7 +2186,7 @@ mod tests {
     struct FallbackWithoutOrderField;
 
     impl Firestore for FallbackWithoutOrderField {
-        fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
         fn apply(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -2230,7 +2200,7 @@ mod tests {
             Ok((0..3)
                 .map(|i| {
                     (
-                        format!("users/{i}"),
+                        format!("users/{i}").parse().unwrap(),
                         BTreeMap::from([("n".to_string(), Value::Int(i))]),
                     )
                 })
@@ -2239,7 +2209,7 @@ mod tests {
         fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
-        fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn transaction_get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
         fn commit_transaction(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -2449,10 +2419,11 @@ mod tests {
         let mut page = Page::new(&prepared);
         for n in (0..1000).map(|i| i * 617 % 1000) {
             let fields = BTreeMap::from([("n".into(), Value::Int(n))]);
-            page.push(format!("c/{n}"), fields);
+            let path: DocumentPath = format!("c/{n}").parse().unwrap();
+            page.push(path, fields);
             assert!(page.rows.len() < 160);
         }
-        let paths = page.finish().into_iter().map(|(path, _)| path);
+        let paths = page.finish().into_iter().map(|(path, _)| path.to_string());
         let expected = (30..80).map(|n| format!("c/{n}"));
         assert!(paths.eq(expected));
     }
