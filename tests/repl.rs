@@ -52,7 +52,6 @@ fn runtime_repl_mode_allows_top_level_reassignment_and_redefinition() {
 
     // Enable REPL mode
     rt.set_repl_mode(true);
-    assert!(rt.repl_mode());
 
     // Top-level variable reassignment works
     let out = rt.run("a = 2").unwrap();

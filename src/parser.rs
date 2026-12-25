@@ -462,11 +462,7 @@ impl Parser {
                 chain += 1;
                 let span = expr.span;
                 let args = self.parse_args()?;
-                let block = if self.suppress_block_calls == 0 {
-                    self.parse_optional_brace_block()?
-                } else {
-                    None
-                };
+                let block = self.parse_optional_brace_block()?;
                 expr = Expr::new(
                     ExprKind::Invoke {
                         callee: Box::new(expr),
@@ -562,11 +558,6 @@ impl Parser {
             Token::If => self.parse_if_expr(),
             Token::While => self.parse_while_expr(),
             Token::Try => self.parse_try_rescue(),
-            Token::Newline if self.depth > 0 => {
-                // delimiter の内側では改行を透過的に無視する(式の途中を含む)。
-                self.bump();
-                self.with_nesting(|parser| parser.parse_primary())
-            }
             t => Err(self.parse_err(format!("unexpected token: {t}"))),
         }
     }
@@ -729,7 +720,6 @@ impl Parser {
                 FlareError::parse("interpolation must contain a single expression", None).into(),
             );
         }
-        parser.validate_expr_limits(&expr)?;
         Ok(expr)
     }
 
@@ -1007,27 +997,12 @@ impl Parser {
     }
 
     fn validate_program_limits(&self, stmts: &[Stmt]) -> Result<(), Box<dyn Error>> {
-        if self.limits.max_depth.is_none() {
-            return Ok(());
-        }
-        for stmt in stmts {
-            self.validate_stmt_limits(stmt)?;
-        }
-        Ok(())
-    }
-
-    fn validate_stmt_limits(&self, stmt: &Stmt) -> Result<(), Box<dyn Error>> {
         let Some(max) = self.limits.max_depth else {
             return Ok(());
         };
-        self.validate_stmt_depth_iterative(stmt, 0, max)
-    }
-
-    fn validate_expr_limits(&self, expr: &Expr) -> Result<(), Box<dyn Error>> {
-        let Some(max) = self.limits.max_depth else {
-            return Ok(());
-        };
-        self.validate_expr_depth(expr, 0, max)
+        stmts
+            .iter()
+            .try_for_each(|stmt| self.validate_stmt_depth_iterative(stmt, 0, max))
     }
 
     /// Iterative AST walk: validating with recursive Rust calls would itself
