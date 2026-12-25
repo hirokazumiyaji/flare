@@ -948,6 +948,52 @@ fn external_asts_are_depth_checked_before_evaluation() {
     std::mem::forget(stmt);
 }
 
+#[test]
+fn the_parameters_of_an_external_ast_are_checked() {
+    use flare::ast::{Block, CallArg, Expr, ExprKind, FuncParam, Stmt};
+    use flare::Span;
+
+    let span = Span::new(1, 1);
+    let nil = Expr::new(ExprKind::Nil, span);
+    let param = |name: &str, default| FuncParam {
+        name: name.into(),
+        default,
+    };
+    let function = |params: Vec<FuncParam>| Stmt::Def {
+        name: "f".into(),
+        params: params.into(),
+        body: [].into(),
+        span,
+    };
+    let call = ExprKind::Call {
+        receiver: Some(Box::new(Expr::new(ExprKind::Array(vec![]), span))),
+        name: "reduce".into(),
+        args: vec![CallArg::Positional(nil.clone())],
+        block: Some(Block {
+            params: vec!["a".into(), "a".into()],
+            body: vec![],
+        }),
+    };
+    for (statement, expected) in [
+        (
+            function(vec![param("a", None), param("a", None)]),
+            "duplicate function parameter: a",
+        ),
+        (
+            function(vec![param("a", Some(nil)), param("b", None)]),
+            "parameter without default cannot follow parameter with default",
+        ),
+        (
+            Stmt::Expr(Expr::new(call, span)),
+            "duplicate block parameter: a",
+        ),
+    ] {
+        let mut rt = runtime_with(RuntimeLimits::default());
+        let err = rt.eval_program(&[statement]).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
 /// A backend whose `apply` sleeps past the wall-clock budget and then
 /// succeeds, so a post-write deadline check would report a persistent write as
 /// a timeout.

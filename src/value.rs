@@ -482,6 +482,16 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn debug_output_shows_the_content_of_a_container() {
+        let map = BTreeMap::from([("a".to_string(), Value::Int(1))]);
+        let value = Value::from(vec![Value::from(map), Value::from("b")]);
+        assert_eq!(
+            format!("{value:?}"),
+            r#"Array([Map({"a": Int(1)}), Str("b")])"#
+        );
+    }
+
+    #[test]
     fn deeply_nested_values_inspect_and_drop_without_stack_overflow() {
         // Construct deeply nested values (10,000 levels deep) which would
         // overflow the native thread stack if inspect() or drop were recursive.

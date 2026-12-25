@@ -85,6 +85,16 @@ mod tests {
     use super::Text;
     use proptest::prelude::*;
 
+    #[test]
+    fn a_host_can_use_it_like_a_string() {
+        let text = Text::from("naïve");
+        assert_eq!(text, "naïve");
+        assert_eq!(text, *"naïve");
+        assert_ne!(text, "naive");
+        assert_ne!(text, *"naive");
+        assert_eq!(format!("{text} {text:?}"), "naïve \"naïve\"");
+    }
+
     proptest! {
         #[test]
         fn characters_are_found_as_if_counted_from_the_start(

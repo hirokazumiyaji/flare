@@ -1228,7 +1228,7 @@ fn validation_failures_still_mark_the_runtime_call_sensitive() {
             "{script} must mark the run sensitive before validation"
         );
         // The next run resets the flag as before.
-        rt.run("1 + 1").unwrap();
+        rt.run("Auth.sign_out()").unwrap();
         assert!(!rt.took_sensitive_auth_call());
     }
 }
