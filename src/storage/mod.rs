@@ -13,12 +13,6 @@ pub use emulator::{
     StorageRequest, StorageResponse, StorageTransport, DEFAULT_MAX_STORAGE_BODY_BYTES,
     DEFAULT_MAX_STORAGE_METADATA_BYTES, STORAGE_HEADER_ALLOWANCE_BYTES,
 };
-
-/// Short aliases for callers that name the transport after its role.
-#[deprecated(since = "0.1.0", note = "use `HttpStorageTransport`")]
-pub type HttpTransport = HttpStorageTransport;
-#[deprecated(since = "0.1.0", note = "use `HttpStorageTransport`")]
-pub type StorageHttpTransport = HttpStorageTransport;
 pub use memory::InMemoryStorage;
 pub use unavailable::UnavailableStorage;
 

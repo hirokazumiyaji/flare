@@ -38,8 +38,6 @@ pub use firestore::{
     FirestoreEmulatorOptions, DEFAULT_OPERATION_TIMEOUT, OPERATION_TIMEOUT_ENV,
 };
 pub use firestore::{Firestore, InMemoryFirestore, RequestClock, UnavailableFirestore};
-#[allow(deprecated)]
-pub use io::UnavailableIo;
 pub use io::{InMemoryIo, Io, StdIo, UnavailableIO};
 pub use limits::{
     ParserLimits, RuntimeLimits, RuntimeUsage, ValueLimits, DEFAULT_BACKEND_TIMEOUT_MS,
@@ -59,8 +57,6 @@ pub use storage::{
     StorageResponse, StorageTransport, UnavailableStorage, DEFAULT_MAX_STORAGE_BODY_BYTES,
     DEFAULT_MAX_STORAGE_METADATA_BYTES, STORAGE_HEADER_ALLOWANCE_BYTES,
 };
-#[allow(deprecated)]
-pub use storage::{HttpTransport, StorageHttpTransport};
 pub use value::{
     drop_value_iteratively, validate_value_depth, validate_value_limits,
     validate_value_limits_with_bytes, validate_value_limits_with_sizes, value_bytes, value_nodes,
@@ -105,24 +101,6 @@ pub fn run_script_with_auth<A: Auth + 'static>(
     run_script_with_services(source, Services::in_memory().with_auth(auth))
 }
 
-/// Descriptive alias for callers that prefer the backend-oriented name.
-#[deprecated(
-    since = "0.1.0",
-    note = "build a `Services` and call `run_script_with_services`"
-)]
-pub fn run_script_with_firestore_and_auth<F: Firestore, A: Auth + 'static>(
-    source: &str,
-    firestore: F,
-    auth: A,
-) -> Result<Value, Box<dyn Error>> {
-    run_script_with_services(
-        source,
-        Services::in_memory()
-            .with_firestore(firestore)
-            .with_auth(auth),
-    )
-}
-
 /// Run a script with the in-memory Firestore backend and the supplied Storage
 /// backend. This is the convenient entry point for Storage-only scripts.
 pub fn run_script_with_storage<S: Storage>(
@@ -130,89 +108,6 @@ pub fn run_script_with_storage<S: Storage>(
     storage: S,
 ) -> Result<Value, Box<dyn Error>> {
     run_script_with_services(source, Services::in_memory().with_storage(storage))
-}
-
-/// Run a script with independently selected Firestore and Storage backends.
-#[deprecated(
-    since = "0.1.0",
-    note = "build a `Services` and call `run_script_with_services`"
-)]
-pub fn run_script_with_backends<F: Firestore, S: Storage>(
-    source: &str,
-    firestore: F,
-    storage: S,
-) -> Result<Value, Box<dyn Error>> {
-    run_script_with_services(
-        source,
-        Services::in_memory()
-            .with_firestore(firestore)
-            .with_storage(storage),
-    )
-}
-
-/// Explicitly named alias for callers that prefer the backend order in the
-/// function name.
-#[deprecated(
-    since = "0.1.0",
-    note = "build a `Services` and call `run_script_with_services`"
-)]
-pub fn run_script_with_firestore_and_storage<F: Firestore, S: Storage>(
-    source: &str,
-    firestore: F,
-    storage: S,
-) -> Result<Value, Box<dyn Error>> {
-    run_script_with_services(
-        source,
-        Services::in_memory()
-            .with_firestore(firestore)
-            .with_storage(storage),
-    )
-}
-
-/// Run a script with independently selected Firestore, Storage, and Auth
-/// backends.
-#[deprecated(
-    since = "0.1.0",
-    note = "build a `Services` and call `run_script_with_services`"
-)]
-pub fn run_script_with_all_backends<F: Firestore, S: Storage, A: Auth + 'static>(
-    source: &str,
-    firestore: F,
-    storage: S,
-    auth: A,
-) -> Result<Value, Box<dyn Error>> {
-    run_script_with_services(
-        source,
-        Services::in_memory()
-            .with_firestore(firestore)
-            .with_storage(storage)
-            .with_auth(auth),
-    )
-}
-
-/// Same as [`run_script_with_all_backends`] with explicit execution budgets.
-///
-/// The CLI uses this so `--max-*` flags and embedders both apply the same
-/// finite defaults that protect untrusted scripts.
-#[deprecated(
-    since = "0.1.0",
-    note = "build a `Services` and call `run_script_with_services_and_limits`"
-)]
-pub fn run_script_with_all_backends_and_limits<F: Firestore, S: Storage, A: Auth + 'static>(
-    source: &str,
-    firestore: F,
-    storage: S,
-    auth: A,
-    limits: RuntimeLimits,
-) -> Result<Value, Box<dyn Error>> {
-    run_script_with_services_and_limits(
-        source,
-        Services::in_memory()
-            .with_firestore(firestore)
-            .with_storage(storage)
-            .with_auth(auth),
-        limits,
-    )
 }
 
 /// Run a script with explicit budgets against the in-memory Firestore backend.
