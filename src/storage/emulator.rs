@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::fmt::Display;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -27,7 +28,7 @@ const MAX_ERROR_DETAIL_BYTES: usize = 200;
 /// Additional byte allowance for HTTP status line and response headers (64 KiB).
 const STORAGE_HEADER_ALLOWANCE_BYTES: usize = 64 * 1024;
 
-use serde_json::Value as JsonValue;
+use serde_json::{Map, Value as JsonValue};
 
 use super::{validate_content_type, Storage, StorageError, StorageErrorKind, StorageMetadata};
 use crate::domain::paths::StorageObjectPath;
@@ -540,9 +541,20 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
         let content_type_header = ("Content-Type".to_string(), content_type.to_string());
         request.headers.push(content_type_header);
         request.body = data.to_vec();
-        let body = self.send(&request, path)?;
-        let (size, kind) = (data.len() as u64, content_type);
-        parse_metadata(&body, path, &self.bucket, Some(size), Some(kind))
+        let metadata = parse_metadata(&self.send(&request, path)?, path, &self.bucket)?;
+        let mismatch = |what: &str, expected: &dyn Display, got: &dyn Display| {
+            StorageError::invalid_metadata(format!(
+                "storage {what} mismatch for {path}: expected {expected}, got {got}"
+            ))
+        };
+        if metadata.content_type != content_type {
+            let got = &metadata.content_type;
+            return Err(mismatch("content type", &content_type, got).into());
+        }
+        if metadata.size != data.len() as u64 {
+            return Err(mismatch("metadata size", &data.len(), &metadata.size).into());
+        }
+        Ok(metadata)
     }
 
     fn download(&self, path: &StorageObjectPath) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -565,7 +577,7 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
     fn metadata(&self, path: &StorageObjectPath) -> Result<StorageMetadata, Box<dyn Error>> {
         let request = self.request("GET", self.object_target(path));
         let body = self.send(&request, path)?;
-        parse_metadata(&body, path, &self.bucket, None, None)
+        Ok(parse_metadata(&body, path, &self.bucket)?)
     }
 
     fn delete(&mut self, path: &StorageObjectPath) -> Result<(), Box<dyn Error>> {
@@ -574,153 +586,59 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
     }
 }
 
-fn parse_metadata(
-    body: &[u8],
-    path: &str,
-    bucket: &str,
-    expected_size: Option<u64>,
-    expected_content_type: Option<&str>,
-) -> Result<StorageMetadata, Box<dyn Error>> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Err(StorageError::invalid_metadata(
-            "invalid storage metadata: response body is empty",
-        )
-        .into());
-    }
-    let json: JsonValue = serde_json::from_slice(body).map_err(|e| {
-        StorageError::invalid_metadata(format!("invalid storage metadata JSON: {e}"))
-    })?;
-    let Some(object) = json.as_object() else {
-        return Err(StorageError::invalid_metadata(
-            "invalid storage metadata: expected a JSON object",
-        )
-        .into());
-    };
-    for required in ["name", "contentType", "size"] {
-        if object.get(required).is_none() || object.get(required) == Some(&JsonValue::Null) {
-            return Err(StorageError::invalid_metadata(format!(
-                "invalid storage metadata: missing field {required}"
-            ))
-            .into());
-        }
-    }
-
-    let name =
-        optional_json_string(object.get("name"), "name")?.unwrap_or_else(|| path.to_string());
-    if name != path {
-        return Err(StorageError::invalid_metadata(format!(
-            "storage metadata name mismatch: requested {path}, got {name}"
-        ))
-        .into());
-    }
-    let content_type = optional_json_string(object.get("contentType"), "contentType")?
-        .or_else(|| expected_content_type.map(str::to_string))
-        .unwrap_or_else(|| "application/octet-stream".to_string());
-    if let Some(expected) = expected_content_type {
-        if content_type != expected {
-            return Err(StorageError::invalid_metadata(format!(
-                "storage content type mismatch for {path}: expected {expected}, got {content_type}"
-            ))
-            .into());
-        }
-    }
-    let size = match object.get("size") {
-        Some(value) => parse_size(value, "size")?,
-        None => expected_size.unwrap_or(0),
-    };
-    if size > i64::MAX as u64 {
-        return Err(StorageError::invalid_metadata(format!(
-            "storage metadata size for {path} exceeds the script Int range"
-        ))
-        .into());
-    }
-    if let Some(expected) = expected_size {
-        if size != expected {
-            return Err(StorageError::invalid_metadata(format!(
-                "storage metadata size mismatch for {path}: expected {expected}, got {size}"
-            ))
-            .into());
-        }
-    }
-    let generation = optional_json_string(object.get("generation"), "generation")?
-        .unwrap_or_else(|| "0".to_string());
-    let metageneration = optional_json_string(object.get("metageneration"), "metageneration")?
-        .unwrap_or_else(|| "1".to_string());
-    let custom_metadata = match object.get("metadata") {
-        None | Some(JsonValue::Null) => BTreeMap::new(),
-        Some(JsonValue::Object(values)) => {
-            let mut out = BTreeMap::new();
-            for (key, value) in values {
-                let value =
-                    optional_json_string(Some(value), "metadata value")?.ok_or_else(|| {
-                        StorageError::invalid_metadata(format!(
-                            "invalid storage metadata value for {key:?}"
-                        ))
-                    })?;
-                out.insert(key.clone(), value);
-            }
-            out
-        }
-        Some(_) => {
-            return Err(StorageError::invalid_metadata(
-                "invalid storage metadata: metadata must be an object",
-            )
-            .into())
-        }
-    };
-    Ok(StorageMetadata {
-        name,
-        bucket: optional_json_string(object.get("bucket"), "bucket")?
-            .unwrap_or_else(|| bucket.to_string()),
-        content_type,
-        size,
-        generation,
-        metageneration,
-        time_created: optional_json_string(object.get("timeCreated"), "timeCreated")?,
-        updated: optional_json_string(object.get("updated"), "updated")?,
-        md5_hash: optional_json_string(object.get("md5Hash"), "md5Hash")?,
-        crc32c: optional_json_string(object.get("crc32c"), "crc32c")?,
-        etag: optional_json_string(object.get("etag"), "etag")?,
-        cache_control: optional_json_string(object.get("cacheControl"), "cacheControl")?,
-        content_disposition: optional_json_string(
-            object.get("contentDisposition"),
-            "contentDisposition",
-        )?,
-        metadata: custom_metadata,
-    })
-}
-
-fn parse_size(value: &JsonValue, field: &str) -> Result<u64, Box<dyn Error>> {
-    match value {
-        JsonValue::Number(number) => number.as_u64().ok_or_else(|| {
-            StorageError::invalid_metadata(format!(
-                "invalid storage metadata {field}: expected a non-negative integer"
-            ))
-            .into()
-        }),
-        JsonValue::String(text) => text.parse::<u64>().map_err(|e| {
-            StorageError::invalid_metadata(format!("invalid storage metadata {field}: {e}")).into()
-        }),
-        _ => Err(StorageError::invalid_metadata(format!(
-            "invalid storage metadata {field}: expected a number"
-        ))
-        .into()),
-    }
-}
-
-fn optional_json_string(
-    value: Option<&JsonValue>,
-    field: &str,
-) -> Result<Option<String>, Box<dyn Error>> {
-    match value {
+fn parse_metadata(body: &[u8], path: &str, bucket: &str) -> Result<StorageMetadata, StorageError> {
+    let invalid =
+        |what: String| StorageError::invalid_metadata(format!("invalid storage metadata: {what}"));
+    let object: Map<String, JsonValue> =
+        serde_json::from_slice(body).map_err(|error| invalid(error.to_string()))?;
+    // The API writes a 64-bit number as a string, the emulator not always.
+    let text = |field: &str, value: Option<&JsonValue>| match value {
         None | Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::String(value)) => Ok(Some(value.clone())),
         Some(JsonValue::Number(value)) => Ok(Some(value.to_string())),
-        Some(_) => Err(StorageError::invalid_metadata(format!(
-            "invalid storage metadata {field}: expected string"
-        ))
-        .into()),
+        Some(_) => Err(invalid(format!("{field} is not a string"))),
+    };
+    let optional = |field| text(field, object.get(field));
+    let required = |field| optional(field)?.ok_or_else(|| invalid(format!("no {field}")));
+
+    let name = required("name")?;
+    if name != path {
+        return Err(StorageError::invalid_metadata(format!(
+            "storage metadata name mismatch: requested {path}, got {name}"
+        )));
     }
+    let size = required("size")?;
+    let Some(size) = size.parse().ok().filter(|size| *size <= i64::MAX as u64) else {
+        return Err(invalid(format!("size {size}")));
+    };
+    let mut metadata = BTreeMap::new();
+    match object.get("metadata") {
+        None | Some(JsonValue::Null) => {}
+        Some(JsonValue::Object(values)) => {
+            for (key, value) in values {
+                let value = text(key, Some(value))?;
+                let value = value.ok_or_else(|| invalid(format!("{key} is null")))?;
+                metadata.insert(key.clone(), value);
+            }
+        }
+        Some(_) => return Err(invalid("metadata is not an object".to_string())),
+    }
+    Ok(StorageMetadata {
+        name,
+        bucket: optional("bucket")?.unwrap_or_else(|| bucket.to_string()),
+        content_type: required("contentType")?,
+        size,
+        generation: optional("generation")?.unwrap_or_else(|| "0".to_string()),
+        metageneration: optional("metageneration")?.unwrap_or_else(|| "1".to_string()),
+        time_created: optional("timeCreated")?,
+        updated: optional("updated")?,
+        md5_hash: optional("md5Hash")?,
+        crc32c: optional("crc32c")?,
+        etag: optional("etag")?,
+        cache_control: optional("cacheControl")?,
+        content_disposition: optional("contentDisposition")?,
+        metadata,
+    })
 }
 
 fn percent_encode(value: &str) -> String {
@@ -1179,33 +1097,24 @@ mod tests {
         path.parse().unwrap()
     }
 
+    /// Gives the same response to each request.
     struct FakeTransport {
         requests: RefCell<Vec<StorageRequest>>,
-        responses: RefCell<Vec<StorageResponse>>,
-    }
-
-    impl FakeTransport {
-        fn new(responses: Vec<StorageResponse>) -> Self {
-            Self {
-                requests: RefCell::new(vec![]),
-                responses: RefCell::new(responses),
-            }
-        }
+        response: StorageResponse,
     }
 
     impl StorageTransport for FakeTransport {
         fn send(&self, request: &StorageRequest) -> Result<StorageResponse, Box<dyn Error>> {
             self.requests.borrow_mut().push(request.clone());
-            let mut responses = self.responses.borrow_mut();
-            if responses.is_empty() {
-                return Err("fake transport ran out of responses".into());
-            }
-            Ok(responses.remove(0))
+            Ok(self.response.clone())
         }
     }
 
     fn answering(status: u16, body: impl Into<Vec<u8>>) -> StorageEmulator<FakeTransport> {
-        let transport = FakeTransport::new(vec![StorageResponse::new(status, body); 4]);
+        let transport = FakeTransport {
+            requests: RefCell::default(),
+            response: StorageResponse::new(status, body),
+        };
         StorageEmulator::with_transport("p", transport).unwrap()
     }
 
@@ -1364,35 +1273,97 @@ mod tests {
     }
 
     #[test]
-    fn metadata_size_and_name_mismatches_are_rejected() {
-        let transport = FakeTransport::new(vec![StorageResponse::new(
-            200,
-            br#"{"name":"wrong","size":99,"contentType":"image/png"}"#,
-        )]);
-        let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
-        let err = emulator
-            .upload(&at("avatars/a.png"), &[0, 1, 2], "image/png")
-            .unwrap_err();
-        assert!(format!("{err}").contains("metadata name mismatch"), "{err}");
+    fn metadata_has_defaults_only_for_what_the_server_may_leave_out() {
+        let parse = |body: &str| parse_metadata(body.as_bytes(), "a/b.png", "b");
+        let least = StorageMetadata {
+            name: "a/b.png".to_string(),
+            bucket: "b".to_string(),
+            content_type: "image/png".to_string(),
+            size: 3,
+            generation: "0".to_string(),
+            metageneration: "1".to_string(),
+            ..StorageMetadata::default()
+        };
+        assert_eq!(parse(METADATA).unwrap(), least);
+        let all = r#"{"name":"a/b.png","contentType":"image/png","size":"3","bucket":"c",
+            "generation":7,"metageneration":"2","timeCreated":"t","updated":"u","md5Hash":"m",
+            "crc32c":"r","etag":"e","cacheControl":"h","contentDisposition":"d",
+            "metadata":{"k":"v","n":1}}"#;
+        let text = |value: &str| Some(value.to_string());
+        let expected = StorageMetadata {
+            bucket: "c".to_string(),
+            generation: "7".to_string(),
+            metageneration: "2".to_string(),
+            time_created: text("t"),
+            updated: text("u"),
+            md5_hash: text("m"),
+            crc32c: text("r"),
+            etag: text("e"),
+            cache_control: text("h"),
+            content_disposition: text("d"),
+            metadata: [("k", "v"), ("n", "1")]
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .into(),
+            ..least
+        };
+        assert_eq!(parse(all).unwrap(), expected);
     }
 
     #[test]
-    fn metadata_size_mismatch_is_rejected() {
-        let transport = FakeTransport::new(vec![StorageResponse::new(
-            200,
-            br#"{"name":"avatars/a.png","contentType":"image/png","size":99}"#,
-        )]);
-        let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
-        let err = emulator
-            .upload(&at("avatars/a.png"), &[0, 1, 2], "image/png")
-            .unwrap_err();
-        assert!(format!("{err}").contains("size mismatch"), "{err}");
+    fn unusable_metadata_is_an_error() {
+        let with = |field: &str| METADATA.replace(r#""size":3"#, field);
+        for (body, message) in [
+            ("", "invalid storage metadata: EOF"),
+            ("[]", "invalid storage metadata: invalid type: sequence"),
+            ("{}", "invalid storage metadata: no name"),
+            (&with(r#""size":null"#), "invalid storage metadata: no size"),
+            (&with(r#""size":-1"#), "invalid storage metadata: size -1"),
+            (&with(r#""size":3.5"#), "invalid storage metadata: size 3.5"),
+            (
+                &with(r#""size":"9223372036854775808""#),
+                "invalid storage metadata: size 9223372036854775808",
+            ),
+            (
+                &with(r#""size":3,"etag":[]"#),
+                "invalid storage metadata: etag is not a string",
+            ),
+            (
+                &with(r#""size":3,"metadata":1"#),
+                "invalid storage metadata: metadata is not an object",
+            ),
+            (
+                &with(r#""size":3,"metadata":{"k":null}"#),
+                "invalid storage metadata: k is null",
+            ),
+            (
+                &METADATA.replace("b.png", "c.png"),
+                "storage metadata name mismatch: requested a/b.png, got a/c.png",
+            ),
+        ] {
+            let error = storage_error(answering(200, body).metadata(&path()).unwrap_err());
+            assert_eq!(error.kind, StorageErrorKind::InvalidMetadata);
+            assert!(error.message.starts_with(message), "{body:?}: {error}");
+        }
+        for (data, content_type, message) in [
+            (
+                &[1, 2][..],
+                "image/png",
+                "storage metadata size mismatch for a/b.png: expected 2, got 3",
+            ),
+            (
+                &[1, 2, 3],
+                "image/gif",
+                "storage content type mismatch for a/b.png: expected image/gif, got image/png",
+            ),
+        ] {
+            let upload = answering(200, METADATA).upload(&path(), data, content_type);
+            assert_eq!(upload.unwrap_err().to_string(), message);
+        }
     }
 
     #[test]
-    fn percent_encoding_preserves_unicode_and_slash_separation() {
-        assert_eq!(percent_encode("a/b c"), "a%2Fb%20c");
-        assert_eq!(percent_encode("é"), "%C3%A9");
+    fn a_path_is_escaped_byte_by_byte() {
+        assert_eq!(percent_encode("a/b c-._~é%"), "a%2Fb%20c-._~%C3%A9%25");
     }
 
     #[test]
