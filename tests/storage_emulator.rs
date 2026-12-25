@@ -16,7 +16,7 @@ use proptest::sample::select;
 use proptest::test_runner::{Config, TestRunner};
 
 fn emulator() -> Option<StorageEmulator> {
-    match StorageEmulator::try_from_env() {
+    match StorageEmulator::from_env() {
         Ok(emulator) => emulator,
         Err(error) => {
             panic!(
