@@ -223,6 +223,21 @@ fn supports_array_union_remove_and_update() {
 }
 
 #[test]
+fn a_write_to_a_large_array_takes_less_time_than_a_script_may() {
+    // Nothing can stop a write, so it must not compare all items with each other.
+    let out = run_script(
+        r#"
+        set("a/b", {x: range(0, 40000)})
+        update("a/b", {x: array_union(range(20000, 60000))})
+        update("a/b", {x: array_remove(range(0, 30000))})
+        x = get("a/b").x
+        x == range(30000, 60000)
+        "#,
+    );
+    assert_eq!(out.unwrap(), Value::Bool(true));
+}
+
+#[test]
 fn supports_array_literal() {
     let out = run_script("[1, 2, \"\"]").unwrap();
     assert_eq!(

@@ -16,7 +16,7 @@ pub(crate) use inspect::LimitedText;
 pub use shared::Shared;
 pub use text::Text;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Value {
     Int(i64),
     Str(Text),
@@ -96,27 +96,27 @@ impl BuiltinModule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Timestamp {
     pub seconds: i64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DocRef {
     pub path: DocumentPath,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CollectionRef {
     pub path: CollectionPath,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CollectionGroupRef {
     pub id: CollectionGroupId,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QueryRef {
     pub source: QuerySource,
     pub filters: Vec<QueryFilter>,
@@ -125,13 +125,13 @@ pub struct QueryRef {
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum QuerySource {
     Collection(CollectionPath),
     CollectionGroup(CollectionGroupId),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QueryOp {
     Eq,
     Ne,
@@ -163,7 +163,7 @@ impl QueryOp {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
     Asc,
     Desc,
@@ -184,7 +184,7 @@ impl Direction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UserFunc {
     pub params: Arc<[crate::ast::FuncParam]>,
     pub body: Arc<[Stmt]>,

@@ -16,7 +16,7 @@ use crate::domain::writes::values::check_timestamp;
 use crate::value::{Direction, QueryOp, QueryRef, QuerySource, Value};
 
 /// Compares a field of a document with a value.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QueryFilter {
     field: QueryFieldPath,
     op: QueryOp,

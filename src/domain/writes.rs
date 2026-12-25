@@ -3,7 +3,7 @@
 
 pub(super) mod values;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 
 use values::{check_document_size, check_fields};
@@ -227,9 +227,9 @@ impl Transform {
         current: Option<&Value>,
         request_time: &mut impl FnMut() -> Result<Timestamp, Box<dyn Error>>,
     ) -> Result<Value, Box<dyn Error>> {
-        let items = || match current {
-            Some(Value::Array(items)) => items.to_vec(),
-            _ => vec![],
+        let items = match current {
+            Some(Value::Array(items)) => items.as_slice(),
+            _ => &[],
         };
         Ok(match self {
             Self::ServerTimestamp => Value::Timestamp(request_time()?),
@@ -238,18 +238,14 @@ impl Transform {
                 _ => Value::Int(*n),
             },
             Self::ArrayUnion(added) => {
-                let mut items = items();
-                for item in added.iter() {
-                    if !items.contains(item) {
-                        items.push(item.clone());
-                    }
-                }
-                Value::from(items)
+                let mut seen = HashSet::<&Value>::from_iter(items);
+                let new = added.iter().filter(|item| seen.insert(*item));
+                Value::from(Vec::from_iter(items.iter().chain(new).cloned()))
             }
             Self::ArrayRemove(removed) => {
-                let mut items = items();
-                items.retain(|item| !removed.contains(item));
-                Value::from(items)
+                let removed = HashSet::<&Value>::from_iter(removed);
+                let rest = items.iter().filter(|item| !removed.contains(*item));
+                Value::from(Vec::from_iter(rest.cloned()))
             }
         })
     }
