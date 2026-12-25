@@ -38,93 +38,65 @@ use plan::Transform;
 /// ネストする前にここで拒否する(#315)。
 const MAX_FIELD_PATH_SEGMENTS: usize = 20;
 
-/// Firestore に書き込む値の共有検証。
+/// Refuses what Firestore does not store below a field of a document.
 ///
-/// Firestore の `ArrayValue` は直接別の `ArrayValue` を含められない。ただし
-/// Array の要素が Map で、その Map の値が Array になる間接的な入れ子は許可
-/// される。Map を跨いだときは「配列の中にいる」状態を解除する。
-///
-/// サイズ・Map ネスト・Timestamp の Firestore 制限も同じ walker で検査する。
-/// 制限値は [`limits`] に集約し、in-memory と emulator が同じ文言を返す。
-/// フィールド名を伴わない単体の `Value` を検証するテスト用の入口。
-#[cfg(test)]
-pub(crate) fn validate_firestore_value(value: &Value) -> Result<(), Box<dyn Error>> {
-    let mut path = String::from("value");
-    validate_firestore_value_at(value, false, 0, "value", &mut path)
-}
-
-/// `items` を Array の要素として検証する。`inside_array` を常に true に
-/// することで、直接の配列入れ子を検出する。
-fn validate_firestore_array_items_at(
-    items: &[Value],
-    map_depth: usize,
-    root: &str,
-    path: &mut String,
-) -> Result<(), Box<dyn Error>> {
-    let len = path.len();
-    path.push_str("[]");
-    for item in items {
-        validate_firestore_value_at(item, true, map_depth, root, path)?;
-    }
-    path.truncate(len);
-    Ok(())
-}
-
-/// `map_depth` は配置位置を 0 とした Map のネスト段数、`root` はエラー文言に
-/// 含める document 直下のフィールド名、`path` はサイズ・Timestamp のエラー
-/// 文言に含めるフィールドパス。
-///
-/// `path` は呼び出し元が 1 つ確保して使い回す。フィールドごとの `format!` を
-/// 避けるため、子へ降りるときだけ push / truncate する。
-fn validate_firestore_value_at(
+/// `map_depth` is how many Maps the value is in, `root` the field of the
+/// document, and `path` leads to the value. The path is one text that grows and
+/// shrinks, because most values are fine and need none.
+fn check_value(
     value: &Value,
-    inside_array: bool,
+    in_array: bool,
     map_depth: usize,
     root: &str,
     path: &mut String,
 ) -> Result<(), Box<dyn Error>> {
     match value {
-        Value::Str(s) => validate_value_size(path, s.len()),
-        Value::Bytes(b) => validate_value_size(path, b.len()),
-        Value::Timestamp(ts) => validate_firestore_timestamp(ts, path),
-        Value::Array(items) => {
-            if inside_array {
-                return Err("Nested arrays are not allowed".into());
-            }
-            validate_firestore_array_items_at(items, map_depth, root, path)
+        // The emulator would refuse a value of any other type only while it
+        // encodes it, and the in-memory backend would store it.
+        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::DocRef(_) => Ok(()),
+        Value::Str(text) => validate_value_size(path, text.len()),
+        Value::Bytes(bytes) => validate_value_size(path, bytes.len()),
+        Value::Timestamp(time) => validate_firestore_timestamp(time, path),
+        Value::Array(_) if in_array => Err("Nested arrays are not allowed".into()),
+        Value::Array(items) => check_items(items, map_depth, root, path),
+        // Firestore names the field of the document here, not the path.
+        Value::Map(_) if map_depth >= MAX_MAP_NESTING_LEVELS => {
+            Err(format!("Property {root} contains an invalid nested entity.").into())
         }
         Value::Map(fields) => {
-            let depth = map_depth + 1;
-            if depth > MAX_MAP_NESTING_LEVELS {
-                // emulator は問題を含む document 直下のフィールド名を報告する
-                // (`Property x contains an invalid nested entity.`)。深い path
-                // 全体を文言にすると server と意味がずれるため、root field を
-                // 使う。
-                return Err(format!("Property {root} contains an invalid nested entity.").into());
-            }
             for (name, value) in fields {
                 validate_firestore_field_name(name)?;
-                // Map は配列と配列の間に入る境界なので、配列内の Map に
-                // 含まれる配列は直接入れ子ではなく許可する。
-                let len = path.len();
-                if !path.is_empty() {
-                    path.push('.');
-                }
+                let length = path.len();
+                path.push('.');
                 path.push_str(name);
-                validate_firestore_value_at(value, false, depth, root, path)?;
-                path.truncate(len);
+                // An array in a Map may be in another array.
+                check_value(value, false, map_depth + 1, root, path)?;
+                path.truncate(length);
             }
             Ok(())
         }
-        // transform の引数も、適用後の Array の要素として検証する。
-        Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
-            if inside_array {
-                return Err("Nested arrays are not allowed".into());
-            }
-            validate_firestore_array_items_at(items, map_depth, root, path)
-        }
-        _ => Ok(()),
+        Value::ServerTimestamp
+        | Value::Increment(_)
+        | Value::ArrayUnion(_)
+        | Value::ArrayRemove(_)
+        | Value::DeleteField => Err("field transforms cannot be nested".into()),
+        _ => Err(format!("unsupported value in write: {}", value.inspect()).into()),
     }
+}
+
+fn check_items(
+    items: &[Value],
+    map_depth: usize,
+    root: &str,
+    path: &mut String,
+) -> Result<(), Box<dyn Error>> {
+    let length = path.len();
+    path.push_str("[]");
+    for item in items {
+        check_value(item, true, map_depth, root, path)?;
+    }
+    path.truncate(length);
+    Ok(())
 }
 
 /// キーが field path かどうかに応じて、値の配置位置(`map_depth`)と、エラー
@@ -253,52 +225,7 @@ fn validate_map_depth(value: &Value, map_depth: usize, root: &str) -> Result<(),
     }
 }
 
-/// Firestore に保存できる値の型を検証する。query の filter operand と
-/// write data は同じ Value 型を使うため、書き込み専用の型制約はここへ分ける。
-pub(crate) fn validate_firestore_writable_value(value: &Value) -> Result<(), Box<dyn Error>> {
-    match value {
-        Value::Str(_)
-        | Value::Int(_)
-        | Value::Bool(_)
-        | Value::Nil
-        | Value::Timestamp(_)
-        | Value::Bytes(_)
-        // Both backends store references as native values: in-memory keeps
-        // the `DocRef` directly, the emulator codec writes it as a
-        // `ReferenceValue` using the enclosing project's default database.
-        | Value::DocRef(_)
-        | Value::ServerTimestamp
-        | Value::Increment(_)
-        | Value::DeleteField => Ok(()),
-        // transform の要素も保存対象になるため、Array と同じく再帰検証する。
-        // 検証しないと in-memory が保存できた値を emulator が encode 時に
-        // 拒否し、両バックエンドで挙動が割れる。
-        Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
-            for item in items {
-                validate_firestore_writable_value(item)?;
-            }
-            Ok(())
-        }
-        Value::Array(items) => {
-            for item in items {
-                validate_firestore_writable_value(item)?;
-            }
-            Ok(())
-        }
-        Value::Map(fields) => {
-            for (name, value) in fields {
-                validate_firestore_field_name(name)?;
-                validate_firestore_writable_value(value)?;
-            }
-            Ok(())
-        }
-        _ => Err(format!("unsupported value in write: {}", value.inspect()).into()),
-    }
-}
-
-/// ドキュメント / Map の全フィールドを、バックエンド共通で検証する。
-/// フィールド名と値の両方を再帰的に検査し、フィールド transform の
-/// ネストもここで両バックエンドに同じ規則を適用する。
+/// Refuses data that Firestore does not write.
 fn validate_firestore_fields(
     fields: &BTreeMap<String, Value>,
     keys_are_paths: bool,
@@ -310,12 +237,16 @@ fn validate_firestore_fields(
         } else {
             validate_firestore_field_name(name)?;
         }
-        reject_nested_sentinels(value, false)?;
         let (root, map_depth) = field_path_root_and_depth(name, keys_are_paths);
         path.clear();
         path.push_str(name);
-        validate_firestore_value_at(value, false, map_depth, root, &mut path)?;
-        validate_firestore_writable_value(value)?;
+        match value {
+            Value::ServerTimestamp | Value::Increment(_) | Value::DeleteField => {}
+            Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
+                check_items(items, map_depth, root, &mut path)?;
+            }
+            value => check_value(value, false, map_depth, root, &mut path)?,
+        }
     }
     validate_firestore_entity_size(fields)?;
     Ok(())
@@ -419,37 +350,6 @@ pub(crate) fn split_write_values(data: &BTreeMap<String, Value>) -> WriteValues 
     }
 }
 
-/// センチネルは data_map の直下にだけ置ける。値の中の Map / Array を
-/// 再帰的にたどり、ネストされた transform を両バックエンドで拒否する。
-pub(crate) fn reject_nested_sentinels(value: &Value, nested: bool) -> Result<(), Box<dyn Error>> {
-    if nested
-        && matches!(
-            value,
-            Value::ArrayUnion(_)
-                | Value::ArrayRemove(_)
-                | Value::ServerTimestamp
-                | Value::Increment(_)
-                | Value::DeleteField
-        )
-    {
-        return Err("field transforms cannot be nested".into());
-    }
-    match value {
-        Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
-            for item in items {
-                reject_nested_sentinels(item, true)?;
-            }
-        }
-        Value::Map(map) => {
-            for item in map.values() {
-                reject_nested_sentinels(item, true)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 /// Firebase SDK 互換の merge `set` セマンティクスに合わせ、プレーンな入れ子
 /// `Map` 値をリーフのフィールドパスへ展開する(#405)。トップレベル値が transform
 /// / `DeleteField` / `Array` / 非 `Map` のときはそのまま残し、空の `Map` も
@@ -472,8 +372,6 @@ fn expand_merge_set_into(
 ) -> Result<(), Box<dyn Error>> {
     match value {
         Value::Map(ref map) if !map.is_empty() => {
-            // Transform sentinels inside a Map are rejected later by
-            // `reject_nested_sentinels`; here we only expand plain Maps.
             let map = match value {
                 Value::Map(m) => m,
                 _ => unreachable!(),
@@ -524,11 +422,6 @@ pub(crate) fn plan_update_writes(
             .chain(values.plain.keys().map(String::as_str)),
     )?;
     validate_no_overlapping_paths(values.transforms.iter().map(|(path, _)| path.as_str()))?;
-    // Keep the nested-sentinel rule in the shared plan so the emulator and
-    // in-memory backend reject the same payload with the same message.
-    for value in data.values() {
-        reject_nested_sentinels(value, false)?;
-    }
     Ok(values)
 }
 
@@ -967,197 +860,112 @@ mod tests {
         }
     }
 
-    fn check(fields: &BTreeMap<String, Value>) -> Result<(), Box<dyn Error>> {
-        WriteOp::set("c/d".parse().unwrap(), fields.clone()).map(drop)
+    /// What `set` says to a document with this value in the field `v`.
+    fn check(value: Value) -> Result<(), String> {
+        let data = BTreeMap::from([("v".to_string(), value)]);
+        let write = WriteOp::set("c/d".parse().unwrap(), data);
+        write.map(drop).map_err(|error| error.to_string())
     }
 
-    #[test]
-    fn value_validator_rejects_only_directly_nested_arrays() {
-        let direct = Value::from(vec![Value::from(vec![Value::Int(1)])]);
-        let err = validate_firestore_value(&direct).unwrap_err();
-        assert!(format!("{err}").contains("Nested arrays"));
-
-        // A map between two arrays makes the second array an indirect child.
-        let indirect = Value::from(vec![Value::from(BTreeMap::from([(
-            "values".to_string(),
-            Value::from(vec![Value::Int(1), Value::Int(2)]),
-        )]))]);
-        assert!(validate_firestore_value(&indirect).is_ok());
-    }
-
-    #[test]
-    fn field_name_validator_checks_empty_and_reserved_names_recursively() {
-        for (name, expected) in [
-            ("", "empty string"),
-            ("__name__", "reserved"),
-            ("__reserved__", "reserved"),
-        ] {
-            let value = Value::from(BTreeMap::from([(name.to_string(), Value::Int(1))]));
-            let err = validate_firestore_value(&value).unwrap_err();
-            assert!(format!("{err}").contains(expected), "{err}");
-        }
-
-        let nested = Value::from(BTreeMap::from([(
-            "outer".to_string(),
-            Value::from(vec![Value::from(BTreeMap::from([(
-                "__name__".to_string(),
-                Value::Int(1),
-            )]))]),
-        )]));
-        let err = validate_firestore_value(&nested).unwrap_err();
-        assert!(format!("{err}").contains("reserved"), "{err}");
-
-        let valid_nested = Value::from(BTreeMap::from([(
-            "outer".to_string(),
-            Value::from(vec![Value::from(BTreeMap::from([(
-                "values".to_string(),
-                Value::from(vec![Value::Int(1)]),
-            )]))]),
-        )]));
-        assert!(validate_firestore_value(&valid_nested).is_ok());
-    }
-
-    #[test]
-    fn writable_check_rejects_non_writable_transform_elements() {
-        // array_union / array_remove の要素も保存対象になるため、書き込み
-        // 不可な値はここで拒否する。検証しないと in-memory が保存できた値を
-        // emulator が encode 時に拒否し、挙動が割れる。DocRef は in-memory が
-        // 直接保持するため許可する(emulator の write codec が拒否する)。
-        let fields = BTreeMap::from([(
-            "values".to_string(),
-            Value::ArrayRemove(vec![Value::Opaque("Double(1.5)".to_string())].into()),
-        )]);
-        let err = check(&fields).unwrap_err();
-        assert!(
-            format!("{err}").contains("unsupported value in write"),
-            "{err}"
-        );
-        let fields = BTreeMap::from([(
-            "values".to_string(),
-            Value::ArrayUnion(
-                vec![Value::DocRef(crate::value::DocRef {
-                    path: "users/1".parse().unwrap(),
-                })]
-                .into(),
-            ),
-        )]);
-        assert!(check(&fields).is_ok());
-        // Bytes は第一級の保存可能値。transform 要素でも許可する。
-        let fields = BTreeMap::from([(
-            "values".to_string(),
-            Value::ArrayUnion(vec![Value::Bytes(vec![1, 2].into())].into()),
-        )]);
-        assert!(check(&fields).is_ok());
-    }
-
-    #[test]
-    fn legacy_datastore_numeric_field_names_are_accepted() {
-        let fields = BTreeMap::from([("__id123__".to_string(), Value::Int(1))]);
-        assert!(check(&fields).is_ok());
-        let fields = BTreeMap::from([("__reserved__".to_string(), Value::Int(1))]);
-        let err = check(&fields).unwrap_err();
-        assert!(format!("{err}").contains("reserved"), "{err}");
-    }
-
-    #[test]
-    fn transform_arguments_use_array_aware_validation() {
-        let fields = BTreeMap::from([(
-            "values".to_string(),
-            Value::ArrayUnion(vec![Value::from(vec![Value::Int(1)])].into()),
-        )]);
-        let err = check(&fields).unwrap_err();
-        assert!(format!("{err}").contains("Nested arrays"), "{err}");
-
-        let valid = BTreeMap::from([(
-            "values".to_string(),
-            Value::ArrayUnion(
-                vec![Value::from(BTreeMap::from([(
-                    "items".to_string(),
-                    Value::from(vec![Value::Int(1)]),
-                )]))]
-                .into(),
-            ),
-        )]);
-        assert!(check(&valid).is_ok());
+    fn map<const N: usize>(fields: [(&str, Value); N]) -> Value {
+        BTreeMap::from(fields.map(|(name, value)| (name.to_string(), value))).into()
     }
 
     fn nested_map(levels: usize) -> Value {
-        let mut value = Value::Int(1);
-        for _ in 0..levels {
-            value = Value::from(BTreeMap::from([("a".to_string(), value)]));
-        }
-        value
+        (0..levels).fold(Value::Int(1), |value, _| map([("a", value)]))
     }
 
     #[test]
-    fn value_size_limit_is_inclusive_and_byte_based() {
+    fn a_field_holds_only_what_firestore_stores() {
+        let one = || Value::Int(1);
+        let list = |value| Value::from(vec![value]);
+        let union = |value| Value::ArrayUnion(vec![value].into());
+        let remove = |value| Value::ArrayRemove(vec![value].into());
+        let text = |bytes| Value::from("x".repeat(bytes));
+        let time = |seconds| Value::Timestamp(Timestamp { seconds });
+        let reference = "users/1".parse().unwrap();
+        let reference = Value::DocRef(crate::value::DocRef { path: reference });
+        let bytes = |length| Value::Bytes(vec![0; length].into());
+        let max = MAX_VALUE_BYTES;
+
         for value in [
-            Value::from("x".repeat(MAX_VALUE_BYTES)),
-            Value::Bytes(vec![0; MAX_VALUE_BYTES].into()),
+            Value::Nil,
+            Value::Bool(true),
+            reference.clone(),
+            union(reference),
+            union(bytes(2)),
+            text(max),
+            bytes(max),
+            time(0),
+            time(MIN_TIMESTAMP_SECONDS),
+            time(MAX_TIMESTAMP_SECONDS),
+            // A Map between two arrays: they are not nested.
+            list(map([("a", list(one()))])),
+            union(map([("a", list(one()))])),
+            map([("a", list(map([("b", list(one()))])))]),
+            map([("__id123__", one())]),
+            nested_map(MAX_MAP_NESTING_LEVELS),
+            // An array is not a level.
+            list(nested_map(MAX_MAP_NESTING_LEVELS)),
         ] {
-            let fields = BTreeMap::from([("payload".to_string(), value)]);
-            assert!(check(&fields).is_ok());
+            assert_eq!(check(value), Ok(()));
         }
 
-        for value in [
-            Value::from("x".repeat(MAX_VALUE_BYTES + 1)),
-            Value::Bytes(vec![0; MAX_VALUE_BYTES + 1].into()),
-            // 文字数ではなく UTF-8 バイト数で判定する。
-            Value::from("界".repeat(MAX_VALUE_BYTES / 3 + 1)),
+        let double = || Value::Opaque("Double(1.5)".to_string());
+        let too_long = |field: &str| {
+            format!("The value of property {field:?} is longer than {MAX_VALUE_BYTES} bytes.")
+        };
+        let no_time = |field: &str| format!("Timestamp seconds exceeds limit for field {field:?}.");
+        let unsupported = || format!("unsupported value in write: {}", double().inspect());
+        let nested_array = || "Nested arrays are not allowed".to_string();
+        let nested_transform = || "field transforms cannot be nested".to_string();
+        let too_deep = || "Property v contains an invalid nested entity.".to_string();
+        let reserved = |name: &str| format!("field name {name} is reserved");
+        let no_name = || "The property.name is the empty string.".to_string();
+        for (value, error) in [
+            (list(list(one())), nested_array()),
+            (union(list(one())), nested_array()),
+            (double(), unsupported()),
+            (map([("a", double())]), unsupported()),
+            (remove(double()), unsupported()),
+            (list(Value::ServerTimestamp), nested_transform()),
+            (list(union(one())), nested_transform()),
+            (remove(Value::DeleteField), nested_transform()),
+            (map([("a", Value::Increment(1))]), nested_transform()),
+            (map([("", one())]), no_name()),
+            (map([("__name__", one())]), reserved("__name__")),
+            (list(map([("__a__", one())])), reserved("__a__")),
+            (nested_map(MAX_MAP_NESTING_LEVELS + 1), too_deep()),
+            (text(max + 1), too_long("v")),
+            (bytes(max + 1), too_long("v")),
+            // The length is in bytes, not in characters.
+            (Value::from("界".repeat(max / 3 + 1)), too_long("v")),
+            (union(text(max + 1)), too_long("v[]")),
+            (list(map([("a", text(max + 1))])), too_long("v[].a")),
+            // The path to the value has nothing of the one before it.
+            (
+                map([("a", list(one())), ("b", time(i64::MAX))]),
+                no_time("v.b"),
+            ),
+            (time(MIN_TIMESTAMP_SECONDS - 1), no_time("v")),
+            (time(MAX_TIMESTAMP_SECONDS + 1), no_time("v")),
+            (time(i64::MIN), no_time("v")),
         ] {
-            let fields = BTreeMap::from([("payload".to_string(), value)]);
-            let err = check(&fields).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!(
-                    "The value of property \"payload\" is longer than {MAX_VALUE_BYTES} bytes."
-                )
-            );
+            assert_eq!(check(value), Err(error));
         }
     }
 
     #[test]
-    fn entity_size_limit_is_inclusive() {
-        // 1 + 600,000 + 1 + 448,574 = 1,048,576 (ちょうど上限)。
-        let at_limit = BTreeMap::from([
-            ("a".to_string(), Value::from("x".repeat(600_000))),
-            (
-                "b".to_string(),
-                Value::from("y".repeat(MAX_ENTITY_BYTES - 600_000 - 2)),
-            ),
-        ]);
-        assert!(check(&at_limit).is_ok());
-
-        let over = BTreeMap::from([
-            ("a".to_string(), Value::from("x".repeat(600_000))),
-            (
-                "b".to_string(),
-                Value::from("y".repeat(MAX_ENTITY_BYTES - 600_000 - 1)),
-            ),
-        ]);
-        let err = check(&over).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("maximum entity size is {MAX_ENTITY_BYTES} bytes")
-        );
-    }
-
-    #[test]
-    fn map_nesting_limit_is_twenty_levels() {
-        let at_limit = BTreeMap::from([("root".to_string(), nested_map(MAX_MAP_NESTING_LEVELS))]);
-        assert!(check(&at_limit).is_ok());
-
-        let over = BTreeMap::from([("root".to_string(), nested_map(MAX_MAP_NESTING_LEVELS + 1))]);
-        let err = check(&over).unwrap_err();
-        // emulator と同じく document 直下の field 名を報告する。
-        assert_eq!(
-            err.to_string(),
-            "Property root contains an invalid nested entity."
-        );
-
-        // Array は Map のネスト段数に数えない(Array -> Map 1 段目)。
-        let through_array = Value::from(vec![nested_map(MAX_MAP_NESTING_LEVELS)]);
-        assert!(validate_firestore_value(&through_array).is_ok());
+    fn a_document_has_a_maximum_size() {
+        // The names count as well, and an array has the sum of its items.
+        let with = |bytes: usize| {
+            let first = Value::from("x".repeat(600_000));
+            let second = Value::from("y".repeat(bytes - 600_000 - "vab".len()));
+            check(map([("a", first), ("b", vec![second].into())]))
+        };
+        assert_eq!(with(MAX_ENTITY_BYTES), Ok(()));
+        let error = format!("maximum entity size is {MAX_ENTITY_BYTES} bytes");
+        assert_eq!(with(MAX_ENTITY_BYTES + 1), Err(error));
     }
 
     #[test]
@@ -1198,30 +1006,6 @@ mod tests {
             err.to_string(),
             "Property p contains an invalid nested entity."
         );
-    }
-
-    #[test]
-    fn timestamp_write_range_matches_firestore() {
-        for seconds in [MIN_TIMESTAMP_SECONDS, MAX_TIMESTAMP_SECONDS, 0] {
-            let fields =
-                BTreeMap::from([("t".to_string(), Value::Timestamp(Timestamp { seconds }))]);
-            assert!(check(&fields).is_ok());
-        }
-
-        for seconds in [
-            MIN_TIMESTAMP_SECONDS - 1,
-            MAX_TIMESTAMP_SECONDS + 1,
-            i64::MAX,
-            i64::MIN,
-        ] {
-            let fields =
-                BTreeMap::from([("t".to_string(), Value::Timestamp(Timestamp { seconds }))]);
-            let err = check(&fields).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "Timestamp seconds exceeds limit for field \"t\"."
-            );
-        }
     }
 
     #[test]
