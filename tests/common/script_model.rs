@@ -1,6 +1,6 @@
 //! Random scripts, and what they do according to the specification: scopes,
-//! functions, blocks and errors (§5), steps and loop iterations (§13). The
-//! interpreter shares no code with the crate.
+//! functions, blocks and errors (§5), `batch` and `transaction` (§8), steps and
+//! loop iterations (§13). The interpreter shares no code with the crate.
 //!
 //! Every expression of a script is an Int, so a script fails only for a reason
 //! that the model knows as well.
@@ -13,6 +13,7 @@ use std::ops::Range;
 
 use flare::ErrorKind;
 
+const DOCUMENTS: usize = 3;
 /// So few that different scopes use the same names.
 const NAMES: usize = 8;
 
@@ -40,8 +41,27 @@ enum Expr {
     Times(i64, [String; 1], Block),
     LastOfMap(i64, [String; 1], Block),
     Reduce(i64, [String; 2], Block),
+    /// Counts in a document, because a script cannot reassign a variable.
+    While(usize, i64, Block),
     Try(Block, Block),
     Raise(usize),
+    Get(usize),
+    Write(Write, usize, Box<Expr>),
+    Commit(Commit, Block),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Write {
+    Set,
+    Increment,
+    Update,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Commit {
+    Batch,
+    Transaction,
 }
 
 #[derive(Debug, Clone)]
@@ -95,10 +115,28 @@ impl Display for Expr {
             Self::Reduce(n, [total, item], body) => {
                 write!(f, "range({n}).reduce(0) {{ |{total}, {item}| {body} }}")
             }
+            Self::While(document, limit, body) => write!(
+                f,
+                "((while {} < {limit} {{ {}; {body} }}) || 0)",
+                Self::Get(*document),
+                Self::Write(Write::Increment, *document, Box::new(Self::Int(1))),
+            ),
             Self::Try(body, handler) => {
                 write!(f, "(try {{ {body} }} rescue |e| {{ {handler} }})")
             }
             Self::Raise(message) => write!(f, "(raise(\"{}\") || 0)", "!".repeat(*message)),
+            Self::Get(document) => write!(f, "(get(\"d/{document}\") || {{n: 0}}).n"),
+            Self::Write(write, document, value) => match write {
+                Write::Set => write!(f, "(set(\"d/{document}\", {{n: {value}}}) || 0)"),
+                Write::Increment => write!(
+                    f,
+                    "(set(\"d/{document}\", {{n: increment({value})}}, merge: true) || 0)"
+                ),
+                Write::Update => write!(f, "(update(\"d/{document}\", {{n: {value}}}) || 0)"),
+                Write::Delete => write!(f, "(delete(\"d/{document}\") || {value})"),
+            },
+            Self::Commit(Commit::Batch, body) => write!(f, "batch {{ {body} }}"),
+            Self::Commit(Commit::Transaction, body) => write!(f, "transaction {{ {body} }}"),
         }
     }
 }
@@ -112,6 +150,7 @@ struct Generator<'a> {
     /// The functions that may be called: never the caller, so all calls end.
     callable: Range<usize>,
     in_rescue: bool,
+    in_commit: bool,
 }
 
 impl Script {
@@ -121,6 +160,7 @@ impl Script {
             visible: Vec::new(),
             callable: 0..0,
             in_rescue: false,
+            in_commit: false,
         };
         let globals: Vec<_> = (0..2)
             .map(|_| Stmt::Let(generator.new_name(), Expr::Int(generator.int())))
@@ -209,9 +249,11 @@ impl Generator<'_> {
     }
 
     fn expr(&mut self, depth: usize) -> Expr {
+        let document = |g: &mut Self| g.pick(DOCUMENTS);
         let Some(depth) = depth.checked_sub(1) else {
             return match self.pick(8) {
-                0..=3 => Expr::Int(self.int()),
+                0..=2 => Expr::Int(self.int()),
+                3 => Expr::Get(document(self)),
                 4 if self.in_rescue => Expr::Message,
                 _ if self.seldom() => Expr::Var(self.any_name()),
                 _ => {
@@ -221,7 +263,7 @@ impl Generator<'_> {
             };
         };
         let value = |g: &mut Self| Box::new(g.expr(depth));
-        match self.pick(20) {
+        match self.pick(32) {
             0..=3 => self.expr(0),
             4..=6 => Expr::Add(value(self), value(self)),
             7..=9 => Expr::If(
@@ -237,7 +279,21 @@ impl Generator<'_> {
             13 => self.scope(|g| Expr::Times(g.pick(4) as i64, g.parameters(), g.block(depth))),
             14 => self.scope(|g| Expr::LastOfMap(g.pick(4) as i64, g.parameters(), g.block(depth))),
             15 => self.scope(|g| Expr::Reduce(g.pick(4) as i64, g.parameters(), g.block(depth))),
-            16 => Expr::Raise(self.pick(4)),
+            16 if !self.in_commit || self.seldom() => {
+                self.scope(|g| Expr::While(document(g), g.pick(4) as i64, g.block(depth)))
+            }
+            17 => Expr::Raise(self.pick(4)),
+            18..=24 => {
+                let write = [Write::Set, Write::Increment, Write::Update, Write::Delete];
+                Expr::Write(write[self.pick(4)], document(self), value(self))
+            }
+            25..=28 if !self.in_commit || self.seldom() => {
+                let commit = [Commit::Batch, Commit::Transaction][self.pick(2)];
+                let outer = mem::replace(&mut self.in_commit, true);
+                let body = self.scope(|g| g.block(depth));
+                self.in_commit = outer;
+                Expr::Commit(commit, body)
+            }
             _ => {
                 let mut body = self.scope(|g| g.block(depth));
                 if self.pick(2) == 1 {
@@ -276,22 +332,36 @@ pub struct Counters {
     pub loops: u64,
 }
 
+/// The field `n` of the documents `d/0`, `d/1` and `d/2`.
+pub type Documents = BTreeMap<usize, i64>;
+/// The kind of a write, its document, and the value that it carries.
+type StagedWrite = (Write, usize, i64);
+
 struct Run<'a> {
     script: &'a Script,
+    documents: &'a mut Documents,
     limits: Counters,
     used: Counters,
     /// The global scope first.
     scopes: Vec<BTreeMap<String, i64>>,
+    /// The writes of the open block.
+    staged: Option<(Commit, Vec<StagedWrite>)>,
 }
 
 impl Script {
     /// The result, and what the script has used of the limits.
-    pub fn run(&self, limits: Counters) -> (Result<i64, Failure>, Counters) {
+    pub fn run(
+        &self,
+        documents: &mut Documents,
+        limits: Counters,
+    ) -> (Result<i64, Failure>, Counters) {
         let mut run = Run {
             script: self,
+            documents,
             limits,
             used: Counters { steps: 0, loops: 0 },
             scopes: vec![BTreeMap::new()],
+            staged: None,
         };
         let result = match run.program() {
             Ok(value) | Err(Stop::Return(value)) => Ok(value),
@@ -420,14 +490,100 @@ impl Run<'_> {
                 }
                 Ok(sum)
             }
-            Expr::Try(body, handler) => match self.scoped(&[], body) {
-                Err(Stop::Failure(failure)) if failure.kind != ErrorKind::Budget => {
-                    let message = failure.message.chars().count() as i64;
-                    self.scoped(&[("e", message)], handler)
+            Expr::While(document, limit, body) => {
+                let mut last = 0;
+                while self.get(*document)? < *limit {
+                    self.iteration()?;
+                    self.step()?;
+                    self.write(Write::Increment, *document, 1)?;
+                    last = self.scoped(&[], body)?;
                 }
-                result => result,
-            },
+                Ok(last)
+            }
+            Expr::Try(body, handler) => {
+                let before = self.staged.as_ref().map_or(0, |(_, writes)| writes.len());
+                match self.scoped(&[], body) {
+                    Err(Stop::Failure(failure)) if failure.kind != ErrorKind::Budget => {
+                        if let Some((_, writes)) = &mut self.staged {
+                            writes.truncate(before);
+                        }
+                        let message = failure.message.chars().count() as i64;
+                        self.scoped(&[("e", message)], handler)
+                    }
+                    result => result,
+                }
+            }
             Expr::Raise(message) => Err(Stop::new(ErrorKind::Runtime, "!".repeat(*message))),
+            Expr::Get(document) => self.get(*document),
+            Expr::Write(Write::Delete, document, value) => {
+                self.write(Write::Delete, *document, 0)?;
+                self.expr(value)
+            }
+            Expr::Write(write, document, value) => {
+                let value = self.expr(value)?;
+                self.write(*write, *document, value)
+            }
+            Expr::Commit(commit, body) => {
+                if self.staged.is_some() {
+                    let message = match commit {
+                        Commit::Batch => "nested batch is not allowed",
+                        Commit::Transaction => "nested transaction is not allowed",
+                    };
+                    return Err(Stop::new(ErrorKind::Runtime, message));
+                }
+                self.staged = Some((*commit, Vec::new()));
+                let result = self.scoped(&[], body);
+                let (_, writes) = self.staged.take().unwrap();
+                if !matches!(result, Err(Stop::Failure(_))) {
+                    let mut documents = self.documents.clone();
+                    for write in writes {
+                        apply(&mut documents, write)?;
+                    }
+                    *self.documents = documents;
+                }
+                result
+            }
         }
     }
+
+    fn get(&self, document: usize) -> Result<i64, Stop> {
+        match &self.staged {
+            Some((Commit::Batch, _)) => Err(Stop::new(
+                ErrorKind::Runtime,
+                "get is not allowed inside batch",
+            )),
+            Some((Commit::Transaction, writes)) if !writes.is_empty() => Err(Stop::new(
+                ErrorKind::Runtime,
+                "get is not allowed after the first write in a transaction",
+            )),
+            _ => Ok(self.documents.get(&document).copied().unwrap_or(0)),
+        }
+    }
+
+    fn write(&mut self, write: Write, document: usize, value: i64) -> Result<i64, Stop> {
+        match &mut self.staged {
+            Some((_, writes)) => writes.push((write, document, value)),
+            None => apply(self.documents, (write, document, value))?,
+        }
+        Ok(0)
+    }
+}
+
+fn apply(documents: &mut Documents, (write, document, value): StagedWrite) -> Result<(), Stop> {
+    let stored = documents.get(&document).copied();
+    let value = match write {
+        Write::Set => value,
+        Write::Increment => stored.unwrap_or(0).saturating_add(value),
+        Write::Update if stored.is_some() => value,
+        Write::Update => {
+            let message = format!("document not found: d/{document}");
+            return Err(Stop::new(ErrorKind::Backend, message));
+        }
+        Write::Delete => {
+            documents.remove(&document);
+            return Ok(());
+        }
+    };
+    documents.insert(document, value);
+    Ok(())
 }

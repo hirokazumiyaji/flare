@@ -1,7 +1,7 @@
 mod common;
 
 use common::query_model::{arb_case, arb_field_value, arb_scalar, Key};
-use common::script_model::{Counters, Failure, Script};
+use common::script_model::{Counters, Documents, Failure, Script};
 use flare::firestore::{QueryCandidates, WriteOp};
 use flare::value::{CollectionGroupRef, QueryRef, Timestamp, Value};
 use flare::{
@@ -168,7 +168,7 @@ proptest! {
     }
 
     /// All scripts of a case run in one `Runtime`: whether they succeed or
-    /// fail, they must leave nothing behind.
+    /// fail, they must leave nothing behind but their documents.
     #[test]
     fn scripts_agree_with_the_model(
         scripts in prop::collection::vec(
@@ -177,16 +177,17 @@ proptest! {
         ),
     ) {
         let mut runtime = Runtime::new(InMemoryFirestore::default());
+        let mut documents = Documents::new();
         for (choices, limited, share) in scripts {
             let script = Script::new(&choices);
             let mut limits = Counters { steps: 2_000, loops: 200 };
-            let (_, used) = script.run(limits);
+            let (_, used) = script.run(&mut documents.clone(), limits);
             match limited {
                 1 => limits.steps = (used.steps as f64 * share) as u64,
                 2 => limits.loops = (used.loops as f64 * share) as u64,
                 _ => {}
             }
-            let (expected, used) = script.run(limits);
+            let (expected, used) = script.run(&mut documents, limits);
 
             let mut runtime_limits = RuntimeLimits::default()
                 .with_max_steps(limits.steps)
@@ -201,6 +202,11 @@ proptest! {
             let usage = runtime.usage();
             let usage = Counters { steps: usage.steps, loops: usage.loop_iterations };
             prop_assert_eq!(usage, used, "{}", script);
+
+            runtime.set_limits(RuntimeLimits::default());
+            let stored = runtime.run(r#"range(3).map { |i| (get("d/#{i}") || {}).n }"#).unwrap();
+            let expected = (0..3).map(|i| documents.get(&i).map_or(Value::Nil, |n| Value::Int(*n)));
+            prop_assert_eq!(stored, Value::from(expected.collect::<Vec<_>>()), "{}", script);
         }
     }
 
