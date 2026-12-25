@@ -25,6 +25,12 @@ use crate::value::Value;
 pub const DEFAULT_PROJECT_ID: &str = "flare-test";
 pub const DEFAULT_ID_TOKEN_TTL_SECONDS: i64 = 60 * 60;
 
+/// Whether a text has the name of a function that takes a password, such as
+/// `auth_sign_in` or `Auth.sign_up`, also with a typo before or after it.
+pub(crate) fn mentions_sign_in(text: &str) -> bool {
+    text.contains("sign_in") || text.contains("sign_up")
+}
+
 /// Broad, stable categories for authentication failures.
 ///
 /// The human-readable message is deliberately separate from the category so

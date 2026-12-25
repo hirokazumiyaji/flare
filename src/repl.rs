@@ -11,6 +11,7 @@ use rustyline::history::FileHistory;
 use rustyline::validate::Validator;
 use rustyline::{Config, Context, Editor, Helper};
 
+use crate::auth::mentions_sign_in;
 use crate::error::{FlareError, Span};
 use crate::firestore::Firestore;
 use crate::lexer::{lex_spanned_with_limits, Token};
@@ -305,81 +306,13 @@ impl ReplOptions {
     }
 }
 
-/// Check if the input contains sensitive authentication commands that should not
-/// be saved to command history (e.g., auth_sign_in, auth_sign_up, Auth.sign_*).
-pub fn is_sensitive_input(input: &str) -> bool {
-    // 1. Try tokenizing with lexer for precise AST identifier checks
-    if let Ok(spanned) = lex_spanned_with_limits(input, ParserLimits::default()) {
-        let tokens: Vec<&Token> = spanned
-            .iter()
-            .map(|st| &st.token)
-            .filter(|t| !matches!(t, Token::Newline))
-            .collect();
-
-        for (i, tok) in tokens.iter().enumerate() {
-            if let Token::Ident(name) = tok {
-                if name.eq_ignore_ascii_case("auth_sign_up")
-                    || name.eq_ignore_ascii_case("auth_sign_in")
-                    || name.eq_ignore_ascii_case("sign_up")
-                    || name.eq_ignore_ascii_case("sign_in")
-                {
-                    return true;
-                }
-                if name.eq_ignore_ascii_case("Auth") && i + 2 < tokens.len() {
-                    if let (Token::Dot, Token::Ident(method)) = (tokens[i + 1], tokens[i + 2]) {
-                        if is_sensitive_auth_method(method) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Fallback in case lexing failed on partial or malformed input
-    let lower = input.to_ascii_lowercase();
-    if contains_ident_word(&lower, "auth_sign_up")
-        || contains_ident_word(&lower, "auth_sign_in")
-        || contains_ident_word(&lower, "sign_up")
-        || contains_ident_word(&lower, "sign_in")
-    {
-        return true;
-    }
-
-    let stripped: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-    stripped.contains("auth.sign_in")
-        || stripped.contains("auth.sign_up")
-        || stripped.contains("auth.auth_sign_in")
-        || stripped.contains("auth.auth_sign_up")
-}
-
-fn is_sensitive_auth_method(method: &str) -> bool {
-    let m = method.to_ascii_lowercase();
-    m.starts_with("sign_in")
-        || m.starts_with("sign_up")
-        || m.starts_with("auth_sign_in")
-        || m.starts_with("auth_sign_up")
-}
-
-fn contains_ident_word(text: &str, word: &str) -> bool {
-    let mut start = 0;
-    while let Some(pos) = text[start..].find(word) {
-        let abs_pos = start + pos;
-        let before_ok = abs_pos == 0 || {
-            let prev = text[..abs_pos].chars().next_back().unwrap();
-            !prev.is_alphanumeric() && prev != '_'
-        };
-        let end_pos = abs_pos + word.len();
-        let after_ok = end_pos == text.len() || {
-            let next = text[end_pos..].chars().next().unwrap();
-            !next.is_alphanumeric() && next != '_'
-        };
-        if before_ok && after_ok {
-            return true;
-        }
-        start = abs_pos + word.len();
-    }
-    false
+/// Whether an input may have a password in it.
+///
+/// This goes by the text, not by its tokens: they can lack a name with a typo,
+/// such as `Auth.sign _in`.
+fn may_have_password(input: &str) -> bool {
+    let text = String::from_iter(input.split_whitespace());
+    mentions_sign_in(&text.to_ascii_lowercase())
 }
 
 /// Inspect `path` without following symbolic links.
@@ -621,8 +554,7 @@ where
                 }
 
                 // Multiline commands are buffered until complete. Continuation lines are
-                // not added individually to history; instead, the entire completed input
-                // is checked with `is_sensitive_input` before deciding whether to persist it.
+                // not added individually to history, only the entire completed input is.
                 if !buffer.is_empty() {
                     buffer.push('\n');
                 }
@@ -638,10 +570,9 @@ where
                     continue;
                 }
 
-                let lex_sensitive = is_sensitive_input(trimmed_input);
                 let result = rt.run(&input);
-                let runtime_sensitive = rt.took_sensitive_auth_call();
-                if !lex_sensitive && !runtime_sensitive {
+                // A function can hide the call from the first check.
+                if !may_have_password(trimmed_input) && !rt.took_sensitive_auth_call() {
                     add_history(trimmed_input);
                 }
                 match result {
@@ -803,9 +734,7 @@ pub fn run_interactive_with_options<F: Firestore, S: Storage>(
             rl_ref.readline(prompt)
         },
         |entry| {
-            if !is_sensitive_input(entry) {
-                let _ = rl.borrow_mut().add_history_entry(entry);
-            }
+            let _ = rl.borrow_mut().add_history_entry(entry);
         },
         std::io::stdout(),
         std::io::stderr(),
