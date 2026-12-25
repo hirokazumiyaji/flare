@@ -270,9 +270,10 @@ mod tests {
     use super::*;
     use crate::auth::AuthUser;
     use crate::domain::paths::CollectionPath;
+    use crate::limits::RuntimeLimits;
     use crate::value::{
-        validate_value_limits_with_bytes, CollectionGroupRef, CollectionRef, Direction, DocRef,
-        QueryFilter, QueryOp, QueryRef, Shared, Timestamp,
+        CollectionGroupRef, CollectionRef, Direction, DocRef, QueryFilter, QueryOp, QueryRef,
+        Shared, Timestamp,
     };
     use proptest::collection::{btree_map, vec};
     use proptest::prelude::*;
@@ -466,11 +467,17 @@ mod tests {
         }
 
         #[test]
-        fn the_validator_admits_exactly_what_was_measured(value in arb_value()) {
+        fn the_limits_admit_exactly_what_was_measured(value in arb_value()) {
             let Measure { cost, depth, longest_string, longest_bytes } = Measure::of(&value);
-            let admits = |limits: [usize; 5]| {
-                let [depth, nodes, string, bytes, total] = limits.map(Some);
-                validate_value_limits_with_bytes(&value, depth, nodes, string, bytes, total).is_ok()
+            let admits = |[depth, nodes, string, bytes, total]: [usize; 5]| {
+                RuntimeLimits::unlimited()
+                    .with_max_value_depth(depth)
+                    .with_max_value_nodes(nodes)
+                    .with_max_string_bytes(string)
+                    .with_max_bytes_size(bytes)
+                    .with_max_value_bytes(total)
+                    .check_value(&value)
+                    .is_ok()
             };
             let exact = [depth, cost.nodes, longest_string, longest_bytes, cost.bytes];
             prop_assert!(admits(exact));

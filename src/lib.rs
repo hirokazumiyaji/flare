@@ -59,11 +59,7 @@ pub use storage::{
     StorageErrorKind, StorageMetadata, StorageRequest, StorageResponse, StorageTransport,
     UnavailableStorage,
 };
-pub use value::{
-    drop_value_iteratively, validate_value_depth, validate_value_limits,
-    validate_value_limits_with_bytes, validate_value_limits_with_sizes, value_bytes, value_nodes,
-    BuiltinModule, Value,
-};
+pub use value::{drop_value_iteratively, value_bytes, value_nodes, BuiltinModule, Value};
 
 /// Shortest entry point for embedding flare. Uses [`Services::in_memory`],
 /// which pairs the in-memory Firestore / Storage / Auth backends with

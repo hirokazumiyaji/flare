@@ -1,8 +1,10 @@
 use std::time::Duration;
 
-use crate::domain::accounting::CostLimits;
+use crate::domain::accounting::{CostLimits, Measure};
 #[doc(hidden)]
 pub use crate::domain::memory::SharedByteBudget;
+use crate::error::{check_limit, BudgetError};
+use crate::value::Value;
 
 /// Conservative defaults used by the library and the `fl` command line.
 ///
@@ -436,6 +438,20 @@ impl RuntimeLimits {
     pub fn with_max_in_memory_backend_bytes(mut self, limit: usize) -> Self {
         self.max_in_memory_backend_bytes = Some(limit);
         self
+    }
+
+    /// Check a value against the limits for a single one, and return how deeply
+    /// it nests.
+    ///
+    /// A value may reach a limit. The root counts as one node and has depth 0.
+    pub fn check_value(&self, value: &Value) -> Result<usize, BudgetError> {
+        let measure = Measure::of(value);
+        check_limit("value nesting", measure.depth, self.max_value_depth)?;
+        check_limit("string size", measure.longest_string, self.max_string_bytes)?;
+        check_limit("bytes size", measure.longest_bytes, self.max_bytes_size)?;
+        check_limit("value byte", measure.cost.bytes, self.max_value_bytes)?;
+        check_limit("value node", measure.cost.nodes, self.max_value_nodes)?;
+        Ok(measure.depth)
     }
 
     /// The subset passed to the lexer and parser.

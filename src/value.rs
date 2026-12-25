@@ -7,7 +7,6 @@ use crate::ast::Stmt;
 use crate::domain::accounting::Measure;
 use crate::domain::paths::{CollectionGroupId, CollectionPath, DocumentPath, QueryFieldPath};
 pub use crate::domain::query::QueryFilter;
-use crate::error::check_limit;
 
 mod inspect;
 mod shared;
@@ -203,14 +202,6 @@ impl UserFunc {
     }
 }
 
-/// Validate a runtime value without recursively walking its Rust data
-/// structure.  Runtime values can come from a backend, so checking only
-/// parser-generated literals is not sufficient.  The root has depth zero;
-/// nested arrays/maps increase the depth by one.
-pub fn validate_value_depth(value: &Value, max_depth: usize) -> Result<(), Box<dyn Error>> {
-    validate_value_limits(value, Some(max_depth), None).map(|_| ())
-}
-
 /// Total content bytes of a value tree.
 ///
 /// Counts every string and byte sequence the tree holds, at any nesting
@@ -230,66 +221,6 @@ pub fn value_bytes(value: &Value) -> usize {
 /// subtree. Each `order_by` entry of a query adds one more.
 pub fn value_nodes(value: &Value) -> usize {
     Measure::of(value).cost.nodes
-}
-
-/// Validate both nesting and total node count of a runtime value and return the
-/// observed maximum depth.
-///
-/// The root is depth 0 and counts as one node, so `max_depth = 0` accepts only
-/// a value that has no children (a leaf, an empty array, or an empty map).
-pub fn validate_value_limits(
-    value: &Value,
-    max_depth: Option<usize>,
-    max_nodes: Option<usize>,
-) -> Result<usize, Box<dyn Error>> {
-    validate_value_limits_with_sizes(value, max_depth, max_nodes, None, None)
-}
-
-/// Validate nesting, total node count, and individual string/bytes sizes of a runtime
-/// value.
-///
-/// This is the individual-size validator; use
-/// [`validate_value_limits_with_bytes`] to also enforce the aggregate
-/// value-byte budget.
-pub fn validate_value_limits_with_sizes(
-    value: &Value,
-    max_depth: Option<usize>,
-    max_nodes: Option<usize>,
-    max_string_bytes: Option<usize>,
-    max_bytes_size: Option<usize>,
-) -> Result<usize, Box<dyn Error>> {
-    validate_value_limits_with_bytes(
-        value,
-        max_depth,
-        max_nodes,
-        max_string_bytes,
-        max_bytes_size,
-        None,
-    )
-}
-
-/// Validate nesting, total node count, individual string/bytes sizes, and the
-/// aggregate content-byte budget of a runtime value.
-///
-/// `max_value_nodes` and `max_value_bytes` count what [`value_nodes`] and
-/// [`value_bytes`] count, and `max_string_bytes` applies to every string
-/// [`value_bytes`] counts except session tokens. The budgets are inclusive:
-/// exactly the limit is valid.
-pub fn validate_value_limits_with_bytes(
-    value: &Value,
-    max_depth: Option<usize>,
-    max_nodes: Option<usize>,
-    max_string_bytes: Option<usize>,
-    max_bytes_size: Option<usize>,
-    max_value_bytes: Option<usize>,
-) -> Result<usize, Box<dyn Error>> {
-    let measure = Measure::of(value);
-    check_limit("value nesting", measure.depth, max_depth)?;
-    check_limit("string size", measure.longest_string, max_string_bytes)?;
-    check_limit("bytes size", measure.longest_bytes, max_bytes_size)?;
-    check_limit("value byte", measure.cost.bytes, max_value_bytes)?;
-    check_limit("value node", measure.cost.nodes, max_nodes)?;
-    Ok(measure.depth)
 }
 
 impl Timestamp {

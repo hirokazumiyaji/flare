@@ -880,47 +880,29 @@ fn embedding_entry_points_accept_limits() {
 }
 
 #[test]
-fn value_depth_limit_is_inclusive_of_the_deepest_existing_level() {
-    use flare::validate_value_limits;
-    let leaf = Value::Int(1);
-    let one_deep = Value::from(vec![leaf.clone()]);
-    let two_deep = Value::from(vec![one_deep.clone()]);
-
-    // The root is depth 0, so `[1]` puts a leaf at depth 1 and is valid at a
-    // limit of 1. Only a child that actually exists may push the depth over.
-    assert_eq!(validate_value_limits(&one_deep, Some(1), None).unwrap(), 1);
-    assert!(validate_value_limits(&two_deep, Some(1), None)
-        .unwrap_err()
-        .to_string()
-        .contains("value nesting limit exceeded"));
-    // An empty container has no children, so it is valid even at a limit of
-    // zero.
-    assert_eq!(
-        validate_value_limits(&Value::from(vec![]), Some(0), None).unwrap(),
-        0
-    );
-    assert_eq!(validate_value_limits(&leaf, Some(0), None).unwrap(), 0);
-}
-
-#[test]
-fn value_node_limit_is_enforced_while_enqueuing_children() {
-    use flare::validate_value_limits;
-    // A backend-supplied value far wider than the budget must be rejected
-    // without the traversal first enqueueing every child.
-    let wide = Value::Array((0..10_000).map(Value::Int).collect());
-    let err = validate_value_limits(&wide, None, Some(64)).unwrap_err();
-    assert!(
-        format!("{err}").contains("value node limit exceeded (max 64)"),
-        "{err}"
-    );
-    let wide_map = Value::Map(
-        (0..10_000)
-            .map(|index| (format!("k{index}"), Value::Int(index)))
-            .collect(),
-    );
-    assert!(validate_value_limits(&wide_map, None, Some(64)).is_err());
-    // The root counts as one node, so a zero budget rejects even a leaf.
-    assert!(validate_value_limits(&Value::Int(1), None, Some(0)).is_err());
+fn a_value_may_reach_a_limit_but_not_exceed_it() {
+    use RuntimeLimits as Limits;
+    type With = fn(Limits, usize) -> Limits;
+    let nested = Value::from(vec![Value::from(vec![Value::Int(1)])]);
+    let map = Value::from(BTreeMap::from([("key".to_string(), Value::from("four"))]));
+    let bytes = Value::from(vec![Value::Bytes(vec![0; 4].into())]);
+    let cases: [(_, With, _, _); 6] = [
+        (&nested, Limits::with_max_value_depth, 2, "value nesting"),
+        (&nested, Limits::with_max_value_nodes, 3, "value node"),
+        (&Value::Nil, Limits::with_max_value_nodes, 1, "value node"),
+        (&map, Limits::with_max_string_bytes, 4, "string size"),
+        (&map, Limits::with_max_value_bytes, 7, "value byte"),
+        (&bytes, Limits::with_max_bytes_size, 4, "bytes size"),
+    ];
+    for (value, with_limit, used, name) in cases {
+        let check = |max| with_limit(Limits::unlimited(), max).check_value(value);
+        check(used).unwrap();
+        let expected = format!("{name} limit exceeded (max {})", used - 1);
+        assert_eq!(check(used - 1).unwrap_err().to_string(), expected);
+    }
+    // A container without content has no level below it.
+    let flat = Limits::unlimited().with_max_value_depth(0);
+    assert_eq!(flat.check_value(&Value::from(vec![])), Ok(0));
 }
 
 #[test]
@@ -1379,22 +1361,6 @@ fn bytes_size_budget_enforces_limit_on_bytes_and_storage() {
 }
 
 #[test]
-fn validate_value_limits_with_sizes_checks_bounds() {
-    use flare::validate_value_limits_with_sizes;
-
-    let leaf_str = Value::from("hello world");
-    assert!(validate_value_limits_with_sizes(&leaf_str, None, None, Some(5), None).is_err());
-    assert!(validate_value_limits_with_sizes(&leaf_str, None, None, Some(20), None).is_ok());
-
-    let leaf_bytes = Value::Bytes(vec![0; 10].into());
-    assert!(validate_value_limits_with_sizes(&leaf_bytes, None, None, None, Some(5)).is_err());
-    assert!(validate_value_limits_with_sizes(&leaf_bytes, None, None, None, Some(20)).is_ok());
-
-    let nested = Value::from(vec![Value::from("toolarge")]);
-    assert!(validate_value_limits_with_sizes(&nested, None, None, Some(4), None).is_err());
-}
-
-#[test]
 fn array_concatenation_respects_value_node_budget() {
     let limits = RuntimeLimits::default().with_max_value_nodes(4);
     let mut rt = Runtime::with_limits(InMemoryFirestore::default(), limits);
@@ -1574,22 +1540,6 @@ fn value_bytes_counts_strings_bytes_and_map_keys() {
         )),
         2
     );
-}
-
-#[test]
-fn validate_value_limits_with_bytes_enforces_the_aggregate_budget() {
-    use flare::validate_value_limits_with_bytes;
-
-    let nested = Value::from(vec![Value::from("toolarge")]);
-    assert!(validate_value_limits_with_bytes(&nested, None, None, None, None, Some(8)).is_ok());
-    assert!(validate_value_limits_with_bytes(&nested, None, None, None, None, Some(7)).is_err());
-
-    let map = Value::from(std::collections::BTreeMap::from([(
-        "key".to_string(),
-        Value::Int(1),
-    )]));
-    assert!(validate_value_limits_with_bytes(&map, None, None, None, None, Some(3)).is_ok());
-    assert!(validate_value_limits_with_bytes(&map, None, None, None, None, Some(2)).is_err());
 }
 
 #[test]
