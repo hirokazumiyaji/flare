@@ -7,6 +7,7 @@
 #[macro_use]
 mod common;
 
+use common::query_model;
 use common::{
     assert_parity_ok, assert_parity_ok_with_limits, assert_parity_result,
     assert_runtime_write_error, document_path_with_pairs, nested_map_literal, nested_map_value,
@@ -33,6 +34,20 @@ fn emulator() -> Option<FirestoreEmulator> {
             panic!("FIRESTORE_EMULATOR_HOST is configured, but emulator setup failed: {error}")
         }
     }
+}
+
+/// `tests/property.rs` compares the in-memory backend with the same model.
+#[test]
+fn emulator_queries_agree_with_the_model() {
+    let Some(emulator) = emulator() else {
+        return;
+    };
+    let emulator = std::cell::RefCell::new(emulator);
+    let root = test_namespace("query_model");
+    let case = query_model::arb_case(&root, &unique("items"));
+    proptest::test_runner::TestRunner::new(proptest::test_runner::Config::with_cases(100))
+        .run(&case, |case| case.check(&mut *emulator.borrow_mut()))
+        .unwrap_or_else(|failure| panic!("{failure}"));
 }
 
 fn reference_value(project: &str, database: &str, path: &str) -> SdkValue {
