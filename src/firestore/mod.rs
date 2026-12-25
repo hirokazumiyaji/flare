@@ -224,58 +224,6 @@ fn check_fields(
     Ok(fields)
 }
 
-/// フィールドパスに沿って `map` に値を挿入する。中間の Map は必要なら作成し、
-/// 中間が Map でなければエラーにする。
-///
-/// `UpdateFieldPath` が通常は 20 セグメントに制限するが、検証を経ない
-/// 呼び出しでもネイティブスタックを消費しないよう、再帰ではなくループで
-/// たどる(#315)。
-pub(crate) fn insert_at_field_path(
-    map: &mut BTreeMap<String, Value>,
-    segments: &[String],
-    value: Value,
-) -> Result<(), Box<dyn Error>> {
-    let Some((last, parents)) = segments.split_last() else {
-        return Err("empty field path".into());
-    };
-    let mut current = map;
-    for segment in parents {
-        if !current.contains_key(segment) {
-            current.insert(segment.clone(), Value::from(BTreeMap::new()));
-        }
-        current = match current.get_mut(segment).expect("just inserted or present") {
-            Value::Map(inner) => inner.make_mut(),
-            _ => {
-                return Err(
-                    format!("cannot update field path: field {segment:?} is not a map").into(),
-                )
-            }
-        };
-    }
-    current.insert(last.clone(), value);
-    Ok(())
-}
-
-/// フィールドパスでネストした値を削除する。パスが存在しなければ何もしない。
-/// 中間が存在して Map でなければエラー(insert と同じ厳しさ)。
-pub(crate) fn remove_at_field_path(
-    map: &mut BTreeMap<String, Value>,
-    segments: &[String],
-) -> Result<(), Box<dyn Error>> {
-    let Some((first, rest)) = segments.split_first() else {
-        return Err("empty field path".into());
-    };
-    if rest.is_empty() {
-        map.remove(first);
-        return Ok(());
-    }
-    match map.get_mut(first) {
-        None => Ok(()),
-        Some(Value::Map(inner)) => remove_at_field_path(inner.make_mut(), rest),
-        Some(_) => Err(format!("cannot update field path: field {first:?} is not a map").into()),
-    }
-}
-
 /// クエリ候補: フィルタに一致した (相対ドキュメントパス, フィールド) の列。
 /// 順序・offset/limit と結果行への `__name__` 付与は未適用(runtime が行う)。
 /// `run_query` は順序付けしない互換パスでもある。ただし `__name__` を対象と
@@ -884,18 +832,5 @@ mod tests {
         // `get()` must fail at the same budget: the contract is symmetric.
         let err = firestore.run_query_bounded(&query, 2).unwrap_err();
         assert!(err.downcast_ref::<QueryResultLimitExceeded>().is_some());
-    }
-
-    #[test]
-    fn insert_at_field_path_handles_twenty_thousand_segments_iteratively() {
-        // `UpdateFieldPath` は通常 20 セグメントで拒否する。それでも
-        // 挿入そのものが再帰でスタックを消費しないことを、検証を経ない
-        // 直接呼び出しで確認する(#315)。
-        let segments = vec!["a".to_string(); 20_000];
-        let mut map = BTreeMap::new();
-        insert_at_field_path(&mut map, &segments, Value::Int(1)).unwrap();
-        // 20,000 段の Map を再帰的な Drop で解放すると、このテストの対象外の
-        // 理由でスタックを消費するためリークさせる。
-        std::mem::forget(map);
     }
 }

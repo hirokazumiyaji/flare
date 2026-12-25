@@ -17,7 +17,7 @@ use super::codec::encode_fields_bounded;
 use super::path::document_name;
 use crate::domain::paths::{DocumentPath, UpdateFieldPath};
 use crate::firestore::plan::{Change, Transform, WriteValues};
-use crate::firestore::{insert_at_field_path, WriteOp};
+use crate::firestore::WriteOp;
 use crate::value::{Timestamp, Value};
 
 pub(super) fn commit_writes(
@@ -241,7 +241,7 @@ fn nest_field_paths(
 ) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
     let mut out = BTreeMap::new();
     for (path, value) in plain {
-        insert_at_field_path(&mut out, path.names(), value.clone())?;
+        path.write(&mut out, Some(value.clone()))?;
     }
     Ok(out)
 }
