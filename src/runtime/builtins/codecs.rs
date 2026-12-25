@@ -3,10 +3,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use serde::de::{
-    self, DeserializeSeed, Deserializer, EnumAccess, Error as _, MapAccess, SeqAccess,
-    VariantAccess, Visitor,
-};
+use serde::de::{self, DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Error as _SerError, Serialize, Serializer};
 
 use crate::ast::Block;
@@ -34,11 +31,6 @@ pub(super) struct ParseBudget {
     depth: usize,
     max_depth: Option<usize>,
     stack_levels: usize,
-    /// The limit that stopped the parse. serde keeps only the text of an error,
-    /// which cannot tell: it may quote the input.
-    exceeded: Option<Box<dyn Error>>,
-    /// The value just read is a number that serde_json wrapped in a map.
-    read_number: bool,
 }
 
 impl ParseBudget {
@@ -48,8 +40,6 @@ impl ParseBudget {
             depth: 0,
             max_depth: limits.max_value_depth,
             stack_levels: native_stack_levels(),
-            exceeded: None,
-            read_number: false,
         }
     }
 
@@ -86,405 +76,138 @@ impl ParseBudget {
             bytes: key.len(),
         })
     }
+}
 
+struct JsonDocument {
+    budget: ParseBudget,
+    /// The limit that stopped the parse. serde keeps only the text of an error,
+    /// which cannot tell: it may quote the input.
+    exceeded: Option<Box<dyn Error>>,
+    /// The value just read is a number that serde_json wrapped in a map.
+    read_number: bool,
+}
+
+impl JsonDocument {
     /// Turn a limit that `count` runs into into an error of serde.
     fn check<E: de::Error>(
         &mut self,
-        count: impl FnOnce(&mut Self) -> Result<(), Box<dyn Error>>,
+        count: impl FnOnce(&mut ParseBudget) -> Result<(), Box<dyn Error>>,
     ) -> Result<(), E> {
-        count(self).map_err(|error| {
+        count(&mut self.budget).map_err(|error| {
             let text = E::custom(&error);
             self.exceeded = Some(error);
             text
         })
     }
-}
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum CodecKind {
-    Json,
-    Yaml,
-}
-
-impl CodecKind {
-    fn prefix(self) -> &'static str {
-        match self {
-            CodecKind::Json => "JSON.parse error",
-            CodecKind::Yaml => "YAML.parse error",
+    fn error(&mut self, error: serde_json::Error) -> Box<dyn Error> {
+        if let Some(exceeded) = self.exceeded.take() {
+            return exceeded;
         }
+        let message = error.to_string();
+        let position = format!(" at line {} column {}", error.line(), error.column());
+        let message = message.strip_suffix(&position).unwrap_or(&message);
+        format!("JSON.parse error: {message}").into()
     }
 }
 
-struct ValueSeed<'a> {
-    budget: &'a mut ParseBudget,
-    kind: CodecKind,
-}
+/// Reads one value of the document.
+struct JsonReader<'a>(&'a mut JsonDocument);
 
-impl<'a, 'de> DeserializeSeed<'de> for ValueSeed<'a> {
-    type Value = Value;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(ValueVisitor {
-            budget: self.budget,
-            kind: self.kind,
-        })
-    }
-}
-
-struct ValueVisitor<'a> {
-    budget: &'a mut ParseBudget,
-    kind: CodecKind,
-}
-
-impl<'a> ValueVisitor<'a> {
+impl JsonReader<'_> {
     fn scalar<E: de::Error>(self, value: Value) -> Result<Value, E> {
-        self.budget.check(|budget| budget.value(&value))?;
+        self.0.check(|budget| budget.value(&value))?;
         Ok(value)
     }
+}
 
-    fn float_error<E: de::Error>(&self, repr: impl fmt::Display) -> E {
-        E::custom(format!(
-            "{}: number {repr} is not an integer (Float is unsupported)",
-            self.kind.prefix()
-        ))
-    }
+impl<'de> DeserializeSeed<'de> for JsonReader<'_> {
+    type Value = Value;
 
-    fn out_of_range_error<E: de::Error>(&self, repr: impl fmt::Display) -> E {
-        E::custom(format!(
-            "{}: number {repr} is out of range for Int",
-            self.kind.prefix()
-        ))
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
-impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
+impl<'de> Visitor<'de> for JsonReader<'_> {
     type Value = Value;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(match self.kind {
-            CodecKind::Json => "a JSON value",
-            CodecKind::Yaml => "a YAML value",
-        })
-    }
-
-    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
-        self.scalar(Value::Bool(v))
-    }
-
-    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
-        self.scalar(Value::Int(v))
-    }
-
-    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
-        match i64::try_from(v) {
-            Ok(i) => self.scalar(Value::Int(i)),
-            Err(_) => Err(self.out_of_range_error(v)),
-        }
-    }
-
-    fn visit_i128<E: de::Error>(self, v: i128) -> Result<Value, E> {
-        Err(self.out_of_range_error(v))
-    }
-
-    fn visit_u128<E: de::Error>(self, v: u128) -> Result<Value, E> {
-        Err(self.out_of_range_error(v))
-    }
-
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
-        Err(self.float_error(format_args!("{v:?}")))
-    }
-
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
-        self.scalar(Value::from(v))
-    }
-
-    fn visit_string<E: de::Error>(self, v: String) -> Result<Value, E> {
-        // serde_json passes the strings of a document to `visit_str`. Only the
-        // digits of a number that fits no integer type (or `-0`) arrive here.
-        if self.kind == CodecKind::Json {
-            let value = self.decode_json_number(&v).map_err(E::custom)?;
-            self.budget.read_number = true;
-            return Ok(value);
-        }
-        self.scalar(Value::from(v))
-    }
-
-    fn visit_none<E: de::Error>(self) -> Result<Value, E> {
-        self.scalar(Value::Nil)
+        f.write_str("a JSON value")
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
         self.scalar(Value::Nil)
     }
 
-    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        ValueSeed {
-            budget: self.budget,
-            kind: self.kind,
+    fn visit_bool<E: de::Error>(self, flag: bool) -> Result<Value, E> {
+        self.scalar(Value::Bool(flag))
+    }
+
+    fn visit_i64<E: de::Error>(self, number: i64) -> Result<Value, E> {
+        self.scalar(Value::Int(number))
+    }
+
+    fn visit_u64<E: de::Error>(self, number: u64) -> Result<Value, E> {
+        match i64::try_from(number) {
+            Ok(number) => self.scalar(Value::Int(number)),
+            Err(_) => Err(E::custom(out_of_range(number))),
         }
-        .deserialize(deserializer)
     }
 
-    fn visit_enum<A>(self, data: A) -> Result<Value, A::Error>
-    where
-        A: EnumAccess<'de>,
-    {
-        // serde_yaml exposes a tagged value (`!x foo`) as an enum whose variant
-        // name is the tag; the tag itself is dropped so the inner value is
-        // decoded as normal.
-        let (_tag, variant) = data.variant_seed(IgnoredKeySeed)?;
-        variant.newtype_variant_seed(ValueSeed {
-            budget: self.budget,
-            kind: self.kind,
-        })
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Value, E> {
+        self.scalar(Value::from(text))
     }
 
-    fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        self.budget.check(ParseBudget::enter)?;
+    /// The strings of a document go to `visit_str`. Only the digits of a number
+    /// that fits no integer type (or `-0`) arrive here.
+    fn visit_string<E: de::Error>(self, digits: String) -> Result<Value, E> {
+        if digits.contains(['.', 'e', 'E']) {
+            return Err(E::custom(not_an_integer(digits)));
+        }
+        let number = digits.parse();
+        let number = number.map_err(|_| E::custom(out_of_range(digits)))?;
+        self.0.read_number = true;
+        Ok(Value::Int(number))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        self.0.check(ParseBudget::enter)?;
         let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(ValueSeed {
-            budget: &mut *self.budget,
-            kind: self.kind,
-        })? {
+        while let Some(item) = seq.next_element_seed(JsonReader(self.0))? {
             items.push(item);
         }
-        self.budget.leave();
+        self.0.budget.leave();
         Ok(Value::from(items))
     }
 
-    fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        self.budget.check(ParseBudget::enter)?;
-        let mut entries: BTreeMap<String, Value> = BTreeMap::new();
-        let mut merged: BTreeMap<String, Value> = BTreeMap::new();
-
-        while let Some(key) = map.next_key_seed(MapKeySeed { kind: self.kind })? {
-            let value = map.next_value_seed(ValueSeed {
-                budget: &mut *self.budget,
-                kind: self.kind,
-            })?;
-            if std::mem::take(&mut self.budget.read_number) {
-                self.budget.leave();
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        self.0.check(ParseBudget::enter)?;
+        let mut entries = BTreeMap::new();
+        while let Some(name) = map.next_key::<String>()? {
+            let value = map.next_value_seed(JsonReader(self.0))?;
+            if std::mem::take(&mut self.0.read_number) {
+                self.0.budget.leave();
                 return Ok(value);
             }
-            self.budget.check(|budget| budget.key(&key))?;
-            if self.kind == CodecKind::Yaml && key == YAML_MERGE_KEY {
-                apply_yaml_merge(value, &mut merged).map_err(A::Error::custom)?;
-            } else {
-                // An import must not silently drop a repeated field (§17.2).
-                if entries.contains_key(&key) {
-                    return Err(A::Error::custom(format!(
-                        "{}: duplicate map key \"{key}\"",
-                        self.kind.prefix()
-                    )));
-                }
-                entries.insert(key, value);
+            self.0.check(|budget| budget.key(&name))?;
+            // An import must not silently drop a repeated field (§17.2).
+            if entries.contains_key(&name) {
+                return Err(A::Error::custom(format!("duplicate map key \"{name}\"")));
             }
+            entries.insert(name, value);
         }
-
-        // Explicit keys always win over YAML merge defaults (§17.2).
-        for (k, v) in entries {
-            merged.insert(k, v);
-        }
-        self.budget.leave();
-        Ok(Value::from(merged))
+        self.0.budget.leave();
+        Ok(Value::from(entries))
     }
 }
 
-const YAML_MERGE_KEY: &str = "<<";
-
-/// Merges `value` into `dest` with YAML 1.1 merge semantics: a `Map` is a
-/// single source, a `Sequence` of `Map`s merges in order with earlier sources
-/// winning over later ones, and a non-mapping value is rejected.
-fn apply_yaml_merge(value: Value, dest: &mut BTreeMap<String, Value>) -> Result<(), String> {
-    match value {
-        Value::Map(m) => {
-            for (k, v) in m.into_inner() {
-                dest.entry(k).or_insert(v);
-            }
-            Ok(())
-        }
-        Value::Array(arr) => {
-            for item in arr.into_inner() {
-                let Value::Map(m) = item else {
-                    return Err(format!(
-                        "YAML.parse error: merge key << sequence item must be a mapping, got {}",
-                        item.type_name()
-                    ));
-                };
-                for (k, v) in m.into_inner() {
-                    dest.entry(k).or_insert(v);
-                }
-            }
-            Ok(())
-        }
-        other => Err(format!(
-            "YAML.parse error: merge key << value must be a mapping or sequence of mappings, got {}",
-            other.type_name()
-        )),
-    }
+pub(super) fn not_an_integer(number: impl fmt::Display) -> String {
+    format!("number {number} is not an integer (Float is unsupported)")
 }
 
-impl ValueVisitor<'_> {
-    fn decode_json_number(&self, raw: &str) -> Result<Value, String> {
-        if raw.contains(['.', 'e', 'E']) {
-            return Err(format!(
-                "{}: number {raw} is not an integer (Float is unsupported)",
-                self.kind.prefix()
-            ));
-        }
-        match raw.parse::<i64>() {
-            Ok(i) => Ok(Value::Int(i)),
-            Err(_) => Err(format!(
-                "{}: number {raw} is out of range for Int",
-                self.kind.prefix()
-            )),
-        }
-    }
-}
-
-/// Seed used to decode the tag name of a serde_yaml enum variant; the tag is
-/// transparent, so the name itself is discarded.
-struct IgnoredKeySeed;
-
-impl<'de> DeserializeSeed<'de> for IgnoredKeySeed {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(IgnoredKeyVisitor)
-    }
-}
-
-struct IgnoredKeyVisitor;
-
-impl<'de> Visitor<'de> for IgnoredKeyVisitor {
-    type Value = ();
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a YAML tag")
-    }
-    fn visit_str<E: de::Error>(self, _v: &str) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_string<E: de::Error>(self, _v: String) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_u64<E: de::Error>(self, _v: u64) -> Result<(), E> {
-        Ok(())
-    }
-}
-
-struct MapKeySeed {
-    kind: CodecKind,
-}
-
-impl<'de> DeserializeSeed<'de> for MapKeySeed {
-    type Value = String;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<String, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(MapKeyVisitor { kind: self.kind })
-    }
-}
-
-struct MapKeyVisitor {
-    kind: CodecKind,
-}
-
-impl<'de> Visitor<'de> for MapKeyVisitor {
-    type Value = String;
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(match self.kind {
-            CodecKind::Json => "a JSON object key",
-            CodecKind::Yaml => "a YAML mapping key",
-        })
-    }
-
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
-        Ok(v.to_string())
-    }
-    fn visit_string<E: de::Error>(self, v: String) -> Result<String, E> {
-        Ok(v)
-    }
-    fn visit_bool<E: de::Error>(self, v: bool) -> Result<String, E> {
-        if self.kind == CodecKind::Yaml {
-            Ok(v.to_string())
-        } else {
-            Err(E::custom("JSON object keys must be strings"))
-        }
-    }
-    fn visit_i64<E: de::Error>(self, v: i64) -> Result<String, E> {
-        if self.kind == CodecKind::Yaml {
-            Ok(v.to_string())
-        } else {
-            Err(E::custom("JSON object keys must be strings"))
-        }
-    }
-    fn visit_u64<E: de::Error>(self, v: u64) -> Result<String, E> {
-        if self.kind == CodecKind::Yaml {
-            Ok(v.to_string())
-        } else {
-            Err(E::custom("JSON object keys must be strings"))
-        }
-    }
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<String, E> {
-        if self.kind == CodecKind::Yaml {
-            Ok(format!("{v:?}"))
-        } else {
-            Err(E::custom("JSON object keys must be strings"))
-        }
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<String, E> {
-        if self.kind == CodecKind::Yaml {
-            Ok("null".to_string())
-        } else {
-            Err(E::custom("JSON object keys must be strings"))
-        }
-    }
-    fn visit_none<E: de::Error>(self) -> Result<String, E> {
-        self.visit_unit()
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, _seq: A) -> Result<String, A::Error> {
-        Err(A::Error::custom(format!(
-            "{}: unsupported mapping key of type Sequence",
-            self.kind.prefix()
-        )))
-    }
-    fn visit_map<A: MapAccess<'de>>(self, _map: A) -> Result<String, A::Error> {
-        Err(A::Error::custom(format!(
-            "{}: unsupported mapping key of type Mapping",
-            self.kind.prefix()
-        )))
-    }
-    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<String, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        MapKeySeed { kind: self.kind }.deserialize(deserializer)
-    }
-    fn visit_enum<A>(self, data: A) -> Result<String, A::Error>
-    where
-        A: EnumAccess<'de>,
-    {
-        let (_tag, variant) = data.variant_seed(IgnoredKeySeed)?;
-        variant.newtype_variant_seed(MapKeySeed { kind: self.kind })
-    }
+pub(super) fn out_of_range(number: impl fmt::Display) -> String {
+    format!("number {number} is out of range for Int")
 }
 
 pub fn builtin_json_parse(
@@ -494,24 +217,19 @@ pub fn builtin_json_parse(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let text = expect_string(args.first())?;
-    // Accept a leading UTF-8 BOM to match `CSV.parse` / `YAML.parse` and files
-    // produced by Windows editors (§17.2).
+    // Editors on Windows write one (§17.2).
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut budget = ParseBudget::new(&rt.state.limits);
-    let seed = ValueSeed {
-        budget: &mut budget,
-        kind: CodecKind::Json,
+    let mut document = JsonDocument {
+        budget: ParseBudget::new(&rt.state.limits),
+        exceeded: None,
+        read_number: false,
     };
     let mut deserializer = serde_json::Deserializer::from_str(text);
     // The budget has a limit for the native stack.
     deserializer.disable_recursion_limit();
-    let val = seed
-        .deserialize(&mut deserializer)
-        .map_err(|e| codec_parse_error(CodecKind::Json, e, &mut budget))?;
-    deserializer
-        .end()
-        .map_err(|e| codec_parse_error(CodecKind::Json, e, &mut budget))?;
-    Ok(ExecFlow::Value(val))
+    let value = JsonReader(&mut document).deserialize(&mut deserializer);
+    let value = value.and_then(|value| deserializer.end().map(|()| value));
+    Ok(ExecFlow::Value(value.map_err(|e| document.error(e))?))
 }
 
 pub fn builtin_json_generate(
@@ -796,37 +514,6 @@ pub fn builtin_csv_generate(
     let result = Value::from(text);
     validate_value_budget(rt, &result)?;
     Ok(ExecFlow::Value(result))
-}
-
-/// Normalizes a serde error back to flare's codec wording. Visitor errors
-/// already carry the `{JSON,YAML}.parse error:` prefix, which the deserializer
-/// may wrap in a path (`a: …`) or a trailing location (` at line N column M`);
-/// recover the flare message (§17.2).
-fn codec_parse_error<E: fmt::Display>(
-    kind: CodecKind,
-    err: E,
-    budget: &mut ParseBudget,
-) -> Box<dyn Error> {
-    if let Some(exceeded) = budget.exceeded.take() {
-        return exceeded;
-    }
-    let msg = err.to_string();
-    let prefix = kind.prefix();
-    let core = match msg.find(prefix) {
-        Some(idx) => strip_serde_location(&msg[idx..]).to_string(),
-        None => format!("{prefix}: {}", strip_serde_location(&msg)),
-    };
-    core.into()
-}
-
-fn strip_serde_location(msg: &str) -> &str {
-    if let Some(at) = msg.rfind(" at line ") {
-        let rest = &msg[at + " at line ".len()..];
-        if rest.contains("column ") {
-            return &msg[..at];
-        }
-    }
-    msg
 }
 
 /// What JSON and YAML write for a value that they have no form for.
