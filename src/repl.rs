@@ -148,26 +148,9 @@ pub fn is_complete_input_with_limits(source: &str, limits: ParserLimits) -> bool
         return true;
     }
 
-    if let Some(max) = limits.max_source_bytes {
-        if source.len() > max {
-            return true;
-        }
-    }
-
     let spanned = match lex_spanned_with_limits(source, limits) {
         Ok(tokens) => tokens,
-        Err(err) => {
-            let msg = err.to_string();
-            if msg.contains("source size limit exceeded") {
-                return true;
-            }
-            if msg.contains("unterminated string")
-                || msg.contains("unterminated string interpolation")
-            {
-                return false;
-            }
-            return true;
-        }
+        Err(err) => return !err.to_string().contains("unterminated string"),
     };
 
     let mut open_delim = 0isize;
@@ -527,86 +510,23 @@ where
 {
     rt.set_repl_mode(true);
     let mut buffer = String::new();
-
     loop {
         let prompt = if buffer.is_empty() { "fl> " } else { "fl* " };
-        let readline = readline(rt, prompt);
-
-        match readline {
+        match readline(rt, prompt) {
             Ok(line) => {
-                let trimmed = line.trim();
-                if buffer.is_empty() && (trimmed == "exit" || trimmed == "quit") {
+                let (out, err) = (&mut stdout, &mut stderr);
+                if !take_line(rt, &mut buffer, &line, &mut add_history, out, err, quiet)? {
                     break;
-                }
-
-                let parser_limits = rt.limits().parser_limits();
-                if let Some(max) = parser_limits.max_source_bytes {
-                    let next_len = if buffer.is_empty() {
-                        line.len()
-                    } else {
-                        buffer.len() + 1 + line.len()
-                    };
-                    if next_len > max {
-                        writeln!(stderr, "error: source size limit exceeded (max {max})")?;
-                        buffer.clear();
-                        continue;
-                    }
-                }
-
-                // Multiline commands are buffered until complete. Continuation lines are
-                // not added individually to history, only the entire completed input is.
-                if !buffer.is_empty() {
-                    buffer.push('\n');
-                }
-                buffer.push_str(&line);
-
-                if !is_complete_input_with_limits(&buffer, parser_limits) {
-                    continue;
-                }
-
-                let input = std::mem::take(&mut buffer);
-                let trimmed_input = input.trim();
-                if trimmed_input.is_empty() {
-                    continue;
-                }
-
-                let result = rt.run(&input);
-                // A function can hide the call from the first check.
-                if !may_have_password(trimmed_input) && !rt.took_sensitive_auth_call() {
-                    add_history(trimmed_input);
-                }
-                match result {
-                    Ok(val) => {
-                        if !quiet {
-                            match format_result(rt, &val) {
-                                Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
-                                Err(err) => writeln!(stderr, "error: {err}")?,
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        writeln!(stderr, "error: {err}")?;
-                        if let Some(hint) = follow_up_hint(&input) {
-                            writeln!(stderr, "{hint}")?;
-                        }
-                    }
                 }
             }
             Err(ReadlineError::Interrupted) => {
-                if buffer.is_empty() {
-                    writeln!(stdout, "^C")?;
-                } else {
-                    buffer.clear();
-                    writeln!(stdout, "^C")?;
-                }
+                buffer.clear();
+                writeln!(stdout, "^C")?;
             }
+            Err(ReadlineError::Eof) if buffer.is_empty() => break,
             Err(ReadlineError::Eof) => {
-                if !buffer.is_empty() {
-                    buffer.clear();
-                    writeln!(stdout)?;
-                } else {
-                    break;
-                }
+                buffer.clear();
+                writeln!(stdout)?;
             }
             Err(err) => {
                 writeln!(stderr, "error: {err}")?;
@@ -614,8 +534,59 @@ where
             }
         }
     }
-
     Ok(())
+}
+
+/// Add a line to the input in `buffer`. If it is complete then, run it and print
+/// the result. Returns `false` if the input says to leave.
+fn take_line<F: Firestore, S: Storage>(
+    rt: &mut Runtime<F, S>,
+    buffer: &mut String,
+    line: &str,
+    mut add_history: impl FnMut(&str),
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    quiet: bool,
+) -> std::io::Result<bool> {
+    if !buffer.is_empty() {
+        buffer.push('\n');
+    }
+    buffer.push_str(line);
+    let limits = rt.limits().parser_limits();
+    if let Some(max) = limits.max_source_bytes.filter(|max| buffer.len() > *max) {
+        buffer.clear();
+        writeln!(stderr, "error: source size limit exceeded (max {max})")?;
+        return Ok(true);
+    }
+    if !is_complete_input_with_limits(buffer, limits) {
+        return Ok(true);
+    }
+    let input = std::mem::take(buffer);
+    let trimmed = input.trim();
+    match trimmed {
+        "" => return Ok(true),
+        "exit" | "quit" => return Ok(false),
+        _ => {}
+    }
+    let result = rt.run(&input);
+    // A function can hide the call from the first check.
+    if !may_have_password(trimmed) && !rt.took_sensitive_auth_call() {
+        add_history(trimmed);
+    }
+    match result {
+        Ok(_) if quiet => {}
+        Ok(value) => match format_result(rt, &value) {
+            Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
+            Err(err) => writeln!(stderr, "error: {err}")?,
+        },
+        Err(err) => {
+            writeln!(stderr, "error: {err}")?;
+            if let Some(hint) = follow_up_hint(&input) {
+                writeln!(stderr, "{hint}")?;
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn warn_history_load<W: Write + ?Sized>(
@@ -910,15 +881,14 @@ pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write, E: Write>(
     quiet: bool,
 ) -> Result<(), Box<dyn Error>> {
     rt.set_repl_mode(true);
-
     let mut buffer = String::new();
     let mut lines = BoundedStreamLines::new(reader);
     loop {
-        let parser_limits = rt.limits().parser_limits();
-        let line = match lines.next_line(parser_limits.max_source_bytes)? {
+        let limits = rt.limits().parser_limits();
+        let line = match lines.next_line(limits.max_source_bytes)? {
             StreamLine::Line(line) => line,
             StreamLine::TooLong => {
-                let max = parser_limits
+                let max = limits
                     .max_source_bytes
                     .expect("a source limit is present when a line is too long");
                 writeln!(stderr, "error: source size limit exceeded (max {max})")?;
@@ -927,61 +897,16 @@ pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write, E: Write>(
             }
             StreamLine::Eof => break,
         };
-        let trimmed = line.trim();
-        if buffer.is_empty() && (trimmed == "exit" || trimmed == "quit") {
-            break;
-        }
-
-        if let Some(max) = parser_limits.max_source_bytes {
-            let next_len = if buffer.is_empty() {
-                line.len()
-            } else {
-                buffer.len() + 1 + line.len()
-            };
-            if next_len > max {
-                writeln!(stderr, "error: source size limit exceeded (max {max})")?;
-                buffer.clear();
-                continue;
-            }
-        }
-
-        if !buffer.is_empty() {
-            buffer.push('\n');
-        }
-        buffer.push_str(&line);
-
-        if !is_complete_input_with_limits(&buffer, parser_limits) {
-            continue;
-        }
-
-        let input = std::mem::take(&mut buffer);
-        if input.trim().is_empty() {
-            continue;
-        }
-
-        match rt.run(&input) {
-            Ok(val) => {
-                if !quiet {
-                    match format_result(rt, &val) {
-                        Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
-                        Err(err) => writeln!(stderr, "error: {err}")?,
-                    }
-                }
-            }
-            Err(err) => {
-                writeln!(stderr, "error: {err}")?;
-                if let Some(hint) = follow_up_hint(&input) {
-                    writeln!(stderr, "{hint}")?;
-                }
-            }
+        let (out, err) = (&mut stdout, &mut stderr);
+        if !take_line(rt, &mut buffer, &line, |_| {}, out, err, quiet)? {
+            return Ok(());
         }
     }
-
-    if !buffer.is_empty() {
-        return Err("incomplete input at end of stream".into());
+    if buffer.is_empty() {
+        Ok(())
+    } else {
+        Err("incomplete input at end of stream".into())
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
