@@ -9,20 +9,12 @@ use crate::value::Value;
 /// A stack of scopes, outermost (global) first.
 #[derive(Debug)]
 pub(crate) struct Bindings {
-    scopes: Vec<HashMap<String, Binding>>,
+    scopes: Vec<HashMap<String, Value>>,
     /// First scope of the running function. It sees its own scopes and the
     /// global one, but none of its callers'.
     function_base: usize,
     /// Always the sum of the costs of every binding in `scopes`.
     live: ValueCost,
-}
-
-#[derive(Debug)]
-struct Binding {
-    value: Value,
-    /// Kept so that a release returns exactly what was charged without
-    /// walking the value again.
-    cost: ValueCost,
 }
 
 /// The state to return to when a scope ends.
@@ -60,9 +52,10 @@ impl Bindings {
 
     /// Drop every scope opened since `mark` and release what they held.
     pub(crate) fn leave(&mut self, mark: ScopeMark) {
-        for binding in self.scopes[mark.depth..].iter().flat_map(HashMap::values) {
-            self.live.nodes -= binding.cost.nodes;
-            self.live.bytes -= binding.cost.bytes;
+        for value in self.scopes[mark.depth..].iter().flat_map(HashMap::values) {
+            let cost = cost_of(value);
+            self.live.nodes -= cost.nodes;
+            self.live.bytes -= cost.bytes;
         }
         self.scopes.truncate(mark.depth);
         self.function_base = mark.function_base;
@@ -72,7 +65,6 @@ impl Bindings {
         let mut own = self.scopes[self.function_base..].iter().rev();
         own.find_map(|scope| scope.get(name))
             .or_else(|| self.scopes[0].get(name))
-            .map(|binding| &binding.value)
     }
 
     /// Bind `name` in the innermost scope, replacing any binding it has there.
@@ -86,12 +78,11 @@ impl Bindings {
         let scope = self.scopes.last_mut().expect("the global scope never ends");
         let slot = scope.entry(name.to_string());
         let previous = match &slot {
-            Entry::Occupied(bound) => bound.get().cost,
+            Entry::Occupied(bound) => cost_of(bound.get()),
             Entry::Vacant(_) => ValueCost::default(),
         };
-        let cost = cost_of(&value);
-        self.live = limits.resize(self.live, previous, cost)?;
-        slot.insert_entry(Binding { value, cost });
+        self.live = limits.resize(self.live, previous, cost_of(&value))?;
+        slot.insert_entry(value);
         Ok(())
     }
 
