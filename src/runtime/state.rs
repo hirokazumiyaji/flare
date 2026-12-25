@@ -15,6 +15,8 @@ pub(crate) struct RuntimeState {
     pub(super) call_depth: usize,
     pub(super) eval_depth: usize,
     pub(super) started_at: Option<Instant>,
+    /// How often something asked for a look at the clock.
+    pub(super) polls: u32,
     pub(super) execution_active: bool,
     pub(super) repl_mode: bool,
     /// Set to `true` whenever a sensitive auth builtin (`auth_sign_in`,
@@ -35,6 +37,7 @@ impl RuntimeState {
             call_depth: 0,
             eval_depth: 0,
             started_at: None,
+            polls: 0,
             execution_active: false,
             repl_mode: false,
             sensitive_auth_called: false,
