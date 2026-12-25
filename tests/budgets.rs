@@ -994,6 +994,11 @@ fn the_parameters_of_an_external_ast_are_checked() {
     }
 }
 
+/// Longer than the script may take, which has to be enough for a busy computer
+/// to get to the write.
+const SLOW_WRITE: Duration = Duration::from_millis(250);
+const LESS_THAN_A_WRITE: Duration = Duration::from_millis(200);
+
 /// A backend whose `apply` sleeps past the wall-clock budget and then
 /// succeeds, so a post-write deadline check would report a persistent write as
 /// a timeout.
@@ -1015,7 +1020,7 @@ impl Firestore for SlowSuccessfulWrite {
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn std::error::Error>> {
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(SLOW_WRITE);
         for write in writes {
             let current = self.stored.get(write.path());
             let now = || Ok(Timestamp { seconds: 0 });
@@ -1060,19 +1065,15 @@ fn a_successful_write_is_never_reported_as_a_timeout() {
     // only be checked before the call. Reporting a timeout after a write that
     // already persisted would make a retry apply `increment()` twice, so the
     // result of a completed write is returned as-is.
-    let limits = RuntimeLimits::default().with_max_wall_clock(Duration::from_millis(10));
+    let limits = RuntimeLimits::default().with_max_wall_clock(LESS_THAN_A_WRITE);
     let mut rt = Runtime::with_limits(SlowSuccessfulWrite::new(), limits);
-    // The write sleeps 30ms, so the budget is long expired by the time the
-    // backend returns success. The run must still report success; the write is
-    // already persistent, and a timeout here would invite a retry that applies
-    // `increment()` twice.
     rt.run("set(\"users/slow\", {visits: increment(1)})")
         .unwrap();
 }
 
 #[test]
 fn the_wall_clock_stops_a_script_that_makes_no_call() {
-    let limits = RuntimeLimits::default().with_max_wall_clock(Duration::from_millis(10));
+    let limits = RuntimeLimits::default().with_max_wall_clock(LESS_THAN_A_WRITE);
     let mut rt = Runtime::with_limits(SlowSuccessfulWrite::new(), limits);
     // The write uses up the time, but nobody looks at the clock after it.
     let script = format!("set(\"users/slow\", {{}})\n{}", "1\n".repeat(16));
