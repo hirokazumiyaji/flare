@@ -3077,3 +3077,111 @@ fn fl_max_live_binding_nodes_flag_is_documented_and_enforced() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 99999\n");
 }
+
+#[cfg(unix)]
+fn output_within_ten_seconds(command: &mut std::process::Command) -> std::process::Output {
+    use std::time::{Duration, Instant};
+
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(10) {
+            child.kill().unwrap();
+            panic!("still running: {:?}", child.wait_with_output());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn file_read_does_not_wait_for_the_terminal() {
+    use std::os::unix::{io::FromRawFd, process::CommandExt};
+    use std::process::Stdio;
+    use std::ptr::null_mut;
+
+    let (mut master, mut slave) = (0, 0);
+    let opened =
+        unsafe { libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()) };
+    assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+    let _master = unsafe { std::fs::File::from_raw_fd(master) };
+    let mut command = std::process::Command::new(FL_EXE);
+    command
+        .args(["-e", r#"File.read("/dev/tty")"#])
+        .stdin(unsafe { Stdio::from_raw_fd(slave) });
+    // SAFETY: both functions are async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = output_within_ten_seconds(&mut command);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("/dev/tty: refusing to operate on a device"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_read_accepts_a_file_redirected_to_standard_input() {
+    let mut file = tempfile::tempfile().unwrap();
+    std::io::Write::write_all(&mut file, b"redirected").unwrap();
+    std::io::Seek::rewind(&mut file).unwrap();
+    let out = std::process::Command::new(FL_EXE)
+        .args(["-e", r#"File.read("/dev/stdin")"#])
+        .stdin(file)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("redirected"), "{out:?}");
+}
+
+/// The path names a file or a FIFO, and changes while it is being opened.
+#[cfg(unix)]
+#[test]
+fn file_read_checks_the_file_it_has_opened() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    std::fs::write(path("file"), "content").unwrap();
+    let pipe = std::ffi::CString::new(path("pipe").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+    symlink("file", path("link")).unwrap();
+
+    let script = format!(
+        r#"attempts = "{}".split(",")
+puts(JSON.generate(attempts.map {{ |_| try {{ File.read({:?}) }} rescue |e| {{ e.message }} }}.uniq().sort()))"#,
+        ",".repeat(3_000),
+        path("link"),
+    );
+    let reader = std::thread::spawn(move || {
+        output_within_ten_seconds(
+            std::process::Command::new(FL_EXE).args(["--quiet", "-e", &script]),
+        )
+    });
+    for target in ["pipe", "file"].into_iter().cycle() {
+        if reader.is_finished() {
+            break;
+        }
+        symlink(target, path("next")).unwrap();
+        std::fs::rename(path("next"), path("link")).unwrap();
+    }
+    let out = reader.join().unwrap();
+    let mut results: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+    // macOS 26 may fail to follow a link that is being replaced.
+    let replaced = std::io::Error::from_raw_os_error(libc::EINVAL).to_string();
+    results.retain(|result| !result.ends_with(&replaced));
+    let refusal = format!("{}: refusing to operate on a FIFO", path("link").display());
+    assert_eq!(results, [refusal, "content".to_string()], "{out:?}");
+}

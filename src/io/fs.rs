@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::ffi::OsString;
 #[cfg(unix)]
-use std::fs::OpenOptions;
+use std::fs::{File, FileType, Metadata, OpenOptions};
 #[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,33 +24,42 @@ fn error_with_path(path: &Path, error: std::io::Error) -> Box<dyn Error> {
     std::io::Error::new(error.kind(), format!("{}: {error}", path.display())).into()
 }
 
-/// Reject file types whose `open(2)` can block indefinitely (FIFO without a
-/// peer, UNIX socket). Regular files, directories, device nodes, and still-
-/// missing paths pass through: the subsequent `open` either succeeds or fails
-/// with the same `io::Error` the caller would have seen without this check.
+/// Open `path` without waiting, and only if the file has an allowed type.
+///
+/// The type of the open file decides, because `path` may name another file by
+/// the time it is opened. The check before that is for the error: opening a
+/// socket or a FIFO fails for reasons that do not name them.
 #[cfg(unix)]
-fn reject_blocking_file_type(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::FileTypeExt;
-    match std::fs::metadata(path) {
-        Ok(metadata) => {
-            let file_type = metadata.file_type();
-            if file_type.is_fifo() || file_type.is_socket() {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "refusing to operate on a FIFO or socket (would block)",
-                ))
-            } else {
-                Ok(())
-            }
+fn open_checked(
+    options: &mut OpenOptions,
+    path: &Path,
+    allowed: impl Fn(&FileType) -> bool,
+) -> std::io::Result<File> {
+    let check = |metadata: Metadata| {
+        let file_type = metadata.file_type();
+        if allowed(&file_type) {
+            return Ok(());
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(not(unix))]
-fn reject_blocking_file_type(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+        let kind = if file_type.is_dir() {
+            "directory"
+        } else if file_type.is_fifo() {
+            "FIFO"
+        } else if file_type.is_socket() {
+            "socket"
+        } else {
+            "device"
+        };
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to operate on a {kind}"),
+        ))
+    };
+    check(std::fs::metadata(path)?)?;
+    let file = options
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    check(file.metadata()?)?;
+    Ok(file)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -62,8 +71,11 @@ impl Io for StdIo {
     }
 
     fn read(&self, path: &Path, max_bytes: Option<usize>) -> Result<Vec<u8>, Box<dyn Error>> {
-        reject_blocking_file_type(path).map_err(|e| error_with_path(path, e))?;
-        let mut file = std::fs::File::open(path).map_err(|e| error_with_path(path, e))?;
+        #[cfg(unix)]
+        let opened = open_checked(OpenOptions::new().read(true), path, FileType::is_file);
+        #[cfg(not(unix))]
+        let opened = std::fs::File::open(path);
+        let mut file = opened.map_err(|e| error_with_path(path, e))?;
         if let Ok(metadata) = file.metadata() {
             if let Some(limit) = max_bytes {
                 if metadata.len() > limit as u64 {
@@ -109,7 +121,6 @@ impl Io for StdIo {
         // over the link path would replace the link instead of updating the
         // file it points at, which is what `std::fs::write` used to do.
         let destination = resolve_destination(path).map_err(|e| error_with_path(path, e))?;
-        reject_blocking_file_type(&destination).map_err(|e| error_with_path(path, e))?;
         if let Some(parent) = destination.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| error_with_path(path, e))?;
@@ -173,20 +184,17 @@ fn write_destination(path: &Path, content: &[u8]) -> std::io::Result<()> {
     // `std::fs::write`, which failed with PermissionDenied for read-only files.
     // A dangling symlink target does not exist yet and is expected to be
     // created, so NotFound is skipped.
-    if let Err(error) = OpenOptions::new().write(true).open(path) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            return Err(error);
-        }
-    }
-    // Only regular files (and still-missing destinations) get the atomic
-    // temp-file + rename path. Writing to a device node, FIFO, or socket
-    // through a rename would silently replace the special file with a regular
-    // one; fall back to a direct write so these work like the original
-    // `std::fs::write`.
-    if let Ok(metadata) = std::fs::metadata(path) {
-        if !metadata.file_type().is_file() {
+    match open_checked(OpenOptions::new().write(true), path, |file_type| {
+        file_type.is_file() || file_type.is_char_device() || file_type.is_block_device()
+    }) {
+        // A rename would replace the device with a regular file. `file` cannot
+        // take the content: without blocking, a busy terminal refuses it.
+        Ok(file) if !file.metadata()?.is_file() => {
             return std::fs::write(path, content);
         }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     let destination_permissions = std::fs::metadata(path)
         .ok()
