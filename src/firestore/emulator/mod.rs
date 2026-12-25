@@ -20,10 +20,10 @@ use gcloud_sdk::google::firestore::v1::{
 use gcloud_sdk::tonic::{Code, Request};
 
 use super::plan::WritePlan;
-use super::{parse_query_field_path, Firestore, Page, PreparedQuery, QueryCandidates, WriteOp};
+use super::{Firestore, Page, PreparedQuery, QueryCandidates, QueryFieldPath, WriteOp};
 use crate::domain::accounting::TreeBudget;
 use crate::limits::{RuntimeLimits, ValueLimits};
-use crate::value::{QueryFilter, QueryOp, QueryRef, QuerySource, Shared, Value};
+use crate::value::{QueryFilter, QueryOp, QueryRef, QuerySource, Shared, Timestamp, Value};
 
 const COUNT_ALIAS: &str = "all";
 
@@ -478,7 +478,7 @@ impl Firestore for FirestoreEmulator {
         let server_query = ServerQuery::new(self, query)?;
         // The server cannot be asked for the documents that have the fields of
         // `order_by`.
-        if query.order_by.is_empty() && aggregation_covers_filters(&query.filters) {
+        if query.order_by.is_empty() && server_selects_exactly(&query.filters) {
             if let Some(count) = run_count_aggregation(self, server_query.clone())? {
                 return super::bounded_count_result(count, max_results);
             }
@@ -646,41 +646,21 @@ impl Firestore for FirestoreEmulator {
     }
 }
 
-/// サーバ側へ `__name__` の順序と offset/limit を渡せる条件。
-/// 範囲比較を含む filter は Firestore が同フィールドの先頭 order_by を
-/// 要求するため、既存の結果順 path へ push しない。値の範囲も proto の
-/// i32 に収まる場合だけ page 全体だけを push する。
-///
-/// `server_prefilters` が全 filter を載せていないときは push しない。
-/// サーバ側の limit / offset は候補生成に効くので、ローカル matcher が
-/// 落とす行があると最終一致集合より前にページが切れてしまう。
-/// `server_prefilters` は候補を絞るために最大 1 個しか送らないため、複数
-/// フィルタのクエリは各フィルタが server-complete でも push しない。
-/// Timestamp の等値は `build_where` が範囲条件へ展開するので、下で付ける
-/// `__name__` の ORDER BY と両立しない。
+/// Whether the server can cut the page out of the documents, ordered by their
+/// paths. It wants the field of a range at the start of the order, and gets a
+/// time as a range.
 fn can_push_path_page(query: &QueryRef) -> bool {
-    let has_page = query.offset.is_some() || query.limit.is_some();
-    let has_order_requiring_filter = query.filters.iter().any(|filter| {
-        matches!(
-            filter.op,
-            QueryOp::Gt | QueryOp::Ge | QueryOp::Lt | QueryOp::Le | QueryOp::Ne | QueryOp::NotIn
-        ) || filter_expands_to_range(filter)
-    });
-    has_page
+    let range = |filter: &QueryFilter| {
+        filter.op != QueryOp::Eq || matches!(filter.value, Value::Timestamp(_))
+    };
+    let fits = |count: Option<usize>| count.is_none_or(|count| i32::try_from(count).is_ok());
+    (query.offset.is_some() || query.limit.is_some())
         && matches!(query.source, QuerySource::Collection(_))
         && query.order_by.is_empty()
-        && !has_order_requiring_filter
-        && query.offset.unwrap_or(0) <= i32::MAX as usize
-        && query.limit.is_none_or(|limit| limit <= i32::MAX as usize)
-        && query.filters.len() <= 1
-        && query.filters.iter().all(is_server_complete_filter)
-}
-
-/// `build_where` rewrites a Timestamp equality into `>=`/`<=` bounds for the
-/// whole Flare second, so the wire query has an inequality filter even though
-/// the original operator is `==`.
-fn filter_expands_to_range(filter: &QueryFilter) -> bool {
-    filter.op == QueryOp::Eq && matches!(filter.value, Value::Timestamp(_))
+        && server_selects_exactly(&query.filters)
+        && !query.filters.iter().any(range)
+        && fits(query.offset)
+        && fits(query.limit)
 }
 
 fn push_path_page(
@@ -788,10 +768,9 @@ impl ServerQuery {
             }
             QuerySource::CollectionGroup(id) => (None, id.as_str(), true),
         };
-        let filters = server_prefilters(&query.filters);
         Ok(Self {
             parent: path::parent_path(&fs.client.project_id, parent.as_deref()),
-            query: structured_query(collection_id, all_descendants, &filters)?,
+            query: structured_query(collection_id, all_descendants, &query.filters),
         })
     }
 }
@@ -887,212 +866,92 @@ fn is_not_found(error: &(dyn Error + 'static)) -> bool {
         .is_some_and(|status| status.code() == Code::NotFound)
 }
 
-fn server_prefilters(filters: &[QueryFilter]) -> Vec<QueryFilter> {
-    filters
-        .iter()
-        .find(|filter| is_server_prefilter_safe(filter))
-        .cloned()
-        .into_iter()
-        .collect()
-}
-
-/// True only when the single candidate prefilter returned by
-/// `server_prefilters` is the entire query and the server's match set for it
-/// is identical to the shared matcher's. `server_prefilters` deliberately
-/// keeps at most one filter for candidate narrowing, so two or more filters
-/// (even when each is individually server-complete) must use the local
-/// fallback; a server `COUNT(*)` over only the first one would over-count.
-fn aggregation_covers_filters(filters: &[QueryFilter]) -> bool {
-    filters.len() <= 1 && filters.iter().all(is_server_complete_filter)
-}
-
-fn is_server_prefilter_safe(filter: &QueryFilter) -> bool {
-    // `__name__` の equality には Firestore の完全リソース名が必要で、
-    // relative path を scalar string として送ると server が候補を除外する。
-    if filter.field == "__name__" {
-        return false;
+/// Whether the server selects the same documents as Flare, so that it can also
+/// count them or cut out a page. It gets only one filter, and to it a Double
+/// can be equal to an Int.
+fn server_selects_exactly(filters: &[QueryFilter]) -> bool {
+    match filters {
+        [] => true,
+        [filter] => server_filter(filter).is_some() && !matches!(filter.value, Value::Int(_)),
+        _ => false,
     }
-    match filter.op {
-        // equality は構造比較そのものなので、encode 可能な scalar だけ使う。
-        QueryOp::Eq => matches!(
-            &filter.value,
-            Value::Int(_) | Value::Str(_) | Value::Bool(_) | Value::Timestamp(_)
-        ),
-        // primitive の range だけ同じ型の一致を server 側から除外しない。
-        QueryOp::Gt | QueryOp::Ge | QueryOp::Lt | QueryOp::Le => matches!(
-            &filter.value,
-            Value::Int(_) | Value::Str(_) | Value::Bool(_) | Value::Timestamp(_)
-        ),
-        // Nil / Array / Map の順序比較、membership、!= 系は server 依存に
-        // しないため、候補をすべて取得して local matcher に渡す。
-        QueryOp::Ne
-        | QueryOp::In
-        | QueryOp::NotIn
-        | QueryOp::ArrayContains
-        | QueryOp::ArrayContainsAny => false,
-    }
-}
-
-/// True when the server's match set for this filter is guaranteed to equal
-/// the shared matcher's. Firestore compares `Int` and `Double` as numbers
-/// (spec §3, §7), but the local matcher treats `Double` as `Opaque`, so an
-/// `Int` filter narrows candidates but may admit rows the local matcher
-/// then drops. Only `Str` / `Bool` / `Timestamp` are strictly equivalent.
-fn is_server_complete_filter(filter: &QueryFilter) -> bool {
-    if !is_server_prefilter_safe(filter) {
-        return false;
-    }
-    !matches!(filter.value, Value::Int(_))
 }
 
 fn structured_query(
     collection_id: &str,
     all_descendants: bool,
     filters: &[QueryFilter],
-) -> Result<StructuredQuery, Box<dyn Error>> {
-    Ok(StructuredQuery {
-        select: None,
+) -> StructuredQuery {
+    StructuredQuery {
         from: vec![structured_query::CollectionSelector {
             collection_id: collection_id.to_string(),
             all_descendants,
         }],
-        r#where: build_where(filters)?,
-        order_by: vec![],
-        start_at: None,
-        end_at: None,
-        offset: 0,
-        limit: None,
-        find_nearest: None,
-    })
+        r#where: filters.iter().find_map(server_filter),
+        ..StructuredQuery::default()
+    }
 }
 
-// Firestore timestamps keep nanoseconds. Flare's `Timestamp` is second-only,
-// so a wire `==` with `nanos = 0` drops same-second rows that still carry
-// nanos (for example `serverTimestamp()`). Expand comparisons to cover the
-// whole Flare second before they leave as server prefilters.
-const MAX_TIMESTAMP_NANOS: i32 = 999_999_999;
+/// What the server can check of `filter`. It must not drop a document that
+/// Flare selects, so it gets only the comparisons that mean the same to both.
+fn server_filter(filter: &QueryFilter) -> Option<structured_query::Filter> {
+    use firestore_value::ValueType;
+    use structured_query::field_filter::Operator;
+    use structured_query::filter::FilterType;
 
-// `filters` is the deliberately small, server-safe subset selected by
-// `server_prefilters`; all original filters are checked again locally.
-fn build_where(
-    filters: &[QueryFilter],
-) -> Result<Option<structured_query::Filter>, Box<dyn Error>> {
-    let mut parts = vec![];
-    for f in filters {
-        let field_path = parse_query_field_path(&f.field)?;
-        if let Value::Timestamp(ts) = &f.value {
-            push_timestamp_second_filters(&mut parts, field_path.wire(), f.op, ts.seconds)?;
-            continue;
-        }
-        let op = match f.op {
-            QueryOp::Eq => structured_query::field_filter::Operator::Equal,
-            QueryOp::Gt => structured_query::field_filter::Operator::GreaterThan,
-            QueryOp::Ge => structured_query::field_filter::Operator::GreaterThanOrEqual,
-            QueryOp::Lt => structured_query::field_filter::Operator::LessThan,
-            QueryOp::Le => structured_query::field_filter::Operator::LessThanOrEqual,
-            op => return Err(format!("query op {op:?} is not a server prefilter").into()),
-        };
-        let value = codec::encode_query_value(&f.value)?;
-        parts.push(field_filter(field_path.wire(), op, value));
+    let field = QueryFieldPath::parse(&filter.field).ok()?;
+    // The server would need the full name of the document.
+    if field.is_document_id() {
+        return None;
     }
-    Ok(match parts.len() {
-        0 => None,
-        1 => parts.pop(),
-        _ => Some(structured_query::Filter {
-            filter_type: Some(structured_query::filter::FilterType::CompositeFilter(
-                structured_query::CompositeFilter {
-                    op: structured_query::composite_filter::Operator::And.into(),
-                    filters: parts,
+    let op = match filter.op {
+        QueryOp::Eq => Operator::Equal,
+        QueryOp::Gt => Operator::GreaterThan,
+        QueryOp::Ge => Operator::GreaterThanOrEqual,
+        QueryOp::Lt => Operator::LessThan,
+        QueryOp::Le => Operator::LessThanOrEqual,
+        _ => return None,
+    };
+    let compare = |op: Operator, value| structured_query::Filter {
+        filter_type: Some(FilterType::FieldFilter(structured_query::FieldFilter {
+            field: Some(structured_query::FieldReference {
+                field_path: field.wire().to_string(),
+            }),
+            op: op.into(),
+            value: Some(gcloud_sdk::google::firestore::v1::Value {
+                value_type: Some(value),
+            }),
+        })),
+    };
+    Some(match &filter.value {
+        Value::Int(number) => compare(op, ValueType::IntegerValue(*number)),
+        Value::Str(text) => compare(op, ValueType::StringValue(text.to_string())),
+        Value::Bool(value) => compare(op, ValueType::BooleanValue(*value)),
+        // A time stands for a whole second, but the server keeps nanoseconds.
+        Value::Timestamp(Timestamp { seconds }) => {
+            let at = |nanos| {
+                let seconds = *seconds;
+                ValueType::TimestampValue(prost_types::Timestamp { seconds, nanos })
+            };
+            let (first, last) = (at(0), at(999_999_999));
+            match op {
+                Operator::Equal => structured_query::Filter {
+                    filter_type: Some(FilterType::CompositeFilter(
+                        structured_query::CompositeFilter {
+                            op: structured_query::composite_filter::Operator::And.into(),
+                            filters: vec![
+                                compare(Operator::GreaterThanOrEqual, first),
+                                compare(Operator::LessThanOrEqual, last),
+                            ],
+                        },
+                    )),
                 },
-            )),
-        }),
+                Operator::GreaterThan | Operator::LessThanOrEqual => compare(op, last),
+                _ => compare(op, first),
+            }
+        }
+        _ => return None,
     })
-}
-
-fn wire_timestamp(seconds: i64, nanos: i32) -> gcloud_sdk::google::firestore::v1::Value {
-    gcloud_sdk::google::firestore::v1::Value {
-        value_type: Some(firestore_value::ValueType::TimestampValue(
-            prost_types::Timestamp { seconds, nanos },
-        )),
-    }
-}
-
-fn field_filter(
-    field_path: &str,
-    op: structured_query::field_filter::Operator,
-    value: gcloud_sdk::google::firestore::v1::Value,
-) -> structured_query::Filter {
-    structured_query::Filter {
-        filter_type: Some(structured_query::filter::FilterType::FieldFilter(
-            structured_query::FieldFilter {
-                field: Some(structured_query::FieldReference {
-                    field_path: field_path.to_string(),
-                }),
-                op: op.into(),
-                value: Some(value),
-            },
-        )),
-    }
-}
-
-fn push_timestamp_second_filters(
-    parts: &mut Vec<structured_query::Filter>,
-    field_path: &str,
-    op: QueryOp,
-    seconds: i64,
-) -> Result<(), Box<dyn Error>> {
-    let start = wire_timestamp(seconds, 0);
-    let end_inclusive = wire_timestamp(seconds, MAX_TIMESTAMP_NANOS);
-    match op {
-        QueryOp::Eq => {
-            parts.push(field_filter(
-                field_path,
-                structured_query::field_filter::Operator::GreaterThanOrEqual,
-                start,
-            ));
-            parts.push(field_filter(
-                field_path,
-                structured_query::field_filter::Operator::LessThanOrEqual,
-                end_inclusive,
-            ));
-        }
-        QueryOp::Gt => {
-            parts.push(field_filter(
-                field_path,
-                structured_query::field_filter::Operator::GreaterThan,
-                end_inclusive,
-            ));
-        }
-        QueryOp::Ge => {
-            parts.push(field_filter(
-                field_path,
-                structured_query::field_filter::Operator::GreaterThanOrEqual,
-                start,
-            ));
-        }
-        QueryOp::Lt => {
-            parts.push(field_filter(
-                field_path,
-                structured_query::field_filter::Operator::LessThan,
-                start,
-            ));
-        }
-        QueryOp::Le => {
-            parts.push(field_filter(
-                field_path,
-                structured_query::field_filter::Operator::LessThanOrEqual,
-                end_inclusive,
-            ));
-        }
-        QueryOp::Ne
-        | QueryOp::In
-        | QueryOp::NotIn
-        | QueryOp::ArrayContains
-        | QueryOp::ArrayContainsAny => {
-            return Err(format!("timestamp query op {op:?} is not a server prefilter").into());
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1135,7 +994,7 @@ mod tests {
         let mut query = query();
         assert!(can_push_path_page(&query));
 
-        let mut sq = structured_query("users", false, &[]).unwrap();
+        let mut sq = structured_query("users", false, &[]);
         push_path_page(&query, &mut sq).unwrap();
         assert_eq!(sq.offset, 2);
         assert_eq!(sq.limit, Some(3));
@@ -1200,7 +1059,7 @@ mod tests {
 
     #[test]
     fn path_page_pushdown_excludes_timestamp_equality_expanded_to_ranges() {
-        // #525: `build_where` rewrites Timestamp `==` into `>=`/`<=` bounds.
+        // #525: `server_filter` rewrites Timestamp `==` into `>=`/`<=` bounds.
         // Adding the `__name__` ORDER BY used by path-page pushdown then
         // produces a query Firestore rejects.
         let mut query = query();
@@ -1209,7 +1068,6 @@ mod tests {
             op: QueryOp::Eq,
             value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
         });
-        assert!(filter_expands_to_range(&query.filters[0]));
         assert!(!can_push_path_page(&query));
     }
 
@@ -1228,34 +1086,34 @@ mod tests {
     }
 
     #[test]
-    fn aggregation_covers_filters_only_when_every_filter_is_transmitted() {
-        assert!(aggregation_covers_filters(&[]));
+    fn server_selects_exactly_only_when_every_filter_is_transmitted() {
+        assert!(server_selects_exactly(&[]));
         // Firestore compares `Int` and `Double` as numbers (#404), but the
         // local matcher treats `Double` as `Opaque`. An `Int` filter still
         // narrows candidates but cannot be counted as server-complete.
-        assert!(!aggregation_covers_filters(&[QueryFilter {
+        assert!(!server_selects_exactly(&[QueryFilter {
             field: "age".to_string(),
             op: QueryOp::Ge,
             value: Value::Int(20),
         }]));
-        assert!(!aggregation_covers_filters(&[QueryFilter {
+        assert!(!server_selects_exactly(&[QueryFilter {
             field: "age".to_string(),
             op: QueryOp::Eq,
             value: Value::Int(1),
         }]));
-        assert!(aggregation_covers_filters(&[QueryFilter {
+        assert!(server_selects_exactly(&[QueryFilter {
             field: "name".to_string(),
             op: QueryOp::Eq,
             value: Value::from("alice"),
         }]));
-        assert!(aggregation_covers_filters(&[QueryFilter {
+        assert!(server_selects_exactly(&[QueryFilter {
             field: "ts".to_string(),
             op: QueryOp::Eq,
             value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
         }]));
         // Candidate narrowing transmits only the first of these complete
         // filters; aggregation must fall back instead of over-counting (#525).
-        assert!(!aggregation_covers_filters(&[
+        assert!(!server_selects_exactly(&[
             QueryFilter {
                 field: "kind".to_string(),
                 op: QueryOp::Eq,
@@ -1267,12 +1125,12 @@ mod tests {
                 value: Value::Bool(true),
             },
         ]));
-        assert!(!aggregation_covers_filters(&[QueryFilter {
+        assert!(!server_selects_exactly(&[QueryFilter {
             field: "tags".to_string(),
             op: QueryOp::ArrayContains,
             value: Value::from("x"),
         }]));
-        assert!(!aggregation_covers_filters(&[
+        assert!(!server_selects_exactly(&[
             QueryFilter {
                 field: "age".to_string(),
                 op: QueryOp::Ge,
@@ -1288,7 +1146,7 @@ mod tests {
 
     #[test]
     fn count_aggregation_uses_unshaped_count_star_query() {
-        let query = structured_query("users", false, &[]).unwrap();
+        let query = structured_query("users", false, &[]);
         let aggregation = count_aggregation_query(query);
         assert_eq!(aggregation.aggregations.len(), 1);
         assert_eq!(aggregation.aggregations[0].alias, COUNT_ALIAS);
@@ -1341,13 +1199,12 @@ mod tests {
     }
 
     #[test]
-    fn build_where_expands_timestamp_equality_to_the_flare_second() {
-        let filter = build_where(&[QueryFilter {
+    fn server_filter_expands_timestamp_equality_to_the_flare_second() {
+        let filter = server_filter(&QueryFilter {
             field: "ts".to_string(),
             op: QueryOp::Eq,
             value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
-        }])
-        .unwrap()
+        })
         .unwrap();
         let parts = field_filters(filter);
         assert_eq!(parts.len(), 2);
@@ -1362,15 +1219,15 @@ mod tests {
         let lower = timestamp_parts(parts[0].value.as_ref().unwrap());
         let upper = timestamp_parts(parts[1].value.as_ref().unwrap());
         assert_eq!(lower, (100, 0));
-        assert_eq!(upper, (100, MAX_TIMESTAMP_NANOS));
+        assert_eq!(upper, (100, 999_999_999));
 
         // Second start, mid-second, and adjacent seconds: only the matching
         // second stays inside the server prefilter window.
         let fixtures = [
             (100, 0, true),
             (100, 500_000_000, true),
-            (100, MAX_TIMESTAMP_NANOS, true),
-            (99, MAX_TIMESTAMP_NANOS, false),
+            (100, 999_999_999, true),
+            (99, 999_999_999, false),
             (101, 0, false),
         ];
         for (seconds, nanos, keep) in fixtures {
@@ -1383,7 +1240,7 @@ mod tests {
     }
 
     #[test]
-    fn build_where_timestamp_ranges_match_flare_second_precision() {
+    fn server_filter_timestamp_ranges_match_flare_second_precision() {
         let cases = [
             (
                 QueryOp::Ge,
@@ -1393,7 +1250,7 @@ mod tests {
             (
                 QueryOp::Gt,
                 structured_query::field_filter::Operator::GreaterThan,
-                (100, MAX_TIMESTAMP_NANOS),
+                (100, 999_999_999),
             ),
             (
                 QueryOp::Lt,
@@ -1403,16 +1260,15 @@ mod tests {
             (
                 QueryOp::Le,
                 structured_query::field_filter::Operator::LessThanOrEqual,
-                (100, MAX_TIMESTAMP_NANOS),
+                (100, 999_999_999),
             ),
         ];
         for (op, wire_op, bound) in cases {
-            let filter = build_where(&[QueryFilter {
+            let filter = server_filter(&QueryFilter {
                 field: "ts".to_string(),
                 op,
                 value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
-            }])
-            .unwrap()
+            })
             .unwrap();
             let parts = field_filters(filter);
             assert_eq!(parts.len(), 1, "{op:?}");
@@ -1427,10 +1283,11 @@ mod tests {
 
     #[test]
     fn timestamp_equality_remains_a_server_prefilter() {
-        assert!(is_server_prefilter_safe(&QueryFilter {
+        assert!(server_filter(&QueryFilter {
             field: "ts".to_string(),
             op: QueryOp::Eq,
             value: Value::Timestamp(crate::value::Timestamp { seconds: 1 }),
-        }));
+        })
+        .is_some());
     }
 }
