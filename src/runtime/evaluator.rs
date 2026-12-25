@@ -52,7 +52,6 @@ use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::domain::bindings::{Bindings, ScopeMark};
 use crate::domain::staging::{Backend, BlockKind, Operation, StagedWrites, Staging};
 use crate::limits::native_stack_left;
-use crate::runtime::builtins::auth::auth_session_field;
 use crate::runtime::builtins::{
     is_builtin_name, lookup_global_builtin, lookup_module_builtin, BuiltinSpec,
 };
@@ -765,26 +764,23 @@ impl Evaluator<'_> {
         let ExprKind::FieldAccess { receiver, name } = &expr.kind else {
             unreachable!()
         };
-        if let ExprKind::Var(var_name) = &receiver.kind {
-            if let Some(base_ref) = self.get_var(var_name) {
-                match base_ref {
-                    Value::Map(map) => {
-                        return Ok(ExecFlow::Value(
-                            map.get(name).cloned().unwrap_or(Value::Nil),
-                        ));
-                    }
-                    Value::AuthSession(session) => {
-                        return Ok(ExecFlow::Value(auth_session_field(session, name)));
-                    }
-                    _ => {}
-                }
+        // Most fields are those of a variable, which need not be copied for it.
+        if let ExprKind::Var(variable) = &receiver.kind {
+            if let Some(value) = self.get_var(variable).and_then(|value| field(value, name)) {
+                return Ok(ExecFlow::Value(value));
             }
         }
-        let base = match self.eval_expr(receiver)? {
-            ExecFlow::Value(v) => v,
+        let receiver = match self.eval_expr(receiver)? {
+            ExecFlow::Value(value) => value,
             flow @ ExecFlow::Return(_) => return Ok(flow),
         };
-        self.eval_field_access(base, name).map(ExecFlow::Value)
+        match field(&receiver, name) {
+            Some(value) => Ok(ExecFlow::Value(value)),
+            None if matches!(receiver, Value::Module(_)) => {
+                self.eval_call(Some(receiver), name, &[], None, expr.span)
+            }
+            None => Err(RuntimeError::UnsupportedFieldAccess.into()),
+        }
     }
 
     fn eval_call_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
@@ -940,30 +936,6 @@ impl Evaluator<'_> {
         outcome
     }
 
-    fn eval_field_access(&mut self, base: Value, name: &str) -> Result<Value, Box<dyn Error>> {
-        match base {
-            Value::Map(map) => Ok(map.get(name).cloned().unwrap_or(Value::Nil)),
-            Value::AuthSession(session) => Ok(auth_session_field(&session, name)),
-            Value::Module(module) => {
-                if let Some(spec) = lookup_module_builtin(module, name) {
-                    if spec.contract.positional.max == 0 && spec.contract.block.is_none() {
-                        if let Some(service) = spec.required_service {
-                            self.require_service(service)?;
-                        }
-                        let flow = (spec.handler)(self, vec![], None)?;
-                        return Ok(flow.into_value());
-                    }
-                }
-                Err(RuntimeError::UnknownModuleMethod {
-                    module: module.name().to_string(),
-                    name: name.to_string(),
-                }
-                .into())
-            }
-            _ => Err(RuntimeError::UnsupportedFieldAccess.into()),
-        }
-    }
-
     /// Evaluate one call expression. Separated from the `match` arm so the
     /// depth guard can pair `enter_call` with `leave_call` on every exit path.
     pub(super) fn eval_call_body(
@@ -988,6 +960,17 @@ impl Evaluator<'_> {
             },
             None => None,
         };
+        self.eval_call(receiver, name, args, block, call_span)
+    }
+
+    fn eval_call(
+        &mut self,
+        receiver: Option<Value>,
+        name: &str,
+        args: &[CallArg],
+        block: Option<&Block>,
+        call_span: Span,
+    ) -> Result<ExecFlow, Box<dyn Error>> {
         let builtin = match &receiver {
             Some(Value::Module(module)) => lookup_module_builtin(*module, name),
             Some(_) => None,

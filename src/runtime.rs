@@ -406,12 +406,22 @@ pub(crate) fn reject_non_document_value(field: &str, value: &Value) -> Result<()
     }
 }
 
+/// What `value.name` and `value["name"]` read, if the value has fields at all.
+fn field(value: &Value, name: &str) -> Option<Value> {
+    match value {
+        Value::Map(map) => Some(map.get(name).cloned().unwrap_or(Value::Nil)),
+        Value::AuthSession(session) => Some(auth_session_field(session, name)),
+        _ => None,
+    }
+}
+
 pub(crate) fn eval_index(base: &Value, index: Value) -> Result<Value, Box<dyn Error>> {
-    match (base, index) {
-        (Value::Map(map), Value::Str(key)) => {
-            Ok(map.get(key.as_str()).cloned().unwrap_or(Value::Nil))
+    if let Value::Str(name) = &index {
+        if let Some(value) = field(base, name) {
+            return Ok(value);
         }
-        (Value::AuthSession(session), Value::Str(key)) => Ok(auth_session_field(session, &key)),
+    }
+    match (base, index) {
         (Value::Array(items), Value::Int(i)) => {
             let index = match checked_array_index::<usize>(i) {
                 Some(index) => index,
