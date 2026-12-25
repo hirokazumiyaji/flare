@@ -28,6 +28,7 @@ pub use auth::{
 };
 #[cfg(feature = "emulator")]
 pub use auth::{AuthEmulator, AuthEmulatorOptions, DEFAULT_AUTH_OPERATION_TIMEOUT};
+pub use domain::paths::{CollectionGroupId, CollectionPath, DocumentPath, InvalidPath};
 pub use error::{
     add_call_frame, BackendByteLimitExceeded, BackendCategory, BudgetError, CallFrame,
     CapabilityError, ErrorKind, FlareError, ServiceId, Span, UserRaisedError,

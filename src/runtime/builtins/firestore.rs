@@ -1,7 +1,6 @@
 use std::error::Error;
 
 use crate::ast::Block;
-use crate::domain::paths::{CollectionGroupId, CollectionPath, DocumentPath};
 use crate::domain::staging::{BlockKind, Operation, Staging};
 use crate::firestore::{validate_merge_set_expansion, validate_write_data, WriteOp};
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
@@ -13,8 +12,7 @@ pub fn builtin_doc(
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let path: DocumentPath = expect_string(args.first())?.parse()?;
-    let path = path.to_string();
+    let path = expect_string(args.first())?.parse()?;
     Ok(ExecFlow::Value(Value::DocRef(DocRef { path })))
 }
 
@@ -23,9 +21,9 @@ pub fn builtin_col(
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let path: CollectionPath = expect_string(args.first())?.parse()?;
+    let path = expect_string(args.first())?.parse()?;
     Ok(ExecFlow::Value(Value::CollectionRef(CollectionRef {
-        path: path.to_string(),
+        path,
     })))
 }
 
@@ -34,8 +32,8 @@ pub fn builtin_col_group(
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let id: CollectionGroupId = expect_string(args.first())?.parse()?;
-    let group = CollectionGroupRef { id: id.to_string() };
+    let id = expect_string(args.first())?.parse()?;
+    let group = CollectionGroupRef { id };
     Ok(ExecFlow::Value(Value::CollectionGroupRef(group)))
 }
 

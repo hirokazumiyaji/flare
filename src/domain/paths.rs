@@ -27,6 +27,12 @@ macro_rules! checked_text {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(Text);
 
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                self
+            }
+        }
+
         impl TryFrom<Text> for $name {
             type Error = InvalidPath;
 

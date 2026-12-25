@@ -1,7 +1,6 @@
 use std::error::Error;
 
 use crate::ast::Block;
-use crate::domain::paths::CollectionPath;
 use crate::runtime::builtins::universal_value_builtin;
 use crate::runtime::contract::CallContract;
 use crate::runtime::error::RuntimeError;
@@ -142,10 +141,7 @@ pub fn eval_method_call(
 
     match receiver {
         Value::CollectionRef(collection) if name == "doc" => {
-            let collection: CollectionPath = collection.path.parse()?;
-            let path = collection
-                .document(expect_string(args.first())?)?
-                .to_string();
+            let path = collection.path.document(expect_string(args.first())?)?;
             Ok(ExecFlow::Value(Value::DocRef(DocRef { path })))
         }
         Value::CollectionRef(collection) => {

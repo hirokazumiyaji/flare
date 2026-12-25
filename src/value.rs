@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::Stmt;
 use crate::domain::accounting::Measure;
+use crate::domain::paths::{CollectionGroupId, CollectionPath, DocumentPath};
 use crate::error::check_limit;
 
 mod inspect;
@@ -102,17 +103,17 @@ pub struct Timestamp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DocRef {
-    pub path: String,
+    pub path: DocumentPath,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectionRef {
-    pub path: String,
+    pub path: CollectionPath,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectionGroupRef {
-    pub id: String,
+    pub id: CollectionGroupId,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,8 +127,8 @@ pub struct QueryRef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum QuerySource {
-    Collection(String),
-    CollectionGroup(String),
+    Collection(CollectionPath),
+    CollectionGroup(CollectionGroupId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -588,7 +589,7 @@ mod tests {
             deep_in_query = Value::from(vec![deep_in_query]);
         }
         let query_val = Value::QueryRef(Shared::from(QueryRef {
-            source: QuerySource::Collection("users".into()),
+            source: QuerySource::Collection("users".parse().unwrap()),
             filters: vec![QueryFilter {
                 field: "tags".into(),
                 op: QueryOp::In,

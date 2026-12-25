@@ -713,10 +713,7 @@ fn validate_document_id_filter_value(value: &Value) -> Result<(), Box<dyn Error>
             DocumentPath::try_from(path.clone())?;
             Ok(())
         }
-        Value::DocRef(reference) => {
-            reference.path.parse::<DocumentPath>()?;
-            Ok(())
-        }
+        Value::DocRef(_) => Ok(()),
         // `in` / `not-in` / `array_contains_any` の配列は中身まで同じ規則を
         // 適用する(要素が 1 つでも reference でなければ拒否)。
         Value::Array(items) => items.iter().try_for_each(validate_document_id_filter_value),
@@ -1200,7 +1197,7 @@ impl<'a> PreparedQuery<'a> {
     pub(crate) fn covers(&self, path: &str) -> bool {
         let (collection, _) = path.rsplit_once('/').unwrap_or_default();
         match &self.query.source {
-            QuerySource::Collection(source) => collection == source,
+            QuerySource::Collection(source) => collection == source.as_str(),
             QuerySource::CollectionGroup(id) => collection.rsplit('/').next() == Some(id),
         }
     }
@@ -1838,7 +1835,7 @@ mod tests {
             "values".to_string(),
             Value::ArrayUnion(
                 vec![Value::DocRef(crate::value::DocRef {
-                    path: "users/1".to_string(),
+                    path: "users/1".parse().unwrap(),
                 })]
                 .into(),
             ),
@@ -2165,7 +2162,7 @@ mod tests {
 
     fn shaped_page_query() -> QueryRef {
         QueryRef {
-            source: QuerySource::Collection("users".to_string()),
+            source: QuerySource::Collection("users".parse().unwrap()),
             filters: vec![],
             order_by: vec![("ord".to_string(), Direction::Asc)],
             offset: Some(1),
@@ -2442,7 +2439,7 @@ mod tests {
     #[test]
     fn a_page_drops_what_comes_after_its_end() {
         let query = QueryRef {
-            source: QuerySource::Collection("c".into()),
+            source: QuerySource::Collection("c".parse().unwrap()),
             filters: vec![],
             order_by: vec![("n".into(), Direction::Asc)],
             offset: Some(30),
