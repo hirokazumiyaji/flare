@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::ast::Block;
@@ -137,7 +136,7 @@ pub fn eval_method_call(
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     if let Some(handler) = universal_value_builtin(name) {
-        return handler(rt, vec![receiver], BTreeMap::new(), None);
+        return handler(rt, vec![receiver], None);
     }
 
     match receiver {

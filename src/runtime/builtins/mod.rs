@@ -6,7 +6,7 @@ pub mod io;
 pub mod storage;
 pub mod yaml;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::LazyLock;
 
@@ -16,12 +16,8 @@ use crate::runtime::contract::CallContract;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::{BuiltinModule, Value};
 
-pub type Builtin = for<'a> fn(
-    &mut Evaluator<'a>,
-    Vec<Value>,
-    BTreeMap<String, Value>,
-    Option<&Block>,
-) -> Result<ExecFlow, Box<dyn Error>>;
+pub type Builtin =
+    for<'a> fn(&mut Evaluator<'a>, Vec<Value>, Option<&Block>) -> Result<ExecFlow, Box<dyn Error>>;
 
 pub struct BuiltinSpec {
     pub module: Option<BuiltinModule>,

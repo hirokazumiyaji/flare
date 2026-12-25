@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::ast::Block;
@@ -10,7 +9,6 @@ use crate::value::{validate_value_limits_with_bytes, BuiltinModule, Value};
 pub fn builtin_io_file(
     _rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::Module(BuiltinModule::File)))
@@ -69,7 +67,6 @@ pub(super) fn validate_value_budget(
 pub fn builtin_file_read(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path_str = expect_string(args.first())?;
@@ -91,7 +88,6 @@ pub fn builtin_file_read(
 pub fn builtin_file_write(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path_str = expect_string(args.first())?;

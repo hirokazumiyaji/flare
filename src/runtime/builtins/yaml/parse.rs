@@ -19,7 +19,6 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub fn builtin_yaml_parse(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow> {
     let text = expect_string(args.first())?;

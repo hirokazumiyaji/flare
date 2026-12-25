@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::Write;
 
@@ -13,7 +12,6 @@ use crate::value::{Timestamp, Value};
 pub fn builtin_puts(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let mut out = std::io::stdout().lock();
@@ -26,7 +24,6 @@ pub fn builtin_puts(
 pub fn builtin_raise(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = &args[0];
@@ -36,7 +33,6 @@ pub fn builtin_raise(
 pub fn builtin_to_s(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = &args[0];
@@ -48,7 +44,6 @@ pub fn builtin_to_s(
 pub fn builtin_inspect(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = &args[0];
@@ -64,7 +59,6 @@ pub fn builtin_inspect(
 pub fn builtin_type_of(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = &args[0];
@@ -76,7 +70,6 @@ pub fn builtin_type_of(
 pub fn builtin_to_i(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = &args[0];
@@ -98,7 +91,6 @@ pub fn builtin_to_i(
 pub fn builtin_array(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::from(args)))
@@ -107,7 +99,6 @@ pub fn builtin_array(
 pub fn builtin_range(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let (start, end, step) = match args.len() {
@@ -163,7 +154,6 @@ pub fn builtin_range(
 pub fn builtin_len(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match args.first() {
@@ -178,7 +168,6 @@ pub fn builtin_len(
 pub fn builtin_now(
     _rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::Timestamp(Timestamp::now()?)))
@@ -187,7 +176,6 @@ pub fn builtin_now(
 pub fn builtin_timestamp(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::Timestamp(Timestamp {
@@ -198,7 +186,6 @@ pub fn builtin_timestamp(
 pub fn builtin_bytes(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let bytes = match &args[0] {
@@ -238,7 +225,6 @@ pub fn builtin_bytes(
 pub fn builtin_server_timestamp(
     _rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::ServerTimestamp))
@@ -247,7 +233,6 @@ pub fn builtin_server_timestamp(
 pub fn builtin_array_union(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::ArrayUnion(
@@ -258,7 +243,6 @@ pub fn builtin_array_union(
 pub fn builtin_array_remove(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::ArrayRemove(
@@ -269,7 +253,6 @@ pub fn builtin_array_remove(
 pub fn builtin_delete_field(
     _rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::DeleteField))
@@ -278,7 +261,6 @@ pub fn builtin_delete_field(
 pub fn builtin_increment(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::Increment(expect_int(args.first())?)))
