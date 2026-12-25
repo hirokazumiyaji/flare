@@ -419,6 +419,18 @@ impl<'a> Iterator for ValueChildren<'a> {
     }
 }
 
+impl From<Vec<Value>> for Value {
+    fn from(items: Vec<Value>) -> Self {
+        Self::Array(items)
+    }
+}
+
+impl From<BTreeMap<String, Value>> for Value {
+    fn from(map: BTreeMap<String, Value>) -> Self {
+        Self::Map(map)
+    }
+}
+
 impl Value {
     pub fn truthy(&self) -> bool {
         !matches!(self, Value::Bool(false) | Value::Nil)
@@ -1048,8 +1060,7 @@ mod tests {
 
     #[test]
     fn inspect_truncates_at_max_depth() {
-        let nested_array =
-            Value::Array(vec![Value::Array(vec![Value::Array(vec![Value::Int(1)])])]);
+        let nested_array = Value::from(vec![Value::from(vec![Value::from(vec![Value::Int(1)])])]);
         assert_eq!(nested_array.inspect_with_depth(2), "[[[...]]]");
         assert_eq!(nested_array.inspect_with_depth(1), "[[...]]");
         assert_eq!(nested_array.inspect_with_depth(0), "[...]");
@@ -1058,26 +1069,26 @@ mod tests {
         let mut inner_map = BTreeMap::new();
         inner_map.insert("b".to_string(), Value::Int(2));
         let mut outer_map = BTreeMap::new();
-        outer_map.insert("a".to_string(), Value::Map(inner_map));
-        let map_val = Value::Map(outer_map);
+        outer_map.insert("a".to_string(), Value::from(inner_map));
+        let map_val = Value::from(outer_map);
         assert_eq!(map_val.inspect_with_depth(1), "{\"a\" => {...}}");
         assert_eq!(map_val.inspect_with_depth(2), "{\"a\" => {\"b\" => 2}}");
 
-        let union_val = Value::ArrayUnion(vec![Value::Array(vec![Value::Int(1)])]);
+        let union_val = Value::ArrayUnion(vec![Value::from(vec![Value::Int(1)])]);
         assert_eq!(union_val.inspect_with_depth(1), "ArrayUnion([[...]])");
 
-        let remove_val = Value::ArrayRemove(vec![Value::Array(vec![Value::Int(1)])]);
+        let remove_val = Value::ArrayRemove(vec![Value::from(vec![Value::Int(1)])]);
         assert_eq!(remove_val.inspect_with_depth(1), "ArrayRemove([[...]])");
     }
 
     #[test]
     fn inspect_empty_containers_are_not_truncated() {
-        let empty_arr = Value::Array(vec![Value::Array(vec![])]);
+        let empty_arr = Value::from(vec![Value::from(vec![])]);
         assert_eq!(empty_arr.inspect_with_depth(1), "[[]]");
 
         let mut outer_map = BTreeMap::new();
-        outer_map.insert("a".to_string(), Value::Map(BTreeMap::new()));
-        let empty_map = Value::Map(outer_map);
+        outer_map.insert("a".to_string(), Value::from(BTreeMap::new()));
+        let empty_map = Value::from(outer_map);
         assert_eq!(empty_map.inspect_with_depth(1), "{\"a\" => {}}");
     }
 
@@ -1087,7 +1098,7 @@ mod tests {
         // should not be truncated by inspect(), keeping full-output behavior.
         let mut val = Value::Int(1);
         for _ in 0..70 {
-            val = Value::Array(vec![val]);
+            val = Value::from(vec![val]);
         }
         let inspected = val.inspect();
         assert!(!inspected.contains("[...]"));
@@ -1105,7 +1116,7 @@ mod tests {
         // overflow the native thread stack if inspect() or drop were recursive.
         let mut deep_array = Value::Int(42);
         for _ in 0..10_000 {
-            deep_array = Value::Array(vec![deep_array]);
+            deep_array = Value::from(vec![deep_array]);
         }
 
         let inspected = deep_array.inspect();
@@ -1123,7 +1134,7 @@ mod tests {
         for i in 0..10_000 {
             let mut m = BTreeMap::new();
             m.insert(format!("k{i}"), deep_map);
-            deep_map = Value::Map(m);
+            deep_map = Value::from(m);
         }
 
         let map_inspected = deep_map.inspect();
@@ -1137,7 +1148,7 @@ mod tests {
 
         let mut deep_in_query = Value::Int(1);
         for _ in 0..10_000 {
-            deep_in_query = Value::Array(vec![deep_in_query]);
+            deep_in_query = Value::from(vec![deep_in_query]);
         }
         let query_val = Value::QueryRef(Box::new(QueryRef {
             source: QuerySource::Collection("users".into()),
