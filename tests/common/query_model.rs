@@ -244,6 +244,9 @@ fn selects(filter: &QueryFilter, path: &str, fields: &Fields) -> bool {
         "__name__" => Key::of(&filter.value).into_name(),
         _ => Key::of(&filter.value),
     };
+    if field == Key::Nil {
+        return filter.op == QueryOp::Eq && operand == Key::Nil;
+    }
     let ordering = field.cmp_same_type(&operand);
     match filter.op {
         QueryOp::Eq => field == operand,
@@ -256,11 +259,11 @@ fn selects(filter: &QueryFilter, path: &str, fields: &Fields) -> bool {
         QueryOp::NotIn => ![&Key::Nil, &field]
             .iter()
             .any(|key| operand.items().contains(key)),
-        QueryOp::ArrayContains => field.items().contains(&operand),
+        QueryOp::ArrayContains => operand != Key::Nil && field.items().contains(&operand),
         QueryOp::ArrayContainsAny => field
             .items()
             .iter()
-            .any(|item| operand.items().contains(item)),
+            .any(|item| *item != Key::Nil && operand.items().contains(item)),
     }
 }
 

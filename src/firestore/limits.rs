@@ -47,6 +47,12 @@ pub(crate) const MAX_FIELD_NAME_BYTES: usize = MAX_FIELD_PATH_BYTES;
 /// Firestore は 1,500 バイト以上の filter 値・field path を拒否する。
 pub(crate) const MAX_QUERY_STRING_BYTES: usize = 1500;
 
+/// `in` / `array_contains_any` の配列の最大要素数。
+pub(crate) const MAX_IN_FILTER_VALUES: usize = 30;
+
+/// `not-in` の配列の最大要素数。
+pub(crate) const MAX_NOT_IN_FILTER_VALUES: usize = 10;
+
 /// Timestamp が表現できる最小秒 (0001-01-01T00:00:00Z)。
 pub(crate) const MIN_TIMESTAMP_SECONDS: i64 = -62_135_596_800;
 

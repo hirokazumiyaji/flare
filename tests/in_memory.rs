@@ -4093,7 +4093,6 @@ fn where_supports_not_equal_and_membership_operators() {
             Value::Int(0),
         ])
     );
-    // 配列でなければ実行時エラー、11 要素以上もエラー。
     let setup_nil = "set(\"items/1\", {val: nil})\nset(\"items/2\", {val: 10})";
     let out = run_script(&format!(
         "{setup_nil}\n[col(\"items\").where(\"val\", \"not-in\", []).get().len(), col(\"items\").where(\"val\", \"!=\", nil).get().len(), col(\"items\").where(\"val\", \"not-in\", [nil]).get().len()]"
@@ -4101,7 +4100,7 @@ fn where_supports_not_equal_and_membership_operators() {
     .unwrap();
     assert_eq!(
         out,
-        Value::from(vec![Value::Int(2), Value::Int(1), Value::Int(0)])
+        Value::from(vec![Value::Int(1), Value::Int(1), Value::Int(0)])
     );
     let err = run_script("col(\"users\").where(\"age\", \"in\", 5).get()").unwrap_err();
     assert!(
@@ -4113,15 +4112,24 @@ fn where_supports_not_equal_and_membership_operators() {
         format!("{err}").contains("not-in filter requires an array value"),
         "{err}"
     );
-    let many = (0..11)
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let err = run_script(&format!(
-        "col(\"users\").where(\"age\", \"in\", [{many}]).get()"
-    ))
-    .unwrap_err();
-    assert!(format!("{err}").contains("at most 10 elements"), "{err}");
+}
+
+#[test]
+fn membership_filters_limit_the_number_of_values() {
+    for (op, max) in [("in", 30), ("array_contains_any", 30), ("not-in", 10)] {
+        let query = |count: usize| {
+            let values = vec!["1"; count].join(", ");
+            run_script(&format!(
+                r#"col("a").where("n", "{op}", [{values}]).count()"#
+            ))
+        };
+        query(max).unwrap();
+        let error = query(max + 1).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("{op} filters support at most {max} elements")),
+            "{error}"
+        );
+    }
 }
 
 #[test]
