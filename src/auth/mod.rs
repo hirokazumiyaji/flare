@@ -352,7 +352,7 @@ pub fn validate_email(email: &str) -> Result<String, AuthError> {
     if local.is_empty() || domain.is_empty() || parts.next().is_some() || !domain.contains('.') {
         return Err(AuthError::InvalidEmail);
     }
-    Ok(email.to_ascii_lowercase())
+    Ok(email.to_lowercase())
 }
 
 pub fn validate_password(password: &str) -> Result<(), AuthError> {

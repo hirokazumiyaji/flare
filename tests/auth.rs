@@ -111,15 +111,15 @@ fn sign_in_after_sign_out_restores_the_session() {
 fn email_is_canonicalized_for_sign_in() {
     let mut runtime = Runtime::new(flare::InMemoryFirestore::default());
     runtime
-        .run("auth_sign_up(\"Dave@Example.COM\", \"password\")")
+        .run("auth_sign_up(\"Édith@Example.COM\", \"password\")")
         .unwrap();
     runtime.run("auth_sign_out()").unwrap();
     runtime
-        .run("auth_sign_in(\"dave@example.com\", \"password\")")
+        .run("auth_sign_in(\"édith@example.com\", \"password\")")
         .unwrap();
     assert_eq!(
         runtime.run("auth_current_user()[\"email\"]").unwrap(),
-        Value::from("dave@example.com")
+        Value::from("édith@example.com")
     );
 }
 
