@@ -15,7 +15,7 @@ pub enum BackendCategory {
 }
 
 /// Source position (1-based line and column, in characters).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Span {
     pub line: usize,
     pub col: usize,

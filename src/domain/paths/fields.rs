@@ -16,7 +16,7 @@ const DOCUMENT_ID: &str = "__name__";
 /// A field that a query compares or sorts by: `age`, `address.city`, or
 /// `` `a.b` `` for one with a dot in its name. `__name__` stands for the path
 /// of the document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QueryFieldPath {
     names: Vec<String>,
     /// How Firestore spells it.

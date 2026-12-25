@@ -123,7 +123,7 @@ impl Error for AuthError {}
 /// optional fields mirror the useful fields in an Auth emulator user record;
 /// callers should use the normalized map returned by [`AuthUser::to_value`]
 /// when interacting with scripts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AuthUser {
     pub uid: String,
     pub email: String,
@@ -203,7 +203,7 @@ impl AuthUser {
 /// `Debug` and `Display` are redacted intentionally.  Rust callers that
 /// explicitly need to forward a token can use [`AuthToken::expose`], but the
 /// normal script and Rust display paths never do so.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AuthToken(String);
 
 impl AuthToken {
@@ -233,7 +233,7 @@ impl fmt::Display for AuthToken {
 }
 
 /// Result of a successful email/password authentication operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AuthSession {
     pub user: AuthUser,
     pub id_token: AuthToken,
