@@ -1395,6 +1395,10 @@ try { JSON.generate(YAML.parse(yaml)) } rescue |e| { e.message }"#;
             r#"YAML.parse error: "x" is not a valid !!int at line 1 column 7"#,
         ),
         (
+            "!!float 1",
+            "YAML.parse error: number 1 is not an integer (Float is unsupported) at line 1 column 9",
+        ),
+        (
             "a: b: c",
             "YAML.parse error: mapping values are not allowed in this context at line 1 column 5",
         ),
@@ -1408,6 +1412,11 @@ fn yaml_parse_rejects_complex_mapping_keys_without_debug_output() {
     let cases = [
         (r#"YAML.parse("? [a, b]\n: 1\n")"#, "Sequence", "Sequence ["),
         (r#"YAML.parse("? {a: b}\n: 1\n")"#, "Mapping", "Mapping {"),
+        (
+            r#"YAML.parse("[&x [a], {*x : 1}]")"#,
+            "Sequence",
+            "Sequence [",
+        ),
         (
             r#"YAML.parse("? !x [a, b]\n: 1\n")"#,
             "Sequence",
@@ -1474,6 +1483,9 @@ fn yaml_parse_rejects_float_and_out_of_range_numbers() {
         ("1.5", float),
         ("1e3", float),
         ("9223372036854775808", range),
+        (".5", float),
+        (".nan", float),
+        ("-.inf", float),
         ("-9223372036854775809", range),
         ("18446744073709551616", range),
     ] {
@@ -1813,24 +1825,24 @@ fn json_parse_rejects_huge_flat_array_before_building_dom() {
     );
 }
 
-/// An alias costs what the value costs that it stands for.
+/// An alias costs what the value costs that it stands for, also as a name.
 #[test]
 fn yaml_parse_rejects_alias_amplification_before_building_dom() {
     let anchored = "a".repeat(4096);
-    let mut body = format!("- &x \"{anchored}\"\n");
-    for _ in 0..400 {
-        body.push_str("- *x\n");
+    for alias in ["- *x\n", "- *x : 1\n"] {
+        // The error at the end is not reached.
+        let body = format!("- &x \"{anchored}\"\n{}- 1.5\n", alias.repeat(400));
+        let limits = RuntimeLimits::default().with_max_value_bytes(1024 * 1024);
+        let yaml_literal = serde_json::to_string(&body).unwrap();
+        let script = format!("YAML.parse({yaml_literal})");
+        let err = run_script_with_services_and_limits(&script, Services::in_memory(), limits)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("value byte limit exceeded"),
+            "expected streaming byte-budget failure, got: {err}"
+        );
     }
-    let limits = RuntimeLimits::default().with_max_value_bytes(1024 * 1024);
-    let yaml_literal = serde_json::to_string(&body).unwrap();
-    let script = format!("YAML.parse({yaml_literal})");
-    let err = run_script_with_services_and_limits(&script, Services::in_memory(), limits)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("value byte limit exceeded"),
-        "expected streaming byte-budget failure, got: {err}"
-    );
 }
 
 /// #523: CSV.parse charges cloned header keys and cell strings incrementally.

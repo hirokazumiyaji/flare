@@ -403,6 +403,15 @@ mod tests {
         validate_content_type("text/plain; charset=utf-8").unwrap();
         for value in [
             "",
+            " image/png",
+            "image/png ",
+            "image/png\u{7f}",
+            "text /plain; charset=utf-8",
+            "text/plain; ",
+            "text/plain; charset=utf-8 ",
+            "text/plain; charset=utf-8; a=b",
+            "text/plain; charset=é",
+            "text/plain;\tcharset=utf-8",
             "image png",
             "image/png;",
             "image/",

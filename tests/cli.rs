@@ -1847,6 +1847,33 @@ fn fl_auto_storage_warns_when_emulator_host_is_invalid() {
     }
 }
 
+#[test]
+fn a_remote_emulator_needs_an_explicit_yes() {
+    let refused = "warning: storage emulator host is invalid (emulator host must be a loopback";
+    let tried = "warning: storage emulator unavailable (";
+    for (answer, expected) in [
+        (None, refused),
+        (Some(""), refused),
+        (Some("0"), refused),
+        (Some("no"), refused),
+        (Some("1"), tried),
+        (Some("TRUE"), tried),
+        (Some("yes"), tried),
+        (Some("on"), tried),
+    ] {
+        let mut fl = Command::new(FL_EXE);
+        fl.args(["-e", "1"])
+            .env("FIREBASE_STORAGE_EMULATOR_HOST", "0.0.0.0:1")
+            .env_remove("FLARE_ALLOW_REMOTE_EMULATOR");
+        if let Some(answer) = answer {
+            fl.env("FLARE_ALLOW_REMOTE_EMULATOR", answer);
+        }
+        let out = fl.output().expect("spawn fl");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.starts_with(expected), "{answer:?}: {stderr}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn fl_auto_storage_warns_when_emulator_host_is_not_utf8() {
