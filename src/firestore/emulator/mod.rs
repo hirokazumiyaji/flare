@@ -10,11 +10,10 @@ use std::error::Error;
 use std::time::Duration;
 
 use gcloud_sdk::google::firestore::v1::{
-    batch_get_documents_request, batch_get_documents_response, run_aggregation_query_request,
-    run_query_request, structured_aggregation_query, structured_query, value as firestore_value,
-    BatchGetDocumentsRequest, BeginTransactionRequest, CommitRequest, GetDocumentRequest,
-    RollbackRequest, RunAggregationQueryRequest, RunQueryRequest, StructuredAggregationQuery,
-    StructuredQuery,
+    get_document_request::ConsistencySelector, run_aggregation_query_request, run_query_request,
+    structured_aggregation_query, structured_query, value as firestore_value,
+    BeginTransactionRequest, CommitRequest, GetDocumentRequest, RollbackRequest,
+    RunAggregationQueryRequest, RunQueryRequest, StructuredAggregationQuery, StructuredQuery,
 };
 use gcloud_sdk::tonic::{Code, Request};
 
@@ -164,48 +163,58 @@ impl FirestoreEmulator {
         }
     }
 
+    /// The fields of a document. The transaction decides which version of it,
+    /// unless its id is empty.
+    fn read(
+        &self,
+        path: &DocumentPath,
+        transaction: &[u8],
+    ) -> Result<Option<BTreeMap<String, Value>>, Box<dyn Error>> {
+        let codec = self.codec();
+        let snapshot = || ConsistencySelector::Transaction(transaction.to_vec());
+        let request = GetDocumentRequest {
+            name: codec.document_name(path),
+            consistency_selector: (!transaction.is_empty()).then(snapshot),
+            ..GetDocumentRequest::default()
+        };
+        let db = &self.client.db;
+        let document = self.client.run("get", async move {
+            db.client().get().get_document(Request::new(request)).await
+        });
+        match document {
+            Ok(document) => codec.decode_document(document.get_ref()).map(Some),
+            Err(error) if is_not_found(&*error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Send the writes together, in a transaction unless its id is empty.
     ///
     /// The Firestore emulator replaces a non-Map intermediate value with a Map,
     /// while the in-memory backend rejects it (spec §6). The adapter therefore
-    /// reads each affected document first: an ordinary read outside a
-    /// transaction, and the transaction snapshot inside one. Documents that no
-    /// write needs to inspect are never read.
-    fn commit(&self, writes: &[WriteOp], transaction: Vec<u8>) -> Result<(), Box<dyn Error>> {
+    /// reads each affected document first. Documents that no write needs to
+    /// inspect are never read.
+    fn commit(&self, writes: &[WriteOp], transaction: &[u8]) -> Result<(), Box<dyn Error>> {
         let codec = self.codec();
         let encoded = writes
             .iter()
             .map(|write| writes::build_write(&codec, write));
         let encoded = encoded.collect::<Result<_, _>>()?;
-        writes::check_intermediate_fields(writes, |path| {
-            let document = if self.transaction_id.is_some() {
-                self.transaction_get(path)?
-            } else {
-                self.get(path)?
-            };
-            match document {
-                Some(Value::Map(fields)) => Ok(Some(fields.into_inner())),
-                Some(other) => Err(format!(
-                    "document {path} decoded to a non-map value: {}",
-                    other.inspect()
-                )
-                .into()),
-                None => Ok(None),
-            }
-        })?;
+        writes::check_intermediate_fields(writes, |path| self.read(path, transaction))?;
         let db = &self.client.db;
         let request = CommitRequest {
             database: db.get_database_path().clone(),
             writes: encoded,
-            transaction,
-            request_options: None,
+            transaction: transaction.to_vec(),
+            ..CommitRequest::default()
         };
-        self.client
-            .run("commit", async move {
-                db.client().get().commit(Request::new(request)).await
-            })
-            .map(|_| ())
-            .map_err(|error| writes::commit_error(error, writes))
+        let committed = self.client.run("commit", async move {
+            db.client().get().commit(Request::new(request)).await
+        });
+        match committed {
+            Ok(_) => Ok(()),
+            Err(error) => Err(writes::commit_error(error, writes)),
+        }
     }
 }
 
@@ -221,31 +230,11 @@ pub fn parse_timeout_ms(value: &str) -> Result<Duration, Box<dyn Error>> {
 
 impl Firestore for FirestoreEmulator {
     fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
-        let db = &self.client.db;
-        let name = self.codec().document_name(path);
-        let result = self.client.run("get", async move {
-            db.client()
-                .get()
-                .get_document(Request::new(GetDocumentRequest {
-                    name,
-                    mask: None,
-                    consistency_selector: None,
-                    request_options: None,
-                }))
-                .await
-        });
-        match result {
-            Ok(response) => {
-                let fields = self.codec().decode_document(&response.into_inner())?;
-                Ok(Some(fields.into()))
-            }
-            Err(error) if is_not_found(error.as_ref()) => Ok(None),
-            Err(error) => Err(error),
-        }
+        Ok(self.read(path, &[])?.map(Value::from))
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
-        self.commit(&writes, vec![])
+        self.commit(&writes, &[])
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
@@ -334,56 +323,21 @@ impl Firestore for FirestoreEmulator {
             return Err("already in transaction".into());
         }
         let db = &self.client.db;
-        let database = db.get_database_path().clone();
-        let transaction_id = self.client.run("transaction", async move {
-            let resp = db
-                .client()
-                .get()
-                .begin_transaction(Request::new(BeginTransactionRequest {
-                    database,
-                    options: None,
-                    request_options: None,
-                }))
-                .await?;
-            Ok::<_, gcloud_sdk::tonic::Status>(resp.into_inner().transaction)
+        let request = BeginTransactionRequest {
+            database: db.get_database_path().clone(),
+            ..BeginTransactionRequest::default()
+        };
+        let begun = self.client.run("transaction", async move {
+            let request = Request::new(request);
+            db.client().get().begin_transaction(request).await
         })?;
-        self.transaction_id = Some(transaction_id);
+        self.transaction_id = Some(begun.into_inner().transaction);
         Ok(())
     }
 
     fn transaction_get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
-        let tid = self.transaction_id.clone().ok_or("not in transaction")?;
-        let db = &self.client.db;
-        let database = db.get_database_path().clone();
-        let document = self.codec().document_name(path);
-        let result = self.client.run("transaction_get", async move {
-            let response = db
-                .client()
-                .get()
-                .batch_get_documents(Request::new(BatchGetDocumentsRequest {
-                    database,
-                    documents: vec![document],
-                    mask: None,
-                    consistency_selector: Some(
-                        batch_get_documents_request::ConsistencySelector::Transaction(tid),
-                    ),
-                    request_options: None,
-                }))
-                .await?;
-            let mut stream = response.into_inner();
-            while let Some(row) = stream.message().await? {
-                match row.result {
-                    Some(batch_get_documents_response::Result::Found(doc)) => {
-                        return Ok(Some(doc));
-                    }
-                    Some(batch_get_documents_response::Result::Missing(_)) => return Ok(None),
-                    None => {}
-                }
-            }
-            Ok::<_, gcloud_sdk::tonic::Status>(None)
-        })?;
-        let fields = result.map(|document| self.codec().decode_document(&document));
-        Ok(fields.transpose()?.map(Value::from))
+        let transaction = self.transaction_id.as_ref().ok_or("not in transaction")?;
+        Ok(self.read(path, transaction)?.map(Value::from))
     }
 
     fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -396,8 +350,8 @@ impl Firestore for FirestoreEmulator {
         // indeterminate and the runtime retries the rollback (via its
         // pending-rollback path) instead of dropping the id and risking a
         // non-idempotent retry.
-        let tid = self.transaction_id.clone().ok_or("not in transaction")?;
-        self.commit(&writes, tid)?;
+        let transaction = self.transaction_id.as_ref().ok_or("not in transaction")?;
+        self.commit(&writes, transaction)?;
         self.transaction_id = None;
         Ok(())
     }
@@ -406,43 +360,31 @@ impl Firestore for FirestoreEmulator {
         // Do not discard the id before Rollback returns.  A transient rollback
         // failure must leave enough state for a later retry; a successful
         // rollback (or an already-idle backend) clears the local state.
-        let Some(tid) = self.transaction_id.clone() else {
+        let Some(transaction) = self.transaction_id.clone() else {
             return Ok(());
         };
         let db = &self.client.db;
-        let database = db.get_database_path().clone();
-        let result = self.client.run("transaction_rollback", async move {
-            db.client()
-                .get()
-                .rollback(Request::new(RollbackRequest {
-                    database,
-                    transaction: tid,
-                    request_options: None,
-                }))
-                .await?;
-            Ok::<_, gcloud_sdk::tonic::Status>(())
+        let request = RollbackRequest {
+            database: db.get_database_path().clone(),
+            transaction,
+            ..RollbackRequest::default()
+        };
+        let rolled_back = self.client.run("transaction_rollback", async move {
+            db.client().get().rollback(Request::new(request)).await
         });
-        match result {
-            Ok(()) => {}
+        match rolled_back {
             // NOT_FOUND means the server no longer holds this transaction:
             // it was already committed (a commit whose response was lost), or
             // already rolled back, or never existed.  That is terminal, not
             // retryable, so the local state must be dropped.  Propagating it
             // would wedge `Runtime::pending_rollback` and make every later
             // `transaction` block fail with "already in transaction" forever.
-            // This mirrors how `get` above normalises the same status.
-            Err(error) => {
-                let not_found = error
-                    .as_ref()
-                    .downcast_ref::<gcloud_sdk::tonic::Status>()
-                    .is_some_and(|status| status.code() == Code::NotFound);
-                if !not_found {
-                    return Err(error);
-                }
+            Err(error) if !is_not_found(&*error) => Err(error),
+            _ => {
+                self.transaction_id = None;
+                Ok(())
             }
         }
-        self.transaction_id = None;
-        Ok(())
     }
 }
 
@@ -602,27 +544,20 @@ impl FirestoreEmulator {
             Shared<BTreeMap<String, Value>>,
         ) -> Result<(), Box<dyn Error>>,
     ) -> Result<(), Box<dyn Error>> {
+        let request = RunQueryRequest {
+            parent: server_query.parent,
+            query_type: Some(run_query_request::QueryType::StructuredQuery(
+                server_query.query,
+            )),
+            ..RunQueryRequest::default()
+        };
         let db = &self.client.db;
-        let ServerQuery {
-            parent,
-            query: sent,
-        } = server_query;
         let codec = self.codec();
         let mut remaining = max_results;
         self.client.run(operation, async {
-            let response = db
-                .client()
-                .get()
-                .run_query(Request::new(RunQueryRequest {
-                    parent,
-                    explain_options: None,
-                    query_type: Some(run_query_request::QueryType::StructuredQuery(sent)),
-                    consistency_selector: None,
-                    request_options: None,
-                }))
-                .await?;
-            let mut stream = response.into_inner();
-            while let Some(row) = stream.message().await? {
+            let response = db.client().get().run_query(Request::new(request)).await?;
+            let mut rows = response.into_inner();
+            while let Some(row) = rows.message().await? {
                 let Some(document) = row.document else {
                     continue;
                 };
