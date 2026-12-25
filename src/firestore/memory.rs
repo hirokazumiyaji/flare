@@ -113,10 +113,6 @@ impl Firestore for InMemoryFirestore {
             .collect())
     }
 
-    fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        self.run_query_bounded(query, usize::MAX)
-    }
-
     /// Only the documents of the page are copied.
     fn run_query_bounded(
         &self,
@@ -133,10 +129,6 @@ impl Firestore for InMemoryFirestore {
             .into_iter()
             .map(|(path, doc)| (path.clone(), doc.clone()))
             .collect())
-    }
-
-    fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
-        self.count_query_bounded(query, usize::MAX)
     }
 
     fn count_query_bounded(

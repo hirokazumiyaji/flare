@@ -1193,84 +1193,6 @@ pub(crate) fn bounded_count_result(count: i64, max_results: usize) -> Result<i64
     Ok(count)
 }
 
-/// クエリの決定的な順序とページングを候補へ適用する。
-/// バックエンドが page 全体を処理できない場合の安全なフォールバックでも使う。
-pub(crate) fn apply_query_shape(
-    mut rows: QueryCandidates,
-    query: &QueryRef,
-    order_by: &[(QueryFieldPath, Direction)],
-) -> QueryCandidates {
-    if order_by.is_empty() {
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-    } else {
-        rows.retain(|(_, doc)| candidate_has_order_fields(doc, order_by));
-        rows.sort_by(|a, b| compare_query_candidates(&a.0, &a.1, &b.0, &b.1, order_by));
-    }
-    let skip = query.offset.unwrap_or(0);
-    let mut rows = rows.into_iter().skip(skip).collect::<Vec<_>>();
-    if let Some(limit) = query.limit {
-        rows.truncate(limit);
-    }
-    rows
-}
-
-/// `order_by` の field path を 1 回だけ parse する。
-///
-/// 正規化済みの spelling(`` `a-b` `` など)をそのまま document に探すと
-/// 見つからない。in-memory の参照解決と emulator の wire 表現を同じ
-/// field path 定義で扱うために、parse 済みの path を使う。
-pub(crate) fn parse_order_by(
-    query: &QueryRef,
-) -> Result<Vec<(QueryFieldPath, Direction)>, Box<dyn Error>> {
-    query
-        .order_by
-        .iter()
-        .map(|(field, direction)| Ok((parse_query_field_path(field)?, *direction)))
-        .collect()
-}
-
-/// 注文対象を持つ候補だけを順序付け・ページング対象へ残す。
-pub(crate) fn candidate_has_order_fields(
-    doc: &BTreeMap<String, Value>,
-    order_by: &[(QueryFieldPath, Direction)],
-) -> bool {
-    order_by
-        .iter()
-        .all(|(field, _)| field.is_document_id() || field.lookup(doc).is_some())
-}
-
-/// 共通比較器で 2 候補を比較する。
-/// 値が同じ場合は常に相対ドキュメントパスの昇順で決める。
-pub(crate) fn compare_query_candidates(
-    a_path: &str,
-    a_doc: &BTreeMap<String, Value>,
-    b_path: &str,
-    b_doc: &BTreeMap<String, Value>,
-    order_by: &[(QueryFieldPath, Direction)],
-) -> Ordering {
-    for (field, direction) in order_by {
-        let mut ordering = if field.is_document_id() {
-            a_path.cmp(b_path)
-        } else {
-            let (Some(a), Some(b)) = (field.lookup(a_doc), field.lookup(b_doc)) else {
-                debug_assert!(
-                    false,
-                    "candidates missing order fields are filtered before sorting"
-                );
-                return a_path.cmp(b_path);
-            };
-            a.cmp_for_order(b)
-        };
-        if *direction == Direction::Desc {
-            ordering = ordering.reverse();
-        }
-        if ordering != Ordering::Equal {
-            return ordering;
-        }
-    }
-    a_path.cmp(b_path)
-}
-
 /// A query after its parts have been checked. Every query method starts with
 /// one, so all of them refuse the same queries and select the same documents:
 /// the rules of the server are not used, they differ for `null`, for values of
@@ -1466,88 +1388,63 @@ pub trait Firestore {
     /// against the relative path by the shared backend matcher (spec §7).
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>>;
 
-    /// Returns only the documents selected by the query's order, offset, and
-    /// limit. Backends may implement this without cloning/materializing full
-    /// document payloads for rows outside the page. The default is a safe client
-    /// fallback over [`Firestore::run_query`].
+    /// Returns the documents that a script gets: [`run_query_bounded`]
+    /// without a budget.
+    ///
+    /// [`run_query_bounded`]: Self::run_query_bounded
     fn run_query_page(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        let order_by = parse_order_by(query)?;
-        Ok(apply_query_shape(self.run_query(query)?, query, &order_by))
+        self.run_query_bounded(query, usize::MAX)
     }
 
-    /// Counts all documents matching the filters, ignoring offset and limit.
-    /// Backends may count without returning document payloads. The default is
-    /// a safe fallback over [`Firestore::run_query`].
+    /// Returns the documents that a script gets: the matches that have every
+    /// field of `order_by`, in that order, from `offset` on and up to `limit`.
     ///
-    /// The returned count only includes documents that also carry every
-    /// `order_by` field (its implicit existence filter; spec §7). The built-in
-    /// in-memory and emulator backends share this contract so a custom backend
-    /// that relies on the default never disagrees with them (#560).
-    fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
-        let rows = self.run_query(query)?;
-        let order_by = parse_order_by(query)?;
-        let count = rows
-            .iter()
-            .filter(|(_, doc)| candidate_has_order_fields(doc, &order_by))
-            .count();
-        i64::try_from(count).map_err(|_| "query count overflow".into())
-    }
-
-    /// Counts matching documents without scanning more than `max_results`
-    /// candidates.
+    /// More than `max_results` matches are the error `query result limit
+    /// exceeded (max N)`, however few of them are in the page, because the
+    /// budget limits what has to be read. `limit(0)` reads nothing and is
+    /// always within it (spec §7 / §13).
     ///
-    /// The budget is consumed by every filter-matching candidate (before the
-    /// `order_by` existence filter), and the returned count is the subset that
-    /// also has every `order_by` field. Unpaged `get().len() == count()`
-    /// therefore holds whenever both finish within budget (#560).
-    ///
-    /// The count itself never reaches the script, so the budget bounds the
-    /// candidates the backend walks, not the returned value. The default is a
-    /// compatibility fallback over [`Firestore::run_query`]: it enforces the
-    /// budget on the filter matches before order shaping. Backends that can
-    /// bound their own scan (the built-in in-memory and emulator
-    /// implementations do) must override this and return the normal
-    /// `query result limit exceeded (max N)` error as soon as `max_results + 1`
-    /// matching candidates are found, so counting cannot materialize the full
-    /// collection.
-    fn count_query_bounded(
-        &self,
-        query: &QueryRef,
-        max_results: usize,
-    ) -> Result<i64, Box<dyn Error>> {
-        let rows = self.run_query(query)?;
-        if rows.len() > max_results {
-            return Err(query_result_limit_error(max_results));
-        }
-        let order_by = parse_order_by(query)?;
-        let count = rows
-            .iter()
-            .filter(|(_, doc)| candidate_has_order_fields(doc, &order_by))
-            .count();
-        i64::try_from(count).map_err(|_| "query count overflow".into())
-    }
-
-    /// Run a query while refusing to return more than `max_results` matching
-    /// candidates.
-    ///
-    /// The default is a compatibility fallback: it delegates to `run_query`,
-    /// rejects an oversized candidate set, then applies the same order,
-    /// offset, and limit shaping as [`Firestore::run_query_page`]. Existing
-    /// third-party implementations of [`Firestore`] keep compiling. That
-    /// bounds the value handed to the runtime, but *not* peak memory during
-    /// collection. A backend that must bound memory has to override this and
-    /// stop before the first extra candidate is materialized.
+    /// The default collects every match with [`run_query`](Self::run_query)
+    /// before it counts them. A backend that can stop at the first match
+    /// beyond the budget should override it to save that memory.
     fn run_query_bounded(
         &self,
         query: &QueryRef,
         max_results: usize,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
-        let rows = self.run_query(query)?;
-        if rows.len() > max_results {
-            return Err(query_result_limit_error(max_results));
+        let prepared = PreparedQuery::new(query)?;
+        if query.limit == Some(0) {
+            return Ok(Vec::new());
         }
-        let order_by = parse_order_by(query)?;
-        Ok(apply_query_shape(rows, query, &order_by))
+        let matches = within_budget(self.run_query(query)?, max_results);
+        Ok(prepared.page(matches.collect::<Result<_, _>>()?))
+    }
+
+    /// Counts the documents of a query: [`count_query_bounded`] without a
+    /// budget.
+    ///
+    /// [`count_query_bounded`]: Self::count_query_bounded
+    fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
+        self.count_query_bounded(query, usize::MAX)
+    }
+
+    /// Counts the matches that have every field of `order_by`, whatever
+    /// `offset` and `limit` are.
+    ///
+    /// The budget is the one of [`run_query_bounded`](Self::run_query_bounded):
+    /// it limits all matches, not only those that are counted. So without
+    /// `offset` and `limit`, both methods agree on the number of documents or
+    /// both refuse the query (#560).
+    ///
+    /// As there, a backend should override the default if it can stop early.
+    fn count_query_bounded(
+        &self,
+        query: &QueryRef,
+        max_results: usize,
+    ) -> Result<i64, Box<dyn Error>> {
+        let prepared = PreparedQuery::new(query)?;
+        let matches = self.run_query(query)?;
+        prepared.count(matches.iter().map(|(_, fields)| fields), max_results)
     }
 
     /// Configure a per-call timeout for backends that support one.

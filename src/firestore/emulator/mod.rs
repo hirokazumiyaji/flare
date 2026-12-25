@@ -447,10 +447,6 @@ impl Firestore for FirestoreEmulator {
         true
     }
 
-    fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
-        self.count_query_bounded(query, usize::MAX)
-    }
-
     fn count_query_bounded(
         &self,
         query: &QueryRef,

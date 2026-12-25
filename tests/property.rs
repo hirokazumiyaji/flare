@@ -1,8 +1,8 @@
 mod common;
 
 use common::query_model::{arb_case, arb_field_value, arb_scalar, Key};
-use flare::firestore::WriteOp;
-use flare::value::{CollectionGroupRef, Timestamp, Value};
+use flare::firestore::{QueryCandidates, WriteOp};
+use flare::value::{CollectionGroupRef, QueryRef, Timestamp, Value};
 use flare::{
     ErrorKind, FlareError, InMemoryAuth, InMemoryIo, InMemoryStorage, Runtime, RuntimeLimits,
     Services,
@@ -61,6 +61,42 @@ fn arb_value() -> impl Strategy<Value = Value> {
 
 fn arb_map_value() -> impl Strategy<Value = BTreeMap<String, Value>> {
     prop::collection::btree_map(arb_field_name(), arb_value(), 0..10)
+}
+
+/// A backend that implements nothing it does not have to.
+struct RequiredMethodsOnly(InMemoryFirestore);
+
+impl Firestore for RequiredMethodsOnly {
+    fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        self.0.get(path)
+    }
+
+    fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn std::error::Error>> {
+        self.0.apply(writes)
+    }
+
+    fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn std::error::Error>> {
+        self.0.run_query(query)
+    }
+
+    fn begin_transaction(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.0.begin_transaction()
+    }
+
+    fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        self.0.transaction_get(path)
+    }
+
+    fn commit_transaction(
+        &mut self,
+        writes: Vec<WriteOp>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.0.commit_transaction(writes)
+    }
+
+    fn abort_transaction(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.0.abort_transaction()
+    }
 }
 
 proptest! {
@@ -123,6 +159,11 @@ proptest! {
     #[test]
     fn in_memory_queries_agree_with_the_model(case in arb_case("t/1", "items")) {
         case.check(&mut InMemoryFirestore::default())?;
+    }
+
+    #[test]
+    fn default_query_methods_agree_with_the_model(case in arb_case("t/1", "items")) {
+        case.check(&mut RequiredMethodsOnly(InMemoryFirestore::default()))?;
     }
 
     #[test]
