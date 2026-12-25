@@ -15,6 +15,7 @@ use flare::{
 };
 use serde_json::{json, Value as Json};
 
+use crate::block::Block;
 use crate::itf::{text, traces, variant};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -265,25 +266,14 @@ fn script(collection: &str, trace: &[Json], first: usize, refusal: &str) -> Stri
     let block: Vec<_> = states
         .take_while(|state| state["staging"]["tag"] != "Normal")
         .collect();
-    let mut lines = vec![seen("\"ok\"")];
-    // The lines of the writes that are staged.
-    let mut writes = Vec::new();
+    let mut body = Block::default();
+    body.read(seen("\"ok\""));
     for state in block.iter().skip(1) {
         let action = &state["lastAction"];
         match variant(action) {
-            ("Rescue", kept) => {
-                let kept = kept.as_u64().unwrap() as usize;
-                let undone = writes.drain(kept..).next().unwrap_or(lines.len());
-                let seen = seen("\"ok\"");
-                lines.push(format!("raise(\"undo\")\n}} rescue {{\n{seen}\n}}"));
-                lines[undone].insert_str(0, "try {\n");
-            }
-            (name, _) => {
-                if name == "Write" {
-                    writes.push(lines.len());
-                }
-                lines.push(step(collection, action, seen));
-            }
+            ("Rescue", kept) => body.rescue(kept.as_u64().unwrap() as usize, &seen("\"ok\"")),
+            ("Write", _) => body.write(step(collection, action, seen)),
+            _ => body.read(step(collection, action, seen)),
         }
     }
     let end = match trace.get(first + block.len()) {
@@ -291,7 +281,7 @@ fn script(collection: &str, trace: &[Json], first: usize, refusal: &str) -> Stri
         Some(leave) if leave["lastAction"]["value"]["outcome"]["tag"] == "Refused" => refusal,
         Some(_) => "",
     };
-    format!("{kind} {{\n{}\n{end}\n}}\n\"ok\"", lines.join("\n"))
+    format!("{}\n\"ok\"", body.script(kind, end))
 }
 
 fn replay<F: Firestore + 'static>(

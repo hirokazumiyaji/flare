@@ -32,17 +32,21 @@ Java 21.
 
 ## Replaying the traces
 
-`cargo test --test mbt` replays every trace of `transaction.qnt` on the runtime
-with the in-memory backend. After each step it compares the documents, what
-`get` returned, whether the backend still has a transaction, how many commits it
-has applied, and how a block ended. `Refused` is replayed once for each thing
-that it stands for. This needs neither Quint nor a network.
+`cargo test --test mbt` replays every trace on the runtime with the in-memory
+stores, and compares the two after each step. This needs neither Quint nor a
+network.
 
-With `--features emulator` and `FIRESTORE_EMULATOR_HOST`, the traces also run on
-the Firestore emulator, except those in which a write has to wait for the locks
-of a transaction.
+- `transaction.qnt`: the documents, what `get` returned, whether the backend still
+  has a transaction, how many commits it has applied, and how a block ended.
+  `Refused` is replayed once for each thing that it stands for. With `--features
+  emulator` and `FIRESTORE_EMULATOR_HOST`, the traces also run on the Firestore
+  emulator, except those in which a write has to wait for the locks of a
+  transaction.
+- `budget.qnt`: how many bytes are counted, and whether the step was refused. A
+  size of 1 is 1,000 bytes. In the end the replay deletes whatever it can, which
+  shows whether the stores have what the model has.
 
-When a replay fails, the message has the trace, the step and the script. Either
+When a replay fails, the message has the trace, the step and the action. Either
 flare or the model is wrong, and `docs/spec.md` says which. After a change to a
 model, run both scripts and commit the new traces with it. A new action also
 needs a step in `tests/mbt/`.
