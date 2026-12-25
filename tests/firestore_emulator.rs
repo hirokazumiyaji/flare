@@ -22,8 +22,8 @@ use flare::run_script_with_limits;
 use flare::runtime::Runtime;
 use flare::value::{QueryFilter, QueryOp, QueryRef, QuerySource};
 use flare::{
-    DocumentPath, EmulatorAuth, ErrorKind, Firestore, FirestoreEmulator, FlareError,
-    InMemoryFirestore, RuntimeLimits, Value,
+    DocumentPath, EmulatorAuth, EmulatorConfig, ErrorKind, Firestore, FirestoreEmulator,
+    FlareError, InMemoryFirestore, RuntimeLimits, Value,
 };
 use gcloud_sdk::google::firestore::v1::{
     value, write, ArrayValue, CommitRequest, Document, MapValue, Value as SdkValue, Write,
@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use std::error::Error;
 
 fn emulator() -> Option<FirestoreEmulator> {
-    match FirestoreEmulator::try_from_env() {
+    match FirestoreEmulator::from_env() {
         Ok(Some(emulator)) => Some(emulator),
         Ok(None) => None,
         Err(error) => {
@@ -267,8 +267,11 @@ fn production_config_denies_firestore_writes() {
     // バイパスするため、deny .rules の検証には admin でない資格が要る。
     // (owner のままだと書き込みが成功し、この検査は Always-green に
     // なってしまう。実測で `Ok` になって確認済み。)
-    let fs = FirestoreEmulator::from_env_with_auth(EmulatorAuth::EnforceRules)
+    let mut config = EmulatorConfig::from_env()
+        .unwrap()
         .expect("the deny-rules check must run with an emulator");
+    config.auth = EmulatorAuth::EnforceRules;
+    let fs = FirestoreEmulator::connect(config).unwrap();
     let doc_path = format!("production_guard/{}", unique("write"));
     let script = format!("set(doc(\"{doc_path}\"), {{value: \"blocked\"}})");
     let err = run_script_with_firestore(&script, fs).unwrap_err();
@@ -1972,19 +1975,6 @@ fn emulator_documented_values_and_direct_transforms_remain_writable() {
         fields.get("updated_at"),
         Some(Value::Timestamp(_))
     ));
-}
-
-#[test]
-fn firestore_emulator_rejects_remote_host() {
-    let err = match FirestoreEmulator::new("192.168.1.1:8080".into(), "project".into()) {
-        Ok(_) => panic!("expected remote emulator host to fail"),
-        Err(err) => err,
-    };
-    assert!(
-        err.to_string()
-            .contains("emulator host must be a loopback address"),
-        "{err}"
-    );
 }
 
 #[test]

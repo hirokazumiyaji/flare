@@ -377,7 +377,7 @@ fn waits_for_a_lock(trace: &[Json]) -> bool {
 #[cfg(feature = "emulator")]
 #[test]
 fn the_emulator_does_what_the_model_does() {
-    let emulator = || flare::FirestoreEmulator::try_from_env().unwrap();
+    let emulator = || flare::FirestoreEmulator::from_env().unwrap();
     if emulator().is_none() {
         return;
     }
