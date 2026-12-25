@@ -564,6 +564,17 @@ mod tests {
         parse_csv(text, headers, limits).map_err(|error| error.to_string())
     }
 
+    #[test]
+    fn values_that_are_only_there_to_be_shown_become_text() {
+        let double = "Double(1.5)";
+        assert_eq!(
+            *portable(&Value::Opaque(double.into())),
+            Value::from(double)
+        );
+        let token = Value::RedactedToken("id_token");
+        assert_eq!(*portable(&token), Value::from("id_token"));
+    }
+
     proptest! {
         #[test]
         fn csv_is_charged_exactly_what_the_result_costs(

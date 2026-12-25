@@ -103,9 +103,6 @@ impl Completer for FlareHelper {
             .rfind(|(_, c)| !c.is_alphanumeric() && *c != '_')
             .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
-        if start > pos || !line.is_char_boundary(start) {
-            return Ok((pos, Vec::new()));
-        }
         let prefix = &line[start..pos];
         if prefix.is_empty() {
             return Ok((pos, Vec::new()));
@@ -164,9 +161,6 @@ pub fn is_complete_input_with_limits(source: &str, limits: ParserLimits) -> bool
             }
             _ => {}
         }
-    }
-    if open_delim > 0 {
-        return false;
     }
 
     let last_meaningful = spanned

@@ -86,7 +86,7 @@ fn contradictory_arguments_are_reported_before_the_backends_are_configured() {
         assert!(!out.status.success(), "{args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.starts_with(&format!("error: {message}\n")),
+            stderr.starts_with(&format!("error: {message}\nusage: fl ")),
             "{args:?}: {stderr}"
         );
     }
@@ -1166,6 +1166,21 @@ fn fl_explicit_emulator_timeout_wins_over_unlimited() {
             elapsed < Duration::from_millis(1_500),
             "the explicit deadline must fire before the slow response, took {elapsed:?} (args {args:?})"
         );
+    }
+}
+
+#[cfg(feature = "emulator")]
+#[test]
+fn fl_timeout_needs_the_emulator_backend() {
+    for option in ["--timeout-ms", "--emulator-timeout-ms"] {
+        let out = Command::new(FL_EXE)
+            .args([option, "5", "-e", "1"])
+            .output()
+            .expect("spawn fl");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let expected = format!("error: {option} requires --backend emulator\n");
+        assert_eq!(stderr, expected);
     }
 }
 
