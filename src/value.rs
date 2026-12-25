@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::Stmt;
 use crate::domain::accounting::Measure;
-use crate::error::BudgetError;
+use crate::error::check_limit;
 
 mod shared;
 mod text;
@@ -288,17 +288,11 @@ pub fn validate_value_limits_with_bytes(
     max_value_bytes: Option<usize>,
 ) -> Result<usize, Box<dyn Error>> {
     let measure = Measure::of(value);
-    for (what, measured, max) in [
-        ("value nesting", measure.depth, max_depth),
-        ("string size", measure.longest_string, max_string_bytes),
-        ("bytes size", measure.longest_bytes, max_bytes_size),
-        ("value byte", measure.cost.bytes, max_value_bytes),
-        ("value node", measure.cost.nodes, max_nodes),
-    ] {
-        if let Some(max) = max.filter(|max| measured > *max) {
-            return Err(BudgetError::new(format!("{what} limit exceeded (max {max})")).into());
-        }
-    }
+    check_limit("value nesting", measure.depth, max_depth)?;
+    check_limit("string size", measure.longest_string, max_string_bytes)?;
+    check_limit("bytes size", measure.longest_bytes, max_bytes_size)?;
+    check_limit("value byte", measure.cost.bytes, max_value_bytes)?;
+    check_limit("value node", measure.cost.nodes, max_nodes)?;
     Ok(measure.depth)
 }
 

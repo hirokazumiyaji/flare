@@ -319,6 +319,10 @@ impl BudgetError {
         }
     }
 
+    pub(crate) fn exceeded(what: &str, max: impl fmt::Display) -> Self {
+        Self::new(format!("{what} limit exceeded (max {max})"))
+    }
+
     pub fn with_span(mut self, span: Span) -> Self {
         self.span = Some(span);
         self
@@ -346,6 +350,18 @@ impl fmt::Display for BudgetError {
 }
 
 impl Error for BudgetError {}
+
+/// Refuse to use more than the limit, if there is one.
+pub(crate) fn check_limit<T: PartialOrd + fmt::Display>(
+    what: &str,
+    used: T,
+    max: Option<T>,
+) -> Result<(), BudgetError> {
+    match max {
+        Some(max) if used > max => Err(BudgetError::exceeded(what, max)),
+        _ => Ok(()),
+    }
+}
 
 /// Signals that a backend write would push its aggregate memory footprint
 /// past the configured `max_in_memory_backend_bytes` budget.
