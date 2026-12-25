@@ -33,3 +33,9 @@ name = "run_script"
 path = "fuzz_targets/run_script.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "codecs"
+path = "fuzz_targets/codecs.rs"
+test = false
+doc = false
