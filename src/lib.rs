@@ -32,8 +32,8 @@ pub use domain::paths::{
     CollectionGroupId, CollectionPath, DocumentPath, InvalidPath, QueryFieldPath, StorageObjectPath,
 };
 pub use error::{
-    BackendByteLimitExceeded, BackendCategory, BudgetError, CallFrame, CapabilityError, ErrorKind,
-    FlareError, ServiceId, Span,
+    BackendCategory, BudgetError, CallFrame, CapabilityError, ErrorKind, FlareError, ServiceId,
+    Span,
 };
 #[cfg(feature = "emulator")]
 pub use firestore::{

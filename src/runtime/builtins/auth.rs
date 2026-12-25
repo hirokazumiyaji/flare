@@ -2,7 +2,7 @@ use std::error::Error;
 
 use crate::ast::Block;
 use crate::auth::{validate_email, validate_password, AuthError, AuthSession};
-use crate::error::{BackendCategory, BudgetError, FlareError};
+use crate::error::{BackendCategory, FlareError};
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::expect_string;
 use crate::value::Value;
@@ -77,7 +77,7 @@ pub fn builtin_auth_sign_out(
 
 fn auth_backend_err(error: AuthError) -> Box<dyn Error> {
     match error {
-        AuthError::MemoryLimit(limit) => BudgetError::from(limit).into(),
+        AuthError::MemoryLimit(limit) => limit.into(),
         error => FlareError::auth(error.kind(), error.to_string()).into(),
     }
 }

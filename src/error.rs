@@ -2,7 +2,6 @@ use std::error::Error;
 use std::fmt;
 
 use crate::auth::AuthErrorKind;
-use crate::domain::accounting::LimitExceeded;
 use crate::storage::{StorageError, StorageErrorKind};
 
 /// What went wrong in Auth or in Storage, or with an argument for them, so that
@@ -254,41 +253,6 @@ pub(crate) fn check_limit<T: PartialOrd + fmt::Display>(
     match max {
         Some(max) if used > max => Err(BudgetError::exceeded(what, max)),
         _ => Ok(()),
-    }
-}
-
-/// Signals that a backend write would push its aggregate memory footprint
-/// past the configured `max_in_memory_backend_bytes` budget.
-///
-/// A dedicated type lets the runtime tell a budget failure apart from a
-/// regular backend error and convert it to a positioned, uncatchable
-/// [`BudgetError`] with the configured ceiling in the message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BackendByteLimitExceeded {
-    pub max: usize,
-}
-
-impl fmt::Display for BackendByteLimitExceeded {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "in-memory backend byte limit exceeded (max {})",
-            self.max
-        )
-    }
-}
-
-impl Error for BackendByteLimitExceeded {}
-
-impl From<BackendByteLimitExceeded> for BudgetError {
-    fn from(limit: BackendByteLimitExceeded) -> Self {
-        Self::new(limit.to_string())
-    }
-}
-
-impl From<LimitExceeded> for BackendByteLimitExceeded {
-    fn from(LimitExceeded { max }: LimitExceeded) -> Self {
-        Self { max }
     }
 }
 

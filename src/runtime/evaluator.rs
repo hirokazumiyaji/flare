@@ -439,7 +439,7 @@ impl Evaluator<'_> {
     /// Give a write to the open block, or to the backend if there is none.
     pub(super) fn dispatch_write(&mut self, write: WriteOp) -> Result<(), Box<dyn Error>> {
         if let Some(staged) = self.staging.writes_mut() {
-            return Ok(staged.push(write).map_err(BudgetError::from)?);
+            return Ok(staged.push(write)?);
         }
         self.check_wall_clock()?;
         // The time is not checked again after the write: the caller would take

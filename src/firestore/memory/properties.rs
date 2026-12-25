@@ -7,7 +7,7 @@ use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
 
 use super::*;
-use crate::error::BackendByteLimitExceeded;
+use crate::error::BudgetError;
 
 type Path = Vec<String>;
 type Leaves = BTreeMap<Path, Value>;
@@ -205,7 +205,7 @@ proptest! {
             let stamped = format!("{writes:?}").contains("ServerTimestamp");
             let writes: Result<_, _> = writes.into_iter().map(write_op).collect();
             match writes.and_then(|writes| firestore.apply(writes)) {
-                Err(error) if error.is::<BackendByteLimitExceeded>() => {
+                Err(error) if error.is::<BudgetError>() => {
                     prop_assert!(max_bytes.is_some());
                 }
                 applied => {

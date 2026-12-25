@@ -497,16 +497,7 @@ pub(crate) fn format_duration(duration: Duration) -> String {
 }
 
 pub(crate) fn backend_err(e: Box<dyn Error>) -> Box<dyn Error> {
-    if e.downcast_ref::<FlareError>().is_some() {
-        return e;
-    }
-    // Backends surface the shared in-memory byte ceiling (#416) as a
-    // typed marker; convert it to a positioned, uncatchable BudgetError
-    // now so `backend_err` does not bury it as a regular backend error.
-    if let Some(limit) = e.downcast_ref::<crate::error::BackendByteLimitExceeded>() {
-        return BudgetError::from(*limit).into();
-    }
-    if e.downcast_ref::<BudgetError>().is_some() {
+    if e.is::<FlareError>() || e.is::<BudgetError>() {
         return e;
     }
     if let Some(serr) = e.downcast_ref::<crate::storage::StorageError>() {
