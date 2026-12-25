@@ -5,7 +5,9 @@ use std::fmt;
 use std::str::FromStr;
 
 use super::{is_reserved, InvalidPath};
-use crate::firestore::limits::{MAX_FIELD_NAME_BYTES, MAX_FIELD_PATH_BYTES, MAX_FIELD_PATH_NAMES};
+use crate::domain::firestore_limits::{
+    MAX_FIELD_NAME_BYTES, MAX_FIELD_PATH_BYTES, MAX_FIELD_PATH_NAMES,
+};
 use crate::value::Value;
 
 /// Stands for the path of the document where a query names a field.

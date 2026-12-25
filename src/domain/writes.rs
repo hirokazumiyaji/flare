@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
-use super::{check_fields, validate_firestore_entity_size};
 use crate::domain::memory::{record_bytes, value_bytes};
 use crate::domain::paths::{DocumentPath, UpdateFieldPath};
+use crate::firestore::{check_fields, validate_firestore_entity_size};
 use crate::value::{Shared, Timestamp, Value};
 
 /// A write to one document. It is checked when it is made, so a backend that
@@ -258,8 +258,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::domain::firestore_limits::MAX_MAP_NESTING_LEVELS;
     use crate::domain::memory::document_bytes;
-    use crate::firestore::limits::MAX_MAP_NESTING_LEVELS;
 
     type Make = fn(DocumentPath, BTreeMap<String, Value>) -> Result<WriteOp, Box<dyn Error>>;
 
