@@ -6,7 +6,7 @@ use std::time::Duration;
 #[macro_use]
 mod common;
 
-use common::parity::PARITY_OK_CASES;
+use common::parity::PARITY_CASES;
 use common::{assert_runtime_write_error, document_path, nested_map_literal, nested_map_value};
 use flare::run_script;
 use flare::run_script_with_firestore;
@@ -28,11 +28,11 @@ fn firestore_parity_scripts_run_against_in_memory() {
     // Each shared parity script's in-memory side runs here so regressions in
     // the in-memory backend surface in the default-feature test job, not only
     // when the emulator parity tests run under `--features emulator`.
-    for case in PARITY_OK_CASES {
-        let (script, expected) = (case.build)();
+    for case in PARITY_CASES {
+        let (script, expected) = case();
         let actual = run_script_with_firestore(&script, InMemoryFirestore::default())
-            .unwrap_or_else(|e| panic!("{}: {e}", case.name));
-        assert_eq!(actual, expected, "{}", case.name);
+            .unwrap_or_else(|e| panic!("{e}: {script}"));
+        assert_eq!(actual, expected, "{script}");
     }
 }
 
@@ -4195,51 +4195,6 @@ set("users/m", {v: 2, tags: ["x"], active: true})"#;
             Value::Int(1),
             Value::Int(1),
             Value::Int(2),
-        ])
-    );
-}
-
-#[test]
-fn membership_null_and_empty_array_queries_match_emulator_matrix() {
-    // Keep this matrix in lockstep with
-    // `emulator_membership_null_and_empty_array_queries_match_in_memory`.
-    let script = r#"set("items/n1", {v: 1, tags: [1, nil]})
-set("items/n2", {v: nil, tags: [nil]})
-set("items/n3", {v: "1", tags: []})
-set("items/n4", {tags: [2]})
-set("items/n5", {v: 2, tags: [1, 2]})
-[
-  col("items").where("v", "!=", nil).get().len(),
-  col("items").where("v", "!=", 1).get().len(),
-  col("items").where("v", "not-in", [1]).get().len(),
-  col("items").where("v", "in", [nil]).get().len(),
-  col("items").where("v", "not-in", []).get().len(),
-  col("items").where("v", "not-in", [1, nil]).get().len(),
-  col("items").where("tags", "array_contains", nil).get().len(),
-  col("items").where("tags", "array_contains_any", [nil]).get().len(),
-  col("items").where("tags", "array_contains_any", []).get().len(),
-  col("items").where("v", "in", []).get().len(),
-  col("items").where("v", "!=", 1).where("v", "!=", 2).get().len(),
-  col("items").where("v", "in", [1, 2]).where("v", "not-in", [2]).get().len(),
-  col("items").where("tags", "array_contains_any", [1]).where("tags", "array_contains_any", [2]).get().len(),
-]"#;
-    let out = run_script(script).unwrap();
-    assert_eq!(
-        out,
-        Value::from(vec![
-            Value::Int(3),
-            Value::Int(3),
-            Value::Int(3),
-            Value::Int(1),
-            Value::Int(4),
-            Value::Int(0),
-            Value::Int(2),
-            Value::Int(2),
-            Value::Int(0),
-            Value::Int(0),
-            Value::Int(2),
-            Value::Int(1),
-            Value::Int(1),
         ])
     );
 }

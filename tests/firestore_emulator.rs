@@ -7,11 +7,12 @@
 #[macro_use]
 mod common;
 
+use common::parity::PARITY_CASES;
 use common::query_model;
 use common::{
     assert_parity_ok, assert_parity_ok_with_limits, assert_parity_result,
     assert_runtime_write_error, document_path_with_pairs, nested_map_literal, nested_map_value,
-    parity, test_collection, test_namespace, unique,
+    test_collection, test_namespace, unique,
 };
 use firestore::{FirestoreDb, FirestoreDbOptions};
 use flare::run_script_with_firestore;
@@ -36,6 +37,18 @@ fn emulator() -> Option<FirestoreEmulator> {
         Err(error) => {
             panic!("FIRESTORE_EMULATOR_HOST is configured, but emulator setup failed: {error}")
         }
+    }
+}
+
+#[test]
+fn emulator_parity_cases_match_in_memory() {
+    for case in PARITY_CASES {
+        let Some(fs) = emulator() else {
+            eprintln!("skip: no emulator");
+            return;
+        };
+        let (script, expected) = case();
+        assert_parity_ok(&script, fs, expected);
     }
 }
 
@@ -300,45 +313,6 @@ col("{collection}").where("age", ">=", 20).limit(2).get()"#
             Some(&Value::from(format!("{collection}/{suffix}")))
         );
     }
-}
-
-#[test]
-fn emulator_query_field_paths_match_in_memory() {
-    // Simple, implicitly quoted, explicitly quoted, nested, and __name__ paths
-    // use the same field-path contract in both backends.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: no emulator");
-        return;
-    };
-    let run = unique("qfp");
-    let one = format!("users/{run}/rows/one");
-    let two = format!("users/{run}/rows/two");
-    let script = format!(
-        r#"set("{one}", {{"a-b": 1, "a.b": 2, profile: {{age: 3}}}})
-set("{two}", {{"a-b": 9, "a.b": 8, profile: {{age: 1}}}})
-[
-  col("users/{run}/rows").where("a-b", "==", 1).get()[0]["__name__"],
-  col("users/{run}/rows").where("`a.b`", "==", 2).get()[0]["__name__"],
-  col("users/{run}/rows").where("profile.age", ">=", 3).get()[0]["__name__"],
-  col("users/{run}/rows").where("__name__", "==", "{one}").get().len(),
-  col("users/{run}/rows").where("__name__", "==", doc("{two}")).get().len(),
-  col("users/{run}/rows").order_by("a-b", "asc").get()[0]["__name__"]
-]"#,
-    );
-    // `order_by("a-b", "asc")` は `one`(a-b: 1)が `two`(a-b: 9)より前。
-    // in-memory の parity テストと同じ並びを期待する。
-    assert_parity_ok(
-        &script,
-        fs,
-        Value::from(vec![
-            Value::from(one.clone()),
-            Value::from(one.clone()),
-            Value::from(one.clone()),
-            Value::Int(1),
-            Value::Int(1),
-            Value::from(one),
-        ]),
-    );
 }
 
 #[test]
@@ -998,25 +972,6 @@ fn emulator_value_validation_matches_in_memory() {
         let err = result.expect_err("expected the preflight validator to reject this write");
         assert!(err.contains(expected), "{source}: {err}");
     }
-
-    let Some(fs) = emulator() else {
-        return;
-    };
-    let path = format!("users/{run}/docs/valid");
-    let source = format!(
-        r#"set("{path}", {{rows: [{{values: [1, 2]}}, {{values: [3]}}]}})
-get("{path}")"#
-    );
-    assert_parity_ok(
-        &source,
-        fs,
-        map! {
-            "rows" => Value::from(vec![
-                map! {"values" => Value::from(vec![Value::Int(1), Value::Int(2)])},
-                map! {"values" => Value::from(vec![Value::Int(3)])},
-            ])
-        },
-    );
 }
 
 #[test]
@@ -1379,32 +1334,6 @@ update("{missing_path}", {{n: 1}})
 }
 
 #[test]
-fn emulator_where_compare_matches_in_memory_semantics() {
-    // Same case as in-memory `where_comparison_supports_str_timestamp_and_bool`.
-    // Fixtures live in a per-run subcollection so the collection-scoped
-    // queries stay repeatable against a long-lived local emulator.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let collection = test_collection("where_compare");
-    let script = format!(
-        r#"set("{collection}/1", {{name: "alice", created: timestamp(100), active: true}})
-set("{collection}/2", {{name: "bob", created: timestamp(200), active: false}})
-[
-  col("{collection}").where("name", ">", "a").get().len(),
-  col("{collection}").where("created", ">", timestamp(150)).get().len(),
-  col("{collection}").where("active", ">", false).get().len(),
-]"#
-    );
-    assert_parity_ok(
-        &script,
-        fs,
-        Value::from(vec![Value::Int(2), Value::Int(1), Value::Int(1)]),
-    );
-}
-
-#[test]
 fn emulator_where_cross_type_comparison_contract_is_shared() {
     // Same contract as in-memory
     // `where_cross_type_comparison_contract_is_shared`. The local matcher is
@@ -1484,45 +1413,6 @@ set("{collection}/missing", {{other: 1}})"#,
     let script = format!("{setup}\n[\n{}\n]", queries.join(",\n"));
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(out, Value::from(expected));
-}
-
-#[test]
-fn emulator_merge_set_expands_nested_map_to_leaf_paths() {
-    // #405: pinned by the shared parity case
-    // `merge_set_expands_nested_map_to_leaf_paths`.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let (script, expected) = parity::merge_set_expands_nested_map_to_leaf_paths();
-    assert_parity_ok(&script, fs, expected);
-}
-
-#[test]
-fn emulator_dotted_field_path_update_matches_in_memory() {
-    // Same case as in-memory `update_supports_dotted_field_path_like_firestore`.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let path = format!("{}/dotted", test_collection("dotted_field_path_update"));
-    let script = format!(
-        r#"set("{path}", {{profile: {{name: "a", age: 1}}, n: 5}})
-update("{path}", {{"profile.name": "b"}})
-set("{path}", {{"profile.age": 2}}, merge: true)
-get("{path}")"#
-    );
-    assert_parity_ok(
-        &script,
-        fs,
-        map! {
-            "profile" => map! {
-                "name" => Value::from("b"),
-                "age" => Value::Int(2)
-            },
-            "n" => Value::Int(5)
-        },
-    );
 }
 
 #[test]
@@ -1794,46 +1684,6 @@ set("users/{run}/docs/merge", {{a: 1, "a.b": 2}}, merge: true)"#
 }
 
 #[test]
-fn emulator_replacement_set_non_simple_transform_keys_match_in_memory() {
-    // A replacement `set` treats every map key as one literal field name.
-    // Every non-simple transform target therefore needs a quoted API path,
-    // including dotted, hyphenated, digit-leading, and backtick-containing keys.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let collection = test_collection("replacement_set_dotted_sentinel");
-    let script = format!(
-        r#"set("{collection}/names", {{"a-b": 1, "1start_digit": 2, "a`b": 3, "a\\b": 4}})
-set("{collection}/names", {{"a-b": increment(1), "1start_digit": increment(2), "a`b": increment(3), "a\\b": increment(4)}})
-set("{collection}/dotted", {{"a.b": [1]}})
-set("{collection}/dotted", {{"a.b": array_union([2])}})
-set("{collection}/remove", {{"x.y": ["a"]}})
-set("{collection}/remove", {{"x.y": array_remove(["a"])}})
-[
-  get("{collection}/names")["a-b"],
-  get("{collection}/names")["1start_digit"],
-  get("{collection}/names")["a`b"],
-  get("{collection}/names")["a\\b"],
-  get("{collection}/dotted")["a.b"],
-  get("{collection}/remove")["x.y"],
-]"#
-    );
-    assert_parity_ok(
-        &script,
-        fs,
-        Value::from(vec![
-            Value::Int(1),
-            Value::Int(2),
-            Value::Int(3),
-            Value::Int(4),
-            Value::from(vec![Value::Int(2)]),
-            Value::from(vec![]),
-        ]),
-    );
-}
-
-#[test]
 fn emulator_where_rejects_large_string_filter_values() {
     // Same case as in-memory `where_rejects_large_string_filter_values`.
     // Firestore rejects string query filter values of 1,500 bytes or more
@@ -1990,73 +1840,6 @@ fn emulator_field_path_depth_matches_in_memory() {
         assert_eq!(text, format!("{mem}"), "backend parity");
         assert!(text.starts_with("2:1: "), "emulator positioned: {text}");
     }
-}
-
-#[test]
-fn emulator_delete_field_and_increment_match_in_memory() {
-    // Same cases as in-memory `delete_field_removes_fields_via_update_and_merge_set`
-    // and `increment_adds_to_numeric_fields`.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let path = format!("{}/sentinel", test_collection("field_sentinels"));
-    let script = format!(
-        "set(\"{path}\", {{name: \"a\", age: 1, visits: 10}})\nupdate(\"{path}\", {{age: delete_field(), visits: increment(5)}})\nget(\"{path}\")"
-    );
-    // `age` だけが削除されるため `name` は残る(in-memory と同じ結果)。期待値に
-    // `name` が無かった版は、このテストが実際に emulator を通ったことが
-    // なかったためだけ緑に見えていた。
-    assert_parity_ok(
-        &script,
-        fs,
-        map! {
-            "name" => Value::from("a"),
-            "visits" => Value::Int(15)
-        },
-    );
-}
-
-#[test]
-fn emulator_extended_query_matches_in_memory() {
-    // Same cases as the in-memory order_by/where-offset-count tests.
-    // Fixtures live in a per-run subcollection so the collection-scoped
-    // queries stay repeatable against a long-lived local emulator.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let collection = test_collection("extended_query");
-    let script = format!(
-        r#"set("{collection}/r1", {{ord: 1, age: 20, tags: ["a", "b"]}})
-set("{collection}/r2", {{ord: 2, age: 30, tags: ["b", "c"]}})
-set("{collection}/r3", {{ord: 3, age: 20, tags: ["c"]}})
-set("{collection}/r4", {{ord: 4, age: 40}})
-set("{collection}/r5", {{ord: 5, age: 50, tags: []}})
-set("{collection}/r6", {{other: 1}})
-[
-  col("{collection}").order_by("ord", "desc").limit(2).get().map {{ |r| r["ord"] }},
-  col("{collection}").where("age", "!=", 20).get().len(),
-  col("{collection}").where("age", "in", [20, 30]).get().len(),
-  col("{collection}").where("tags", "array_contains", "b").get().len(),
-  col("{collection}").where("tags", "array_contains_any", ["a", "c"]).get().len(),
-  col("{collection}").order_by("ord", "asc").offset(3).get().len(),
-  col("{collection}").where("age", ">=", 20).count(),
-]"#
-    );
-    assert_parity_ok(
-        &script,
-        fs,
-        Value::from(vec![
-            Value::from(vec![Value::Int(5), Value::Int(4)]),
-            Value::Int(3),
-            Value::Int(3),
-            Value::Int(2),
-            Value::Int(3),
-            Value::Int(2),
-            Value::Int(5),
-        ]),
-    );
 }
 
 #[test]
@@ -2238,59 +2021,6 @@ set("users/{run}/rows/other", {{kind: "skip", payload: "{payload}"}})
                 Value::Int((32 * 1024) as i64),
             ])]),
         ])
-    );
-}
-
-#[test]
-fn emulator_membership_null_and_empty_array_queries_match_in_memory() {
-    // This is the parity matrix for the filters that must not be delegated
-    // wholesale to Firestore.  In particular, null is a value in flare and
-    // an array may contain null elements.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: no emulator");
-        return;
-    };
-    let run = unique("qparity");
-    let script = format!(
-        r#"set("users/{run}/rows/n1", {{v: 1, tags: [1, nil]}})
-set("users/{run}/rows/n2", {{v: nil, tags: [nil]}})
-set("users/{run}/rows/n3", {{v: "1", tags: []}})
-set("users/{run}/rows/n4", {{tags: [2]}})
-set("users/{run}/rows/n5", {{v: 2, tags: [1, 2]}})
-[
-  col("users/{run}/rows").where("v", "!=", nil).get().len(),
-  col("users/{run}/rows").where("v", "!=", 1).get().len(),
-  col("users/{run}/rows").where("v", "not-in", [1]).get().len(),
-  col("users/{run}/rows").where("v", "in", [nil]).get().len(),
-  col("users/{run}/rows").where("v", "not-in", []).get().len(),
-  col("users/{run}/rows").where("v", "not-in", [1, nil]).get().len(),
-  col("users/{run}/rows").where("tags", "array_contains", nil).get().len(),
-  col("users/{run}/rows").where("tags", "array_contains_any", [nil]).get().len(),
-  col("users/{run}/rows").where("tags", "array_contains_any", []).get().len(),
-  col("users/{run}/rows").where("v", "in", []).get().len(),
-  col("users/{run}/rows").where("v", "!=", 1).where("v", "!=", 2).get().len(),
-  col("users/{run}/rows").where("v", "in", [1, 2]).where("v", "not-in", [2]).get().len(),
-  col("users/{run}/rows").where("tags", "array_contains_any", [1]).where("tags", "array_contains_any", [2]).get().len(),
-]"#
-    );
-    assert_parity_ok(
-        &script,
-        fs,
-        Value::from(vec![
-            Value::Int(3),
-            Value::Int(3),
-            Value::Int(3),
-            Value::Int(1),
-            Value::Int(4),
-            Value::Int(0),
-            Value::Int(2),
-            Value::Int(2),
-            Value::Int(0),
-            Value::Int(0),
-            Value::Int(2),
-            Value::Int(1),
-            Value::Int(1),
-        ]),
     );
 }
 
