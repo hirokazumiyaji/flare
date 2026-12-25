@@ -35,6 +35,10 @@ the backend still has a transaction, how many commits it has applied, and how a
 block ended. `Refused` is replayed once for each thing that it stands for. This
 needs neither Quint nor a network.
 
+With `--features emulator` and `FIRESTORE_EMULATOR_HOST`, the traces also run on
+the Firestore emulator, except those in which a write has to wait for the locks
+of a transaction.
+
 When a replay fails, the message has the trace, the step and the script. Either
 flare or the model is wrong, and `docs/spec.md` says which. After a change to a
 model, run both scripts and commit the new traces with it. A new action also
