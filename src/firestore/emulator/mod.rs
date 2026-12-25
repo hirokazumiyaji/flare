@@ -26,8 +26,6 @@ use crate::value::{QueryFilter, QueryOp, QueryRef, QuerySource, Shared, Timestam
 use client::EmulatorClient;
 use codec::Codec;
 
-const COUNT_ALIAS: &str = "all";
-
 pub use client::EmulatorAuth;
 
 /// Default application-level deadline for one emulator RPC.
@@ -303,12 +301,11 @@ impl Firestore for FirestoreEmulator {
         // The server cannot be asked for the documents that have the fields of
         // `order_by`.
         if query.order_by.is_empty() && server_selects_exactly(&query.filters) {
-            if let Some(count) = run_count_aggregation(self, server_query.clone())? {
-                return match usize::try_from(count)? <= max_results {
-                    true => Ok(count),
-                    false => Err(QueryResultLimitExceeded { max_results }.into()),
-                };
-            }
+            let count = self.count_on_server(server_query)?;
+            return match usize::try_from(count)? <= max_results {
+                true => Ok(count),
+                false => Err(QueryResultLimitExceeded { max_results }.into()),
+            };
         }
         let mut count = 0;
         self.for_each_match("count", server_query, query, max_results, |_, fields| {
@@ -420,77 +417,8 @@ fn push_path_page(
     Ok(())
 }
 
-fn count_aggregation_query(query: StructuredQuery) -> StructuredAggregationQuery {
-    StructuredAggregationQuery {
-        aggregations: vec![structured_aggregation_query::Aggregation {
-            alias: COUNT_ALIAS.to_string(),
-            operator: Some(structured_aggregation_query::aggregation::Operator::Count(
-                structured_aggregation_query::aggregation::Count { up_to: None },
-            )),
-        }],
-        query_type: Some(structured_aggregation_query::QueryType::StructuredQuery(
-            query,
-        )),
-    }
-}
-
-/// `None` は aggregation RPC 非対応、または aggregation row を返さない場合。
-/// 呼び出し側はこの印字を全件クエリへのフォールバックに使う。
-fn run_count_aggregation(
-    fs: &FirestoreEmulator,
-    ServerQuery { parent, query }: ServerQuery,
-) -> Result<Option<i64>, Box<dyn Error>> {
-    let db = &fs.client.db;
-    let query = count_aggregation_query(query);
-    let values = fs.client.run("count", async move {
-        let response = match db
-            .client()
-            .get()
-            .run_aggregation_query(Request::new(RunAggregationQueryRequest {
-                parent,
-                explain_options: None,
-                query_type: Some(
-                    run_aggregation_query_request::QueryType::StructuredAggregationQuery(query),
-                ),
-                consistency_selector: None,
-                request_options: None,
-            }))
-            .await
-        {
-            Ok(response) => response,
-            Err(status) if status.code() == Code::Unimplemented => return Ok(vec![]),
-            Err(status) => return Err(status),
-        };
-        let mut stream = response.into_inner();
-        let mut values = vec![];
-        loop {
-            match stream.message().await {
-                Ok(Some(row)) => {
-                    if let Some(result) = row.result {
-                        values.extend(result.aggregate_fields.into_values());
-                    }
-                }
-                Ok(None) => break,
-                Err(status) if status.code() == Code::Unimplemented => return Ok(vec![]),
-                Err(status) => return Err(status),
-            }
-        }
-        Ok::<_, gcloud_sdk::tonic::Status>(values)
-    })?;
-
-    match values.as_slice() {
-        [] => Ok(None),
-        [value] => match &value.value_type {
-            Some(firestore_value::ValueType::IntegerValue(count)) => Ok(Some(*count)),
-            _ => Err("count aggregation must return an integer".into()),
-        },
-        _ => Err("count aggregation returned multiple results".into()),
-    }
-}
-
 /// The candidates that the server is asked for. Its filters only reduce their
 /// number, the `QueryRef` decides which of them match.
-#[derive(Clone)]
 struct ServerQuery {
     parent: String,
     query: StructuredQuery,
@@ -511,6 +439,45 @@ impl FirestoreEmulator {
             parent,
             query: structured_query(collection_id, all_descendants, &query.filters),
         }
+    }
+
+    fn count_on_server(
+        &self,
+        ServerQuery { parent, query }: ServerQuery,
+    ) -> Result<i64, Box<dyn Error>> {
+        use structured_aggregation_query::{aggregation, Aggregation, QueryType};
+        let count = Aggregation {
+            operator: Some(aggregation::Operator::Count(aggregation::Count::default())),
+            ..Aggregation::default()
+        };
+        let query = StructuredAggregationQuery {
+            aggregations: vec![count],
+            query_type: Some(QueryType::StructuredQuery(query)),
+        };
+        let request = RunAggregationQueryRequest {
+            parent,
+            query_type: Some(
+                run_aggregation_query_request::QueryType::StructuredAggregationQuery(query),
+            ),
+            ..RunAggregationQueryRequest::default()
+        };
+        let db = &self.client.db;
+        self.client.run("count", async move {
+            let request = Request::new(request);
+            let response = db.client().get().run_aggregation_query(request).await?;
+            let mut rows = response.into_inner();
+            // A row without a result only tells the progress.
+            while let Some(row) = rows.message().await? {
+                let values = row.result.into_iter().flat_map(|row| row.aggregate_fields);
+                for (_, count) in values {
+                    if let Some(firestore_value::ValueType::IntegerValue(count)) = count.value_type
+                    {
+                        return Ok(count);
+                    }
+                }
+            }
+            Err::<_, Box<dyn Error>>("the server did not count the documents".into())
+        })
     }
 
     fn matches(
@@ -890,27 +857,5 @@ mod tests {
             .map(|order| order.field.as_ref().unwrap().field_path.as_str())
             .collect();
         assert_eq!(order, ["__name__"]);
-    }
-
-    #[test]
-    fn count_aggregation_uses_unshaped_count_star_query() {
-        let query = structured_query("users", false, &[]);
-        let aggregation = count_aggregation_query(query);
-        assert_eq!(aggregation.aggregations.len(), 1);
-        assert_eq!(aggregation.aggregations[0].alias, COUNT_ALIAS);
-        assert!(matches!(
-            aggregation.aggregations[0].operator.as_ref(),
-            Some(structured_aggregation_query::aggregation::Operator::Count(
-                structured_aggregation_query::aggregation::Count { up_to: None }
-            ))
-        ));
-        let Some(structured_aggregation_query::QueryType::StructuredQuery(query)) =
-            aggregation.query_type
-        else {
-            panic!("expected structured count query");
-        };
-        assert_eq!(query.offset, 0);
-        assert_eq!(query.limit, None);
-        assert!(query.order_by.is_empty());
     }
 }
