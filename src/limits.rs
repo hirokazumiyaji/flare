@@ -459,13 +459,18 @@ impl RuntimeLimits {
         }
     }
 
+    /// The subset passed to the Firestore backend.
+    pub fn value_limits(&self) -> ValueLimits {
+        ValueLimits {
+            max_depth: self.max_value_depth.unwrap_or(DEFAULT_MAX_VALUE_DEPTH),
+            max_nodes: self.max_value_nodes,
+            max_bytes: self.max_value_bytes,
+        }
+    }
+
     /// The bounds on one value tree.
     pub(crate) fn value_cost(&self) -> CostLimits {
-        CostLimits {
-            name: "value",
-            nodes: self.max_value_nodes,
-            bytes: self.max_value_bytes,
-        }
+        self.value_limits().cost()
     }
 
     /// The bounds on everything bound to a variable at the same time.
@@ -474,6 +479,25 @@ impl RuntimeLimits {
             name: "live binding",
             nodes: self.max_live_binding_nodes,
             bytes: self.max_live_binding_bytes,
+        }
+    }
+}
+
+/// Limits on the values that a backend receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValueLimits {
+    /// Always finite, because decoding a value recurses.
+    pub max_depth: usize,
+    pub max_nodes: Option<usize>,
+    pub max_bytes: Option<usize>,
+}
+
+impl ValueLimits {
+    pub(crate) fn cost(&self) -> CostLimits {
+        CostLimits {
+            name: "value",
+            nodes: self.max_nodes,
+            bytes: self.max_bytes,
         }
     }
 }

@@ -19,7 +19,9 @@ use gcloud_sdk::google::firestore::v1::{
 use gcloud_sdk::tonic::{Code, Request};
 
 use super::{parse_query_field_path, Firestore, Page, PreparedQuery, QueryCandidates, WriteOp};
-use crate::value::{DocRef, QueryFilter, QueryOp, QueryRef, QuerySource, Value};
+use crate::domain::accounting::TreeBudget;
+use crate::limits::{RuntimeLimits, ValueLimits};
+use crate::value::{DocRef, QueryFilter, QueryOp, QueryRef, QuerySource, Shared, Value};
 
 const COUNT_ALIAS: &str = "all";
 
@@ -74,10 +76,7 @@ pub struct FirestoreEmulator {
     //   Some --preparation/commit/abort failure--> Some
     //   None --abort--> None
     transaction_id: Option<Vec<u8>>,
-    /// Maximum `Value` nesting the recursive codec may traverse.  Bounding the
-    /// codec is what actually prevents a deeply nested stored document from
-    /// overflowing the stack; validating after the fact would be too late.
-    max_value_depth: usize,
+    value_limits: ValueLimits,
 }
 
 /// A validated emulator configuration. Holding this costs nothing and opens no
@@ -234,7 +233,7 @@ impl FirestoreEmulator {
         Ok(Self {
             client,
             transaction_id: None,
-            max_value_depth: crate::limits::DEFAULT_MAX_VALUE_DEPTH,
+            value_limits: RuntimeLimits::unlimited().value_limits(),
         })
     }
 
@@ -289,7 +288,7 @@ impl FirestoreEmulator {
 
     /// Return the maximum `Value` nesting depth the codec will traverse.
     pub fn max_value_depth(&self) -> usize {
-        self.max_value_depth
+        self.value_limits.max_depth
     }
 
     /// Return the currently configured per-operation deadline.
@@ -377,7 +376,7 @@ impl Firestore for FirestoreEmulator {
             Ok(resp) => codec::decode_document_bounded(
                 &resp.into_inner(),
                 self.client.db.get_documents_path(),
-                self.max_value_depth,
+                self.value_limits.max_depth,
             )
             .map(Some),
             Err(error) if is_not_found(error.as_ref()) => Ok(None),
@@ -390,7 +389,7 @@ impl Firestore for FirestoreEmulator {
         let sdk_writes = writes::write_ops_to_sdk_writes(
             &self.client.project_id,
             &writes,
-            self.max_value_depth,
+            self.value_limits.max_depth,
         )?;
         self.validate_write_paths(&writes)?;
         writes::commit_writes(
@@ -430,12 +429,22 @@ impl Firestore for FirestoreEmulator {
             return Ok(Vec::new());
         }
         let mut page = Page::new(&prepared);
+        // Without `offset` and `limit` the script gets the whole page, so the
+        // first document that makes it too large can end the RPC.
+        let whole = query.offset.is_none() && query.limit.is_none();
+        let mut budget = TreeBudget::container(self.value_limits.cost());
         self.for_each_match(
             "query",
             ServerQuery::new(self, query)?,
             &prepared,
             max_results,
-            |path, fields| page.push(path, fields),
+            |path, fields| {
+                if whole && prepared.has_order_fields(&fields) {
+                    budget.charge_value(&Value::Map(fields.clone()))?;
+                }
+                page.push(path, fields.into_inner());
+                Ok(())
+            },
         )?;
         Ok(page.finish())
     }
@@ -445,9 +454,8 @@ impl Firestore for FirestoreEmulator {
         self.set_operation_timeout(timeout);
     }
 
-    /// Apply `RuntimeLimits::max_value_depth` to the recursive codec.
-    fn set_max_value_depth(&mut self, max_depth: usize) {
-        self.max_value_depth = max_depth;
+    fn set_value_limits(&mut self, limits: ValueLimits) {
+        self.value_limits = limits;
     }
 
     fn supports_backend_timeout(&self) -> bool {
@@ -476,6 +484,7 @@ impl Firestore for FirestoreEmulator {
             max_results,
             |_, fields| {
                 count += i64::from(prepared.has_order_fields(&fields));
+                Ok(())
             },
         )?;
         Ok(count)
@@ -550,7 +559,7 @@ impl Firestore for FirestoreEmulator {
                 codec::decode_document_bounded(
                     doc,
                     self.client.db.get_documents_path(),
-                    self.max_value_depth,
+                    self.value_limits.max_depth,
                 )
             })
             .transpose()
@@ -571,7 +580,7 @@ impl Firestore for FirestoreEmulator {
         let sdk_writes = writes::write_ops_to_sdk_writes(
             &self.client.project_id,
             &writes,
-            self.max_value_depth,
+            self.value_limits.max_depth,
         )?;
         // transaction 内では snapshot read で検証する。commit 前の read は
         // server transaction の開始時点の状態を返すので、事前の transaction
@@ -802,12 +811,16 @@ impl FirestoreEmulator {
             server_query,
             prepared,
             usize::MAX,
-            |path, fields| matches.push((path, fields)),
+            |path, fields| {
+                matches.push((path, fields.into_inner()));
+                Ok(())
+            },
         )?;
         Ok(matches)
     }
 
-    /// Hand every match to `visit` as soon as it has arrived.
+    /// Hand every match to `visit` as soon as it has arrived. An error of
+    /// `visit` ends the RPC.
     ///
     /// The first match beyond `max_results` ends the call with an error, and
     /// with it the RPC. The budget is not compared with the number of
@@ -819,7 +832,7 @@ impl FirestoreEmulator {
         ServerQuery { parent, query }: ServerQuery,
         prepared: &PreparedQuery,
         max_results: usize,
-        mut visit: impl FnMut(String, BTreeMap<String, Value>),
+        mut visit: impl FnMut(String, Shared<BTreeMap<String, Value>>) -> Result<(), Box<dyn Error>>,
     ) -> Result<(), Box<dyn Error>> {
         let db = &self.client.db;
         let mut remaining = max_results;
@@ -852,7 +865,7 @@ impl FirestoreEmulator {
                     let Value::Map(fields) = codec::decode_document_bounded(
                         &document,
                         db.get_documents_path(),
-                        self.max_value_depth,
+                        self.value_limits.max_depth,
                     )?
                     else {
                         return Err("query result must be a map".into());
@@ -863,7 +876,7 @@ impl FirestoreEmulator {
                     remaining = remaining
                         .checked_sub(1)
                         .ok_or_else(|| super::query_result_limit_error(max_results))?;
-                    visit(path, fields.into_inner());
+                    visit(path, fields)?;
                 }
                 Ok::<_, Box<dyn Error>>(())
             },

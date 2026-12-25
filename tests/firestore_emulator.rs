@@ -19,7 +19,10 @@ use flare::run_script_with_firestore_and_limits;
 use flare::run_script_with_limits;
 use flare::runtime::Runtime;
 use flare::value::{QueryFilter, QueryOp, QueryRef, QuerySource};
-use flare::{EmulatorAuth, Firestore, FirestoreEmulator, InMemoryFirestore, RuntimeLimits, Value};
+use flare::{
+    EmulatorAuth, ErrorKind, Firestore, FirestoreEmulator, FlareError, InMemoryFirestore,
+    RuntimeLimits, Value,
+};
 use gcloud_sdk::google::firestore::v1::{
     value, write, ArrayValue, CommitRequest, Document, MapValue, Value as SdkValue, Write,
 };
@@ -2531,4 +2534,53 @@ get("{path}")"#
             "removable" => Value::from(vec![]),
         },
     );
+}
+
+#[test]
+fn emulator_stops_receiving_a_result_that_is_too_large() {
+    if emulator().is_none() {
+        eprintln!("skip: no emulator");
+        return;
+    }
+    let project = std::env::var("FIRESTORE_PROJECT_ID").unwrap_or_else(|_| "demo-flare".into());
+    let collection = test_collection("value_budget");
+    let blob = || ("blob".to_string(), string_value("x".repeat(40_000)));
+    // Whoever receives `c` fails, because it is nested too deeply.
+    let deep = (0..3).fold(int_value(0), |inner, _| map_value([("n", inner)]));
+    seed_reference_documents(
+        &project,
+        &collection,
+        [
+            ("a", HashMap::from([("n".into(), int_value(1)), blob()])),
+            ("b", HashMap::from([("n".into(), int_value(2)), blob()])),
+            (
+                "c",
+                HashMap::from([("n".into(), int_value(3)), ("deep".into(), deep)]),
+            ),
+        ],
+    );
+    let run = |query: &str| {
+        let limits = RuntimeLimits::default()
+            .with_max_value_bytes(60_000)
+            .with_max_value_depth(3);
+        let script = format!(r#"col("{collection}"){query}"#);
+        run_script_with_firestore_and_limits(&script, emulator().unwrap(), limits)
+    };
+
+    let error = run(".get()").unwrap_err();
+    let error = error.downcast_ref::<FlareError>().unwrap();
+    assert_eq!(error.kind, ErrorKind::Budget);
+    assert_eq!(error.message, "value byte limit exceeded (max 60000)");
+
+    // `a` and `b` are too much together, but none of these returns both.
+    let without_c = r#".where("n", "<", 3)"#;
+    for (query, documents) in [
+        (".limit(1).get().len()", 1),
+        (".offset(1).get().len()", 1),
+        (r#".order_by("missing").get().len()"#, 0),
+        (".count()", 2),
+    ] {
+        let result = run(&format!("{without_c}{query}")).unwrap();
+        assert_eq!(result, Value::Int(documents), "{query}");
+    }
 }
