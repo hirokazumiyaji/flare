@@ -11,11 +11,13 @@ use super::{
 };
 use crate::value::{Shared, Timestamp, Value};
 
+#[derive(Debug)]
 pub(crate) struct WritePlan {
     pub(crate) path: String,
     pub(crate) change: Change,
 }
 
+#[derive(Debug)]
 pub(crate) enum Change {
     Delete,
     /// The keys are names of fields.

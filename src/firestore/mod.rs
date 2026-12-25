@@ -209,7 +209,8 @@ fn value_bytes(value: &Value) -> usize {
         Value::Int(_) | Value::Timestamp(_) | Value::Increment(_) | Value::ServerTimestamp => 8,
         Value::Bool(_) => 1,
         Value::Nil | Value::DeleteField => 0,
-        other => other.inspect().len(),
+        // `Opaque`, which only the emulator has. Most of them are doubles.
+        _ => 8,
     }
 }
 
@@ -338,19 +339,10 @@ pub(crate) fn validate_write_op(op: &WriteOp) -> Result<(), Box<dyn Error>> {
     // 同じ制限を適用する。
     validate_document_path_elements(path.split('/').count() / 2)?;
     match op {
-        WriteOp::Set { data, merge, .. } => {
-            validate_firestore_fields_with_keys(data, *merge)?;
-            if *merge {
-                // #405: defense in depth — direct Firestore-trait callers
-                // skip the runtime pre-flight, so the expansion check also
-                // runs at apply time.
-                expand_merge_set_leaves(data.clone())?;
-            }
-        }
-        WriteOp::Update { data, .. } => validate_firestore_fields_with_keys(data, true)?,
-        WriteOp::Delete { .. } => {}
+        WriteOp::Set { data, merge, .. } => validate_firestore_fields_with_keys(data, *merge),
+        WriteOp::Update { data, .. } => validate_firestore_fields_with_keys(data, true),
+        WriteOp::Delete { .. } => Ok(()),
     }
-    Ok(())
 }
 
 /// document path の collection/document ペア数上限(100 ペア = 200 セグメント)を
@@ -2060,13 +2052,13 @@ mod tests {
         // dotted key `p.q` + 18 段 = 20 セグメントが境界で、19 段なら 21
         // セグメントになり validate_field_path が拒否する。
         let merge_at_limit = MAX_MAP_NESTING_LEVELS - 2;
-        assert!(validate_write_op(&WriteOp::Set {
+        assert!(plan::WritePlan::new(WriteOp::Set {
             path: "users/u".to_string(),
             data: data(merge_at_limit),
             merge: true,
         })
         .is_ok());
-        let err = validate_write_op(&WriteOp::Set {
+        let err = plan::WritePlan::new(WriteOp::Set {
             path: "users/u".to_string(),
             data: data(merge_at_limit + 1),
             merge: true,
