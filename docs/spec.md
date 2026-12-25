@@ -805,6 +805,7 @@ Metadata Map keys use snake_case (`name`, `bucket`, `content_type`, `size`, `gen
 - Invalid paths produce `invalid storage object path: ...`; invalid MIME types produce `invalid storage content type: ...`; malformed JSON produces `invalid storage metadata ...`; and size mismatches produce `storage metadata size mismatch ...`.
 - A 404 from download / metadata / delete is normalized across backends to `storage object not found: <path>`.
 - `StorageEmulator` is created from `FIREBASE_STORAGE_EMULATOR_HOST` and a project ID. Without an explicit authorization header, requests are unauthenticated and governed by Storage emulator rules. The Rust client’s `with_auth_token()` or CLI’s `FIREBASE_STORAGE_AUTH_TOKEN` adds a bearer header for rules testing; production authentication and automatic token acquisition are out of MVP scope.
+- The Storage emulator of the Firebase CLI (seen in 15.31.0) decodes the path in a URL twice. An object whose path has a `%` can be uploaded, but then `storage_download`, `storage_metadata`, and `storage_delete` look for another path. A `%` without two hexadecimal digits after it makes the emulator exit.
 
 ### 16.4 Local Quickstart
 
