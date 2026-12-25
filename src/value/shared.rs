@@ -2,36 +2,55 @@
 
 use std::fmt;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+use crate::domain::accounting::Measure;
 
 /// Immutable content with any number of owners.
 ///
-/// A script cannot change a value, so copying one only adds an owner: a script
-/// that reads a large array in a loop does not copy the array.
-pub struct Shared<T>(Arc<T>);
+/// A script cannot change a value, so copying one only adds an owner. What the
+/// content measures is kept with it: a script that reads a large array in a
+/// loop neither copies the array nor walks it again to check the budgets.
+pub struct Shared<T>(Arc<Content<T>>);
+
+#[derive(Clone)]
+struct Content<T> {
+    inner: T,
+    measure: OnceLock<Measure>,
+}
 
 impl<T> Shared<T> {
+    /// Where the measure of this content is kept once it is known.
+    pub(crate) fn measure(&self) -> &OnceLock<Measure> {
+        &self.0.measure
+    }
+
     /// Take the content out if this is its only owner.
     pub(crate) fn try_into_inner(self) -> Option<T> {
-        Arc::into_inner(self.0)
+        Arc::into_inner(self.0).map(|content| content.inner)
     }
 }
 
 impl<T: Clone> Shared<T> {
     /// The content by itself, copied only if it has other owners.
     pub fn into_inner(self) -> T {
-        Arc::unwrap_or_clone(self.0)
+        Arc::unwrap_or_clone(self.0).inner
     }
 
     /// Change the content for this owner only.
     pub(crate) fn make_mut(&mut self) -> &mut T {
-        Arc::make_mut(&mut self.0)
+        let content = Arc::make_mut(&mut self.0);
+        content.measure.take();
+        &mut content.inner
     }
 }
 
 impl<T> From<T> for Shared<T> {
-    fn from(content: T) -> Self {
-        Self(Arc::new(content))
+    fn from(inner: T) -> Self {
+        Self(Arc::new(Content {
+            inner,
+            measure: OnceLock::new(),
+        }))
     }
 }
 
@@ -45,7 +64,7 @@ impl<T> Deref for Shared<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        &self.0
+        &self.0.inner
     }
 }
 

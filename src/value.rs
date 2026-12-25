@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::Stmt;
-use crate::domain::accounting::{cost_of, CostLimits, NodeCost, TreeBudget, ValueCost};
+use crate::domain::accounting::Measure;
+use crate::error::BudgetError;
 
 mod shared;
 
@@ -212,21 +213,6 @@ pub fn validate_value_depth(value: &Value, max_depth: usize) -> Result<(), Box<d
     validate_value_limits(value, Some(max_depth), None).map(|_| ())
 }
 
-/// Reject a value that nests deeper than `max_depth` allows.
-///
-/// The limit is inclusive: a value at exactly `max_depth` is valid, which is
-/// why the caller checks the depth of a child *when the child exists* rather
-/// than predicting it from the parent.
-fn check_value_depth_budget(depth: usize, max_depth: Option<usize>) -> Result<(), Box<dyn Error>> {
-    match max_depth {
-        Some(max) if depth > max => Err(crate::error::BudgetError::new(format!(
-            "value nesting limit exceeded (max {max})"
-        ))
-        .into()),
-        _ => Ok(()),
-    }
-}
-
 /// Total content bytes of a value tree.
 ///
 /// Counts every string and byte sequence the tree holds, at any nesting
@@ -236,7 +222,7 @@ fn check_value_depth_budget(depth: usize, max_depth: Option<usize>) -> Result<()
 /// Container overhead (`Vec` / `BTreeMap` bookkeeping and enum tags),
 /// numbers, booleans, timestamps, and function bodies count zero.
 pub fn value_bytes(value: &Value) -> usize {
-    cost_of(value).bytes
+    Measure::of(value).cost.bytes
 }
 
 /// Total number of nodes in a value tree.
@@ -245,11 +231,11 @@ pub fn value_bytes(value: &Value) -> usize {
 /// one and every array element, map value, and query filter value adds its own
 /// subtree. Each `order_by` entry of a query adds one more.
 pub fn value_nodes(value: &Value) -> usize {
-    cost_of(value).nodes
+    Measure::of(value).cost.nodes
 }
 
-/// Validate both nesting and total node count of a runtime value in a single
-/// pass and return the observed maximum depth.
+/// Validate both nesting and total node count of a runtime value and return the
+/// observed maximum depth.
 ///
 /// The root is depth 0 and counts as one node, so `max_depth = 0` accepts only
 /// a value that has no children (a leaf, an empty array, or an empty map).
@@ -261,43 +247,8 @@ pub fn validate_value_limits(
     validate_value_limits_with_sizes(value, max_depth, max_nodes, None, None)
 }
 
-/// Reject a node whose own string or byte sequence is too long by itself.
-fn check_node_sizes(
-    node: &NodeCost,
-    max_string_bytes: Option<usize>,
-    max_bytes_size: Option<usize>,
-) -> Result<(), Box<dyn Error>> {
-    if let Some(max) = max_string_bytes.filter(|max| node.longest_string > *max) {
-        return Err(crate::error::BudgetError::new(format!(
-            "string size limit exceeded (max {max})"
-        ))
-        .into());
-    }
-    if let Some(max) = max_bytes_size.filter(|max| node.longest_bytes > *max) {
-        return Err(crate::error::BudgetError::new(format!(
-            "bytes size limit exceeded (max {max})"
-        ))
-        .into());
-    }
-    Ok(())
-}
-
-/// Validate a leaf value: it counts as the one root node and its own payload
-/// must fit both the per-value size limits and the aggregate byte budget.
-/// Kept apart from the tree walk so the hot scalar path allocates nothing.
-pub(crate) fn check_leaf_value_limits(
-    value: &Value,
-    limits: CostLimits,
-    max_string_bytes: Option<usize>,
-    max_bytes_size: Option<usize>,
-) -> Result<(), Box<dyn Error>> {
-    let node = NodeCost::of(value);
-    check_node_sizes(&node, max_string_bytes, max_bytes_size)?;
-    TreeBudget::new(limits).charge(node.own)
-}
-
 /// Validate nesting, total node count, and individual string/bytes sizes of a runtime
-/// value in a single bounded pass.
+/// value.
 ///
 /// This is the individual-size validator; use
 /// [`validate_value_limits_with_bytes`] to also enforce the aggregate
@@ -320,13 +271,12 @@ pub fn validate_value_limits_with_sizes(
 }
 
 /// Validate nesting, total node count, individual string/bytes sizes, and the
-/// aggregate content-byte budget of a runtime value in a single bounded pass.
+/// aggregate content-byte budget of a runtime value.
 ///
 /// `max_value_nodes` and `max_value_bytes` count what [`value_nodes`] and
 /// [`value_bytes`] count, and `max_string_bytes` applies to every string
-/// [`value_bytes`] counts except session tokens. Costs accumulate as nodes
-/// are visited, so a value far over the budget is rejected before the walk
-/// completes. The budgets are inclusive: exactly the limit is valid.
+/// [`value_bytes`] counts except session tokens. The budgets are inclusive:
+/// exactly the limit is valid.
 pub fn validate_value_limits_with_bytes(
     value: &Value,
     max_depth: Option<usize>,
@@ -335,47 +285,19 @@ pub fn validate_value_limits_with_bytes(
     max_bytes_size: Option<usize>,
     max_value_bytes: Option<usize>,
 ) -> Result<usize, Box<dyn Error>> {
-    let limits = CostLimits {
-        name: "value",
-        nodes: max_nodes,
-        bytes: max_value_bytes,
-    };
-    if !value.is_composite() {
-        check_leaf_value_limits(value, limits, max_string_bytes, max_bytes_size)?;
-        return Ok(0);
-    }
-
-    // A value is counted when it is enqueued, so one that is far wider than
-    // the budget cannot allocate traversal memory proportional to its size.
-    const ENQUEUED: ValueCost = ValueCost { nodes: 1, bytes: 0 };
-    let mut budget = TreeBudget::new(limits);
-    let mut stack = vec![(value, 0usize)];
-    let mut observed_depth = 0usize;
-    budget.charge(ENQUEUED)?;
-
-    while let Some((value, depth)) = stack.pop() {
-        check_value_depth_budget(depth, max_depth)?;
-        observed_depth = observed_depth.max(depth);
-        let node = NodeCost::of(value);
-        check_node_sizes(&node, max_string_bytes, max_bytes_size)?;
-        budget.charge(ValueCost {
-            nodes: node.own.nodes - ENQUEUED.nodes,
-            bytes: node.own.bytes,
-        })?;
-        let Some(children) = value.children() else {
-            continue;
-        };
-        let child_depth = depth.saturating_add(1);
-        for item in children {
-            // Bound each real child as it is enqueued: an empty container at
-            // the limit is valid, so the depth check must not run for children
-            // that do not exist.
-            check_value_depth_budget(child_depth, max_depth)?;
-            budget.charge(ENQUEUED)?;
-            stack.push((item, child_depth));
+    let measure = Measure::of(value);
+    for (what, measured, max) in [
+        ("value nesting", measure.depth, max_depth),
+        ("string size", measure.longest_string, max_string_bytes),
+        ("bytes size", measure.longest_bytes, max_bytes_size),
+        ("value byte", measure.cost.bytes, max_value_bytes),
+        ("value node", measure.cost.nodes, max_nodes),
+    ] {
+        if let Some(max) = max.filter(|max| measured > *max) {
+            return Err(BudgetError::new(format!("{what} limit exceeded (max {max})")).into());
         }
     }
-    Ok(observed_depth)
+    Ok(measure.depth)
 }
 
 impl Timestamp {
@@ -440,19 +362,23 @@ impl Value {
         !matches!(self, Value::Bool(false) | Value::Nil)
     }
 
-    /// Direct children of a composite value, or `None` for a leaf.
+    /// The direct children of a container and the place its measure is kept, or
+    /// `None` for a value without children.
     ///
     /// This is the single source of truth for the variants that hold other
-    /// values: the budget validator and every budget walk descend through
-    /// this iterator. What a node holds besides its children is counted by
-    /// [`NodeCost::of`]. A function body is an AST the parser already bounded.
-    pub(crate) fn children(&self) -> Option<ValueChildren<'_>> {
+    /// values: every budget descends through it. What a node holds besides its
+    /// children is counted by [`Measure::of_node`]. A function body is an AST
+    /// the parser already bounded.
+    pub(crate) fn container(&self) -> Option<(ValueChildren<'_>, &OnceLock<Measure>)> {
         match self {
             Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
-                Some(ValueChildren::Array(items.iter()))
+                Some((ValueChildren::Array(items.iter()), items.measure()))
             }
-            Value::Map(map) => Some(ValueChildren::Map(map.values())),
-            Value::QueryRef(query) => Some(ValueChildren::Filters(query.filters.iter())),
+            Value::Map(map) => Some((ValueChildren::Map(map.values()), map.measure())),
+            Value::QueryRef(query) => Some((
+                ValueChildren::Filters(query.filters.iter()),
+                query.measure(),
+            )),
             Value::Int(_)
             | Value::Str(_)
             | Value::Bytes(_)
@@ -471,12 +397,6 @@ impl Value {
             | Value::CollectionGroupRef(_)
             | Value::Func(_) => None,
         }
-    }
-
-    /// Whether this value is a container whose children count against the
-    /// value budgets.
-    pub fn is_composite(&self) -> bool {
-        self.children().is_some()
     }
 
     /// クエリ `order_by` 用の全順序。同型は自然順(Int 数値順 / Str 辞書順 /
