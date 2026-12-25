@@ -8,12 +8,13 @@ use gcloud_sdk::google::firestore::v1::{value, ArrayValue, Document, MapValue, V
 use prost_types::{NullValue, Timestamp as ProtoTimestamp};
 
 use super::path::document_name;
+use crate::error::BudgetError;
 use crate::value::{DocRef, Timestamp, Value};
 
 /// Codec recursion is bounded so a deeply nested value cannot overflow the
 /// native stack. The root field is depth 0, matching `max_value_depth`.
 fn too_deep(max_depth: usize) -> Box<dyn Error> {
-    format!("value nesting limit exceeded (max {max_depth})").into()
+    BudgetError::exceeded("value nesting", max_depth).into()
 }
 
 pub(super) fn encode_array_items_bounded(
