@@ -5,12 +5,11 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use super::{
-    expand_merge_set_leaves, insert_at_field_path, plan_update_writes, remove_at_field_path,
-    split_write_values, validate_firestore_document_depth, validate_firestore_entity_size,
-    validate_firestore_fields, WriteValues,
+    check_fields, insert_at_field_path, remove_at_field_path, validate_firestore_document_depth,
+    validate_firestore_entity_size,
 };
 use crate::domain::memory::{record_bytes, value_bytes};
-use crate::domain::paths::DocumentPath;
+use crate::domain::paths::{DocumentPath, UpdateFieldPath};
 use crate::value::{Shared, Timestamp, Value};
 
 /// A write to one document. It is checked when it is made, so a backend that
@@ -24,13 +23,20 @@ pub struct WriteOp {
 #[derive(Debug, Clone)]
 pub(crate) enum Change {
     Delete,
-    /// The keys are names of fields.
     Replace(WriteValues),
-    /// The keys are field paths.
     Merge {
         values: WriteValues,
         must_exist: bool,
     },
+}
+
+/// What a write does to the fields, in the order of the emulator: it deletes,
+/// then writes, then computes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WriteValues {
+    pub(crate) deletes: Vec<UpdateFieldPath>,
+    pub(crate) plain: BTreeMap<UpdateFieldPath, Value>,
+    pub(crate) transforms: Vec<(UpdateFieldPath, Transform)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,8 +50,7 @@ pub(crate) enum Transform {
 impl WriteOp {
     /// Puts `data` in the place of the document. Its keys are names of fields.
     pub fn set(path: DocumentPath, data: BTreeMap<String, Value>) -> Result<Self, Box<dyn Error>> {
-        validate_firestore_fields(&data, false)?;
-        let values = split_write_values(&data);
+        let values = WriteValues::new(check_fields(data, UpdateFieldPath::from_name)?);
         if !values.deletes.is_empty() {
             return Err("delete_field() cannot be used with set() without merge".into());
         }
@@ -60,8 +65,11 @@ impl WriteOp {
         path: DocumentPath,
         data: BTreeMap<String, Value>,
     ) -> Result<Self, Box<dyn Error>> {
-        validate_firestore_fields(&data, true)?;
-        let values = plan_update_writes(&expand_merge_set_leaves(data)?)?;
+        let mut fields = BTreeMap::new();
+        for (path, value) in check_fields(data, str::parse)? {
+            add_leaves(&mut fields, path, value)?;
+        }
+        let values = WriteValues::without_overlaps(fields)?;
         let must_exist = false;
         let change = Change::Merge { values, must_exist };
         Ok(Self { path, change })
@@ -73,8 +81,7 @@ impl WriteOp {
         path: DocumentPath,
         data: BTreeMap<String, Value>,
     ) -> Result<Self, Box<dyn Error>> {
-        validate_firestore_fields(&data, true)?;
-        let values = plan_update_writes(&data)?;
+        let values = WriteValues::without_overlaps(check_fields(data, str::parse)?)?;
         let must_exist = true;
         let change = Change::Merge { values, must_exist };
         Ok(Self { path, change })
@@ -106,8 +113,8 @@ impl WriteOp {
             Transform::ServerTimestamp | Transform::Increment(_) => sentinel,
         });
         let plain = values.plain.values().map(value_bytes);
-        let names = values.keys().map(String::len);
-        let record = record_bytes(names.chain([path]));
+        let paths = values.paths().map(|path| path.names().join(".").len());
+        let record = record_bytes(paths.chain([path]));
         let values = deletes.chain(transforms).chain(plain);
         values.fold(record, usize::saturating_add)
     }
@@ -132,27 +139,86 @@ impl WriteOp {
                 current => (current.cloned().unwrap_or_default(), values),
             },
         };
-        for key in &values.deletes {
-            remove_at_field_path(&mut document, &self.segments(key))?;
+        for path in &values.deletes {
+            remove_at_field_path(&mut document, path.names())?;
         }
-        for (key, value) in &values.plain {
-            insert_at_field_path(&mut document, &self.segments(key), value.clone())?;
+        for (path, value) in &values.plain {
+            insert_at_field_path(&mut document, path.names(), value.clone())?;
         }
-        for (key, transform) in &values.transforms {
-            let segments = self.segments(key);
-            let value = transform.resolve(value_at(&document, &segments), &mut request_time)?;
-            insert_at_field_path(&mut document, &segments, value)?;
+        for (path, transform) in &values.transforms {
+            let current = value_at(&document, path.names());
+            let value = transform.resolve(current, &mut request_time)?;
+            insert_at_field_path(&mut document, path.names(), value)?;
         }
         validate_firestore_entity_size(&document)?;
         validate_firestore_document_depth(&document)?;
         Ok(Some(document))
     }
+}
 
-    fn segments<'a>(&self, key: &'a str) -> Vec<&'a str> {
-        match self.change {
-            Change::Merge { .. } => key.split('.').collect(),
-            Change::Replace(_) | Change::Delete => vec![key],
+/// A Map that is merged is not a value but has more fields, unless it is empty.
+fn add_leaves(
+    leaves: &mut BTreeMap<UpdateFieldPath, Value>,
+    path: UpdateFieldPath,
+    value: Value,
+) -> Result<(), Box<dyn Error>> {
+    match value {
+        Value::Map(fields) if !fields.is_empty() => {
+            for (name, value) in fields.into_inner() {
+                add_leaves(leaves, path.child(&name)?, value)?;
+            }
         }
+        _ if leaves.contains_key(&path) => {
+            return Err(format!("merge set produced duplicate field path \"{path}\"").into());
+        }
+        value => {
+            leaves.insert(path, value);
+        }
+    }
+    Ok(())
+}
+
+impl WriteValues {
+    fn new(fields: BTreeMap<UpdateFieldPath, Value>) -> Self {
+        let mut values = Self::default();
+        for (path, value) in fields {
+            let transform = match value {
+                Value::ServerTimestamp => Transform::ServerTimestamp,
+                Value::Increment(n) => Transform::Increment(n),
+                Value::ArrayUnion(items) => Transform::ArrayUnion(items),
+                Value::ArrayRemove(items) => Transform::ArrayRemove(items),
+                Value::DeleteField => {
+                    values.deletes.push(path);
+                    continue;
+                }
+                value => {
+                    values.plain.insert(path, value);
+                    continue;
+                }
+            };
+            values.transforms.push((path, transform));
+        }
+        values
+    }
+
+    /// Firestore refuses a write to a field and to one in it. A computed value
+    /// is not in the same list there, so it may be in a field that is written.
+    fn without_overlaps(fields: BTreeMap<UpdateFieldPath, Value>) -> Result<Self, Box<dyn Error>> {
+        let values = Self::new(fields);
+        let written = values.deletes.iter().chain(values.plain.keys());
+        let computed = values.transforms.iter().map(|(path, _)| path);
+        for mut paths in [Vec::from_iter(written), Vec::from_iter(computed)] {
+            paths.sort();
+            if let Some(pair) = paths.windows(2).find(|pair| pair[0].contains(pair[1])) {
+                return Err(format!("overlapping field paths: {} and {}", pair[0], pair[1]).into());
+            }
+        }
+        Ok(values)
+    }
+
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &UpdateFieldPath> {
+        let computed = self.transforms.iter().map(|(path, _)| path);
+        self.plain.keys().chain(&self.deletes).chain(computed)
     }
 }
 
@@ -191,9 +257,9 @@ impl Transform {
     }
 }
 
-fn value_at<'a>(document: &'a BTreeMap<String, Value>, segments: &[&str]) -> Option<&'a Value> {
+fn value_at<'a>(document: &'a BTreeMap<String, Value>, segments: &[String]) -> Option<&'a Value> {
     let (first, rest) = segments.split_first()?;
-    match (document.get(*first)?, rest) {
+    match (document.get(first)?, rest) {
         (value, []) => Some(value),
         (Value::Map(fields), rest) => value_at(fields, rest),
         _ => None,

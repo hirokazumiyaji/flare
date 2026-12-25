@@ -15,9 +15,9 @@ use tokio::runtime::Runtime;
 use super::client;
 use super::codec::encode_fields_bounded;
 use super::path::document_name;
-use crate::domain::paths::{quote_field_name, DocumentPath};
-use crate::firestore::plan::Change;
-use crate::firestore::{insert_at_field_path, Transform, WriteOp, WriteValues};
+use crate::domain::paths::{DocumentPath, UpdateFieldPath};
+use crate::firestore::plan::{Change, Transform, WriteValues};
+use crate::firestore::{insert_at_field_path, WriteOp};
 use crate::value::{Timestamp, Value};
 
 pub(super) fn commit_writes(
@@ -147,7 +147,7 @@ where
 /// 中間フィールドを持つ (dotted) field path を含むか。
 fn uses_field_paths(write: &WriteOp) -> bool {
     match &write.change {
-        Change::Merge { values, .. } => values.keys().any(|path| path.contains('.')),
+        Change::Merge { values, .. } => values.paths().any(|path| path.names().len() > 1),
         Change::Replace(_) | Change::Delete => false,
     }
 }
@@ -168,20 +168,13 @@ pub(super) fn build_write(
             ))),
         }),
         Change::Replace(values) => {
-            // 置換 set: キーはリテラルのフィールド名として保存する。
-            // センチネル変換は、非単純名でも Firestore がリテラル名と
-            // 解釈できる quoted field path にして送る。
-            let transforms: Vec<_> = values
-                .transforms
-                .iter()
-                .map(|(key, value)| (quote_field_name(key), value.clone()))
-                .collect();
-            let fields = encode_fields_bounded(project_id, &values.plain, 0, max_value_depth)?;
+            let fields = nest_field_paths(&values.plain)?;
+            let fields = encode_fields_bounded(project_id, &fields, 0, max_value_depth)?;
             Ok(Write {
                 update_mask: None,
                 update_transforms: encode_field_transforms(
                     project_id,
-                    &transforms,
+                    &values.transforms,
                     max_value_depth,
                 )?,
                 current_document: None,
@@ -213,11 +206,11 @@ fn build_masked_write(
     require_existing: bool,
     max_value_depth: usize,
 ) -> Result<Write, Box<dyn Error>> {
-    let mut field_paths: Vec<String> = values.plain.keys().cloned().collect();
-    field_paths.extend(values.deletes.iter().cloned());
+    let written = values.plain.keys().chain(&values.deletes);
+    let field_paths = written.map(ToString::to_string).collect();
     let fields = encode_fields_bounded(
         project_id,
-        &nest_field_paths(values.plain.clone())?,
+        &nest_field_paths(&values.plain)?,
         0,
         max_value_depth,
     )?;
@@ -244,19 +237,18 @@ fn build_masked_write(
 /// update_mask のパス("profile.name" など)が payload から解決されるように
 /// するための変換。
 fn nest_field_paths(
-    plain: BTreeMap<String, Value>,
+    plain: &BTreeMap<UpdateFieldPath, Value>,
 ) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
     let mut out = BTreeMap::new();
-    for (key, value) in plain {
-        let segments: Vec<&str> = key.split('.').collect();
-        insert_at_field_path(&mut out, &segments, value)?;
+    for (path, value) in plain {
+        insert_at_field_path(&mut out, path.names(), value.clone())?;
     }
     Ok(out)
 }
 
 fn encode_field_transforms(
     project_id: &str,
-    transforms: &[(String, Transform)],
+    transforms: &[(UpdateFieldPath, Transform)],
     max_value_depth: usize,
 ) -> Result<Vec<document_transform::FieldTransform>, Box<dyn Error>> {
     let mut out = vec![];
@@ -273,7 +265,7 @@ fn encode_field_transforms(
 
 fn encode_field_transform(
     project_id: &str,
-    field_path: &str,
+    field_path: &UpdateFieldPath,
     transform: &Transform,
     max_value_depth: usize,
 ) -> Result<document_transform::FieldTransform, Box<dyn Error>> {
@@ -605,18 +597,5 @@ mod tests {
             let shown = format!("{writes:?}");
             assert_eq!(check(writes, current), expected, "{shown}");
         }
-    }
-
-    #[test]
-    fn nest_field_paths_handles_twenty_thousand_segments_iteratively() {
-        // `UpdateFieldPath` rejects paths over 20 segments
-        // before this helper runs, but the nesting loop itself must not
-        // recurse into a native stack overflow (#315).
-        let key = vec!["a"; 20_000].join(".");
-        let plain = BTreeMap::from([(key, Value::Int(1))]);
-        let nested = nest_field_paths(plain).unwrap();
-        // Leaking the 20,000-deep map keeps a recursive `Drop` out of the
-        // test; the path under test is the insertion loop.
-        std::mem::forget(nested);
     }
 }

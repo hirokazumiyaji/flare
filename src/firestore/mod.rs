@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::domain::paths::{check_field_name, DocumentPath, UpdateFieldPath};
+use crate::domain::paths::{check_field_name, DocumentPath, InvalidPath, UpdateFieldPath};
 use crate::limits::ValueLimits;
 use crate::value::{QueryRef, Timestamp, Value};
 
@@ -29,8 +29,6 @@ use limits::{
     MIN_TIMESTAMP_SECONDS,
 };
 pub use plan::WriteOp;
-
-use plan::Transform;
 
 /// Refuses what Firestore does not store below a field of a document.
 ///
@@ -203,161 +201,27 @@ fn validate_map_depth(value: &Value, map_depth: usize, root: &str) -> Result<(),
     }
 }
 
-/// Refuses data that Firestore does not write.
-fn validate_firestore_fields(
-    fields: &BTreeMap<String, Value>,
-    keys_are_paths: bool,
-) -> Result<(), Box<dyn Error>> {
-    let mut text = String::new();
-    for (key, value) in fields {
-        let path = match keys_are_paths {
-            true => key.parse()?,
-            false => UpdateFieldPath::from_name(key)?,
-        };
+/// Refuses data that Firestore does not write. `parse` says what the keys are.
+fn check_fields(
+    data: BTreeMap<String, Value>,
+    parse: fn(&str) -> Result<UpdateFieldPath, InvalidPath>,
+) -> Result<BTreeMap<UpdateFieldPath, Value>, Box<dyn Error>> {
+    let size = validate_firestore_entity_size(&data);
+    let mut fields = BTreeMap::new();
+    for (mut key, value) in data {
+        let path = parse(&key)?;
         let (root, map_depth) = (&path.names()[0], path.names().len() - 1);
-        text.clear();
-        text.push_str(key);
-        match value {
+        match &value {
             Value::ServerTimestamp | Value::Increment(_) | Value::DeleteField => {}
             Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
-                check_items(items, map_depth, root, &mut text)?;
+                check_items(items, map_depth, root, &mut key)?;
             }
-            value => check_value(value, false, map_depth, root, &mut text)?,
+            value => check_value(value, false, map_depth, root, &mut key)?,
         }
+        fields.insert(path, value);
     }
-    validate_firestore_entity_size(fields)?;
-    Ok(())
-}
-
-pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    if let Some(rest) = b.strip_prefix(a) {
-        if rest.starts_with('.') {
-            return true;
-        }
-    }
-    if let Some(rest) = a.strip_prefix(b) {
-        if rest.starts_with('.') {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn validate_no_overlapping_paths<'a>(
-    paths: impl IntoIterator<Item = &'a str>,
-) -> Result<(), Box<dyn Error>> {
-    // フィールドパスの各セグメントは `[A-Za-z0-9_]` で、
-    // セパレータ `.` (0x2E) はこれら全ての文字より小さくソートされるため、
-    // ソート後に `P` の子孫パス群は `P` の直後に連続して並ぶ。
-    // そのため隣接ペアだけを比較すれば重複と祖先/子孫関係を検出できる。
-    let mut vec: Vec<&str> = paths.into_iter().collect();
-    vec.sort();
-    for pair in vec.windows(2) {
-        if paths_overlap(pair[0], pair[1]) {
-            return Err(format!("overlapping field paths: {} and {}", pair[0], pair[1]).into());
-        }
-    }
-    Ok(())
-}
-
-/// write data を通常の値・transform・削除に分ける。update / merge では
-/// Firestore と同じく「削除 → 通常値 → transform」の順に適用する。
-#[derive(Debug, Clone)]
-pub(crate) struct WriteValues {
-    pub(crate) plain: BTreeMap<String, Value>,
-    pub(crate) transforms: Vec<(String, Transform)>,
-    pub(crate) deletes: Vec<String>,
-}
-
-impl WriteValues {
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
-        let transformed = self.transforms.iter().map(|(key, _)| key);
-        self.plain.keys().chain(&self.deletes).chain(transformed)
-    }
-}
-
-pub(crate) fn split_write_values(data: &BTreeMap<String, Value>) -> WriteValues {
-    let mut plain = BTreeMap::new();
-    let mut transforms = vec![];
-    let mut deletes = vec![];
-    for (key, value) in data {
-        match value {
-            Value::ServerTimestamp => transforms.push((key.clone(), Transform::ServerTimestamp)),
-            Value::Increment(n) => transforms.push((key.clone(), Transform::Increment(*n))),
-            Value::ArrayUnion(items) => {
-                transforms.push((key.clone(), Transform::ArrayUnion(items.clone())))
-            }
-            Value::ArrayRemove(items) => {
-                transforms.push((key.clone(), Transform::ArrayRemove(items.clone())))
-            }
-            Value::DeleteField => deletes.push(key.clone()),
-            _ => {
-                plain.insert(key.clone(), value.clone());
-            }
-        }
-    }
-    WriteValues {
-        plain,
-        transforms,
-        deletes,
-    }
-}
-
-/// Firebase SDK 互換の merge `set` セマンティクスに合わせ、プレーンな入れ子
-/// `Map` 値をリーフのフィールドパスへ展開する(#405)。トップレベル値が transform
-/// / `DeleteField` / `Array` / 非 `Map` のときはそのまま残し、空の `Map` も
-/// リーフとして保持する(その位置を `{}` に置き換える)。
-pub(crate) fn expand_merge_set_leaves(
-    data: BTreeMap<String, Value>,
-) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
-    let mut out = BTreeMap::new();
-    for (key, value) in data {
-        expand_merge_set_into(&mut out, &key.parse()?, value)?;
-    }
-    Ok(out)
-}
-
-fn expand_merge_set_into(
-    out: &mut BTreeMap<String, Value>,
-    path: &UpdateFieldPath,
-    value: Value,
-) -> Result<(), Box<dyn Error>> {
-    match value {
-        Value::Map(map) if !map.is_empty() => {
-            for (name, value) in map.into_inner() {
-                expand_merge_set_into(out, &path.child(&name)?, value)?;
-            }
-        }
-        other => {
-            if out.insert(path.to_string(), other).is_some() {
-                return Err(format!("merge set produced duplicate field path \"{path}\"").into());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// update / merge set 共通の plan。plain と delete は mask に入るため互いに
-/// overlap してはいけない。transform 同士も targets が曖昧になるため
-/// overlap を拒否する。transform と mask の重なりは仕様 §6 の順序
-/// (delete → plain → transform)を両 backend で適用するため許可し、
-/// emulator 互換の parity テストで結果を確認する。
-pub(crate) fn plan_update_writes(
-    data: &BTreeMap<String, Value>,
-) -> Result<WriteValues, Box<dyn Error>> {
-    let values = split_write_values(data);
-    validate_no_overlapping_paths(
-        values
-            .deletes
-            .iter()
-            .map(String::as_str)
-            .chain(values.plain.keys().map(String::as_str)),
-    )?;
-    validate_no_overlapping_paths(values.transforms.iter().map(|(path, _)| path.as_str()))?;
-    Ok(values)
+    size?;
+    Ok(fields)
 }
 
 /// フィールドパスに沿って `map` に値を挿入する。中間の Map は必要なら作成し、
@@ -368,7 +232,7 @@ pub(crate) fn plan_update_writes(
 /// たどる(#315)。
 pub(crate) fn insert_at_field_path(
     map: &mut BTreeMap<String, Value>,
-    segments: &[&str],
+    segments: &[String],
     value: Value,
 ) -> Result<(), Box<dyn Error>> {
     let Some((last, parents)) = segments.split_last() else {
@@ -376,10 +240,10 @@ pub(crate) fn insert_at_field_path(
     };
     let mut current = map;
     for segment in parents {
-        if !current.contains_key(*segment) {
-            current.insert((*segment).to_string(), Value::from(BTreeMap::new()));
+        if !current.contains_key(segment) {
+            current.insert(segment.clone(), Value::from(BTreeMap::new()));
         }
-        current = match current.get_mut(*segment).expect("just inserted or present") {
+        current = match current.get_mut(segment).expect("just inserted or present") {
             Value::Map(inner) => inner.make_mut(),
             _ => {
                 return Err(
@@ -388,7 +252,7 @@ pub(crate) fn insert_at_field_path(
             }
         };
     }
-    current.insert((*last).to_string(), value);
+    current.insert(last.clone(), value);
     Ok(())
 }
 
@@ -396,16 +260,16 @@ pub(crate) fn insert_at_field_path(
 /// 中間が存在して Map でなければエラー(insert と同じ厳しさ)。
 pub(crate) fn remove_at_field_path(
     map: &mut BTreeMap<String, Value>,
-    segments: &[&str],
+    segments: &[String],
 ) -> Result<(), Box<dyn Error>> {
     let Some((first, rest)) = segments.split_first() else {
         return Err("empty field path".into());
     };
     if rest.is_empty() {
-        map.remove(*first);
+        map.remove(first);
         return Ok(());
     }
-    match map.get_mut(*first) {
+    match map.get_mut(first) {
         None => Ok(()),
         Some(Value::Map(inner)) => remove_at_field_path(inner.make_mut(), rest),
         Some(_) => Err(format!("cannot update field path: field {first:?} is not a map").into()),
@@ -1027,7 +891,7 @@ mod tests {
         // `UpdateFieldPath` は通常 20 セグメントで拒否する。それでも
         // 挿入そのものが再帰でスタックを消費しないことを、検証を経ない
         // 直接呼び出しで確認する(#315)。
-        let segments = vec!["a"; 20_000];
+        let segments = vec!["a".to_string(); 20_000];
         let mut map = BTreeMap::new();
         insert_at_field_path(&mut map, &segments, Value::Int(1)).unwrap();
         // 20,000 段の Map を再帰的な Drop で解放すると、このテストの対象外の
