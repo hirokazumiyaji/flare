@@ -5,17 +5,11 @@ use crate::ast::{Block, CallArg, FuncParam};
 use crate::runtime::error::RuntimeError;
 use crate::value::Value;
 
-/// The fewest and the most arguments of a call.
+/// The fewest and the most arguments of a call, or parameters of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Arity {
     pub min: usize,
     pub max: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BlockPolicy {
-    Forbidden,
-    Required,
 }
 
 /// What a call of a builtin function or of a method may pass.
@@ -24,7 +18,8 @@ pub struct CallContract {
     pub positional: Arity,
     /// The name of the last argument, if a call may pass it by its name.
     pub keyword: Option<&'static str>,
-    pub block: BlockPolicy,
+    /// The parameters of the block, if the call needs one.
+    pub block: Option<Arity>,
 }
 
 impl CallContract {
@@ -32,7 +27,7 @@ impl CallContract {
         Self {
             positional: Arity { min, max },
             keyword: None,
-            block: BlockPolicy::Forbidden,
+            block: None,
         }
     }
 
@@ -51,8 +46,8 @@ impl CallContract {
         self
     }
 
-    pub const fn requiring_block(mut self) -> Self {
-        self.block = BlockPolicy::Required;
+    pub const fn with_block(mut self, min: usize, max: usize) -> Self {
+        self.block = Some(Arity { min, max });
         self
     }
 }
@@ -206,22 +201,18 @@ pub fn validate_call_contract(
     }
 
     match (contract.block, block) {
-        (BlockPolicy::Forbidden, Some(_)) => {
-            Err(RuntimeError::BlockNotAllowed(name.to_string()).into())
+        (None, None) => Ok(()),
+        (None, Some(_)) => Err(RuntimeError::BlockNotAllowed(name.to_string()).into()),
+        (Some(_), None) => Err(RuntimeError::RequiresBlock(name.to_string()).into()),
+        (Some(Arity { min, max }), Some(block)) => {
+            let expected = block.params.len();
+            if max == 0 && expected > 0 {
+                return Err(RuntimeError::BlockTakesNoParameters(name.to_string()).into());
+            }
+            if !(min..=max).contains(&expected) {
+                return Err(RuntimeError::WrongBlockArity { expected, got: max }.into());
+            }
+            validate_unique_params(&block.params, "block")
         }
-        (BlockPolicy::Required, None) => Err(RuntimeError::RequiresBlock(name.to_string()).into()),
-        _ => Ok(()),
-    }
-}
-
-pub fn check_block_arity(block: &Block, yielded: usize) -> Result<(), Box<dyn Error>> {
-    if block.params.len() != yielded {
-        Err(RuntimeError::WrongBlockArity {
-            expected: block.params.len(),
-            got: yielded,
-        }
-        .into())
-    } else {
-        Ok(())
     }
 }

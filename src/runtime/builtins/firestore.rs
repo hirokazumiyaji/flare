@@ -4,7 +4,6 @@ use std::error::Error;
 use crate::ast::Block;
 use crate::domain::staging::{BlockKind, Operation, Staging};
 use crate::firestore::{validate_merge_set_expansion, validate_write_data, WriteOp};
-use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::{
     backend_err, expect_doc_path, expect_map, expect_string, validate_collection_group_id,
@@ -128,13 +127,8 @@ pub fn builtin_batch(
     _kwargs: BTreeMap<String, Value>,
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let Some(stmts) = block else {
-        return Err(RuntimeError::RequiresBlock("batch".to_string()).into());
-    };
-    if !stmts.params.is_empty() {
-        return Err(RuntimeError::BlockTakesNoParameters("batch".to_string()).into());
-    }
-    let (flow, writes) = rt.run_staged_block(BlockKind::Batch, &stmts.body)?;
+    let block = block.expect("the contract requires a block");
+    let (flow, writes) = rt.run_staged_block(BlockKind::Batch, &block.body)?;
     rt.services.firestore.apply(writes).map_err(backend_err)?;
     Ok(flow)
 }
@@ -155,12 +149,7 @@ pub fn builtin_transaction(
     _kwargs: BTreeMap<String, Value>,
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let Some(stmts) = block else {
-        return Err(RuntimeError::RequiresBlock("transaction".to_string()).into());
-    };
-    if !stmts.params.is_empty() {
-        return Err(RuntimeError::BlockTakesNoParameters("transaction".to_string()).into());
-    }
+    let block = block.expect("the contract requires a block");
     // An earlier block may have failed to roll back.
     rt.roll_back_open_transaction();
     rt.check_wall_clock()?;
@@ -170,7 +159,7 @@ pub fn builtin_transaction(
         .map_err(backend_err)?;
     let guard = RollbackGuard(rt);
     let rt = &mut *guard.0;
-    let (flow, writes) = rt.run_staged_block(BlockKind::Transaction, &stmts.body)?;
+    let (flow, writes) = rt.run_staged_block(BlockKind::Transaction, &block.body)?;
     rt.services
         .firestore
         .commit_transaction(writes)

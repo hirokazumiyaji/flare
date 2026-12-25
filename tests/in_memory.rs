@@ -4890,12 +4890,12 @@ test_times_collect()
     // block arity check (> 1 params rejected)
     let err = run_script("3.times { |a, b| a }").unwrap_err();
     assert!(
-        format!("{err}").contains("block expects 0 or 1 argument(s), got 2"),
+        format!("{err}").contains("block expects 2 argument(s), got 1"),
         "{err}"
     );
     let err = run_script("0.times { |a, b| a }").unwrap_err();
     assert!(
-        format!("{err}").contains("block expects 0 or 1 argument(s), got 2"),
+        format!("{err}").contains("block expects 2 argument(s), got 1"),
         "{err}"
     );
 

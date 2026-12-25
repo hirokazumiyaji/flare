@@ -268,6 +268,34 @@ receiver().len(x: argument(), x: argument())
 }
 
 #[test]
+fn a_block_that_does_not_fit_is_refused_before_the_arguments_are_evaluated() {
+    let mut runtime = Runtime::from_services(Services::in_memory());
+    for (call, expected) in [
+        ("[1, 2].reduce(argument()) { |sum| sum }", "got 2"),
+        ("[1, 2].reduce(argument())", "requires { ... } block"),
+        (
+            "[1, 2].slice(argument(), 1) { |n| n }",
+            "does not take a block",
+        ),
+        (
+            "batch { |b| argument() }",
+            "batch block does not take parameters",
+        ),
+        (
+            "Firestore.transaction { |tx| argument() }",
+            "does not take parameters",
+        ),
+    ] {
+        let script =
+            format!("fn argument() {{ set(\"effects/argument\", {{ran: true}})\n0 }}\n{call}");
+        let err = runtime.run(&script).unwrap_err().to_string();
+        assert!(err.contains(expected), "{call}: {err}");
+        let ran = runtime.run("get(\"effects/argument\")").unwrap();
+        assert_eq!(ran, Value::Nil, "{call}");
+    }
+}
+
+#[test]
 fn execution_context_errors_precede_argument_side_effects() {
     for (block, refusal) in [
         (
