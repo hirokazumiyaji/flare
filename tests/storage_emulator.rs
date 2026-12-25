@@ -5,7 +5,15 @@
 //! cover the same REST contract with a fake transport when Firebase CLI is
 //! unavailable.
 
+use std::cell::RefCell;
+use std::error::Error;
+
+use flare::storage::{InMemoryStorage, Storage, StorageMetadata};
 use flare::{run_script_with_storage, StorageEmulator, Value};
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::sample::select;
+use proptest::test_runner::{Config, TestRunner};
 
 fn emulator() -> Option<StorageEmulator> {
     match StorageEmulator::try_from_env() {
@@ -54,23 +62,57 @@ meta = storage_metadata("{path}")
     );
 }
 
+/// `src/storage/memory.rs` tests what the in-memory backend does.
 #[test]
-fn storage_emulator_delete_then_not_found() {
-    let Some(storage) = emulator() else {
+fn storage_emulator_agrees_with_in_memory() {
+    let Some(emulator) = emulator() else {
         eprintln!("skip: FIREBASE_STORAGE_EMULATOR_HOST is not set");
         return;
     };
-    let path = format!("flare-tests/{}", unique("delete"));
-    let script = format!(
-        r#"
-storage_upload("{path}", bytes([1, 2, 3]), content_type: "application/octet-stream")
-storage_delete("{path}")
-storage_download("{path}")
-"#
-    );
-    let err = run_script_with_storage(&script, storage).unwrap_err();
-    assert!(
-        format!("{err}").contains("storage object not found"),
-        "{err}"
-    );
+    let emulator = RefCell::new(emulator);
+    // The emulator decodes a name in the URL twice, so there is no `%` here.
+    let name = "[a-zA-Z0-9 ._~!$&'()*+,;=:@?#\\[\\]\"<>\\\\^`{|}é日😀-]{1,6}";
+    let path = vec(name, 1..4).prop_map(|names| names.join("/"));
+    let kinds = [
+        "text/plain",
+        "image/PNG",
+        "a/b; c=\"d\"",
+        "application/x-www-form-urlencoded",
+    ];
+    let data = prop_oneof![
+        vec(any::<u8>(), 0..20),
+        (vec(any::<u8>(), 1), 0..40_000usize).prop_map(|(byte, n)| byte.repeat(n)),
+    ];
+    let upload = (data, select(kinds.to_vec())).prop_map(Some);
+    let calls = vec(prop_oneof![2 => upload, 1 => Just(None)], 1..5);
+    let outcome = TestRunner::new(Config::with_cases(100)).run(&(path, calls), |(path, calls)| {
+        let path = format!("{}/{path}", unique("agree")).parse().unwrap();
+        let mut memory = InMemoryStorage::default();
+        for call in calls {
+            let run = |storage: &mut dyn Storage| {
+                let known = |metadata: StorageMetadata| StorageMetadata {
+                    name: metadata.name,
+                    content_type: metadata.content_type,
+                    size: metadata.size,
+                    metageneration: metadata.metageneration,
+                    ..StorageMetadata::default()
+                };
+                let text = |error: Box<dyn Error>| error.to_string();
+                let changed = match &call {
+                    Some((data, kind)) => storage.upload(&path, data, kind).map(known),
+                    None => storage.delete(&path).map(|()| StorageMetadata::default()),
+                };
+                let metadata = storage.metadata(&path).map(known);
+                let data = storage.download(&path);
+                (
+                    changed.map_err(text),
+                    metadata.map_err(text),
+                    data.map_err(text),
+                )
+            };
+            prop_assert_eq!(run(&mut memory), run(&mut *emulator.borrow_mut()));
+        }
+        Ok(())
+    });
+    outcome.unwrap_or_else(|failure| panic!("{failure}"));
 }
