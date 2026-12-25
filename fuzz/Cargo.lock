@@ -112,6 +112,7 @@ name = "flare"
 version = "0.1.0"
 dependencies = [
  "csv",
+ "csv-core",
  "rustyline",
  "serde",
  "serde_json",

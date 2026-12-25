@@ -1517,19 +1517,21 @@ YAML.generate(data)
     let err =
         run_script_with_services_and_limits(&script_csv_parse, Services::in_memory(), node_limits)
             .unwrap_err();
-    assert!(err.to_string().contains("max value nodes (5)"));
+    assert!(err
+        .to_string()
+        .contains("value node limit exceeded (max 5)"));
 
-    // CSV parse with only headers exceeding max_value_nodes (no data rows)
+    // Without data rows the result is `[]`, however long the header is.
     let header_node_limits = RuntimeLimits::default().with_max_value_nodes(3);
     let csv_headers_only = "col1,col2,col3,col4,col5\n";
     let script_headers = format!("CSV.parse(\"{csv_headers_only}\", headers: true)");
-    let err = run_script_with_services_and_limits(
+    let out = run_script_with_services_and_limits(
         &script_headers,
         Services::in_memory(),
         header_node_limits,
     )
-    .unwrap_err();
-    assert!(err.to_string().contains("max value nodes (3)"));
+    .unwrap();
+    assert_eq!(out, Value::Array(Vec::new()));
 
     // JSON parse exceeding max_value_depth during decoding
     let depth_limits = RuntimeLimits::default().with_max_value_depth(2);
@@ -1713,6 +1715,97 @@ fn file_read_refuses_a_fifo_without_blocking() {
         msg.contains(&fifo) && msg.contains("FIFO"),
         "error must be positioned and name the FIFO: {msg}"
     );
+}
+
+fn csv_parse_with(limits: RuntimeLimits, text: &str, headers: bool) -> Result<Value, String> {
+    let text = serde_json::to_string(text).unwrap();
+    let script = format!("CSV.parse({text}, headers: {headers})");
+    run_script_with_services_and_limits(&script, Services::in_memory(), limits)
+        .map_err(|error| error.to_string())
+}
+
+/// #552: the limit has to stop the parser inside the record. If it read the
+/// record to its end first, it would complain about the number of fields.
+#[test]
+fn csv_parse_stops_in_the_middle_of_a_record() {
+    let text = format!("a\n{}", ",".repeat(1000));
+    for headers in [false, true] {
+        let limits = RuntimeLimits::default().with_max_value_nodes(16);
+        let error = csv_parse_with(limits, &text, headers).unwrap_err();
+        assert!(
+            error.contains("value node limit exceeded (max 16)"),
+            "{error}"
+        );
+        let limits = RuntimeLimits::default().with_max_value_bytes(4_000);
+        let wide = format!("a\n{}", "bcdefghi,".repeat(1000));
+        let error = csv_parse_with(limits.with_max_string_bytes(20_000), &wide, headers);
+        let error = error.unwrap_err();
+        assert!(error.contains("value byte limit exceeded"), "{error}");
+    }
+}
+
+#[test]
+fn csv_parse_reports_where_a_record_has_the_wrong_width() {
+    for (text, message) in [
+        (
+            "a,b\n1,2,3\n",
+            "record 2 (line 2): expected 2 fields, found 3",
+        ),
+        (
+            "a,b,c\n1,2\n",
+            "record 2 (line 2): expected 3 fields, found 2",
+        ),
+        (
+            "a,b\r\n1,2\r\n3\r\n",
+            "record 3 (line 3): expected 2 fields, found 1",
+        ),
+        (
+            "a,b\n\n\n1\n",
+            "record 2 (line 4): expected 2 fields, found 1",
+        ),
+        (
+            "a,\"x\ny\"\n1",
+            "record 2 (line 3): expected 2 fields, found 1",
+        ),
+    ] {
+        for headers in [false, true] {
+            let error = csv_parse_with(RuntimeLimits::default(), text, headers).unwrap_err();
+            assert!(error.contains(message), "{text:?}: {error}");
+        }
+    }
+    let out = run_script(r#"try { CSV.parse("a,b\n1") } rescue |e| { e.kind }"#).unwrap();
+    assert_eq!(out, Value::Str("Runtime".to_string()));
+}
+
+proptest::proptest! {
+    /// The `csv` crate is the reference for everything but the limits.
+    #[test]
+    fn csv_parse_agrees_with_the_csv_crate(
+        text in r#"[a\u3042,"\n\r]{0,16}"#,
+        headers in proptest::bool::ANY,
+    ) {
+        let records: Result<Vec<Vec<String>>, _> = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .from_reader(text.as_bytes())
+            .into_deserialize()
+            .collect();
+        let strings = |record: Vec<String>| record.into_iter().map(Value::Str);
+        let expected = records.ok().and_then(|records| {
+            let mut records = records.into_iter();
+            if !headers {
+                return Some(records.map(|r| Value::Array(strings(r).collect())).collect());
+            }
+            let names = records.next().unwrap_or_default();
+            let distinct: std::collections::BTreeSet<_> = names.iter().collect();
+            (distinct.len() == names.len()).then(|| {
+                records
+                    .map(|r| Value::Map(names.iter().cloned().zip(strings(r)).collect()))
+                    .collect()
+            })
+        });
+        let actual = csv_parse_with(RuntimeLimits::default(), &text, headers).ok();
+        proptest::prop_assert_eq!(actual, expected.map(Value::Array));
+    }
 }
 
 #[cfg(unix)]
