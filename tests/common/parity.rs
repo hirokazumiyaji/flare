@@ -156,6 +156,7 @@ set("{collection}/r6", {{other: 1}})
     (script, expected)
 }
 
+/// As in Firestore, only `==` finds `nil`, in a field or in an array.
 fn membership_null_and_empty_array_queries() -> (String, Value) {
     let run = unique("qparity");
     let script = format!(
@@ -165,6 +166,7 @@ set("users/{run}/rows/n3", {{v: "1", tags: []}})
 set("users/{run}/rows/n4", {{tags: [2]}})
 set("users/{run}/rows/n5", {{v: 2, tags: [1, 2]}})
 [
+  col("users/{run}/rows").where("v", "==", nil).get().len(),
   col("users/{run}/rows").where("v", "!=", nil).get().len(),
   col("users/{run}/rows").where("v", "!=", 1).get().len(),
   col("users/{run}/rows").where("v", "not-in", [1]).get().len(),
@@ -181,17 +183,18 @@ set("users/{run}/rows/n5", {{v: 2, tags: [1, 2]}})
 ]"#
     );
     let expected = Value::from(vec![
-        Value::Int(3),
-        Value::Int(3),
-        Value::Int(3),
         Value::Int(1),
-        Value::Int(4),
-        Value::Int(0),
+        Value::Int(3),
         Value::Int(2),
         Value::Int(2),
         Value::Int(0),
+        Value::Int(3),
         Value::Int(0),
-        Value::Int(2),
+        Value::Int(0),
+        Value::Int(0),
+        Value::Int(0),
+        Value::Int(0),
+        Value::Int(1),
         Value::Int(1),
         Value::Int(1),
     ]);

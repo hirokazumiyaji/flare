@@ -27,8 +27,8 @@ use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, QuerySource, Times
 
 use limits::{
     MAX_DOCUMENT_PATH_ELEMENTS, MAX_ENTITY_BYTES, MAX_FIELD_NAME_BYTES, MAX_FIELD_PATH_BYTES,
-    MAX_MAP_NESTING_LEVELS, MAX_QUERY_STRING_BYTES, MAX_TIMESTAMP_SECONDS, MAX_VALUE_BYTES,
-    MIN_TIMESTAMP_SECONDS,
+    MAX_IN_FILTER_VALUES, MAX_MAP_NESTING_LEVELS, MAX_NOT_IN_FILTER_VALUES, MAX_QUERY_STRING_BYTES,
+    MAX_TIMESTAMP_SECONDS, MAX_VALUE_BYTES, MIN_TIMESTAMP_SECONDS,
 };
 use plan::Transform;
 
@@ -707,7 +707,8 @@ fn invalid_query_field_path(path: &str, reason: &str) -> Box<dyn Error> {
 /// 両バックエンドが呼び、同じエラーを同じメッセージで返す。
 /// - 文字列フィルタ値は 1,500 UTF-8 バイト未満(Firestore 準拠。Map / Array
 ///   の中にネストされた文字列も含めて再帰的に検証する)
-/// - `in` / `not-in` / `array_contains_any` の値は Array で要素は最大 10 個
+/// - `in` / `array_contains_any` の値は Array で要素は最大 30 個、`not-in` は
+///   最大 10 個
 pub(crate) fn validate_query_filters(filters: &[QueryFilter]) -> Result<(), Box<dyn Error>> {
     for f in filters {
         validate_query_filter(&f.field, f.op, &f.value)?;
@@ -737,21 +738,17 @@ pub(crate) fn validate_query_filter(
     } else {
         check_query_value_size(field, value)?;
     }
-    match op {
-        QueryOp::In | QueryOp::NotIn | QueryOp::ArrayContainsAny => {
-            let op_name = match op {
-                QueryOp::In => "in",
-                QueryOp::NotIn => "not-in",
-                _ => "array_contains_any",
-            };
-            let Value::Array(items) = value else {
-                return Err(format!("{op_name} filter requires an array value").into());
-            };
-            if items.len() > 10 {
-                return Err(format!("{op_name} filters support at most 10 elements").into());
-            }
-        }
-        _ => {}
+    let (op_name, max) = match op {
+        QueryOp::In => ("in", MAX_IN_FILTER_VALUES),
+        QueryOp::ArrayContainsAny => ("array_contains_any", MAX_IN_FILTER_VALUES),
+        QueryOp::NotIn => ("not-in", MAX_NOT_IN_FILTER_VALUES),
+        _ => return Ok(()),
+    };
+    let Value::Array(items) = value else {
+        return Err(format!("{op_name} filter requires an array value").into());
+    };
+    if items.len() > max {
+        return Err(format!("{op_name} filters support at most {max} elements").into());
     }
     Ok(())
 }
@@ -1194,8 +1191,8 @@ pub(crate) fn bounded_count_result(count: i64, max_results: usize) -> Result<i64
 
 /// A query after its parts have been checked. Every query method starts with
 /// one, so all of them refuse the same queries and select the same documents:
-/// the rules of the server are not used, they differ for `null`, for values of
-/// different types, and for values that Flare cannot represent.
+/// the rules of the server are not used, they differ for values of different
+/// types and for values that Flare cannot represent.
 pub(crate) struct PreparedQuery<'a> {
     query: &'a QueryRef,
     filters: Vec<PreparedFilter>,
@@ -1223,7 +1220,8 @@ impl PreparedFilter {
     }
 
     /// Whether the filter selects a document with this `value` in the field.
-    /// No filter selects a document without the field.
+    /// No filter selects a document without the field, and only `==` finds
+    /// `nil`, as in Firestore.
     fn selects(&self, value: &Value) -> bool {
         fn items(value: &Value) -> &[Value] {
             match value {
@@ -1232,6 +1230,9 @@ impl PreparedFilter {
             }
         }
         let operand = &self.operand;
+        if *value == Value::Nil {
+            return matches!(self.op, QueryOp::Eq) && *operand == Value::Nil;
+        }
         let compares =
             |accept: fn(Ordering) -> bool| value.cmp_for_where(operand).is_some_and(accept);
         match self.op {
@@ -1245,10 +1246,10 @@ impl PreparedFilter {
             QueryOp::NotIn => !items(operand)
                 .iter()
                 .any(|item| item == value || *item == Value::Nil),
-            QueryOp::ArrayContains => items(value).contains(operand),
+            QueryOp::ArrayContains => *operand != Value::Nil && items(value).contains(operand),
             QueryOp::ArrayContainsAny => items(value)
                 .iter()
-                .any(|item| items(operand).contains(item)),
+                .any(|item| *item != Value::Nil && items(operand).contains(item)),
         }
     }
 }
