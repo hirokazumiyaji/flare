@@ -147,9 +147,7 @@ impl StorageMetadata {
 }
 
 fn optional_string_value(value: Option<&str>) -> Value {
-    value
-        .map(|value| Value::Str(value.to_string()))
-        .unwrap_or(Value::Nil)
+    value.map(Value::from).unwrap_or(Value::Nil)
 }
 
 /// Script numbers are i64. A Storage object can theoretically be larger than

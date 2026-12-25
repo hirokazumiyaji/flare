@@ -81,7 +81,7 @@ pub fn builtin_file_read(
         .read(path, max_bytes)
         .map_err(promote_resource_limit)?;
     let val = match String::from_utf8(data) {
-        Ok(s) => Value::Str(s),
+        Ok(s) => Value::from(s),
         Err(e) => Value::Bytes(e.into_bytes()),
     };
     validate_value_budget(rt, &val)?;

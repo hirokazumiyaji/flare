@@ -1100,7 +1100,7 @@ fn string_size_budget_enforces_limit_on_concat_and_interpolation() {
 
     // Concat within limit
     let out = rt.run("\"hello\" + \"!\"").unwrap();
-    assert_eq!(out, Value::Str("hello!".to_string()));
+    assert_eq!(out, Value::from("hello!"));
 
     // Interpolation exceeding limit
     let err = rt.run("x = \"world\"\n\"hello #{x}!\"").unwrap_err();
@@ -1193,7 +1193,7 @@ fn join_checks_result_size_before_allocating() {
 
     // The same values without the separator stay within the budget.
     let out = rt.run("[\"12345\", \"67890\"].join(\"\")").unwrap();
-    assert_eq!(out, Value::Str("1234567890".to_string()));
+    assert_eq!(out, Value::from("1234567890"));
 
     // Every element fits the 20 KB budget, but their joined sum does not.
     let src = format!(
@@ -1233,7 +1233,7 @@ fn split_checks_node_budget_before_allocating() {
     let out = rt.run("\"a,a,a,a,a,a,a,a,a,a\".split(\",\")").unwrap();
     assert_eq!(
         out,
-        Value::Array((0..10).map(|_| Value::Str("a".to_string())).collect())
+        Value::Array((0..10).map(|_| Value::from("a")).collect())
     );
 }
 
@@ -1259,50 +1259,50 @@ fn string_method_edges_close_to_the_string_budget_are_unchanged() {
     assert_eq!(rt.run("\"\".split(\"\")").unwrap(), Value::from(vec![]));
     assert_eq!(
         rt.run("\"\".split(\",\")").unwrap(),
-        Value::from(vec![Value::Str(String::new())])
+        Value::from(vec![Value::from(String::new())])
     );
     assert_eq!(
         rt.run("\",a,\".split(\",\")").unwrap(),
         Value::from(vec![
-            Value::Str(String::new()),
-            Value::Str("a".to_string()),
-            Value::Str(String::new()),
+            Value::from(String::new()),
+            Value::from("a"),
+            Value::from(String::new()),
         ])
     );
 
     // `join` edges: omitted and empty separators, an empty array, and a
     // result exactly at the limit.
+    assert_eq!(rt.run("[\"a\", \"b\"].join()").unwrap(), Value::from("ab"));
     assert_eq!(
-        rt.run("[\"a\", \"b\"].join()").unwrap(),
-        Value::Str("ab".to_string())
+        rt.run("[].join(\",\")").unwrap(),
+        Value::from(String::new())
     );
-    assert_eq!(rt.run("[].join(\",\")").unwrap(), Value::Str(String::new()));
     assert_eq!(
         rt.run("[1, 2, 3].join(\"-\")").unwrap(),
-        Value::Str("1-2-3".to_string())
+        Value::from("1-2-3")
     );
     assert_eq!(
         rt.run("[\"\", \"\"].join(\",\")").unwrap(),
-        Value::Str(",".to_string())
+        Value::from(",")
     );
 
     // `replace` edges: shorter replacements shrink, an empty pattern inserts
     // at every char boundary, and a result exactly at the limit is allowed.
     assert_eq!(
         rt.run(r#""banana".replace("a", "o")"#).unwrap(),
-        Value::Str("bonono".to_string())
+        Value::from("bonono")
     );
     assert_eq!(
         rt.run(r#""abc".replace("", "-")"#).unwrap(),
-        Value::Str("-a-b-c-".to_string())
+        Value::from("-a-b-c-")
     );
     assert_eq!(
         rt.run(r#""aaaaaaaaaa".replace("aa", "")"#).unwrap(),
-        Value::Str(String::new())
+        Value::from(String::new())
     );
     assert_eq!(
         rt.run(r#""aaaaa".replace("a", "aa")"#).unwrap(),
-        Value::Str("a".repeat(10))
+        Value::from("a".repeat(10))
     );
 }
 
@@ -1314,7 +1314,7 @@ fn replace_result_within_string_budget_is_unchanged() {
     );
     let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(256));
     let out = rt.run(&src).unwrap();
-    assert_eq!(out, Value::Str("b".repeat(256)));
+    assert_eq!(out, Value::from("b".repeat(256)));
 }
 
 #[test]
@@ -1347,7 +1347,7 @@ fn bytes_size_budget_enforces_limit_on_bytes_and_storage() {
 fn validate_value_limits_with_sizes_checks_bounds() {
     use flare::validate_value_limits_with_sizes;
 
-    let leaf_str = Value::Str("hello world".to_string());
+    let leaf_str = Value::from("hello world");
     assert!(validate_value_limits_with_sizes(&leaf_str, None, None, Some(5), None).is_err());
     assert!(validate_value_limits_with_sizes(&leaf_str, None, None, Some(20), None).is_ok());
 
@@ -1355,7 +1355,7 @@ fn validate_value_limits_with_sizes_checks_bounds() {
     assert!(validate_value_limits_with_sizes(&leaf_bytes, None, None, None, Some(5)).is_err());
     assert!(validate_value_limits_with_sizes(&leaf_bytes, None, None, None, Some(20)).is_ok());
 
-    let nested = Value::from(vec![Value::Str("toolarge".to_string())]);
+    let nested = Value::from(vec![Value::from("toolarge")]);
     assert!(validate_value_limits_with_sizes(&nested, None, None, Some(4), None).is_err());
 }
 
@@ -1503,11 +1503,7 @@ fn small_sorts_keep_their_ordering() {
         .unwrap();
     assert_eq!(
         out,
-        Value::from(vec![
-            Value::Str("c".to_string()),
-            Value::Str("a".to_string()),
-            Value::Str("b".to_string()),
-        ])
+        Value::from(vec![Value::from("c"), Value::from("a"), Value::from("b"),])
     );
 }
 #[test]
@@ -1526,9 +1522,9 @@ fn default_value_byte_budget_is_finite_and_covers_one_max_payload() {
 #[test]
 fn value_bytes_counts_strings_bytes_and_map_keys() {
     let mut map = std::collections::BTreeMap::new();
-    map.insert("key".to_string(), Value::Str("value".to_string()));
+    map.insert("key".to_string(), Value::from("value"));
     let value = Value::from(vec![
-        Value::Str("abc".to_string()),
+        Value::from("abc"),
         Value::Bytes(vec![0; 4]),
         Value::from(map),
         Value::Int(1),
@@ -1547,7 +1543,7 @@ fn value_bytes_counts_strings_bytes_and_map_keys() {
 fn validate_value_limits_with_bytes_enforces_the_aggregate_budget() {
     use flare::validate_value_limits_with_bytes;
 
-    let nested = Value::from(vec![Value::Str("toolarge".to_string())]);
+    let nested = Value::from(vec![Value::from("toolarge")]);
     assert!(validate_value_limits_with_bytes(&nested, None, None, None, None, Some(8)).is_ok());
     assert!(validate_value_limits_with_bytes(&nested, None, None, None, None, Some(7)).is_err());
 
@@ -1619,12 +1615,12 @@ fn normal_arrays_and_maps_still_fit_the_value_byte_budget() {
     let src = "b = range(1, 8).reduce(\"a\") { |acc, i| acc + acc }\n\
                [b, b, {name: \"flare\", tags: [\"a\", b]}]";
     let out = rt.run(src).unwrap();
-    let b = Value::Str("a".repeat(128));
+    let b = Value::from("a".repeat(128));
     let mut map = std::collections::BTreeMap::new();
-    map.insert("name".to_string(), Value::Str("flare".to_string()));
+    map.insert("name".to_string(), Value::from("flare"));
     map.insert(
         "tags".to_string(),
-        Value::from(vec![Value::Str("a".to_string()), b.clone()]),
+        Value::from(vec![Value::from("a"), b.clone()]),
     );
     assert_eq!(out, Value::from(vec![b.clone(), b, Value::from(map)]));
 }
@@ -1903,7 +1899,7 @@ fn live_binding_nodes_cover_default_parameters_and_release_on_scope_drop() {
 
     // A block local holding a 15,000-node array is released each iteration.
     let src = "3.times { |_| xs = range(0, 14999) }\n\"ok\"";
-    assert_eq!(rt.run(src).unwrap(), Value::Str("ok".to_string()));
+    assert_eq!(rt.run(src).unwrap(), Value::from("ok"));
 }
 
 #[test]
@@ -1916,7 +1912,7 @@ fn staged_block_scopes_release_live_binding_bytes_and_nodes() {
     let literal = "y".repeat(40);
     for block in ["batch", "transaction"] {
         let src = format!("5.times {{ |_| {block} {{ b = \"{literal}\" }} }}\n\"{block} ok\"");
-        assert_eq!(rt.run(&src).unwrap(), Value::Str(format!("{block} ok")));
+        assert_eq!(rt.run(&src).unwrap(), Value::from(format!("{block} ok")));
     }
 
     // Node charges are also released for batch and transaction success/error
@@ -2330,7 +2326,7 @@ fn a_seeded_backend_over_the_ceiling_can_shrink() {
     for path in ["a/1", "a/2"] {
         fs.apply(vec![WriteOp::Set {
             path: path.into(),
-            data: [("x".to_string(), Value::Str("a".repeat(20)))].into(),
+            data: [("x".to_string(), Value::from("a".repeat(20)))].into(),
             merge: false,
         }])
         .unwrap();

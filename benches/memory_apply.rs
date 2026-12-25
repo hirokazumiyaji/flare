@@ -22,7 +22,7 @@ fn seed_unrelated(
     let mut writes: Vec<WriteOp> = (0..DOCUMENT_COUNT)
         .map(|index| WriteOp::Set {
             path: format!("items/{index:05}"),
-            data: BTreeMap::from([("payload".to_string(), Value::Str(payload.clone()))]),
+            data: BTreeMap::from([("payload".to_string(), Value::from(payload.clone()))]),
             merge: false,
         })
         .collect();

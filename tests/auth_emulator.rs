@@ -71,7 +71,7 @@ fn emulator_sign_up_sign_in_and_sign_out() {
     // current_user reflects the session, and sign-out clears it.
     assert_eq!(
         runtime.run("auth_current_user()[\"email\"]").unwrap(),
-        flare::Value::Str(email.clone())
+        flare::Value::from(email.clone())
     );
     runtime.run("auth_sign_out()").unwrap();
     assert_eq!(
@@ -85,7 +85,7 @@ fn emulator_sign_up_sign_in_and_sign_out() {
         .expect("sign-in should succeed after sign-up");
     assert_eq!(
         runtime.run("auth_current_user()[\"email\"]").unwrap(),
-        flare::Value::Str(email)
+        flare::Value::from(email)
     );
 }
 
@@ -175,7 +175,7 @@ fn emulator_firestore_script_is_unaffected_by_auth() {
         auth,
     )
     .unwrap();
-    assert_eq!(out, flare::Value::Str("alice".to_string()));
+    assert_eq!(out, flare::Value::from("alice"));
 }
 
 // ---------------------------------------------------------------------------

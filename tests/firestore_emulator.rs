@@ -181,7 +181,7 @@ fn firestore_global_functions_with_emulator() {
     let doc_path = format!("{}/smoke", test_collection("global_functions"));
     let script = format!("set(doc(\"{doc_path}\"), {{value: \"ok\"}})\nget(\"{doc_path}\")");
     let out = run_script_with_firestore(&script, fs).unwrap();
-    assert_eq!(out, map! {"value" => Value::Str("ok".to_string())});
+    assert_eq!(out, map! {"value" => Value::from("ok")});
 }
 
 #[test]
@@ -211,15 +211,15 @@ set("{b}", {{n: 2}})
         panic!("expected array");
     };
     assert_eq!(rows.len(), 5);
-    assert_eq!(rows[0], Value::from(vec![Value::Str(a.clone())]));
-    assert_eq!(rows[1], Value::from(vec![Value::Str(b.clone())]));
+    assert_eq!(rows[0], Value::from(vec![Value::from(a.clone())]));
+    assert_eq!(rows[1], Value::from(vec![Value::from(b.clone())]));
     assert_eq!(
         rows[2],
-        Value::from(vec![Value::Str(a.clone()), Value::Str(b.clone())])
+        Value::from(vec![Value::from(a.clone()), Value::from(b.clone())])
     );
     // `>` / `<=` on `__name__` compare relative paths lexicographically (#406).
-    assert_eq!(rows[3], Value::from(vec![Value::Str(b)]));
-    assert_eq!(rows[4], Value::from(vec![Value::Str(a)]));
+    assert_eq!(rows[3], Value::from(vec![Value::from(b)]));
+    assert_eq!(rows[4], Value::from(vec![Value::from(a)]));
 }
 
 #[test]
@@ -279,7 +279,7 @@ col("{collection}").where("age", ">=", 20).limit(2).get()"#
         };
         assert_eq!(
             m.get("__name__"),
-            Some(&Value::Str(format!("{collection}/{suffix}")))
+            Some(&Value::from(format!("{collection}/{suffix}")))
         );
     }
 }
@@ -313,12 +313,12 @@ set("{two}", {{"a-b": 9, "a.b": 8, profile: {{age: 1}}}})
         &script,
         fs,
         Value::from(vec![
-            Value::Str(one.clone()),
-            Value::Str(one.clone()),
-            Value::Str(one.clone()),
+            Value::from(one.clone()),
+            Value::from(one.clone()),
+            Value::from(one.clone()),
             Value::Int(1),
             Value::Int(1),
-            Value::Str(one),
+            Value::from(one),
         ]),
     );
 }
@@ -652,7 +652,7 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
         filters: vec![QueryFilter {
             field: "tags".to_string(),
             op: QueryOp::ArrayContains,
-            value: Value::Str("z".to_string()),
+            value: Value::from("z"),
         }],
         order_by: vec![],
         offset: None,
@@ -677,7 +677,7 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
         RuntimeLimits::unlimited(),
     )
     .unwrap();
-    let expected = Value::from(vec![Value::Str(expected_name.clone())]);
+    let expected = Value::from(vec![Value::from(expected_name.clone())]);
     assert_eq!(bounded, expected);
     assert_eq!(unlimited, expected);
 
@@ -686,7 +686,7 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
         filters: vec![QueryFilter {
             field: "kind".to_string(),
             op: QueryOp::Eq,
-            value: Value::Str("match".to_string()),
+            value: Value::from("match"),
         }],
         order_by: vec![],
         offset: None,
@@ -1027,9 +1027,9 @@ rows = col("files/{run}/docs").where("payload", "==", bytes([0, 255])).get()
             map! {"checksum" => Value::Bytes(vec![1, 2])},
             Value::Int(1),
             Value::from(vec![
-                Value::Str(format!("files/{run}/docs/a")),
-                Value::Str(format!("files/{run}/docs/c")),
-                Value::Str(format!("files/{run}/docs/b")),
+                Value::from(format!("files/{run}/docs/a")),
+                Value::from(format!("files/{run}/docs/c")),
+                Value::from(format!("files/{run}/docs/b")),
             ]),
         ])
     );
@@ -1438,7 +1438,7 @@ set("{collection}/missing", {{other: 1}})"#,
         let rows = if suffix.is_empty() {
             Vec::new()
         } else {
-            vec![Value::Str(format!("{collection}/{suffix}"))]
+            vec![Value::from(format!("{collection}/{suffix}"))]
         };
         expected.push(Value::from(rows));
     }
@@ -1491,7 +1491,7 @@ get("{path}")"#
         fs,
         map! {
             "profile" => map! {
-                "name" => Value::Str("b".to_string()),
+                "name" => Value::from("b"),
                 "age" => Value::Int(2)
             },
             "n" => Value::Int(5)
@@ -1981,7 +1981,7 @@ fn emulator_delete_field_and_increment_match_in_memory() {
         &script,
         fs,
         map! {
-            "name" => Value::Str("a".to_string()),
+            "name" => Value::from("a"),
             "visits" => Value::Int(15)
         },
     );
@@ -2064,8 +2064,8 @@ set("{collection}/d3", {{n: 1}})
             Value::Int(2),
             Value::Int(2),
             Value::from(vec![
-                Value::Str(format!("{collection}/d2")),
-                Value::Str(format!("{collection}/d3")),
+                Value::from(format!("{collection}/d2")),
+                Value::from(format!("{collection}/d3")),
             ]),
         ])
     );
@@ -2108,12 +2108,12 @@ r = col("{collection}").where("kind", "==", "match").where("active", ">", false)
     let expected = Value::from(vec![
         Value::Int(2),
         Value::Int(2),
-        Value::from(vec![Value::Str(format!("{collection}/b"))]),
-        Value::from(vec![Value::Str(format!("{collection}/d"))]),
+        Value::from(vec![Value::from(format!("{collection}/b"))]),
+        Value::from(vec![Value::from(format!("{collection}/d"))]),
         Value::Int(2),
         Value::Int(2),
-        Value::from(vec![Value::Str(format!("{collection}/a"))]),
-        Value::from(vec![Value::Str(format!("{collection}/b"))]),
+        Value::from(vec![Value::from(format!("{collection}/a"))]),
+        Value::from(vec![Value::from(format!("{collection}/b"))]),
         Value::Int(2),
         Value::Int(2),
     ]);
@@ -2204,7 +2204,7 @@ set("users/{run}/rows/other", {{kind: "skip", payload: "{payload}"}})
         Value::from(vec![
             Value::Int(3),
             Value::from(vec![Value::from(vec![
-                Value::Str(format!("users/{run}/rows/m")),
+                Value::from(format!("users/{run}/rows/m")),
                 Value::Int((32 * 1024) as i64),
             ])]),
         ])
@@ -2456,16 +2456,13 @@ fn emulator_documented_values_and_direct_transforms_remain_writable() {
         panic!("expected document map");
     };
     assert_eq!(fields.get("int"), Some(&Value::Int(1)));
-    assert_eq!(fields.get("str"), Some(&Value::Str("s".to_string())));
+    assert_eq!(fields.get("str"), Some(&Value::from("s")));
     assert_eq!(fields.get("bool"), Some(&Value::Bool(true)));
     assert_eq!(fields.get("nil"), Some(&Value::Nil));
     assert!(matches!(fields.get("ts"), Some(Value::Timestamp(_))));
     assert_eq!(
         fields.get("tags"),
-        Some(&Value::from(vec![
-            Value::Str("a".to_string()),
-            Value::Str("b".to_string())
-        ]))
+        Some(&Value::from(vec![Value::from("a"), Value::from("b")]))
     );
     assert_eq!(fields.get("items"), Some(&Value::from(vec![])));
     assert!(!fields.contains_key("remove_me"));
@@ -2515,7 +2512,7 @@ get("{path}")"#
         fs,
         map! {
             "n" => Value::Int(5),
-            "tags" => Value::from(vec![Value::Str("b".to_string())]),
+            "tags" => Value::from(vec![Value::from("b")]),
             "removable" => Value::from(vec![]),
         },
     );

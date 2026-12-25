@@ -247,8 +247,8 @@ fn services_sandboxed_blocks_file_io_but_keeps_other_services_available() {
         panic!("expected array result");
     };
     assert_eq!(items[0], Value::Int(1));
-    assert_eq!(items[1], Value::Str("user@example.com".to_string()));
-    assert_eq!(items[2], Value::Str("{\"ok\":true}".to_string()));
+    assert_eq!(items[1], Value::from("user@example.com"));
+    assert_eq!(items[2], Value::from("{\"ok\":true}"));
 }
 
 #[test]

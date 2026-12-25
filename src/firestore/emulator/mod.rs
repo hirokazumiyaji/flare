@@ -1561,7 +1561,7 @@ mod tests {
         query.filters.push(QueryFilter {
             field: "kind".to_string(),
             op: QueryOp::Eq,
-            value: Value::Str("match".to_string()),
+            value: Value::from("match"),
         });
         assert!(can_push_path_page(&query));
 
@@ -1579,14 +1579,14 @@ mod tests {
         query.filters.push(QueryFilter {
             field: "tags".to_string(),
             op: QueryOp::ArrayContains,
-            value: Value::Str("z".to_string()),
+            value: Value::from("z"),
         });
         assert!(!can_push_path_page(&query));
 
         query.filters.push(QueryFilter {
             field: "kind".to_string(),
             op: QueryOp::Eq,
-            value: Value::Str("match".to_string()),
+            value: Value::from("match"),
         });
         assert!(!can_push_path_page(&query));
     }
@@ -1639,7 +1639,7 @@ mod tests {
         assert!(aggregation_covers_filters(&[QueryFilter {
             field: "name".to_string(),
             op: QueryOp::Eq,
-            value: Value::Str("alice".to_string()),
+            value: Value::from("alice"),
         }]));
         assert!(aggregation_covers_filters(&[QueryFilter {
             field: "ts".to_string(),
@@ -1652,7 +1652,7 @@ mod tests {
             QueryFilter {
                 field: "kind".to_string(),
                 op: QueryOp::Eq,
-                value: Value::Str("match".to_string()),
+                value: Value::from("match"),
             },
             QueryFilter {
                 field: "active".to_string(),
@@ -1663,7 +1663,7 @@ mod tests {
         assert!(!aggregation_covers_filters(&[QueryFilter {
             field: "tags".to_string(),
             op: QueryOp::ArrayContains,
-            value: Value::Str("x".to_string()),
+            value: Value::from("x"),
         }]));
         assert!(!aggregation_covers_filters(&[
             QueryFilter {

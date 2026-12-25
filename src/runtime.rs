@@ -472,7 +472,7 @@ pub(crate) fn validate_path(path: &str, collection: bool) -> Result<(), Box<dyn 
 /// バックエンドが page 処理済みの候補に相対パスの `__name__` を付ける。
 pub(crate) fn wrap_doc(path: &str, doc: &BTreeMap<String, Value>) -> Value {
     let mut out = doc.clone();
-    out.insert("__name__".to_string(), Value::Str(path.to_string()));
+    out.insert("__name__".to_string(), Value::from(path));
     Value::from(out)
 }
 
@@ -554,7 +554,7 @@ pub(crate) fn eval_binary(l: Value, op: BinOp, r: Value) -> Result<Value, Box<dy
     Ok(match op {
         BinOp::Add => match (l, r) {
             (Value::Int(a), Value::Int(b)) => int_binop(a, b, |a, b| a.checked_add(b))?,
-            (Value::Str(a), Value::Str(b)) => Value::Str(format!("{a}{b}")),
+            (Value::Str(a), Value::Str(b)) => Value::from(format!("{a}{b}")),
             (Value::Array(mut a), Value::Array(b)) => {
                 a.make_mut().extend(b.iter().cloned());
                 Value::Array(a)

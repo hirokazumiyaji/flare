@@ -19,7 +19,7 @@ fn main() {
             path: format!("items/{index:05}"),
             data: BTreeMap::from([
                 ("active".to_string(), Value::Bool(true)),
-                ("payload".to_string(), Value::Str(payload.clone())),
+                ("payload".to_string(), Value::from(payload.clone())),
             ]),
             merge: false,
         })

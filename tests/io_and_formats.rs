@@ -658,7 +658,7 @@ fn json_parse_treats_number_token_keys_as_user_data() {
     ] {
         let literal = serde_json::to_string(raw).unwrap();
         let out = run_script(&format!("JSON.generate(JSON.parse({literal}))")).unwrap();
-        assert_eq!(out, Value::Str(raw.to_string()));
+        assert_eq!(out, Value::from(raw));
     }
 
     // Numbers at the root and in arrays still decode to `Int`.
@@ -994,10 +994,7 @@ fn csv_generate_formats_scalar_cells_and_rejects_composite_cells() {
     // Array-row branch: Timestamp matches the JSON encoding.
     let script = r#"CSV.generate([[timestamp(1700000000), doc("users/a")]])"#;
     let res = run_script(script).unwrap();
-    assert_eq!(
-        res,
-        Value::Str("2023-11-14T22:13:20+00:00,users/a\n".to_string())
-    );
+    assert_eq!(res, Value::from("2023-11-14T22:13:20+00:00,users/a\n"));
 
     // Map-row branch: same rule for Timestamp / DocRef via the shared cell
     // converter, with Nil / missing keys emitting empty strings.
@@ -1561,7 +1558,7 @@ YAML.generate(data)
     let empty_res =
         run_script_with_services_and_limits(script_empty_csv, Services::in_memory(), limits)
             .unwrap();
-    assert_eq!(empty_res, Value::Str(String::new()));
+    assert_eq!(empty_res, Value::from(String::new()));
 }
 
 /// Streaming visitors charge depth / nodes / bytes while parsing, so a huge
@@ -1774,7 +1771,7 @@ fn csv_parse_reports_where_a_record_has_the_wrong_width() {
         }
     }
     let out = run_script(r#"try { CSV.parse("a,b\n1") } rescue |e| { e.kind }"#).unwrap();
-    assert_eq!(out, Value::Str("Runtime".to_string()));
+    assert_eq!(out, Value::from("Runtime"));
 }
 
 proptest::proptest! {

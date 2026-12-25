@@ -72,12 +72,12 @@ set("{two}", {{"a-b": 9, "a.b": 8, profile: {{age: 1}}}})
 ]"#,
     );
     let expected = Value::from(vec![
-        Value::Str(one.clone()),
-        Value::Str(one.clone()),
-        Value::Str(one.clone()),
+        Value::from(one.clone()),
+        Value::from(one.clone()),
+        Value::from(one.clone()),
         Value::Int(1),
         Value::Int(1),
-        Value::Str(one),
+        Value::from(one),
     ]);
     (script, expected)
 }
@@ -109,7 +109,7 @@ get("{path}")"#
     );
     let expected = map! {
         "profile" => map! {
-            "name" => Value::Str("b".to_string()),
+            "name" => Value::from("b"),
             "age" => Value::Int(2)
         },
         "n" => Value::Int(5)
@@ -152,7 +152,7 @@ pub fn delete_field_and_increment() -> (String, Value) {
         "set(\"{path}\", {{name: \"a\", age: 1, visits: 10}})\nupdate(\"{path}\", {{age: delete_field(), visits: increment(5)}})\nget(\"{path}\")"
     );
     let expected = map! {
-        "name" => Value::Str("a".to_string()),
+        "name" => Value::from("a"),
         "visits" => Value::Int(15)
     };
     (script, expected)

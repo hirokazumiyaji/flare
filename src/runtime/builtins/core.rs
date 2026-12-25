@@ -40,7 +40,7 @@ pub fn builtin_to_s(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = args.first().ok_or("expected 1 argument")?;
-    let res = Value::Str(rt.display(val)?);
+    let res = Value::from(rt.display(val)?);
     rt.check_value(&res)?;
     Ok(ExecFlow::Value(res))
 }
@@ -56,7 +56,7 @@ pub fn builtin_inspect(
     let s = val
         .inspect_bounded(usize::MAX, max)
         .map_err(|limit| BudgetError::new(format!("string size limit exceeded (max {limit})")))?;
-    let res = Value::Str(s);
+    let res = Value::from(s);
     rt.check_value(&res)?;
     Ok(ExecFlow::Value(res))
 }
@@ -68,7 +68,7 @@ pub fn builtin_type_of(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let val = args.first().ok_or("expected 1 argument")?;
-    let res = Value::Str(val.type_name().to_string());
+    let res = Value::from(val.type_name());
     rt.check_value(&res)?;
     Ok(ExecFlow::Value(res))
 }

@@ -206,7 +206,7 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
 
     fn visit_str<E: de::Error>(mut self, v: &str) -> Result<Value, E> {
         self.charge_str(v.len())?;
-        Ok(Value::Str(v.to_string()))
+        Ok(Value::from(v))
     }
 
     fn visit_string<E: de::Error>(mut self, v: String) -> Result<Value, E> {
@@ -218,7 +218,7 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
             return Ok(value);
         }
         self.charge_str(v.len())?;
-        Ok(Value::Str(v))
+        Ok(Value::from(v))
     }
 
     fn visit_none<E: de::Error>(mut self) -> Result<Value, E> {
@@ -559,7 +559,7 @@ pub fn builtin_json_generate(
     result.map_err(map_json_generate_error)?;
     let bytes = writer.into_inner();
     let text = String::from_utf8(bytes).map_err(|e| format!("JSON.generate error: {e}"))?;
-    let result = Value::Str(text);
+    let result = Value::from(text);
     validate_value_budget(rt, &result)?;
     Ok(ExecFlow::Value(result))
 }
@@ -675,7 +675,7 @@ fn parse_csv(text: &str, headers: bool, limits: CostLimits) -> Result<Value, Box
             nodes: 1 + usize::from(row.is_empty()),
             bytes: names.get(row.len()).map_or(0, String::len) + field.len(),
         })?;
-        row.push(Value::Str(field.to_string()));
+        row.push(Value::from(field));
         if !last {
             continue;
         }
@@ -803,7 +803,7 @@ pub fn builtin_csv_generate(
         .map_err(|e| promote_resource_limit(Box::new(e.into_error())))?;
     let bytes = bounded.into_inner();
     let text = String::from_utf8(bytes).map_err(|e| format!("CSV.generate error: {e}"))?;
-    let result = Value::Str(text);
+    let result = Value::from(text);
     validate_value_budget(rt, &result)?;
     Ok(ExecFlow::Value(result))
 }
@@ -894,7 +894,7 @@ pub fn builtin_yaml_generate(
         })?;
     let bytes = writer.into_inner();
     let text = String::from_utf8(bytes).map_err(|e| format!("YAML.generate error: {e}"))?;
-    let result = Value::Str(text);
+    let result = Value::from(text);
     validate_value_budget(rt, &result)?;
     Ok(ExecFlow::Value(result))
 }
@@ -1079,7 +1079,7 @@ mod tests {
     fn a_csv_field_may_be_longer_than_the_initial_buffer() {
         let field = "\u{3042}".repeat(10_000);
         let rows = parse_csv_within(&format!("a,{field}"), false, None, None).unwrap();
-        let row = Value::from(vec![Value::Str("a".into()), Value::Str(field)]);
+        let row = Value::from(vec![Value::Str("a".into()), Value::from(field)]);
         assert_eq!(rows, Value::from(vec![row]));
     }
 }
