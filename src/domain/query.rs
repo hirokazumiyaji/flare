@@ -6,12 +6,13 @@ use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::fmt;
 
 use super::paths::{DocumentPath, QueryFieldPath};
 use crate::domain::firestore_limits::{
     MAX_IN_FILTER_VALUES, MAX_NOT_IN_FILTER_VALUES, MAX_QUERY_STRING_BYTES,
 };
-use crate::firestore::{query_result_limit_error, validate_firestore_timestamp};
+use crate::domain::writes::values::check_timestamp;
 use crate::value::{Direction, QueryOp, QueryRef, QuerySource, Value};
 
 /// Compares a field of a document with a value.
@@ -139,7 +140,7 @@ fn check_operand(field: &str, value: &Value) -> Result<(), Box<dyn Error>> {
             return Err(format!("value for {field} is too large to be used in a query").into());
         }
         match value {
-            Value::Timestamp(timestamp) => validate_firestore_timestamp(timestamp, field)?,
+            Value::Timestamp(timestamp) => check_timestamp(timestamp, field)?,
             Value::Array(items) => pending.extend(items.iter()),
             Value::Map(fields) => pending.extend(fields.values()),
             _ => {}
@@ -276,6 +277,21 @@ impl<'a, P: Borrow<DocumentPath>, D: Borrow<BTreeMap<String, Value>>> Page<'a, P
     }
 }
 
+/// A query has more matches than the budget allows. The runtime tells it from
+/// the failures of a backend by its type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QueryResultLimitExceeded {
+    pub(crate) max_results: usize,
+}
+
+impl fmt::Display for QueryResultLimitExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "query result limit exceeded (max {})", self.max_results)
+    }
+}
+
+impl Error for QueryResultLimitExceeded {}
+
 /// All of `matches`, unless there are more than `max_results`: the first one
 /// too many is an error, and none is asked for after it.
 fn within_budget<T>(
@@ -287,7 +303,7 @@ fn within_budget<T>(
         .enumerate()
         .map(move |(index, matched)| match index < max_results {
             true => Ok(matched),
-            false => Err(query_result_limit_error(max_results)),
+            false => Err(QueryResultLimitExceeded { max_results }.into()),
         })
 }
 
