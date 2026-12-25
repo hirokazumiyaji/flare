@@ -1833,3 +1833,44 @@ fn file_write_refuses_a_fifo_without_blocking() {
         "error must be positioned and name the FIFO: {msg}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn file_read_accepts_regular_files_only() {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    let temp = TempDirGuard::new("special_files");
+    let _listener = UnixListener::bind(temp.file_path("listener")).unwrap();
+    let pipe = std::ffi::CString::new(temp.path_str("pipe")).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+    symlink("pipe", temp.file_path("link")).unwrap();
+    for (path, kind) in [
+        ("/dev/null".to_string(), "device"),
+        ("/dev/zero".to_string(), "device"),
+        (temp.path_str(""), "directory"),
+        (temp.path_str("listener"), "socket"),
+        (temp.path_str("link"), "FIFO"),
+    ] {
+        let err = run_script(&format!("File.read({path:?})")).unwrap_err();
+        let expected = format!("{path}: refusing to operate on a {kind}");
+        assert!(err.to_string().contains(&expected), "{err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn file_write_replaces_a_file_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDirGuard::new("write_only");
+    let path = temp.file_path("file.txt");
+    fs::write(&path, "old").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o200)).unwrap();
+    run_script(&format!("File.write({path:?}, \"new\")")).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o200
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+}
