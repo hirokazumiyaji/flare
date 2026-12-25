@@ -292,7 +292,7 @@ jobs:
             'set -eu
               env | grep -q "^FIRESTORE_EMULATOR_HOST="
               for run in 1 2; do
-                FIRESTORE_PROJECT_ID=demo-flare cargo test --features emulator --test firestore_emulator --test cli --locked -- --nocapture
+                FIRESTORE_PROJECT_ID=demo-flare cargo test --features emulator --test firestore_emulator --test cli --test mbt --locked -- --nocapture
               done'
 
       - name: Verify deploy config denies Firestore writes

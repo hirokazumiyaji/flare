@@ -83,7 +83,7 @@ firebase emulators:exec --config firebase.emulators.json --only firestore --proj
   'set -eu
     env | grep -q "^FIRESTORE_EMULATOR_HOST="
     for run in 1 2; do
-      FIRESTORE_PROJECT_ID=demo-flare cargo test --features emulator --test firestore_emulator --test cli --locked -- --nocapture
+      FIRESTORE_PROJECT_ID=demo-flare cargo test --features emulator --test firestore_emulator --test cli --test mbt --locked -- --nocapture
     done'
 ```
 
@@ -231,10 +231,11 @@ cargo check --locked --features emulator --all-targets
 cargo test --locked --features emulator --all-targets
 ```
 
-The emulator integration tests (`firestore_emulator`, `storage_emulator`, and `auth_emulator`) return early and skip when their corresponding emulator host variable is not set. To run them, enable the `emulator` feature and use `firebase emulators:exec` as above, or set the environment variables after starting the emulators:
+The emulator integration tests (`firestore_emulator`, `storage_emulator`, `auth_emulator`, and one test of `mbt`) return early and skip when their corresponding emulator host variable is not set. To run them, enable the `emulator` feature and use `firebase emulators:exec` as above, or set the environment variables after starting the emulators:
 
 ```bash
 cargo test --locked --features emulator --test firestore_emulator -- --nocapture
+cargo test --locked --features emulator --test mbt -- --nocapture
 cargo test --locked --features emulator --test storage_emulator -- --nocapture   # skipped if FIREBASE_STORAGE_EMULATOR_HOST is unset
 cargo test --locked --features emulator --test auth_emulator -- --nocapture      # skipped if FIREBASE_AUTH_EMULATOR_HOST is unset
 ```

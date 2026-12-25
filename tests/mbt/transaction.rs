@@ -30,14 +30,22 @@ const REFUSALS: [(&str, &str); 4] = [
 /// Exceeded by the array above.
 const MAX_VALUE_NODES: usize = 10;
 
+struct Backend<F: Firestore> {
+    store: F,
+    /// The collection of the documents that the model has.
+    collection: String,
+    /// Whether every commit has a time of its own.
+    times_differ: bool,
+}
+
 /// What the script, its backend and the test share.
-struct Replay {
+struct Replay<F: Firestore> {
     trace: Vec<Json>,
     /// How the script ends when a block fails that the model calls `Refused`.
     refused: &'static str,
     /// The last step that has been compared.
     step: usize,
-    store: InMemoryFirestore,
+    backend: Backend<F>,
     /// Whether the backend has a transaction that nobody has closed.
     open: bool,
     /// How many blocks have changed the store.
@@ -47,7 +55,7 @@ struct Replay {
     mismatch: Option<String>,
 }
 
-impl Replay {
+impl<F: Firestore> Replay<F> {
     /// The content of the next action, if that is its name.
     fn next(&self, name: &str) -> Option<&Json> {
         let (next, content) = variant(&self.trace.get(self.step + 1)?["lastAction"]);
@@ -59,13 +67,13 @@ impl Replay {
     fn commit(
         &mut self,
         writes: Vec<WriteOp>,
-        commit: fn(&mut InMemoryFirestore, Vec<WriteOp>) -> Result<()>,
+        commit: fn(&mut F, Vec<WriteOp>) -> Result<()>,
     ) -> Result<()> {
         let leave = self.next("Leave");
         let arrives = leave.and_then(|leave| leave["outcome"]["value"].as_bool());
         let changes_store = leave.is_some() && !writes.is_empty();
         if arrives != Some(false) {
-            commit(&mut self.store, writes)?;
+            commit(&mut self.backend.store, writes)?;
             self.applied += usize::from(changes_store);
         }
         match arrives {
@@ -79,11 +87,11 @@ impl Replay {
         if let Some(write) = self.next("WriteByOthers") {
             let value = Value::Int(write["v"].as_i64().unwrap());
             let write = WriteOp::Set {
-                path: path(write),
+                path: path(&self.backend.collection, write),
                 data: BTreeMap::from([("v".to_string(), value)]),
                 merge: false,
             };
-            self.store.apply(vec![write]).unwrap();
+            self.backend.store.apply(vec![write]).unwrap();
         }
         self.step += 1;
         let Some(state) = self.trace.get(self.step).cloned() else {
@@ -105,7 +113,8 @@ impl Replay {
         let mut expected = vec![expected];
         let mut actual = vec![result.to_string()];
         for (name, document) in state["docs"].as_object().unwrap() {
-            let stored = self.store.get(&format!("c/{name}")).unwrap();
+            let path = format!("{}/{name}", self.backend.collection);
+            let stored = self.backend.store.get(&path).unwrap();
             let stored = stored.unwrap_or(Value::Nil).inspect();
             expected.push(self.document(document, &stored));
             actual.push(stored);
@@ -128,8 +137,9 @@ impl Replay {
             "Missing" => "nil".to_string(),
             "Value" => format!("{{\"v\" => {content}}}"),
             "Stamp" => {
-                let is_new =
-                    actual.contains("Timestamp") && self.times.values().all(|t| t != actual);
+                let is_known =
+                    self.backend.times_differ && self.times.values().any(|t| t == actual);
+                let is_new = actual.contains("Timestamp") && !is_known;
                 let time = if is_new { actual } else { "a new time" };
                 let known = self.times.entry(content.to_string());
                 known.or_insert_with(|| time.to_string()).clone()
@@ -139,20 +149,32 @@ impl Replay {
     }
 }
 
-fn path(content: &Json) -> String {
-    format!("c/{}", text(&content["path"]))
+fn path(collection: &str, content: &Json) -> String {
+    format!("{collection}/{}", text(&content["path"]))
 }
 
-#[derive(Clone)]
-struct Shared(Rc<RefCell<Replay>>);
+/// The emulator would keep the locks of a transaction that nobody ends.
+impl<F: Firestore> Drop for Replay<F> {
+    fn drop(&mut self) {
+        let _ = self.backend.store.abort_transaction();
+    }
+}
 
-impl Firestore for Shared {
+struct Shared<F: Firestore>(Rc<RefCell<Replay<F>>>);
+
+impl<F: Firestore> Clone for Shared<F> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<F: Firestore> Firestore for Shared<F> {
     fn get(&self, path: &str) -> Result<Option<Value>> {
-        self.0.borrow().store.get(path)
+        self.0.borrow().backend.store.get(path)
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<()> {
-        self.0.borrow_mut().commit(writes, InMemoryFirestore::apply)
+        self.0.borrow_mut().commit(writes, F::apply)
     }
 
     fn run_query(&self, _query: &QueryRef) -> Result<QueryCandidates> {
@@ -164,18 +186,18 @@ impl Firestore for Shared {
         if replay.open {
             return Err("a transaction is open".into());
         }
-        replay.store.begin_transaction()?;
+        replay.backend.store.begin_transaction()?;
         replay.open = true;
         Ok(())
     }
 
     fn transaction_get(&self, path: &str) -> Result<Option<Value>> {
-        self.0.borrow().store.transaction_get(path)
+        self.0.borrow().backend.store.transaction_get(path)
     }
 
     fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<()> {
         let mut replay = self.0.borrow_mut();
-        replay.commit(writes, InMemoryFirestore::commit_transaction)?;
+        replay.commit(writes, F::commit_transaction)?;
         replay.open = false;
         Ok(())
     }
@@ -186,14 +208,14 @@ impl Firestore for Shared {
         if block.is_some_and(|block| block["rollbackOk"] == false) {
             return Err("the rollback failed".into());
         }
-        replay.store.abort_transaction()?;
+        replay.backend.store.abort_transaction()?;
         replay.open = false;
         Ok(())
     }
 }
 
 /// Through its files, a script hands over to the test in the middle of a block.
-impl Io for Shared {
+impl<F: Firestore> Io for Shared<F> {
     fn read(&self, _path: &Path, _max_bytes: Option<usize>) -> Result<Vec<u8>> {
         // Unlike `panic!`, this prints nothing.
         resume_unwind(Box::new("panic"))
@@ -206,12 +228,12 @@ impl Io for Shared {
 }
 
 /// The script for a step. `seen` says what happens to its result.
-fn step(action: &Json, seen: fn(&str) -> String) -> String {
+fn step(collection: &str, action: &Json, seen: fn(&str) -> String) -> String {
     let (name, content) = variant(action);
     match name {
         "Write" => {
             let (name, write) = variant(content);
-            let (path, value) = (path(write), &write["v"]);
+            let (path, value) = (path(collection, write), &write["v"]);
             let write = match name {
                 "OpSet" => format!("set({path:?}, {{v: {value}}})"),
                 "OpSetStamp" => format!("set({path:?}, {{v: server_timestamp()}})"),
@@ -223,7 +245,7 @@ fn step(action: &Json, seen: fn(&str) -> String) -> String {
         }
         "Get" => seen(&format!(
             "try {{ inspect(get({:?})) }} rescue |e| {{ e.message }}",
-            path(content)
+            path(collection, content)
         )),
         "WriteByOthers" => seen("\"ok\""),
         _ => panic!("unknown action {action}"),
@@ -232,11 +254,11 @@ fn step(action: &Json, seen: fn(&str) -> String) -> String {
 
 /// The script for the steps from `first` on. A block is one script, whatever
 /// happens in it.
-fn script(trace: &[Json], first: usize, refusal: &str) -> String {
+fn script(collection: &str, trace: &[Json], first: usize, refusal: &str) -> String {
     let action = &trace[first]["lastAction"];
     let kind = match variant(action) {
         ("Enter", content) => text(&content["kind"]),
-        _ => return step(action, str::to_string),
+        _ => return step(collection, action, str::to_string),
     };
     let seen = |result: &str| format!("File.write(\"step\", {result})");
     let states = trace[first..].iter();
@@ -260,7 +282,7 @@ fn script(trace: &[Json], first: usize, refusal: &str) -> String {
                 if name == "Write" {
                     writes.push(lines.len());
                 }
-                lines.push(step(action, seen));
+                lines.push(step(collection, action, seen));
             }
         }
     }
@@ -272,19 +294,17 @@ fn script(trace: &[Json], first: usize, refusal: &str) -> String {
     format!("{kind} {{\n{}\n{end}\n}}\n\"ok\"", lines.join("\n"))
 }
 
-fn replay(
+fn replay<F: Firestore + 'static>(
     trace: &[Json],
     (refusal, refused): (&str, &'static str),
+    backend: Backend<F>,
 ) -> std::result::Result<(), String> {
-    let clock = AtomicI64::new(0);
+    let collection = backend.collection.clone();
     let shared = Shared(Rc::new(RefCell::new(Replay {
         trace: trace.to_vec(),
         refused,
         step: 0,
-        store: InMemoryFirestore::with_clock(move || {
-            let seconds = clock.fetch_add(1, Ordering::Relaxed);
-            Ok(Timestamp { seconds })
-        }),
+        backend,
         open: false,
         applied: 0,
         times: BTreeMap::new(),
@@ -301,7 +321,7 @@ fn replay(
         if first == trace.len() {
             return Ok(());
         }
-        let script = script(trace, first, refusal);
+        let script = script(&collection, trace, first, refusal);
         let result = match catch_unwind(AssertUnwindSafe(|| runtime.run(&script))) {
             Ok(Ok(Value::Str(result))) => result.to_string(),
             Ok(Ok(other)) => other.inspect(),
@@ -321,11 +341,71 @@ fn replay(
     }
 }
 
+fn in_memory() -> Backend<InMemoryFirestore> {
+    let clock = AtomicI64::new(0);
+    let clock = move || {
+        let seconds = clock.fetch_add(1, Ordering::Relaxed);
+        Ok(Timestamp { seconds })
+    };
+    Backend {
+        store: InMemoryFirestore::with_clock(clock),
+        collection: "c".to_string(),
+        times_differ: true,
+    }
+}
+
 #[test]
 fn the_runtime_does_what_the_model_does() {
     for (name, trace) in traces("transaction") {
         for refusal in REFUSALS {
-            if let Err(mismatch) = replay(&trace, refusal) {
+            if let Err(mismatch) = replay(&trace, refusal, in_memory()) {
+                panic!("{name}, refused by {refusal:?}\n{mismatch}");
+            }
+        }
+    }
+}
+
+/// Whether something writes while a transaction is open that has read. The
+/// emulator lets it wait until the transaction ends.
+#[cfg(feature = "emulator")]
+fn waits_for_a_lock(trace: &[Json]) -> bool {
+    let mut has_read = false;
+    trace.windows(2).any(|states| {
+        let (before, after) = (&states[0]["staging"]["tag"], &states[1]["staging"]["tag"]);
+        let writes = match text(&states[1]["lastAction"]["tag"]) {
+            "WriteByOthers" => true,
+            "Write" => after == "Normal",
+            "Leave" => before == "Batch",
+            action => {
+                has_read |= action == "Get" && after == "Transaction";
+                false
+            }
+        };
+        has_read &= states[1]["open"] == true;
+        has_read && writes
+    })
+}
+
+#[cfg(feature = "emulator")]
+#[test]
+fn the_emulator_does_what_the_model_does() {
+    let emulator = || flare::FirestoreEmulator::try_from_env().unwrap();
+    if emulator().is_none() {
+        return;
+    }
+    let mut traces = traces("transaction");
+    let all = traces.len();
+    traces.retain(|(_, trace)| !waits_for_a_lock(trace));
+    assert!(traces.len() > all / 2, "only {} traces", traces.len());
+    for (name, trace) in traces {
+        for refusal in REFUSALS {
+            let backend = Backend {
+                store: emulator().unwrap(),
+                collection: crate::common::test_collection("mbt"),
+                // The times of flare are seconds.
+                times_differ: false,
+            };
+            if let Err(mismatch) = replay(&trace, refusal, backend) {
                 panic!("{name}, refused by {refusal:?}\n{mismatch}");
             }
         }
@@ -352,7 +432,7 @@ fn a_wrong_step_is_found_where_it_is() {
                     _ if field == result => json!({"tag": "Got", "value": other}),
                     _ => other.clone(),
                 };
-                let mismatch = replay(&trace, REFUSALS[0]).unwrap_err();
+                let mismatch = replay(&trace, REFUSALS[0], in_memory()).unwrap_err();
                 assert!(
                     mismatch.starts_with(&format!("step {step}, ")),
                     "{name}, {field} of step {step}\n{mismatch}"
