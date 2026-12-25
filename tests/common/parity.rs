@@ -1,61 +1,26 @@
-//! Shared Firestore parity scripts. Each case builds one script + expected
-//! value tuple that must be identical on `InMemoryFirestore` and the
-//! emulator. The emulator integration tests run both backends through the
-//! `assert_parity_ok` helper; a default-feature test iterates the same
-//! cases against the in-memory backend so the parity scripts are exercised
-//! outside the emulator feature as well.
+//! Shared Firestore parity scripts. Each case builds a script and the value
+//! that it must return with `InMemoryFirestore` and with the emulator. The
+//! emulator tests run every case with both; `tests/in_memory.rs` runs them
+//! with the in-memory backend, so that they also run without an emulator.
 
 use crate::common::{test_collection, unique};
 use crate::map;
 use flare::Value;
 
 #[allow(dead_code)]
-pub struct ParityCase {
-    pub name: &'static str,
-    pub build: fn() -> (String, Value),
-}
-
-#[allow(dead_code)]
-pub const PARITY_OK_CASES: &[ParityCase] = &[
-    ParityCase {
-        name: "query_field_paths",
-        build: query_field_paths,
-    },
-    ParityCase {
-        name: "where_compare",
-        build: where_compare,
-    },
-    ParityCase {
-        name: "dotted_field_path_update",
-        build: dotted_field_path_update,
-    },
-    ParityCase {
-        name: "replacement_set_non_simple_transform_keys",
-        build: replacement_set_non_simple_transform_keys,
-    },
-    ParityCase {
-        name: "delete_field_and_increment",
-        build: delete_field_and_increment,
-    },
-    ParityCase {
-        name: "extended_query",
-        build: extended_query,
-    },
-    ParityCase {
-        name: "membership_null_and_empty_array_queries",
-        build: membership_null_and_empty_array_queries,
-    },
-    ParityCase {
-        name: "value_validation_valid_write",
-        build: value_validation_valid_write,
-    },
-    ParityCase {
-        name: "merge_set_expands_nested_map_to_leaf_paths",
-        build: merge_set_expands_nested_map_to_leaf_paths,
-    },
+pub const PARITY_CASES: &[fn() -> (String, Value)] = &[
+    query_field_paths,
+    where_compare,
+    dotted_field_path_update,
+    replacement_set_non_simple_transform_keys,
+    delete_field_and_increment,
+    extended_query,
+    membership_null_and_empty_array_queries,
+    value_validation_valid_write,
+    merge_set_expands_nested_map_to_leaf_paths,
 ];
 
-pub fn query_field_paths() -> (String, Value) {
+fn query_field_paths() -> (String, Value) {
     let run = unique("qfp");
     let one = format!("users/{run}/rows/one");
     let two = format!("users/{run}/rows/two");
@@ -82,7 +47,7 @@ set("{two}", {{"a-b": 9, "a.b": 8, profile: {{age: 1}}}})
     (script, expected)
 }
 
-pub fn where_compare() -> (String, Value) {
+fn where_compare() -> (String, Value) {
     let collection = test_collection("where_compare");
     let script = format!(
         r#"set("{collection}/1", {{name: "alice", created: timestamp(100), active: true}})
@@ -99,7 +64,7 @@ set("{collection}/2", {{name: "bob", created: timestamp(200), active: false}})
     )
 }
 
-pub fn dotted_field_path_update() -> (String, Value) {
+fn dotted_field_path_update() -> (String, Value) {
     let path = format!("{}/dotted", test_collection("dotted_field_path_update"));
     let script = format!(
         r#"set("{path}", {{profile: {{name: "a", age: 1}}, n: 5}})
@@ -117,7 +82,9 @@ get("{path}")"#
     (script, expected)
 }
 
-pub fn replacement_set_non_simple_transform_keys() -> (String, Value) {
+/// A replacement `set` treats every map key as one literal field name, so the
+/// path of a transform must be quoted unless the name is simple.
+fn replacement_set_non_simple_transform_keys() -> (String, Value) {
     let collection = test_collection("replacement_set_dotted_sentinel");
     let script = format!(
         r#"set("{collection}/names", {{"a-b": 1, "1start_digit": 2, "a`b": 3, "a\\b": 4}})
@@ -146,7 +113,7 @@ set("{collection}/remove", {{"x.y": array_remove(["a"])}})
     (script, expected)
 }
 
-pub fn delete_field_and_increment() -> (String, Value) {
+fn delete_field_and_increment() -> (String, Value) {
     let path = format!("{}/sentinel", test_collection("field_sentinels"));
     let script = format!(
         "set(\"{path}\", {{name: \"a\", age: 1, visits: 10}})\nupdate(\"{path}\", {{age: delete_field(), visits: increment(5)}})\nget(\"{path}\")"
@@ -158,7 +125,7 @@ pub fn delete_field_and_increment() -> (String, Value) {
     (script, expected)
 }
 
-pub fn extended_query() -> (String, Value) {
+fn extended_query() -> (String, Value) {
     let collection = test_collection("extended_query");
     let script = format!(
         r#"set("{collection}/r1", {{ord: 1, age: 20, tags: ["a", "b"]}})
@@ -189,7 +156,7 @@ set("{collection}/r6", {{other: 1}})
     (script, expected)
 }
 
-pub fn membership_null_and_empty_array_queries() -> (String, Value) {
+fn membership_null_and_empty_array_queries() -> (String, Value) {
     let run = unique("qparity");
     let script = format!(
         r#"set("users/{run}/rows/n1", {{v: 1, tags: [1, nil]}})
@@ -231,7 +198,7 @@ set("users/{run}/rows/n5", {{v: 2, tags: [1, 2]}})
     (script, expected)
 }
 
-pub fn merge_set_expands_nested_map_to_leaf_paths() -> (String, Value) {
+fn merge_set_expands_nested_map_to_leaf_paths() -> (String, Value) {
     // #405: a merge `set` whose value is a nested Map must expand to leaf
     // field paths (Firebase SDK semantics). Sibling fields under `p` and `q`
     // survive, a deep nest reaches into level 3, and an EMPTY Map replaces
@@ -259,7 +226,7 @@ get("{path}")"#
     (script, expected)
 }
 
-pub fn value_validation_valid_write() -> (String, Value) {
+fn value_validation_valid_write() -> (String, Value) {
     let run = unique("values");
     let path = format!("users/{run}/docs/valid");
     let script = format!(
