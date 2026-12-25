@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::accounting::{for_each_value, resized_total, NodeCost};
+use super::accounting::{for_each_value, resized_total, Measure};
 use crate::error::BackendByteLimitExceeded;
 use crate::value::Value;
 
@@ -20,6 +20,10 @@ const SLOT_BYTES: usize = 64;
 /// one entry, a `BTreeMap` allocates room for eleven.
 const RECORD_BYTES: usize = 512;
 
+/// Charged for every array and Map: its copies share a header that counts them
+/// and keeps the measure, and a short array has room for four items.
+const SHARED_BYTES: usize = 128;
+
 /// Estimated heap bytes of a record that holds strings and byte sequences of
 /// these lengths.
 pub(crate) fn record_bytes(lengths: impl IntoIterator<Item = usize>) -> usize {
@@ -35,8 +39,11 @@ pub(crate) fn document_bytes(path: &str, fields: &BTreeMap<String, Value>) -> us
     for field in fields.values() {
         for_each_value(field, |value| {
             let content = match value {
-                Value::Map(map) => record_bytes(map.keys().map(String::len)),
-                other => NodeCost::of(other).own.bytes,
+                Value::Map(map) => {
+                    record_bytes(map.keys().map(String::len)).saturating_add(SHARED_BYTES)
+                }
+                Value::Array(_) | Value::ArrayUnion(_) | Value::ArrayRemove(_) => SHARED_BYTES,
+                other => Measure::of_node(other).cost.bytes,
             };
             total = total.saturating_add(SLOT_BYTES).saturating_add(content);
         });

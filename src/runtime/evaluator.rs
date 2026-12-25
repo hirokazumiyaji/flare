@@ -418,19 +418,6 @@ impl Evaluator<'_> {
     /// すでに 1 ノードである」ことで拒否する。Composite 値のときは子を展開
     /// しながら数えるので、巨大な配列を 1 ノードとして誤認しない。
     pub(super) fn check_value(&mut self, value: &Value) -> Result<(), Box<dyn Error>> {
-        if !value.is_composite() {
-            // スカラー値は子が無いので depth 0 相当。ただし root 1 ノードと
-            // して数え、ノード予算が 0 のときはここで弾く。葉の判定は
-            // validator と共有し、走査スタックを確保しない高速経路を保つ。
-            value::check_leaf_value_limits(
-                value,
-                self.limits.value_cost(),
-                self.limits.max_string_bytes,
-                self.limits.max_bytes_size,
-            )
-            .map_err(|e| BudgetError::new(e.to_string()))?;
-            return Ok(());
-        }
         let observed_depth = value::validate_value_limits_with_bytes(
             value,
             self.limits.max_value_depth,
@@ -438,8 +425,7 @@ impl Evaluator<'_> {
             self.limits.max_string_bytes,
             self.limits.max_bytes_size,
             self.limits.max_value_bytes,
-        )
-        .map_err(|e| BudgetError::new(e.to_string()))?;
+        )?;
         self.usage.max_value_depth = self.usage.max_value_depth.max(observed_depth);
         Ok(())
     }

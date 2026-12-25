@@ -1998,6 +1998,8 @@ fn assert_ceiling_refuses(rt: &mut Runtime<InMemoryFirestore>, script: &str, lim
 fn stored_memory_is_content_plus_a_fixed_share_per_value() {
     const SLOT: usize = 64;
     const RECORD: usize = 512;
+    // Of every array and Map.
+    const SHARED: usize = 128;
     const EMPTY_DOCUMENT: usize = RECORD + SLOT + 3;
     for (script, expected) in [
         (r#"set("c/a", {})"#, EMPTY_DOCUMENT),
@@ -2006,11 +2008,11 @@ fn stored_memory_is_content_plus_a_fixed_share_per_value() {
         (r#"set("c/a", {v: "abc"})"#, EMPTY_DOCUMENT + 2 * SLOT + 4),
         (
             r#"set("c/a", {v: [nil, 1]})"#,
-            EMPTY_DOCUMENT + 4 * SLOT + 1,
+            EMPTY_DOCUMENT + 2 * SLOT + 1 + SHARED + 2 * SLOT,
         ),
         (
             r#"set("c/a", {v: {k: 1}})"#,
-            EMPTY_DOCUMENT + 2 * SLOT + 1 + RECORD + 2 * SLOT + 1,
+            EMPTY_DOCUMENT + 2 * SLOT + 1 + SHARED + RECORD + 2 * SLOT + 1,
         ),
         // Data, path, name, bucket, content type, generation, metageneration.
         (
