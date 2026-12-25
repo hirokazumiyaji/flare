@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
+use crate::limits::ValueLimits;
 use crate::value::{Direction, QueryFilter, QueryOp, QueryRef, QuerySource, Timestamp, Value};
 
 use limits::{
@@ -1500,14 +1501,13 @@ pub trait Firestore {
     /// emulator overrides it and applies the deadline to every RPC.
     fn set_timeout(&mut self, _timeout: Option<std::time::Duration>) {}
 
-    /// Configure the maximum `Value` nesting depth this backend may recurse
-    /// through while encoding or decoding.
+    /// Tell this backend how large the values of the runtime may be.
     ///
-    /// Backends that convert values recursively (the built-in emulator codec)
-    /// must bound that recursion, otherwise a deeply nested document overflows
-    /// the native stack before the runtime can inspect the result. The default
-    /// is a no-op for source compatibility.
-    fn set_max_value_depth(&mut self, _max_depth: usize) {}
+    /// A backend that decodes values recursively must refuse a document below
+    /// `max_depth`, or the document could overflow the native stack. The other
+    /// limits let it stop receiving a result that the runtime would refuse.
+    /// The runtime checks every result anyway, so the default does nothing.
+    fn set_value_limits(&mut self, _limits: ValueLimits) {}
 
     /// Count what this backend keeps in memory in `_budget` from now on.
     ///
@@ -1585,8 +1585,8 @@ impl<T: Firestore + ?Sized> Firestore for Box<T> {
     fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
         (**self).set_timeout(timeout)
     }
-    fn set_max_value_depth(&mut self, max_depth: usize) {
-        (**self).set_max_value_depth(max_depth)
+    fn set_value_limits(&mut self, limits: ValueLimits) {
+        (**self).set_value_limits(limits)
     }
     fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
         (**self).set_shared_memory_budget(budget)
@@ -1644,8 +1644,8 @@ impl<T: Firestore + ?Sized> Firestore for &mut T {
     fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
         (**self).set_timeout(timeout)
     }
-    fn set_max_value_depth(&mut self, max_depth: usize) {
-        (**self).set_max_value_depth(max_depth)
+    fn set_value_limits(&mut self, limits: ValueLimits) {
+        (**self).set_value_limits(limits)
     }
     fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
         (**self).set_shared_memory_budget(budget)

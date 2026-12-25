@@ -182,13 +182,7 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         // `--emulator-timeout-ms` / `FIRESTORE_EMULATOR_TIMEOUT_MS`), which
         // must not retime Auth and Storage.
         firestore.set_timeout(limits.firestore_timeout.or(limits.backend_timeout));
-        // The emulator codec recurses while it converts values, so it needs a
-        // finite depth even when the value-depth budget is disabled.
-        firestore.set_max_value_depth(
-            limits
-                .max_value_depth
-                .unwrap_or(crate::limits::DEFAULT_MAX_VALUE_DEPTH),
-        );
+        firestore.set_value_limits(limits.value_limits());
         firestore.set_shared_memory_budget(memory.clone());
 
         let auth = &mut self.services.auth;
