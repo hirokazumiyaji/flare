@@ -85,21 +85,18 @@ fn leading_utf8_bom_is_stripped_once_by_lexer_and_runtime() {
     }
 
     // Raw source bytes, including the BOM, are checked before stripping.
+    let up_to = |bytes| ParserLimits {
+        max_source_bytes: Some(bytes),
+        ..ParserLimits::default()
+    };
     let raw_limit = source.len() - 1;
-    let err = lex_spanned_with_limits(
-        source,
-        ParserLimits::default().with_max_source_bytes(raw_limit),
-    )
-    .unwrap_err();
+    let err = lex_spanned_with_limits(source, up_to(raw_limit)).unwrap_err();
     assert_eq!(
         err.to_string(),
         format!("1:1: source exceeds maximum size of {raw_limit} bytes")
     );
-    let limits = ParserLimits::default().with_max_source_bytes(source.len());
-    assert_eq!(
-        lex_spanned_with_limits(source, limits).unwrap()[0].token,
-        Token::Int(1)
-    );
+    let tokens = lex_spanned_with_limits(source, up_to(source.len())).unwrap();
+    assert_eq!(tokens[0].token, Token::Int(1));
     let err = run_script_with_limits(
         source,
         RuntimeLimits::default().with_max_source_bytes(raw_limit),

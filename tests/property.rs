@@ -416,7 +416,7 @@ fn assert_budget_invariants(source: &str) -> Result<(), proptest::test_runner::T
 
     let limits = RuntimeLimits::default()
         .with_max_steps(MAX_STEPS)
-        .with_max_wall_clock_ms(WALL_CLOCK_MS)
+        .with_max_wall_clock(Duration::from_millis(WALL_CLOCK_MS))
         .with_max_loop_iterations(200);
     let mut runtime = make_runtime(limits);
 
