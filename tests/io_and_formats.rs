@@ -871,6 +871,16 @@ fn json_and_yaml_generate_outputs_are_byte_identical_to_the_previous_dom() {
             "Bytes become an integer array (compat)",
         ),
         (
+            r#"JSON.generate([col("a"), col_group("b"), array_union([1]), array_remove([2])])"#,
+            r#"["a","b",[1],[2]]"#,
+            "references + array transforms",
+        ),
+        (
+            r#"JSON.generate(auth_sign_up("a@example.com", "password"))"#,
+            r#"{"disabled":false,"email":"a@example.com","emailVerified":false,"uid":"in-memory-user-1"}"#,
+            "AuthSession",
+        ),
+        (
             r#"JSON.generate({"nested": {"m": {"k": [1,2]}, "n": nil}})"#,
             r#"{"nested":{"m":{"k":[1,2]},"n":null}}"#,
             "nested containers + nil",
@@ -1128,6 +1138,24 @@ csv_from_arrays = CSV.generate(arrays)
     assert!(maps_csv.contains("Bob"));
 
     assert_eq!(arrays_csv, "x,y\n10,20\n");
+}
+
+#[test]
+fn csv_generate_says_which_row_has_another_length() {
+    for (rows, expected) in [
+        (
+            "[[1, 2], [3, 4], [5]]",
+            "record 3: expected 2 fields, found 1",
+        ),
+        ("[[], [1]]", "record 2: expected 0 fields, found 1"),
+    ] {
+        let script = format!("try {{ CSV.generate({rows}) }} rescue |e| {{ e.message }}");
+        let message = run_script(&script).unwrap();
+        assert_eq!(
+            message,
+            Value::from(format!("CSV.generate error: {expected}"))
+        );
+    }
 }
 
 /// CSV cells must agree with JSON: Timestamp uses RFC 3339, DocRef uses its
