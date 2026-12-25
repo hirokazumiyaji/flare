@@ -15,9 +15,9 @@ use tokio::runtime::Runtime;
 use super::client;
 use super::codec::encode_fields_bounded;
 use super::path::document_name;
-use crate::domain::paths::DocumentPath;
+use crate::domain::paths::{quote_field_name, DocumentPath};
 use crate::firestore::plan::{Change, WritePlan};
-use crate::firestore::{insert_at_field_path, quote_field_name, Transform, WriteValues};
+use crate::firestore::{insert_at_field_path, Transform, WriteValues};
 use crate::value::{Timestamp, Value};
 
 pub(super) fn commit_writes(

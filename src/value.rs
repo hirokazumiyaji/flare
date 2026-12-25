@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::Stmt;
 use crate::domain::accounting::Measure;
-use crate::domain::paths::{CollectionGroupId, CollectionPath, DocumentPath};
+use crate::domain::paths::{CollectionGroupId, CollectionPath, DocumentPath, QueryFieldPath};
 use crate::error::check_limit;
 
 mod inspect;
@@ -120,7 +120,7 @@ pub struct CollectionGroupRef {
 pub struct QueryRef {
     pub source: QuerySource,
     pub filters: Vec<QueryFilter>,
-    pub order_by: Vec<(String, Direction)>,
+    pub order_by: Vec<(QueryFieldPath, Direction)>,
     pub offset: Option<usize>,
     pub limit: Option<usize>,
 }
@@ -186,7 +186,7 @@ impl Direction {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryFilter {
-    pub field: String,
+    pub field: QueryFieldPath,
     pub op: QueryOp,
     pub value: Value,
 }
@@ -591,7 +591,7 @@ mod tests {
         let query_val = Value::QueryRef(Shared::from(QueryRef {
             source: QuerySource::Collection("users".parse().unwrap()),
             filters: vec![QueryFilter {
-                field: "tags".into(),
+                field: "tags".parse().unwrap(),
                 op: QueryOp::In,
                 value: deep_in_query,
             }],

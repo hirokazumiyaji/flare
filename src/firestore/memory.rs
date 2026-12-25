@@ -326,11 +326,11 @@ mod tests {
         QueryRef {
             source: QuerySource::Collection("users".parse().unwrap()),
             filters: vec![QueryFilter {
-                field: "age".to_string(),
+                field: "age".parse().unwrap(),
                 op: QueryOp::Ge,
                 value: Value::Int(20),
             }],
-            order_by: vec![("ord".to_string(), Direction::Asc)],
+            order_by: vec![("ord".parse().unwrap(), Direction::Asc)],
             offset: Some(1),
             limit: Some(1),
         }
@@ -746,100 +746,6 @@ mod tests {
         .unwrap();
     }
 
-    fn bad_filter_path_query() -> QueryRef {
-        QueryRef {
-            source: QuerySource::Collection("c".parse().unwrap()),
-            filters: vec![QueryFilter {
-                field: "bad`path".into(),
-                op: QueryOp::Eq,
-                value: Value::Int(1),
-            }],
-            order_by: vec![],
-            offset: None,
-            limit: Some(0),
-        }
-    }
-
-    fn bad_order_by_path_query() -> QueryRef {
-        QueryRef {
-            source: QuerySource::Collection("c".parse().unwrap()),
-            filters: vec![],
-            order_by: vec![("bad`path".into(), Direction::Asc)],
-            offset: None,
-            limit: Some(0),
-        }
-    }
-
-    #[test]
-    fn limit_zero_validates_filter_paths_on_every_query_method() {
-        // #559: `limit(0)` short-circuits scanning, but the backend must still
-        // reject a malformed filter field path like `run_query` /
-        // `count_query` already did.  Parity with the emulator (checked in
-        // tests/firestore_emulator.rs) keeps the contract identical.
-        let fs = InMemoryFirestore::default();
-        let q = bad_filter_path_query();
-        assert!(fs
-            .run_query(&q)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .run_query_page(&q)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .run_query_bounded(&q, 10)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .count_query(&q)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .count_query_bounded(&q, 10)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-    }
-
-    #[test]
-    fn limit_zero_validates_order_by_paths_on_every_query_method() {
-        // #559: an `order_by` path with the same malformed shape must also be
-        // rejected before `limit(0)` short-circuits.  The in-memory and
-        // emulator backends used to let these through; now they both run the
-        // path parse up front.
-        let fs = InMemoryFirestore::default();
-        let q = bad_order_by_path_query();
-        assert!(fs
-            .run_query(&q)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .run_query_page(&q)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .run_query_bounded(&q, 10)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .count_query(&q)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .count_query_bounded(&q, 10)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-    }
-
     #[test]
     fn limit_zero_with_valid_query_still_returns_empty_within_zero_budget() {
         // #559 regression: with legal paths, `limit(0)` on `run_query_page` /
@@ -862,7 +768,7 @@ mod tests {
         let q = QueryRef {
             source: QuerySource::Collection("c".parse().unwrap()),
             filters: vec![],
-            order_by: vec![("x".into(), Direction::Asc)],
+            order_by: vec![("x".parse().unwrap(), Direction::Asc)],
             offset: None,
             limit: None,
         };
@@ -931,7 +837,7 @@ mod tests {
         let q = QueryRef {
             source: QuerySource::Collection("c".parse().unwrap()),
             filters: vec![],
-            order_by: vec![("ord".into(), Direction::Asc)],
+            order_by: vec![("ord".parse().unwrap(), Direction::Asc)],
             offset: None,
             limit: None,
         };

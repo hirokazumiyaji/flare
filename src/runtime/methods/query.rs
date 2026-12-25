@@ -28,12 +28,9 @@ pub fn eval_query_method(
     match name {
         "where" => {
             let value = args[2].clone();
-            // Field path は正規化してから保存する。in-memory の lookup と
-            // emulator の wire 表現が同じ spelling を共有する。
             let field: QueryFieldPath = expect_string(args.first())?.parse()?;
-            let field = field.as_str().to_string();
             let op = QueryOp::parse(expect_string(args.get(1))?)?;
-            reject_non_document_value(&field, &value)?;
+            reject_non_document_value(field.as_str(), &value)?;
             validate_query_filter(&field, op, &value)?;
             query.filters.push(QueryFilter { field, op, value });
             Ok(Value::QueryRef(query.into()))
@@ -51,12 +48,12 @@ pub fn eval_query_method(
             Ok(Value::QueryRef(query.into()))
         }
         "order_by" => {
-            let field: QueryFieldPath = expect_string(args.first())?.parse()?;
+            let field = expect_string(args.first())?.parse()?;
             let dir = match args.get(1) {
                 Some(val) => Direction::parse(expect_string(Some(val))?)?,
                 None => Direction::Asc,
             };
-            query.order_by.push((field.to_string(), dir));
+            query.order_by.push((field, dir));
             Ok(Value::QueryRef(query.into()))
         }
         "count" => {

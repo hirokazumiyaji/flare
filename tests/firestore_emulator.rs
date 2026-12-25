@@ -506,78 +506,6 @@ fn emulator_order_by_existence_filter_and_max_query_results_boundary_table() {
 }
 
 #[test]
-fn emulator_limit_zero_validates_filter_and_order_by_paths() {
-    // #559 parity: both backends reject malformed filter/order_by paths even
-    // when `limit(0)` short-circuits the scan.  The in-memory half lives in
-    // `src/firestore/memory.rs::limit_zero_validates_*`; here the same
-    // `QueryRef` goes directly to the emulator trait implementation so the
-    // check does not depend on the runtime script surface.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: no emulator");
-        return;
-    };
-    let bad_filter = QueryRef {
-        source: QuerySource::Collection(test_collection("limit_zero_bad_filter").parse().unwrap()),
-        filters: vec![QueryFilter {
-            field: "bad`path".into(),
-            op: QueryOp::Eq,
-            value: Value::Int(1),
-        }],
-        order_by: vec![],
-        offset: None,
-        limit: Some(0),
-    };
-    for method in [
-        "run_query",
-        "run_query_page",
-        "run_query_bounded",
-        "count_query",
-        "count_query_bounded",
-    ] {
-        let err: Box<dyn std::error::Error> = match method {
-            "run_query" => fs.run_query(&bad_filter).err().unwrap(),
-            "run_query_page" => fs.run_query_page(&bad_filter).err().unwrap(),
-            "run_query_bounded" => fs.run_query_bounded(&bad_filter, 10).err().unwrap(),
-            "count_query" => fs.count_query(&bad_filter).err().unwrap(),
-            "count_query_bounded" => fs.count_query_bounded(&bad_filter, 10).err().unwrap(),
-            _ => unreachable!(),
-        };
-        assert!(
-            err.to_string().contains("invalid field path"),
-            "bad filter, {method}: {err}",
-        );
-    }
-
-    let bad_order = QueryRef {
-        source: QuerySource::Collection(test_collection("limit_zero_bad_order").parse().unwrap()),
-        filters: vec![],
-        order_by: vec![("bad`path".into(), flare::value::Direction::Asc)],
-        offset: None,
-        limit: Some(0),
-    };
-    for method in [
-        "run_query",
-        "run_query_page",
-        "run_query_bounded",
-        "count_query",
-        "count_query_bounded",
-    ] {
-        let err: Box<dyn std::error::Error> = match method {
-            "run_query" => fs.run_query(&bad_order).err().unwrap(),
-            "run_query_page" => fs.run_query_page(&bad_order).err().unwrap(),
-            "run_query_bounded" => fs.run_query_bounded(&bad_order, 10).err().unwrap(),
-            "count_query" => fs.count_query(&bad_order).err().unwrap(),
-            "count_query_bounded" => fs.count_query_bounded(&bad_order, 10).err().unwrap(),
-            _ => unreachable!(),
-        };
-        assert!(
-            err.to_string().contains("invalid field path"),
-            "bad order_by, {method}: {err}",
-        );
-    }
-}
-
-#[test]
 fn emulator_limit_zero_matches_in_memory_budget_behavior() {
     // The in-memory half is
     // `limit_zero_is_an_empty_page_and_is_not_a_budget_violation`. Both
@@ -642,7 +570,7 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
     let local_only = QueryRef {
         source: QuerySource::Collection(collection.parse().unwrap()),
         filters: vec![QueryFilter {
-            field: "tags".to_string(),
+            field: "tags".parse().unwrap(),
             op: QueryOp::ArrayContains,
             value: Value::from("z"),
         }],
@@ -676,7 +604,7 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
     let server_filterable = QueryRef {
         source: QuerySource::Collection(collection.parse().unwrap()),
         filters: vec![QueryFilter {
-            field: "kind".to_string(),
+            field: "kind".parse().unwrap(),
             op: QueryOp::Eq,
             value: Value::from("match"),
         }],
