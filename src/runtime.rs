@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::HashSet;
 use std::error::Error;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::ast::{BinOp, Block, Expr, Stmt};
 use crate::auth::Auth;
@@ -485,15 +485,6 @@ fn int_result(result: Option<i64>) -> Result<Value, Box<dyn Error>> {
     result
         .map(Value::Int)
         .ok_or_else(|| "integer overflow".into())
-}
-
-/// 予算を診断文に出すための表記。
-///
-/// ミリ秒固定だと 500µs のような sub-millisecond 予算が "max 0ms" と
-/// 誤表示され、単位も分からない。`Duration` の `Debug` 表現は設定した
-/// 単位に合わせて出るため、予算と診断文がずれない。
-pub(crate) fn format_duration(duration: Duration) -> String {
-    format!("{duration:?}")
 }
 
 pub(crate) fn backend_err(e: Box<dyn Error>) -> Box<dyn Error> {

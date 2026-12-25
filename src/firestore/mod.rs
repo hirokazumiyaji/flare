@@ -18,7 +18,7 @@ use std::error::Error;
 
 use crate::domain::paths::DocumentPath;
 pub use crate::domain::writes::WriteOp;
-use crate::limits::ValueLimits;
+use crate::limits::{ValueLimits, WallClock};
 use crate::value::{QueryRef, Value};
 
 /// クエリ候補: フィルタに一致した (相対ドキュメントパス, フィールド) の列。
@@ -114,6 +114,15 @@ pub trait Firestore {
     /// emulator overrides it and applies the deadline to every RPC.
     fn set_timeout(&mut self, _timeout: Option<std::time::Duration>) {}
 
+    /// Tell this backend how much time the running script has. `None` means
+    /// that there is no limit, or no script any more.
+    ///
+    /// Nothing can interrupt a commit from outside. A backend that applies the
+    /// writes itself should check the clock before each of them, and undo the
+    /// others if the time is over. The default does nothing: a server needs
+    /// less time, and may have applied a commit that nobody waits for.
+    fn set_wall_clock(&mut self, _clock: Option<WallClock>) {}
+
     /// Tell this backend how large the values of the runtime may be.
     ///
     /// A backend that decodes values recursively must refuse a document below
@@ -200,6 +209,9 @@ macro_rules! forward {
             }
             fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
                 (**self).set_timeout(timeout)
+            }
+            fn set_wall_clock(&mut self, clock: Option<WallClock>) {
+                (**self).set_wall_clock(clock)
             }
             fn set_value_limits(&mut self, limits: ValueLimits) {
                 (**self).set_value_limits(limits)

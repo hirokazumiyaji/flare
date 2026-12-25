@@ -43,7 +43,7 @@ pub use firestore::{
 pub use firestore::{Firestore, InMemoryFirestore, RequestClock, UnavailableFirestore};
 pub use io::{InMemoryIo, Io, StdIo, UnavailableIO};
 pub use limits::{
-    ParserLimits, RuntimeLimits, RuntimeUsage, ValueLimits, DEFAULT_BACKEND_TIMEOUT_MS,
+    ParserLimits, RuntimeLimits, RuntimeUsage, ValueLimits, WallClock, DEFAULT_BACKEND_TIMEOUT_MS,
     DEFAULT_MAX_BYTES_SIZE, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_EVAL_DEPTH,
     DEFAULT_MAX_FILE_IO_BYTES, DEFAULT_MAX_INTERPOLATION_DEPTH,
     DEFAULT_MAX_IN_MEMORY_BACKEND_BYTES, DEFAULT_MAX_LIVE_BINDING_BYTES,
