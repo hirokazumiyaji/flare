@@ -1,9 +1,9 @@
 //! Firebase Storage emulator adapter.
 //!
-//! The Firebase Storage REST emulator API is small enough for the MVP to use
-//! a synchronous, dependency-free HTTP/1.1 transport. `StorageTransport` is a
-//! seam for deterministic fake-transport tests; production/authenticated
-//! Storage is intentionally not wired here.
+//! The Firebase Storage REST emulator API is small enough for a synchronous,
+//! dependency-free HTTP/1.1 transport. `StorageTransport` is a seam for
+//! deterministic fake-transport tests; production/authenticated Storage is
+//! intentionally not wired here.
 
 mod http;
 
@@ -12,24 +12,20 @@ use std::error::Error;
 use std::fmt::Display;
 use std::time::Duration;
 
+use serde_json::{Map, Value as JsonValue};
+
+use super::{validate_content_type, Storage, StorageError, StorageErrorKind, StorageMetadata};
+use crate::domain::paths::StorageObjectPath;
+use crate::error::BudgetError;
 use crate::limits::DEFAULT_MAX_BYTES_SIZE;
+
+pub use http::HttpStorageTransport;
 
 /// The longest reply that is not an object. A tight `--max-bytes-size` must not
 /// reject the metadata of an upload.
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 
 const MAX_ERROR_DETAIL_BYTES: usize = 200;
-
-/// Additional byte allowance for HTTP status line and response headers (64 KiB).
-const STORAGE_HEADER_ALLOWANCE_BYTES: usize = 64 * 1024;
-
-use serde_json::{Map, Value as JsonValue};
-
-use super::{validate_content_type, Storage, StorageError, StorageErrorKind, StorageMetadata};
-use crate::domain::paths::StorageObjectPath;
-use crate::error::BudgetError;
-
-pub use http::HttpStorageTransport;
 
 /// A request made by [`StorageEmulator`]. Paths are already URL escaped and
 /// do not include the emulator host.
@@ -56,10 +52,7 @@ impl StorageRequest {
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
+        header(&self.headers, name)
     }
 }
 
@@ -82,11 +75,14 @@ impl StorageResponse {
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
+        header(&self.headers, name)
     }
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let mut headers = headers.iter();
+    let (_, value) = headers.find(|(key, _)| key.eq_ignore_ascii_case(name))?;
+    Some(value)
 }
 
 /// Synchronous transport seam. A fake can implement this without opening a
@@ -432,321 +428,6 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BodyFraming {
-    ContentLength(usize),
-    Chunked,
-    UntilClose,
-}
-
-#[derive(Debug, Clone)]
-struct ParsedResponseHead {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body_start: usize,
-    framing: BodyFraming,
-}
-
-/// Cursor of [`ChunkedBodyScan`]. Offsets are relative to the response body.
-#[derive(Debug, Clone, Copy)]
-enum ChunkScanState {
-    /// Looking for the CRLF that terminates the next chunk-size line.
-    SizeLine { start: usize, search_from: usize },
-    /// Size line parsed; waiting for `size` data bytes and the CRLF after them.
-    Data { position: usize, size: usize },
-    /// The zero-size terminal chunk was scanned.
-    Complete,
-}
-
-/// Incremental chunked-body scanner. The cursor lives in the receive state so a
-/// read only examines bytes appended since the previous call, which keeps
-/// completeness checks linear in the response size.
-#[derive(Debug)]
-struct ChunkedBodyScan {
-    state: ChunkScanState,
-    /// Decoded bytes from chunks whose terminator has been validated.
-    decoded_len: usize,
-    max_body_bytes: Option<usize>,
-    /// Populated only when the caller also wants the decoded body.
-    output: Option<Vec<u8>>,
-}
-
-impl ChunkedBodyScan {
-    fn new(max_body_bytes: Option<usize>) -> Self {
-        Self {
-            state: ChunkScanState::SizeLine {
-                start: 0,
-                search_from: 0,
-            },
-            decoded_len: 0,
-            max_body_bytes,
-            output: None,
-        }
-    }
-
-    fn decoding(max_body_bytes: Option<usize>) -> Self {
-        Self {
-            output: Some(Vec::new()),
-            ..Self::new(max_body_bytes)
-        }
-    }
-
-    fn into_body(self) -> Vec<u8> {
-        self.output.unwrap_or_default()
-    }
-
-    /// Advance the scan over `body` and report whether the terminal chunk has
-    /// been reached. A read that ends inside framing is not an error: the
-    /// cursor is kept so the next call resumes where this one stopped.
-    fn scan(&mut self, body: &[u8]) -> Result<bool, StorageError> {
-        loop {
-            match self.state {
-                ChunkScanState::Complete => return Ok(true),
-                ChunkScanState::SizeLine { start, search_from } => {
-                    // Re-check a trailing `\r` once the following byte arrives.
-                    let from = search_from.max(start).min(body.len());
-                    let Some(offset) = find_bytes(&body[from..], b"\r\n") else {
-                        self.state = ChunkScanState::SizeLine {
-                            start,
-                            search_from: body.len().saturating_sub(1).max(start),
-                        };
-                        return Ok(false);
-                    };
-                    let line_end = from + offset;
-                    let line = std::str::from_utf8(&body[start..line_end]).map_err(|e| {
-                        StorageError::backend(format!("invalid storage emulator chunk header: {e}"))
-                    })?;
-                    let size_text = line.split(';').next().unwrap_or("").trim();
-                    let size = usize::from_str_radix(size_text, 16).map_err(|e| {
-                        StorageError::backend(format!("invalid storage emulator chunk size: {e}"))
-                    })?;
-                    if let Some(max) = self.max_body_bytes {
-                        if self.decoded_len.saturating_add(size) > max {
-                            return Err(StorageError::too_large(format!(
-                                "storage emulator chunked response size exceeds limit (max {max} bytes)"
-                            )));
-                        }
-                    }
-                    if size == 0 {
-                        self.state = ChunkScanState::Complete;
-                        return Ok(true);
-                    }
-                    self.state = ChunkScanState::Data {
-                        position: line_end + 2,
-                        size,
-                    };
-                }
-                ChunkScanState::Data { position, size } => {
-                    if body.len().saturating_sub(position) < size {
-                        return Ok(false);
-                    }
-                    let data_end = position + size;
-                    let terminator = &body[data_end..];
-                    if terminator.len() >= 2 {
-                        if &terminator[..2] != b"\r\n" {
-                            return Err(StorageError::backend(
-                                "invalid storage emulator chunk terminator",
-                            ));
-                        }
-                    } else if terminator.first().is_some_and(|byte| *byte != b'\r') {
-                        return Err(StorageError::backend(
-                            "invalid storage emulator chunk terminator",
-                        ));
-                    } else {
-                        return Ok(false);
-                    }
-                    if let Some(output) = &mut self.output {
-                        output.extend_from_slice(&body[position..data_end]);
-                    }
-                    self.decoded_len = self.decoded_len.saturating_add(size);
-                    let next = data_end + 2;
-                    self.state = ChunkScanState::SizeLine {
-                        start: next,
-                        search_from: next,
-                    };
-                }
-            }
-        }
-    }
-}
-
-fn parse_response_head(
-    raw: &[u8],
-    max_body_bytes: Option<usize>,
-) -> Result<ParsedResponseHead, StorageError> {
-    let Some(header_end) = find_bytes(raw, b"\r\n\r\n") else {
-        return Err(StorageError::backend(
-            "invalid storage emulator response: missing HTTP header terminator",
-        ));
-    };
-    if header_end > STORAGE_HEADER_ALLOWANCE_BYTES {
-        return Err(StorageError::backend(
-            "storage emulator response headers exceeded size limit",
-        ));
-    }
-    let header_text = std::str::from_utf8(&raw[..header_end]).map_err(|e| {
-        StorageError::backend(format!("invalid storage emulator response headers: {e}"))
-    })?;
-    let mut lines = header_text.split("\r\n");
-    let status_line = lines.next().unwrap_or_default();
-    let mut status_parts = status_line.splitn(3, ' ');
-    let version = status_parts.next().unwrap_or_default();
-    if !version.starts_with("HTTP/") {
-        return Err(StorageError::backend(format!(
-            "invalid storage emulator response status line: {status_line:?}"
-        )));
-    }
-    let status = status_parts
-        .next()
-        .and_then(|value| value.parse::<u16>().ok())
-        .ok_or_else(|| {
-            StorageError::backend(format!(
-                "invalid storage emulator response status line: {status_line:?}"
-            ))
-        })?;
-    let mut headers = vec![];
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            return Err(StorageError::backend(format!(
-                "invalid storage emulator response header: {line:?}"
-            )));
-        };
-        headers.push((name.trim().to_string(), value.trim().to_string()));
-    }
-    let framing = body_framing_from_headers(&headers, max_body_bytes)?;
-    Ok(ParsedResponseHead {
-        status,
-        headers,
-        body_start: header_end + 4,
-        framing,
-    })
-}
-
-fn body_framing_from_headers(
-    headers: &[(String, String)],
-    max_body_bytes: Option<usize>,
-) -> Result<BodyFraming, StorageError> {
-    // Transfer-coding names are case-insensitive RFC 9110 tokens. Only a
-    // single `chunked` coding is supported by this dependency-free client;
-    // other or stacked codings must fail explicitly rather than letting
-    // framing bytes leak into the downloaded body.
-    let mut codings = Vec::new();
-    for (name, value) in headers {
-        if !name.eq_ignore_ascii_case("transfer-encoding") {
-            continue;
-        }
-        for coding in value.split(',') {
-            let coding = coding.trim();
-            if coding.is_empty() {
-                return Err(StorageError::backend(
-                    "invalid storage emulator Transfer-Encoding header: empty coding",
-                ));
-            }
-            codings.push(coding);
-        }
-    }
-    if !codings.is_empty() {
-        if codings.len() == 1 && codings[0].eq_ignore_ascii_case("chunked") {
-            return Ok(BodyFraming::Chunked);
-        }
-        return Err(StorageError::backend(format!(
-            "unsupported storage emulator Transfer-Encoding: {}",
-            codings.join(", ")
-        )));
-    }
-    let mut lengths = headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
-    let Some((_, length)) = lengths.next() else {
-        return Ok(BodyFraming::UntilClose);
-    };
-    if lengths.next().is_some() {
-        return Err(StorageError::backend(
-            "storage emulator response has more than one Content-Length header",
-        ));
-    }
-    let length = length.parse::<usize>().map_err(|e| {
-        StorageError::backend(format!(
-            "invalid storage emulator Content-Length header: {e}"
-        ))
-    })?;
-    if let Some(max) = max_body_bytes {
-        if length > max {
-            return Err(StorageError::too_large(format!(
-                "storage emulator response Content-Length exceeds limit: {length} (max {max})"
-            )));
-        }
-    }
-    Ok(BodyFraming::ContentLength(length))
-}
-
-fn materialize_body(
-    body: &[u8],
-    framing: BodyFraming,
-    max_body_bytes: Option<usize>,
-) -> Result<(Vec<u8>, bool), StorageError> {
-    match framing {
-        BodyFraming::ContentLength(length) => {
-            if body.len() < length {
-                return Ok((Vec::new(), false));
-            }
-            Ok((body[..length].to_vec(), true))
-        }
-        BodyFraming::Chunked => decode_chunked_body(body, max_body_bytes),
-        BodyFraming::UntilClose => {
-            if let Some(max) = max_body_bytes {
-                if body.len() > max {
-                    return Err(StorageError::too_large(format!(
-                        "storage emulator response body size exceeds limit: {} (max {max})",
-                        body.len()
-                    )));
-                }
-            }
-            Ok((body.to_vec(), false))
-        }
-    }
-}
-
-pub fn parse_http_response(raw: &[u8]) -> Result<(StorageResponse, bool), StorageError> {
-    parse_http_response_with_limit(raw, Some(DEFAULT_MAX_BYTES_SIZE))
-}
-
-pub fn parse_http_response_with_limit(
-    raw: &[u8],
-    max_body_bytes: impl Into<Option<usize>>,
-) -> Result<(StorageResponse, bool), StorageError> {
-    let max_body_bytes = max_body_bytes.into();
-    let head = parse_response_head(raw, max_body_bytes)?;
-    let body = &raw[head.body_start..];
-    let (materialized, complete) = materialize_body(body, head.framing, max_body_bytes)?;
-    Ok((
-        StorageResponse {
-            status: head.status,
-            headers: head.headers,
-            body: materialized,
-        },
-        complete,
-    ))
-}
-
-fn decode_chunked_body(
-    body: &[u8],
-    max_body_bytes: Option<usize>,
-) -> Result<(Vec<u8>, bool), StorageError> {
-    let mut scan = ChunkedBodyScan::decoding(max_body_bytes);
-    let complete = scan.scan(body)?;
-    Ok((scan.into_body(), complete))
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -987,11 +668,6 @@ mod tests {
     }
 
     #[test]
-    fn a_path_is_escaped_byte_by_byte() {
-        assert_eq!(percent_encode("a/b c-._~é%"), "a%2Fb%20c-._~%C3%A9%25");
-    }
-
-    #[test]
     fn only_downloads_follow_the_object_limit() {
         let metadata = Some(MAX_METADATA_BYTES);
         for (object_limit, download) in [
@@ -1031,5 +707,10 @@ mod tests {
         storage.set_max_bytes_size(Some(4));
         let error = storage_error(storage.download(&path()).unwrap_err());
         assert_eq!(error.kind, StorageErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_path_is_escaped_byte_by_byte() {
+        assert_eq!(percent_encode("a/b c-._~é%"), "a%2Fb%20c-._~%C3%A9%25");
     }
 }
