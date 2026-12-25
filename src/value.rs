@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::ast::Stmt;
 use crate::domain::accounting::Measure;
 use crate::domain::paths::{CollectionGroupId, CollectionPath, DocumentPath, QueryFieldPath};
+pub use crate::domain::query::QueryFilter;
 use crate::error::check_limit;
 
 mod inspect;
@@ -185,13 +186,6 @@ impl Direction {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct QueryFilter {
-    pub field: QueryFieldPath,
-    pub op: QueryOp,
-    pub value: Value,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct UserFunc {
     pub params: Arc<[crate::ast::FuncParam]>,
     pub body: Arc<[Stmt]>,
@@ -338,7 +332,7 @@ impl<'a> Iterator for ValueChildren<'a> {
         match self {
             Self::Array(iter) => iter.next(),
             Self::Map(iter) => iter.next(),
-            Self::Filters(iter) => iter.next().map(|filter| &filter.value),
+            Self::Filters(iter) => iter.next().map(QueryFilter::value),
         }
     }
 }
@@ -544,7 +538,7 @@ pub fn drop_value_iteratively(value: Value) {
             }
             Value::QueryRef(query) => {
                 let filters = query.try_into_inner().map(|query| query.filters);
-                stack.extend(filters.into_iter().flatten().map(|filter| filter.value));
+                stack.extend(filters.into_iter().flatten().map(QueryFilter::into_value));
             }
             _ => {}
         }
@@ -590,11 +584,9 @@ mod tests {
         }
         let query_val = Value::QueryRef(Shared::from(QueryRef {
             source: QuerySource::Collection("users".parse().unwrap()),
-            filters: vec![QueryFilter {
-                field: "tags".parse().unwrap(),
-                op: QueryOp::In,
-                value: deep_in_query,
-            }],
+            filters: vec![
+                QueryFilter::new("tags".parse().unwrap(), QueryOp::In, deep_in_query).unwrap(),
+            ],
             order_by: vec![],
             offset: None,
             limit: None,

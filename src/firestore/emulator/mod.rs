@@ -411,7 +411,7 @@ impl Firestore for FirestoreEmulator {
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query)?;
+        let prepared = PreparedQuery::new(query);
         self.matches(ServerQuery::new(self, query)?, &prepared)
     }
 
@@ -419,7 +419,7 @@ impl Firestore for FirestoreEmulator {
         if !can_push_path_page(query) {
             return self.run_query_bounded(query, usize::MAX);
         }
-        let prepared = PreparedQuery::new(query)?;
+        let prepared = PreparedQuery::new(query);
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
@@ -433,7 +433,7 @@ impl Firestore for FirestoreEmulator {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<QueryCandidates, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query)?;
+        let prepared = PreparedQuery::new(query);
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
@@ -476,7 +476,7 @@ impl Firestore for FirestoreEmulator {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        let prepared = PreparedQuery::new(query)?;
+        let prepared = PreparedQuery::new(query);
         let server_query = ServerQuery::new(self, query)?;
         // The server cannot be asked for the documents that have the fields of
         // `order_by`.
@@ -653,7 +653,7 @@ impl Firestore for FirestoreEmulator {
 /// time as a range.
 fn can_push_path_page(query: &QueryRef) -> bool {
     let range = |filter: &QueryFilter| {
-        filter.op != QueryOp::Eq || matches!(filter.value, Value::Timestamp(_))
+        filter.op() != QueryOp::Eq || matches!(filter.value(), Value::Timestamp(_))
     };
     let fits = |count: Option<usize>| count.is_none_or(|count| i32::try_from(count).is_ok());
     (query.offset.is_some() || query.limit.is_some())
@@ -880,7 +880,7 @@ fn is_not_found(error: &(dyn Error + 'static)) -> bool {
 fn server_selects_exactly(filters: &[QueryFilter]) -> bool {
     match filters {
         [] => true,
-        [filter] => server_filter(filter).is_some() && !matches!(filter.value, Value::Int(_)),
+        [filter] => server_filter(filter).is_some() && !matches!(filter.value(), Value::Int(_)),
         _ => false,
     }
 }
@@ -908,10 +908,10 @@ fn server_filter(filter: &QueryFilter) -> Option<structured_query::Filter> {
     use structured_query::filter::FilterType;
 
     // The server would need the full name of the document.
-    if filter.field.is_document_id() {
+    if filter.field().is_document_id() {
         return None;
     }
-    let op = match filter.op {
+    let op = match filter.op() {
         QueryOp::Eq => Operator::Equal,
         QueryOp::Gt => Operator::GreaterThan,
         QueryOp::Ge => Operator::GreaterThanOrEqual,
@@ -922,7 +922,7 @@ fn server_filter(filter: &QueryFilter) -> Option<structured_query::Filter> {
     let compare = |op: Operator, value| structured_query::Filter {
         filter_type: Some(FilterType::FieldFilter(structured_query::FieldFilter {
             field: Some(structured_query::FieldReference {
-                field_path: filter.field.to_string(),
+                field_path: filter.field().to_string(),
             }),
             op: op.into(),
             value: Some(gcloud_sdk::google::firestore::v1::Value {
@@ -930,7 +930,7 @@ fn server_filter(filter: &QueryFilter) -> Option<structured_query::Filter> {
             }),
         })),
     };
-    Some(match &filter.value {
+    Some(match filter.value() {
         Value::Int(number) => compare(op, ValueType::IntegerValue(*number)),
         Value::Str(text) => compare(op, ValueType::StringValue(text.to_string())),
         Value::Bool(value) => compare(op, ValueType::BooleanValue(*value)),
@@ -987,11 +987,7 @@ mod tests {
     }
 
     fn filter(op: QueryOp, value: Value) -> QueryFilter {
-        QueryFilter {
-            field: "f".parse().unwrap(),
-            op,
-            value,
-        }
+        QueryFilter::new("f".parse().unwrap(), op, value).unwrap()
     }
 
     fn time(seconds: i64) -> Value {
@@ -1074,10 +1070,8 @@ mod tests {
             assert_eq!(comparisons(sent), expected, "{op:?}");
         }
 
-        let name = QueryFilter {
-            field: "__name__".parse().unwrap(),
-            ..filter(QueryOp::Eq, Value::from("users/a"))
-        };
+        let name = "__name__".parse().unwrap();
+        let name = QueryFilter::new(name, QueryOp::Eq, Value::from("users/a")).unwrap();
         let list = || Value::from(vec![Value::Int(1)]);
         for filter in [
             name,

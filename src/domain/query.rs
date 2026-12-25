@@ -2,6 +2,7 @@
 //! that match.
 
 use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::error::Error;
 
@@ -10,95 +11,111 @@ use crate::firestore::limits::{
     MAX_IN_FILTER_VALUES, MAX_NOT_IN_FILTER_VALUES, MAX_QUERY_STRING_BYTES,
 };
 use crate::firestore::{query_result_limit_error, validate_firestore_timestamp, PreparedQuery};
-use crate::value::{QueryFilter, QueryOp, Value};
+use crate::value::{QueryOp, Value};
 
-/// Normalize a value used for a `__name__` filter to the relative path shape
-/// used by the in-memory candidate matcher.  A DocRef is accepted as a
-/// convenience and is equivalent to its relative path string.
-pub(crate) fn normalize_document_id_filter_value(value: &Value) -> Value {
-    match value {
-        Value::DocRef(reference) => Value::from(reference.path.as_str()),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(normalize_document_id_filter_value)
-                .collect(),
-        ),
-        Value::Map(map) => Value::Map(
-            map.iter()
-                .map(|(key, value)| (key.clone(), normalize_document_id_filter_value(value)))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
-}
-
-/// クエリフィルタ値の共有検証。in-memory / emulator のクエリ実行前に
-/// 両バックエンドが呼び、同じエラーを同じメッセージで返す。
-/// - 文字列フィルタ値は 1,500 UTF-8 バイト未満(Firestore 準拠。Map / Array
-///   の中にネストされた文字列も含めて再帰的に検証する)
-/// - `in` / `array_contains_any` の値は Array で要素は最大 30 個、`not-in` は
-///   最大 10 個
-pub(crate) fn validate_query_filters(filters: &[QueryFilter]) -> Result<(), Box<dyn Error>> {
-    for f in filters {
-        validate_query_filter(&f.field, f.op, &f.value)?;
-    }
-    Ok(())
-}
-
-/// Validate one `where` operand. `where()` runs this at construction so an
-/// operand no query could use fails there instead of when the query runs.
-pub(crate) fn validate_query_filter(
-    field: &QueryFieldPath,
+/// Compares a field of a document with a value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryFilter {
+    field: QueryFieldPath,
     op: QueryOp,
-    value: &Value,
-) -> Result<(), Box<dyn Error>> {
-    if field.is_document_id() {
-        // `__name__` は reference 型で配列を保持しない。Firestore も
-        // `documentId()` に対する `array_contains` / `array_contains_any` を
-        // 拒否するため、クエリ実行前に同じエラーで止める。
-        if matches!(op, QueryOp::ArrayContains | QueryOp::ArrayContainsAny) {
-            let op_name = match op {
-                QueryOp::ArrayContains => "array_contains",
-                _ => "array_contains_any",
-            };
-            return Err(format!("{op_name} filter is not supported on {field}").into());
-        }
-        validate_document_id_filter_value(value)?;
-    } else {
-        check_query_value_size(field.as_str(), value)?;
-    }
-    let (op_name, max) = match op {
-        QueryOp::In => ("in", MAX_IN_FILTER_VALUES),
-        QueryOp::ArrayContainsAny => ("array_contains_any", MAX_IN_FILTER_VALUES),
-        QueryOp::NotIn => ("not-in", MAX_NOT_IN_FILTER_VALUES),
-        _ => return Ok(()),
-    };
-    let Value::Array(items) = value else {
-        return Err(format!("{op_name} filter requires an array value").into());
-    };
-    if items.len() > max {
-        return Err(format!("{op_name} filters support at most {max} elements").into());
-    }
-    Ok(())
+    value: Value,
 }
 
-/// `__name__` フィルタ値が document reference として妥当か検証する。
-///
-/// `__name__` は wire 上では reference なので、値は文字列 path か `doc()`
-/// で作った DocRef しか受け付けない。整数や `nil` を渡すと in-memory は
-/// 「一致なし」で終わる一方、emulator は Firestore が document-key フィルタを
-/// 丸ごと拒否するため、両バックエンドがずれる。よって実行前に弾く。
-fn validate_document_id_filter_value(value: &Value) -> Result<(), Box<dyn Error>> {
-    match value {
-        Value::Str(path) => {
-            DocumentPath::try_from(path.clone())?;
-            Ok(())
+impl QueryFilter {
+    /// Refuses what Firestore does not compare. A reference that is compared
+    /// with `__name__` becomes its path.
+    pub fn new(field: QueryFieldPath, op: QueryOp, value: Value) -> Result<Self, Box<dyn Error>> {
+        let value = if field.is_document_id() {
+            let op = match op {
+                QueryOp::ArrayContains => Some("array_contains"),
+                QueryOp::ArrayContainsAny => Some("array_contains_any"),
+                _ => None,
+            };
+            if let Some(op) = op {
+                return Err(format!("{op} filter is not supported on {field}").into());
+            }
+            to_document_paths(value)?
+        } else {
+            check_operand(field.as_str(), &value)?;
+            value
+        };
+        let list = match op {
+            QueryOp::In => Some(("in", MAX_IN_FILTER_VALUES)),
+            QueryOp::ArrayContainsAny => Some(("array_contains_any", MAX_IN_FILTER_VALUES)),
+            QueryOp::NotIn => Some(("not-in", MAX_NOT_IN_FILTER_VALUES)),
+            _ => None,
+        };
+        if let Some((op, max)) = list {
+            let Value::Array(items) = &value else {
+                return Err(format!("{op} filter requires an array value").into());
+            };
+            if items.len() > max {
+                return Err(format!("{op} filters support at most {max} elements").into());
+            }
         }
-        Value::DocRef(_) => Ok(()),
-        // `in` / `not-in` / `array_contains_any` の配列は中身まで同じ規則を
-        // 適用する(要素が 1 つでも reference でなければ拒否)。
-        Value::Array(items) => items.iter().try_for_each(validate_document_id_filter_value),
+        Ok(Self { field, op, value })
+    }
+
+    pub fn field(&self) -> &QueryFieldPath {
+        &self.field
+    }
+
+    pub fn op(&self) -> QueryOp {
+        self.op
+    }
+
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    pub(crate) fn into_value(self) -> Value {
+        self.value
+    }
+
+    /// Whether the filter selects a document with this `value` in the field.
+    /// No filter selects a document without the field, and only `==` finds
+    /// `nil`, as in Firestore.
+    pub(crate) fn accepts(&self, value: &Value) -> bool {
+        fn items(value: &Value) -> &[Value] {
+            match value {
+                Value::Array(items) => items,
+                _ => &[],
+            }
+        }
+        let operand = &self.value;
+        if *value == Value::Nil {
+            return matches!(self.op, QueryOp::Eq) && *operand == Value::Nil;
+        }
+        let compares =
+            |accept: fn(Ordering) -> bool| value.cmp_for_where(operand).is_some_and(accept);
+        match self.op {
+            QueryOp::Eq => value == operand,
+            QueryOp::Ne => value != operand,
+            QueryOp::Gt => compares(Ordering::is_gt),
+            QueryOp::Ge => compares(Ordering::is_ge),
+            QueryOp::Lt => compares(Ordering::is_lt),
+            QueryOp::Le => compares(Ordering::is_le),
+            QueryOp::In => items(operand).contains(value),
+            QueryOp::NotIn => !items(operand)
+                .iter()
+                .any(|item| item == value || *item == Value::Nil),
+            QueryOp::ArrayContains => *operand != Value::Nil && items(value).contains(operand),
+            QueryOp::ArrayContainsAny => items(value)
+                .iter()
+                .any(|item| *item != Value::Nil && items(operand).contains(item)),
+        }
+    }
+}
+
+/// The names of documents are only compared with other names.
+fn to_document_paths(value: Value) -> Result<Value, Box<dyn Error>> {
+    match value {
+        Value::Str(path) => Ok(Value::Str(DocumentPath::try_from(path)?.into())),
+        Value::DocRef(reference) => Ok(Value::Str(reference.path.into())),
+        Value::Array(items) => {
+            let paths = items.iter().cloned().map(to_document_paths);
+            Ok(Value::from(paths.collect::<Result<Vec<_>, _>>()?))
+        }
         other => Err(format!(
             "__name__ filter requires a document path string or doc(), got {}",
             other.inspect()
@@ -107,23 +124,20 @@ fn validate_document_id_filter_value(value: &Value) -> Result<(), Box<dyn Error>
     }
 }
 
-/// 値の中の文字列・バイト列を葉としてたどり、各値がクエリの上限未満で
-/// あることを確認する。Firestore の制限は文字数ではなくバイト数で判定
-/// される。`Str` だけでなく `Bytes` にも同じ上限を課す。Firestore の順序
-/// 比較は比較対象の先頭しか見ないため、上限なしの値を渡すと emulator と
-/// in-memory の結果がずれる(in-memory は全文比較するため)。
-/// Timestamp も write と同じ範囲を共有し、範囲外の filter 値で server だけが
-/// 失敗する状態を避ける。
-fn check_query_value_size(field: &str, value: &Value) -> Result<(), Box<dyn Error>> {
+/// Firestore compares only the beginning of a longer text or byte sequence, so
+/// it refuses one in a filter.
+fn check_operand(field: &str, value: &Value) -> Result<(), Box<dyn Error>> {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
+        let length = match value {
+            Value::Str(text) => text.len(),
+            Value::Bytes(bytes) => bytes.len(),
+            _ => 0,
+        };
+        if length >= MAX_QUERY_STRING_BYTES {
+            return Err(format!("value for {field} is too large to be used in a query").into());
+        }
         match value {
-            Value::Str(s) if s.len() >= MAX_QUERY_STRING_BYTES => {
-                return Err(format!("value for {field} is too large to be used in a query").into());
-            }
-            Value::Bytes(b) if b.len() >= MAX_QUERY_STRING_BYTES => {
-                return Err(format!("value for {field} is too large to be used in a query").into());
-            }
             Value::Timestamp(timestamp) => validate_firestore_timestamp(timestamp, field)?,
             Value::Array(items) => pending.extend(items.iter()),
             Value::Map(fields) => pending.extend(fields.values()),
@@ -199,10 +213,8 @@ mod tests {
     use crate::value::{Direction, DocRef, QueryRef, QuerySource, Timestamp};
 
     fn filter(field: &str, op: QueryOp, value: Value) -> Result<QueryFilter, String> {
-        let field = field.parse().unwrap();
-        let checked = validate_query_filter(&field, op, &value);
-        checked.map_err(|error| error.to_string())?;
-        Ok(QueryFilter { field, op, value })
+        let filter = QueryFilter::new(field.parse().unwrap(), op, value);
+        filter.map_err(|error| error.to_string())
     }
 
     fn list(items: impl IntoIterator<Item = Value>) -> Value {
@@ -321,7 +333,8 @@ mod tests {
             (ArrayContainsAny, list(vec![longest.clone(); 30])),
             (NotIn, list(vec![longest; 10])),
         ] {
-            assert!(filter("f", op, value).is_ok(), "{op:?}");
+            let filter = filter("f", op, value.clone()).unwrap();
+            assert_eq!((filter.op(), filter.value()), (op, &value));
         }
     }
 
@@ -330,10 +343,7 @@ mod tests {
     fn names_of_documents_are_compared_as_paths() {
         let id = "x".repeat(1500);
         let path = format!("{id}/{id}");
-        let name = |op, value| {
-            let filter = filter("__name__", op, value).unwrap();
-            normalize_document_id_filter_value(&filter.value)
-        };
+        let name = |op, value| filter("__name__", op, value).unwrap().into_value();
         let text = Value::from(path.as_str());
         assert_eq!(name(QueryOp::Eq, text.clone()), text);
         assert_eq!(name(QueryOp::Gt, reference(&path)), text);
@@ -350,7 +360,7 @@ mod tests {
             offset: Some(30),
             limit: Some(50),
         };
-        let prepared = PreparedQuery::new(&query).unwrap();
+        let prepared = PreparedQuery::new(&query);
         let mut page = Page::new(&prepared);
         for n in (0..1000).map(|i| i * 617 % 1000) {
             let fields = BTreeMap::from([("n".into(), Value::Int(n))]);
