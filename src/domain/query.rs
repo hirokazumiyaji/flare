@@ -195,7 +195,151 @@ pub(crate) fn within_budget<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::{Direction, QueryRef, QuerySource};
+    use crate::firestore::limits::MAX_TIMESTAMP_SECONDS;
+    use crate::value::{Direction, DocRef, QueryRef, QuerySource, Timestamp};
+
+    fn filter(field: &str, op: QueryOp, value: Value) -> Result<QueryFilter, String> {
+        let field = field.parse().unwrap();
+        let checked = validate_query_filter(&field, op, &value);
+        checked.map_err(|error| error.to_string())?;
+        Ok(QueryFilter { field, op, value })
+    }
+
+    fn list(items: impl IntoIterator<Item = Value>) -> Value {
+        Value::from(items.into_iter().collect::<Vec<_>>())
+    }
+
+    fn map(value: Value) -> Value {
+        Value::from(BTreeMap::from([("k".to_string(), value)]))
+    }
+
+    fn bytes(length: usize) -> Value {
+        Value::Bytes(vec![0; length].into())
+    }
+
+    fn time(seconds: i64) -> Value {
+        Value::Timestamp(Timestamp { seconds })
+    }
+
+    fn reference(path: &str) -> Value {
+        let path = path.parse().unwrap();
+        Value::DocRef(DocRef { path })
+    }
+
+    #[test]
+    fn a_refusal_says_what_is_wrong() {
+        use QueryOp::{ArrayContains, ArrayContainsAny, Eq, In, Ne, NotIn};
+        let large = || Value::from("界".repeat(500));
+        let ones = |length| list(vec![Value::Int(1); length]);
+        let too_large = "value for f is too large to be used in a query";
+        let no_path = "__name__ filter requires a document path string or doc(), got ";
+        for (field, op, value, expected) in [
+            ("f", Eq, large(), too_large),
+            ("f", Eq, bytes(1500), too_large),
+            ("f", Eq, list([map(list([map(large())]))]), too_large),
+            ("f", In, list([Value::Int(1), bytes(1500)]), too_large),
+            (
+                "f",
+                Eq,
+                time(MAX_TIMESTAMP_SECONDS + 1),
+                "Timestamp seconds exceeds limit for field \"f\".",
+            ),
+            ("f", In, large(), too_large),
+            ("f", In, map(ones(1)), "in filter requires an array value"),
+            (
+                "f",
+                NotIn,
+                Value::Nil,
+                "not-in filter requires an array value",
+            ),
+            (
+                "f",
+                ArrayContainsAny,
+                Value::Int(1),
+                "array_contains_any filter requires an array value",
+            ),
+            ("f", In, ones(31), "in filters support at most 30 elements"),
+            (
+                "f",
+                ArrayContainsAny,
+                ones(31),
+                "array_contains_any filters support at most 30 elements",
+            ),
+            (
+                "f",
+                NotIn,
+                ones(11),
+                "not-in filters support at most 10 elements",
+            ),
+            (
+                "__name__",
+                ArrayContains,
+                reference("c/d"),
+                "array_contains filter is not supported on __name__",
+            ),
+            (
+                "__name__",
+                ArrayContainsAny,
+                list([reference("c/d")]),
+                "array_contains_any filter is not supported on __name__",
+            ),
+            ("__name__", Eq, Value::Int(1), &format!("{no_path}1")),
+            ("__name__", Ne, Value::Nil, &format!("{no_path}nil")),
+            (
+                "__name__",
+                In,
+                list([reference("c/d"), map(Value::Nil)]),
+                &format!("{no_path}{{\"k\" => nil}}"),
+            ),
+            (
+                "__name__",
+                In,
+                list([Value::from("c")]),
+                "invalid document path: c (expected an even number of segments)",
+            ),
+            (
+                "__name__",
+                NotIn,
+                reference("c/d"),
+                "not-in filter requires an array value",
+            ),
+        ] {
+            assert_eq!(filter(field, op, value), Err(expected.to_string()));
+        }
+    }
+
+    #[test]
+    fn a_filter_takes_what_firestore_compares() {
+        use QueryOp::{ArrayContains, ArrayContainsAny, Eq, In, NotIn};
+        let longest = Value::from("界".repeat(499) + "ab");
+        for (op, value) in [
+            (Eq, longest.clone()),
+            (Eq, bytes(1499)),
+            (Eq, time(MAX_TIMESTAMP_SECONDS)),
+            (ArrayContains, map(longest.clone())),
+            (In, list(vec![longest.clone(); 30])),
+            (ArrayContainsAny, list(vec![longest.clone(); 30])),
+            (NotIn, list(vec![longest; 10])),
+        ] {
+            assert!(filter("f", op, value).is_ok(), "{op:?}");
+        }
+    }
+
+    /// The limit for a text is not one for a path: every id may be that long.
+    #[test]
+    fn names_of_documents_are_compared_as_paths() {
+        let id = "x".repeat(1500);
+        let path = format!("{id}/{id}");
+        let name = |op, value| {
+            let filter = filter("__name__", op, value).unwrap();
+            normalize_document_id_filter_value(&filter.value)
+        };
+        let text = Value::from(path.as_str());
+        assert_eq!(name(QueryOp::Eq, text.clone()), text);
+        assert_eq!(name(QueryOp::Gt, reference(&path)), text);
+        let both = list([reference(&path), text.clone()]);
+        assert_eq!(name(QueryOp::In, both), list([text.clone(), text]));
+    }
 
     #[test]
     fn a_page_drops_what_comes_after_its_end() {
