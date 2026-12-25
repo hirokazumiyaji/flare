@@ -610,8 +610,7 @@ impl Evaluator<'_> {
         let outcome = match self.eval_expr_inner(expr) {
             Ok(flow) => {
                 // `Var` returns a value that was already validated when it
-                // was bound. Re-walking it on every read made `xs[i]` inside
-                // a loop quadratic in the collection's size.
+                // was bound.
                 if let ExecFlow::Value(value) = &flow {
                     if !matches!(expr.kind, ExprKind::Var(_)) {
                         self.check_value(value)
@@ -842,27 +841,8 @@ impl Evaluator<'_> {
         let ExprKind::Index { base, index } = &expr.kind else {
             unreachable!()
         };
-        // A bound variable read has no side effects and cannot fail, so the
-        // fast path may evaluate the index first. `get_var` borrows the base
-        // and only the selected element is cloned; cloning the whole base on
-        // every read made the loop in issue #410 quadratic.
-        if let ExprKind::Var(name) = &base.kind {
-            if self.get_var(name).is_some() {
-                let index = match self.eval_expr(index)? {
-                    ExecFlow::Value(v) => v,
-                    flow @ ExecFlow::Return(_) => return Ok(flow),
-                };
-                // Re-fetch the binding instead of holding its borrow across
-                // the index evaluation.
-                let base_ref = self
-                    .get_var(name)
-                    .expect("a bound variable stays bound while its index is evaluated");
-                return eval_index_ref(base_ref, index).map(ExecFlow::Value);
-            }
-        }
-        // Everything else is evaluated in source order: the base first, then
-        // the index. An unbound variable therefore fails before any index
-        // side effects run.
+        // In source order: an unbound base fails before any side effects of
+        // the index run.
         let base = match self.eval_expr(base)? {
             ExecFlow::Value(v) => v,
             flow @ ExecFlow::Return(_) => return Ok(flow),
@@ -871,7 +851,7 @@ impl Evaluator<'_> {
             ExecFlow::Value(v) => v,
             flow @ ExecFlow::Return(_) => return Ok(flow),
         };
-        eval_index(base, index).map(ExecFlow::Value)
+        eval_index(&base, index).map(ExecFlow::Value)
     }
 
     fn eval_field_access_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
@@ -1323,14 +1303,9 @@ impl Evaluator<'_> {
             // Callers must pre-validate via `validate_user_call_contract` so default
             // expressions do not run on invalid calls and side effects stay off.
             let mut bound = Vec::with_capacity(func.params.len());
-            let mut idx = 0;
+            let mut args = args.into_iter();
             for param in &*func.params {
-                if idx < args.len() {
-                    bound.push((param.name.clone(), args[idx].clone()));
-                    idx += 1;
-                    continue;
-                }
-                if let Some(v) = kwargs.remove(&param.name) {
+                if let Some(v) = args.next().or_else(|| kwargs.remove(&param.name)) {
                     bound.push((param.name.clone(), v));
                     continue;
                 }
