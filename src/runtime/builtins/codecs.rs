@@ -11,6 +11,7 @@ use serde::ser::{Error as _SerError, Serialize, SerializeMap, SerializeSeq, Seri
 use crate::ast::Block;
 use crate::domain::accounting::{CostLimits, TreeBudget, ValueCost};
 use crate::error::BudgetError;
+use crate::limits::native_stack_levels;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::expect_string;
 use crate::value::Value;
@@ -34,6 +35,7 @@ struct ParseBudget {
     nodes: usize,
     bytes: usize,
     max_depth: Option<usize>,
+    stack_levels: usize,
     max_nodes: Option<usize>,
     max_bytes: Option<usize>,
     kind: CodecKind,
@@ -51,6 +53,7 @@ impl ParseBudget {
             nodes: 0,
             bytes: 0,
             max_depth: rt.state.limits.max_value_depth,
+            stack_levels: native_stack_levels(),
             max_nodes: rt.state.limits.max_value_nodes,
             max_bytes: rt.state.limits.max_value_bytes,
             kind,
@@ -65,19 +68,16 @@ impl ParseBudget {
         full
     }
 
-    /// Let `slack` levels more than the limit through.
-    fn check_depth(&mut self, slack: usize) -> Result<(), String> {
-        if let Some(limit) = self.max_depth {
-            if self.depth > limit.saturating_add(slack) {
-                return Err(self.exceed(format!(
-                    "resource limit exceeded: max value depth ({limit})"
-                )));
-            }
-        }
-        Ok(())
-    }
-
+    /// Count a value at the current depth.
     fn charge_node(&mut self) -> Result<(), String> {
+        if let Some(limit) = self.max_depth.filter(|limit| self.depth > *limit) {
+            return Err(self.exceed(format!(
+                "resource limit exceeded: max value depth ({limit})"
+            )));
+        }
+        if self.depth > self.stack_levels {
+            return Err(self.exceed("native stack limit exceeded".to_string()));
+        }
         self.nodes = self.nodes.saturating_add(1);
         if let Some(limit) = self.max_nodes {
             if self.nodes > limit {
@@ -261,8 +261,7 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
         A: SeqAccess<'de>,
     {
         self.budget.charge_node().map_err(A::Error::custom)?;
-        self.budget.depth = self.budget.depth.saturating_add(1);
-        self.budget.check_depth(0).map_err(A::Error::custom)?;
+        self.budget.depth += 1;
         let mut items = Vec::new();
         while let Some(item) = seq.next_element_seed(ValueSeed {
             budget: &mut *self.budget,
@@ -279,12 +278,7 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
         A: MapAccess<'de>,
     {
         self.budget.charge_node().map_err(A::Error::custom)?;
-        self.budget.depth = self.budget.depth.saturating_add(1);
-        // In JSON this may be a wrapped number instead of a map. That is only
-        // known after the first value, and a number is not a level of its own.
-        let slack = usize::from(self.kind == CodecKind::Json);
-        self.budget.check_depth(slack).map_err(A::Error::custom)?;
-
+        self.budget.depth += 1;
         let mut entries: BTreeMap<String, Value> = BTreeMap::new();
         let mut merged: BTreeMap<String, Value> = BTreeMap::new();
 
@@ -297,7 +291,6 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
                 self.budget.depth -= 1;
                 return Ok(value);
             }
-            self.budget.check_depth(0).map_err(A::Error::custom)?;
             self.budget
                 .charge_bytes(key.len())
                 .map_err(A::Error::custom)?;
@@ -314,8 +307,6 @@ impl<'a, 'de> Visitor<'de> for ValueVisitor<'a> {
                 entries.insert(key, value);
             }
         }
-        // The loop has not checked an empty map.
-        self.budget.check_depth(0).map_err(A::Error::custom)?;
 
         // Explicit keys always win over YAML merge defaults (§17.2).
         for (k, v) in entries {
@@ -527,6 +518,8 @@ pub fn builtin_json_parse(
         kind: CodecKind::Json,
     };
     let mut deserializer = serde_json::Deserializer::from_str(text);
+    // The budget has a limit for the native stack.
+    deserializer.disable_recursion_limit();
     let val = seed
         .deserialize(&mut deserializer)
         .map_err(|e| codec_parse_error(CodecKind::Json, e, &mut budget))?;

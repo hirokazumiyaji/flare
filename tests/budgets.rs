@@ -654,6 +654,86 @@ fn mixed_interpolation_recursion_hits_the_native_stack_budget_on_a_small_stack()
     );
 }
 
+/// `depth` levels around a `0`, in the three ways JSON can nest.
+fn nested_json(depth: usize) -> [String; 3] {
+    let around = |open: [&str; 2], close: [&str; 2]| {
+        let open: String = (0..depth).map(|level| open[level % 2]).collect();
+        let close: String = (0..depth).rev().map(|level| close[level % 2]).collect();
+        format!("{open}0{close}")
+    };
+    [
+        around(["[", "["], ["]", "]"]),
+        around([r#"{"a":"#, r#"{"a":"#], ["}", "}"]),
+        around(["[", r#"{"a":"#], ["]", "}"]),
+    ]
+}
+
+#[test]
+fn json_and_yaml_may_nest_as_deeply_as_a_literal() {
+    let texts = [
+        "0",
+        "[]",
+        "[[]]",
+        "[[0]]",
+        "[[-0, -0]]",
+        "{}",
+        r#"{"a": {}}"#,
+        r#"{"a": [{"b": 0}]}"#,
+        r#"{"a": -0}"#,
+    ];
+    for limit in 0..4 {
+        let limits = RuntimeLimits::default().with_max_value_depth(limit);
+        for text in texts {
+            let literal = runtime_with(limits).run(text).is_ok();
+            for codec in ["JSON", "YAML"] {
+                let parsed = runtime_with(limits).run(&format!("{codec}.parse({text:?})"));
+                assert_eq!(parsed.is_ok(), literal, "{codec} {text} with limit {limit}");
+            }
+        }
+    }
+}
+
+#[test]
+fn json_nesting_is_limited_by_the_budget_and_the_native_stack_only() {
+    let parse = |limits, text: &str| runtime_with(limits).run(&format!("JSON.parse({text:?})"));
+    let limits = RuntimeLimits::default().with_max_value_depth(300);
+    on_two_mib_stack(move || {
+        for text in nested_json(300) {
+            parse(limits, &text).unwrap();
+            parse(RuntimeLimits::unlimited(), &text).unwrap();
+        }
+        for text in nested_json(301) {
+            let err = parse(limits, &text).unwrap_err();
+            assert_budget_error(err, "max value depth (300)");
+        }
+        for text in nested_json(1_000_000) {
+            let err = parse(RuntimeLimits::unlimited(), &text).unwrap_err();
+            assert_budget_error(err, "JSON.parse error: native stack limit exceeded");
+        }
+    });
+}
+
+#[test]
+fn whatever_json_parses_can_be_used_without_a_stack_overflow() {
+    on_two_mib_stack(|| {
+        for shape in 0..3 {
+            let run = |depth: usize, rest: &str| {
+                let text = &nested_json(depth)[shape];
+                runtime_with(RuntimeLimits::unlimited())
+                    .run(&format!("x = JSON.parse({text:?})\n{rest}"))
+            };
+            let depths: Vec<usize> = (1..2_000).collect();
+            let deepest = depths.partition_point(|depth| run(*depth, "x").is_ok());
+            run(
+                deepest,
+                r##"y = x
+[x == y, "#{x}", x.inspect(), JSON.generate(x), YAML.generate(x), [x, y].sort().uniq().flatten()]"##,
+            )
+            .unwrap();
+        }
+    });
+}
+
 #[test]
 fn plain_recursion_still_reports_the_call_depth_budget() {
     // The evaluation budget must not pre-empt the documented call-depth error
