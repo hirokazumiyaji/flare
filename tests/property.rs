@@ -2,11 +2,12 @@ mod common;
 
 use common::query_model::{arb_case, arb_field_value, arb_scalar, Key};
 use common::script_model::{Counters, Documents, Failure, Script};
+use common::value_model::{arb_input, arb_json, arb_text, size, to_json, Size, EXPRESSIONS};
 use flare::firestore::{QueryCandidates, WriteOp};
 use flare::value::{CollectionGroupRef, QueryRef, Timestamp, Value};
 use flare::{
-    ErrorKind, FlareError, InMemoryAuth, InMemoryIo, InMemoryStorage, Runtime, RuntimeLimits,
-    Services,
+    run_script_with_services, ErrorKind, FlareError, InMemoryAuth, InMemoryIo, InMemoryStorage,
+    Runtime, RuntimeLimits, Services,
 };
 use flare::{Firestore, InMemoryFirestore};
 use proptest::prelude::*;
@@ -208,6 +209,98 @@ proptest! {
             let expected = (0..3).map(|i| documents.get(&i).map_or(Value::Nil, |n| Value::Int(*n)));
             prop_assert_eq!(stored, Value::from(expected.collect::<Vec<_>>()), "{}", script);
         }
+    }
+
+    #[test]
+    fn expressions_agree_with_the_standard_library(input in arb_input()) {
+        let io = InMemoryIo::new();
+        let mut runtime = Runtime::from_services(Services::in_memory().with_io(io.clone()));
+        runtime.set_repl_mode(true);
+        for (name, value) in input.variables() {
+            io.insert(name, to_json(&value).to_string());
+            let read = runtime.run(&format!("{name} = JSON.parse(File.read(\"{name}\"))"));
+            prop_assert_eq!(read.unwrap(), value);
+        }
+        for (expression, model) in EXPRESSIONS {
+            let mut run_within = |[nodes, bytes, string, depth]: Size| {
+                let limits = RuntimeLimits::default()
+                    .with_max_value_nodes(nodes)
+                    .with_max_value_bytes(bytes)
+                    .with_max_string_bytes(string)
+                    .with_max_value_depth(depth);
+                runtime.set_limits(limits);
+                runtime.run(&format!("try {{ {expression} }} rescue {{ \"rescued\" }}"))
+            };
+            let expected = model(&input);
+            let needed = size(&expected);
+            // So much is allowed for the arguments, which are collected first.
+            let words: Vec<_> = expression.split(|c: char| !c.is_alphanumeric()).collect();
+            let used = input.variables().into_iter().filter(|(name, _)| words.contains(name));
+            let arguments = size(&Value::from(used.map(|(_, value)| value).collect::<Vec<_>>()));
+            let enough: Size = std::array::from_fn(|k| needed[k].max(arguments[k]));
+
+            let result = run_within(enough).map_err(|error| error.to_string());
+            prop_assert_eq!(result, Ok(expected), "{}", expression);
+            for k in (0..4).filter(|k| needed[*k] > 0) {
+                let mut too_small = enough;
+                too_small[k] = needed[k] - 1;
+                let error = run_within(too_small).expect_err(expression);
+                let error = error.downcast_ref::<FlareError>().expect("a FlareError");
+                prop_assert_eq!(&error.kind, &ErrorKind::Budget, "{}: {}", expression, error);
+            }
+        }
+    }
+
+    /// The error names the key, which may read like a limit (#557).
+    #[test]
+    fn a_repeated_key_is_an_error_that_can_be_rescued(key in arb_text(), value in arb_json()) {
+        let entry = format!("{}: {}", to_json(&key.as_str().into()), to_json(&value));
+        let io = InMemoryIo::new();
+        io.insert("text", format!("{{{entry}, {entry}}}"));
+        for format in ["JSON", "YAML"] {
+            let parse = format!("{format}.parse(File.read(\"text\"))");
+            let script = format!("try {{ {parse} }} rescue |e| {{ [e.kind, e.message] }}");
+            let error = run_script_with_services(&script, Services::in_memory().with_io(io.clone()));
+            let message = format!("{format}.parse error: duplicate map key \"{key}\"");
+            prop_assert_eq!(error.unwrap(), Value::from(vec!["Runtime".into(), message.into()]));
+        }
+    }
+
+    #[test]
+    fn timestamps_agree_with_the_calendar(
+        (year, month, day) in prop_oneof![
+            4 => (0..=9999i64, 1..=12usize, 1..=31i64),
+            1 => Just((0, 12, 31)),
+            1 => Just((1, 1, 1)),
+            1 => Just((9999, 12, 31)),
+        ],
+        time in 0..86_400i64,
+        offset in -1439..=1439i64,
+    ) {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let february = if leap { 29 } else { 28 };
+        let months = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        // Year 0 is a leap year. 1970-01-01 is day 719,528 of the calendar.
+        let years = year * 365 + (year + 3) / 4 - (year + 99) / 100 + (year + 399) / 400;
+        let days = years + months[..month - 1].iter().sum::<i64>() + day - 1 - 719_528;
+        let utc = days * 86_400 + time;
+
+        let clock = format!("{:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60);
+        let text = format!("{year:04}-{month:02}-{day:02}T{clock}");
+        let sign = if offset < 0 { '-' } else { '+' };
+        let zone = format!("{sign}{:02}:{:02}", offset.abs() / 60, offset.abs() % 60);
+        // The years 1 to 9999, in UTC.
+        let supported = |seconds: i64| {
+            day <= months[month - 1] && (-62_135_596_800..253_402_300_800).contains(&seconds)
+        };
+        let parsed = flare::run_script(&format!("timestamp(\"{text}{zone}\").to_unix()"));
+        let there = utc - offset * 60;
+        prop_assert_eq!(parsed.ok(), supported(there).then_some(Value::Int(there)));
+
+        prop_assume!(day <= months[month - 1]);
+        let shown = flare::run_script(&format!("timestamp({utc}).to_rfc3339()"));
+        let expected = Value::from(format!("{text}+00:00"));
+        prop_assert_eq!(shown.ok(), supported(utc).then_some(expected));
     }
 
     #[test]

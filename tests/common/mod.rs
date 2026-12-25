@@ -3,6 +3,7 @@
 pub mod parity;
 pub mod query_model;
 pub mod script_model;
+pub mod value_model;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -189,6 +189,8 @@ fn write_bytes(write: &WriteOp) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::Backend::{Idle, TransactionOpen};
     use super::BlockKind::{Batch, Transaction};
     use super::*;
@@ -226,6 +228,37 @@ mod tests {
         (0..writes).for_each(|_| stage(&mut staging));
         assert_eq!(state_of(&staging), (block, writes, backend));
         staging
+    }
+
+    proptest! {
+        #[test]
+        fn exactly_the_waiting_writes_count_in_the_ledger(
+            // Stage a write to this path, or forget half of the writes.
+            steps in prop::collection::vec(prop::option::weighted(0.8, "[a-z]{1,200}"), 0..20),
+            max in 0..10_000usize,
+        ) {
+            let mut writes = StagedWrites::new(SharedByteBudget::new(Some(max)));
+            let mut paths = Vec::new();
+            for step in steps {
+                if let Some(path) = step {
+                    let bytes = document_bytes(&path, &BTreeMap::new());
+                    let fits = writes.memory.held() + bytes <= max;
+                    let staged = writes.push(WriteOp::Delete { path: path.clone() });
+                    prop_assert_eq!(staged.is_ok(), fits);
+                    paths.extend(fits.then_some(path));
+                } else {
+                    paths.truncate(paths.len() / 2);
+                    writes.truncate(paths.len());
+                }
+                let bytes = paths.iter().map(|path| document_bytes(path, &BTreeMap::new()));
+                prop_assert_eq!(writes.memory.held(), bytes.sum::<usize>());
+            }
+            let left = writes.into_writes().into_iter().map(|write| match write {
+                WriteOp::Delete { path } => path,
+                other => unreachable!("{other:?}"),
+            });
+            prop_assert_eq!(left.collect::<Vec<_>>(), paths);
+        }
     }
 
     #[test]
