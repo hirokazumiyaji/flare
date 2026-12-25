@@ -469,14 +469,14 @@ fn write_csv_maps(
         };
         headers.extend(map.keys().filter(|name| seen.insert(*name)));
     }
-    writer.write_record(&headers).map_err(csv_error)?;
+    writer.write_record(&headers)?;
     for row in rows {
         let Value::Map(map) = row else { unreachable!() };
         let cells = headers
             .iter()
             .map(|name| csv_cell(map.get(*name).unwrap_or(&Value::Nil)));
         let record = cells.collect::<Result<Vec<_>, _>>()?;
-        writer.write_record(&record).map_err(csv_error)?;
+        writer.write_record(&record)?;
     }
     Ok(())
 }
@@ -485,21 +485,24 @@ fn write_csv_arrays(
     writer: &mut csv::Writer<impl std::io::Write>,
     rows: &[Value],
 ) -> Result<(), Box<dyn Error>> {
-    for row in rows {
+    let mut width = None;
+    for (index, row) in rows.iter().enumerate() {
         let Value::Array(cells) = row else {
             return Err("CSV.generate with array rows requires all elements to be arrays".into());
         };
+        let expected = *width.get_or_insert(cells.len());
+        if cells.len() != expected {
+            return Err(format!(
+                "CSV.generate error: record {}: expected {expected} fields, found {}",
+                index + 1,
+                cells.len(),
+            )
+            .into());
+        }
         let record = cells.iter().map(csv_cell).collect::<Result<Vec<_>, _>>()?;
-        writer.write_record(&record).map_err(csv_error)?;
+        writer.write_record(&record)?;
     }
     Ok(())
-}
-
-fn csv_error(error: csv::Error) -> Box<dyn Error> {
-    if error.is_io_error() {
-        return error.into();
-    }
-    format!("CSV.generate error: {error}").into()
 }
 
 /// What JSON and YAML write for a value that they have no form for.

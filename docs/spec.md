@@ -862,7 +862,7 @@ Neither codec returns `Opaque` for a number; `Opaque` is reserved for emulator r
 
 `YAML.parse` reads one document of YAML 1.2; a second one is an error. A plain scalar means what the core schema says: `null`, `~`, or no text at all is nil, `true` and `false` are Bool, and decimal, `0x`, and `0o` numbers are Int, as are binary ones (`0b`), which the schema lacks. Any other plain scalar is text, for example `yes`, `017`, `1_000`, or `2026-12-25`. An alias stands for the last value before it that has an anchor of that name.
 
-Codec conversion errors name the flare type of unsupported values, for example `cannot convert Function to JSON` or `cannot convert Function to YAML`; they do not include Rust `Debug` representations of internal values.
+`JSON.generate` and `YAML.generate` write some values that the formats have no form for: a Timestamp as RFC 3339 text, a reference as its path or id, Bytes as an array of numbers from 0 to 255, `array_union(...)` and `array_remove(...)` as an array, and an AuthSession as its user. Any other value fails with its type, for example `cannot convert Function to JSON` or `cannot convert QueryRef to YAML`.
 
 Flare maps are keyed by strings, while YAML mappings accept arbitrary keys. `YAML.parse` converts mapping keys with these rules:
 
@@ -881,7 +881,7 @@ Keys that collide after conversion, such as the number `1` and the string `"1"`,
 
 `CSV.generate` writes each cell through the same scalar conversion for Map-row and Array-row inputs. `Str` passes through unchanged; `Nil` is the empty string; `Int` and `Bool` use their `to_string` form; `Timestamp` emits the RFC 3339 spelling that `JSON.generate` uses; and `DocRef`, `CollectionRef`, and `CollectionGroupRef` emit their path or id. Composite or binary cells (`Array`, `Map`, `Bytes`, and any other non-scalar value) fail with `cannot convert <Type> to CSV` instead of writing a flare `inspect` representation into the output.
 
-Every record must have as many fields as the first one, which is the header row with `headers: true`. Otherwise `CSV.parse` fails with `CSV.parse error: record N (line L): expected M fields, found K`, which can be rescued. Limits apply to each field as it is read, so a record with too many fields is refused before it is complete. The header row does not count towards the value budgets; its names count as the keys of every data row.
+Every record must have as many fields as the first one, which is the header row with `headers: true`. Otherwise `CSV.parse` fails with `CSV.parse error: record N (line L): expected M fields, found K`, and `CSV.generate` with `CSV.generate error: record N: expected M fields, found K`; both can be rescued. Limits apply to each field as it is read, so a record with too many fields is refused before it is complete. The header row does not count towards the value budgets; its names count as the keys of every data row.
 
 `JSON.parse`, `CSV.parse`, and `YAML.parse` all strip one leading UTF-8 BOM (`U+FEFF`) before parsing, matching the script reader (§2) so files produced by Windows editors round-trip without a decode error.
 
