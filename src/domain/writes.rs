@@ -349,6 +349,37 @@ mod tests {
         assert_eq!(WriteOp::delete(path).bytes(), nothing);
     }
 
+    fn nested_map(levels: usize) -> Value {
+        (0..levels).fold(Value::Int(1), |value, _| {
+            BTreeMap::from([("a".to_string(), value)]).into()
+        })
+    }
+
+    #[test]
+    fn the_levels_are_counted_from_the_place_in_the_document() {
+        let too_deep = || Err("Property p contains an invalid nested entity.".to_string());
+        let max = MAX_MAP_NESTING_LEVELS;
+        let too_long = || {
+            let path = "p.q".to_string() + &".a".repeat(max - 1);
+            let reason = "field path must have at most 20 segments";
+            Err(format!("invalid field path: {path} ({reason})"))
+        };
+        for (function, key, levels, expected) in [
+            // The key of a replacement is a name.
+            (WriteOp::set as Make, "p.q", max, Ok(())),
+            (WriteOp::update, "p", max, Ok(())),
+            (WriteOp::update, "p", max + 1, too_deep()),
+            (WriteOp::update, "p.q", max - 1, Ok(())),
+            (WriteOp::update, "p.q", max, too_deep()),
+            // A merge needs a path to the value in the Maps.
+            (WriteOp::merge, "p.q", max - 2, Ok(())),
+            (WriteOp::merge, "p.q", max - 1, too_long()),
+        ] {
+            let data = BTreeMap::from([(key.to_string(), nested_map(levels))]);
+            assert_eq!(make(function, data), expected, "{key}: {levels}");
+        }
+    }
+
     /// How many Maps are in each other. An array is not a level.
     fn levels(value: &Value) -> usize {
         match value {
@@ -367,9 +398,7 @@ mod tests {
         ) {
             let mut document = BTreeMap::new();
             for (function, names, depth, kind) in writes {
-                let value = (0..depth).fold(Value::Int(1), |value, _| {
-                    BTreeMap::from([("a".to_string(), value)]).into()
-                });
+                let value = nested_map(depth);
                 let value = match kind {
                     0 => value,
                     1 => vec![value].into(),
