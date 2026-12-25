@@ -15,9 +15,11 @@ use gcloud_sdk::google::firestore::v1::{
     run_query_request, structured_aggregation_query, structured_query, value as firestore_value,
     BatchGetDocumentsRequest, BeginTransactionRequest, GetDocumentRequest, RollbackRequest,
     RunAggregationQueryRequest, RunQueryRequest, StructuredAggregationQuery, StructuredQuery,
+    Write,
 };
 use gcloud_sdk::tonic::{Code, Request};
 
+use super::plan::WritePlan;
 use super::{parse_query_field_path, Firestore, Page, PreparedQuery, QueryCandidates, WriteOp};
 use crate::domain::accounting::TreeBudget;
 use crate::limits::{RuntimeLimits, ValueLimits};
@@ -296,15 +298,25 @@ impl FirestoreEmulator {
         self.client.operation_timeout
     }
 
-    /// Validate nested `update` / merge `set` field paths before a write.
+    /// Check the writes of one commit and encode them.
     ///
     /// The Firestore emulator replaces a non-Map intermediate value with a Map,
     /// while the in-memory backend rejects it (spec §6). The adapter therefore
     /// reads each affected document first: an ordinary read outside a
     /// transaction, and the transaction snapshot inside one. Documents that no
     /// write needs to inspect are never read.
-    fn validate_write_paths(&self, writes: &[WriteOp]) -> Result<(), Box<dyn Error>> {
-        writes::validate_write_operations(writes, |path| {
+    fn prepare_writes(&self, writes: Vec<WriteOp>) -> Result<Vec<Write>, Box<dyn Error>> {
+        let plans: Vec<_> = writes
+            .into_iter()
+            .map(WritePlan::new)
+            .collect::<Result<_, _>>()?;
+        let sdk_writes = plans
+            .iter()
+            .map(|plan| {
+                writes::build_write(&self.client.project_id, plan, self.value_limits.max_depth)
+            })
+            .collect::<Result<_, _>>()?;
+        writes::validate_write_plans(&plans, |path| {
             let document = if self.transaction_id.is_some() {
                 self.transaction_get(path)?
             } else {
@@ -319,7 +331,8 @@ impl FirestoreEmulator {
                 .into()),
                 None => Ok(None),
             }
-        })
+        })?;
+        Ok(sdk_writes)
     }
 }
 
@@ -385,13 +398,7 @@ impl Firestore for FirestoreEmulator {
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
-        let writes = writes::expand_merge_set_writes(writes)?;
-        let sdk_writes = writes::write_ops_to_sdk_writes(
-            &self.client.project_id,
-            &writes,
-            self.value_limits.max_depth,
-        )?;
-        self.validate_write_paths(&writes)?;
+        let sdk_writes = self.prepare_writes(writes)?;
         writes::commit_writes(
             &self.client.db,
             &self.client.runtime,
@@ -576,16 +583,7 @@ impl Firestore for FirestoreEmulator {
         // pending-rollback path) instead of dropping the id and risking a
         // non-idempotent retry.
         let tid = self.transaction_id.clone().ok_or("not in transaction")?;
-        let writes = writes::expand_merge_set_writes(writes)?;
-        let sdk_writes = writes::write_ops_to_sdk_writes(
-            &self.client.project_id,
-            &writes,
-            self.value_limits.max_depth,
-        )?;
-        // transaction 内では snapshot read で検証する。commit 前の read は
-        // server transaction の開始時点の状態を返すので、事前の transaction
-        // 外 read のように古い値を見てしまうことはない。
-        self.validate_write_paths(&writes)?;
+        let sdk_writes = self.prepare_writes(writes)?;
         let result = writes::commit_writes(
             &self.client.db,
             &self.client.runtime,

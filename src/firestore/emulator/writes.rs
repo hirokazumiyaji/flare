@@ -15,11 +15,9 @@ use tokio::runtime::Runtime;
 use super::client;
 use super::codec::encode_fields_bounded;
 use super::path::document_name;
-use crate::firestore::{
-    insert_at_field_path, plan_update_writes, quote_field_name, remove_at_field_path,
-    split_write_values, validate_write_op, Transform, WriteOp,
-};
-use crate::value::Value;
+use crate::firestore::plan::{Change, WritePlan};
+use crate::firestore::{insert_at_field_path, quote_field_name, Transform, WriteValues};
+use crate::value::{Timestamp, Value};
 
 pub(super) fn commit_writes(
     db: &FirestoreDb,
@@ -115,12 +113,10 @@ fn write_target(write: &Write) -> Option<String> {
 /// 対象 document を読んで同じ検証を行う (spec §6)。
 ///
 /// `read` は検証に対象 document が必要になったときだけ呼ばれる。同じ
-/// batch / transaction commit 内の write は in-memory と同じ順序で document へ
-/// projection し、後続 write が先行 write の結果に対して検証されるようにする。
-/// これにより「先行 write が Map を作るので後続の dotted write は成功する」
-/// という in-memory の挙動を、server の現在値が古くても再現できる。
-pub(super) fn validate_write_operations<F>(
-    writes: &[WriteOp],
+/// batch / transaction commit 内の後続 write は、先行 write の結果に対して
+/// 検証する。
+pub(super) fn validate_write_plans<F>(
+    plans: &[WritePlan],
     mut read: F,
 ) -> Result<(), Box<dyn Error>>
 where
@@ -128,221 +124,112 @@ where
 {
     // dotted field path が 1 つもなければ中間 Map の判定は不要なので、
     // 余計な read RPC を発行しない。
-    if !writes.iter().any(write_uses_field_paths) {
+    if !plans.iter().any(uses_field_paths) {
         return Ok(());
     }
 
     // document path → projected state (`None` は存在しない)。
-    let mut projected: BTreeMap<String, Option<BTreeMap<String, Value>>> = BTreeMap::new();
-    for op in writes {
-        match op {
-            // 置換 set は document 全体を置き換える。キーはリテラルの
-            // フィールド名なので、ここで field path をたどる必要はない。
-            WriteOp::Set {
-                path,
-                data,
-                merge: false,
-            } => {
-                projected.insert(path.clone(), Some(data.clone()));
-            }
-            WriteOp::Delete { path } => {
-                projected.insert(path.clone(), None);
-            }
-            WriteOp::Set {
-                path,
-                data,
-                merge: true,
-            } => {
-                // merge set は存在しない document を空の Map として作る。
-                let mut current =
-                    projected_state(&mut projected, path, &mut read)?.unwrap_or_default();
-                project_update_document(&mut current, data)?;
-                projected.insert(path.clone(), Some(current));
-            }
-            WriteOp::Update { path, data } => {
-                let Some(mut current) = projected_state(&mut projected, path, &mut read)? else {
-                    // in-memory の update は document の存在を最初に確認する。
-                    return Err(format!("document not found: {path}").into());
-                };
-                project_update_document(&mut current, data)?;
-                projected.insert(path.clone(), Some(current));
-            }
-        }
+    let mut projected: BTreeMap<&str, Option<BTreeMap<String, Value>>> = BTreeMap::new();
+    for plan in plans {
+        let current = match projected.remove(plan.path.as_str()) {
+            Some(state) => state,
+            None if matches!(plan.change, Change::Merge { .. }) => read(&plan.path)?,
+            None => None,
+        };
+        // The server sets the time. Here it only has to be a Timestamp.
+        let next = plan.apply(current.as_ref(), &mut || Ok(Timestamp { seconds: 0 }))?;
+        projected.insert(&plan.path, next);
     }
     Ok(())
 }
 
-/// `data` が中間フィールドを持つ (dotted) field path を含むか。
-fn write_uses_field_paths(op: &WriteOp) -> bool {
-    match op {
-        WriteOp::Set {
-            data, merge: true, ..
+/// 中間フィールドを持つ (dotted) field path を含むか。
+fn uses_field_paths(plan: &WritePlan) -> bool {
+    match &plan.change {
+        Change::Merge { values, .. } => {
+            let transformed = values.transforms.iter().map(|(path, _)| path);
+            let mut paths = values
+                .plain
+                .keys()
+                .chain(&values.deletes)
+                .chain(transformed);
+            paths.any(|path| path.contains('.'))
         }
-        | WriteOp::Update { data, .. } => data.keys().any(|key| key.contains('.')),
-        _ => false,
+        Change::Replace(_) | Change::Delete => false,
     }
 }
 
-/// 先行 write の projection があればそれを、なければ `read` で現在値を返す。
-fn projected_state<F>(
-    projected: &mut BTreeMap<String, Option<BTreeMap<String, Value>>>,
-    path: &str,
-    read: &mut F,
-) -> Result<Option<BTreeMap<String, Value>>, Box<dyn Error>>
-where
-    F: FnMut(&str) -> Result<Option<BTreeMap<String, Value>>, Box<dyn Error>>,
-{
-    match projected.remove(path) {
-        Some(state) => Ok(state),
-        None => read(path),
-    }
-}
-
-/// in-memory の update / merge 適用順 (delete → plain → transform) で `current`
-/// へ write を projection する。中間が Map でなければ共有 helper が in-memory と
-/// 同じエラーを返す。transform の解決値は必ず Map 以外 (Int / Array /
-/// Timestamp)なので、中間 Map の判定用に `Nil` を置いても結果は変わらない。
-fn project_update_document(
-    current: &mut BTreeMap<String, Value>,
-    data: &BTreeMap<String, Value>,
-) -> Result<(), Box<dyn Error>> {
-    let values = plan_update_writes(data)?;
-    for path in &values.deletes {
-        let segments: Vec<&str> = path.split('.').collect();
-        remove_at_field_path(current, &segments)?;
-    }
-    for (path, value) in &values.plain {
-        let segments: Vec<&str> = path.split('.').collect();
-        insert_at_field_path(current, &segments, value.clone())?;
-    }
-    for (path, _) in &values.transforms {
-        let segments: Vec<&str> = path.split('.').collect();
-        insert_at_field_path(current, &segments, Value::Nil)?;
-    }
-    Ok(())
-}
-
-pub(super) fn write_ops_to_sdk_writes(
+pub(super) fn build_write(
     project_id: &str,
-    ops: &[WriteOp],
-    max_value_depth: usize,
-) -> Result<Vec<Write>, Box<dyn Error>> {
-    ops.iter()
-        .map(|op| build_write(project_id, op, max_value_depth))
-        .collect()
-}
-
-/// Apply the #405 nested-Map merge-set expansion to the `WriteOp`s used for
-/// pre-write validation.
-///
-/// The runtime stages the caller's original map; both backends expand it at
-/// the write boundary. Validation must see those expanded leaf paths too,
-/// otherwise a nested merge such as `{p: {x: 1}}` hides its `p.x` path from
-/// `validate_write_operations` and the emulator lets Firestore replace a
-/// scalar parent that in-memory rejects.
-pub(super) fn expand_merge_set_writes(
-    writes: Vec<WriteOp>,
-) -> Result<Vec<WriteOp>, Box<dyn Error>> {
-    writes
-        .into_iter()
-        .map(|op| match op {
-            WriteOp::Set {
-                path,
-                data,
-                merge: true,
-            } => Ok(WriteOp::Set {
-                path,
-                data: crate::firestore::expand_merge_set_leaves(data)?,
-                merge: true,
-            }),
-            other => Ok(other),
-        })
-        .collect()
-}
-
-fn build_write(
-    project_id: &str,
-    op: &WriteOp,
+    plan: &WritePlan,
     max_value_depth: usize,
 ) -> Result<Write, Box<dyn Error>> {
-    // in-memory と同じ共有 validator を RPC 前に通す。検証に失敗した
-    // write は emulator に到達しないため、後続 write も送信されない。
-    validate_write_op(op)?;
-    match op {
-        WriteOp::Set { path, data, merge } => {
-            if *merge {
-                // Firebase SDK 互換の merge: 入れ子の Map を葉のフィールドパスへ
-                // 展開してから mask を組み立てる(#405)。
-                let expanded = super::super::expand_merge_set_leaves(data.clone())?;
-                build_masked_write(project_id, path, &expanded, false, max_value_depth)
-            } else {
-                let split = split_write_values(data);
-                if !split.deletes.is_empty() {
-                    return Err("delete_field() cannot be used with set() without merge".into());
-                }
-                // 置換 set: キーはリテラルのフィールド名として保存する。
-                // センチネル変換は、非単純名でも Firestore がリテラル名と
-                // 解釈できる quoted field path にして送る。
-                let transforms: Vec<_> = split
-                    .transforms
-                    .into_iter()
-                    .map(|(key, value)| (quote_field_name(&key), value))
-                    .collect();
-                let fields = encode_fields_bounded(project_id, &split.plain, 0, max_value_depth)?;
-                Ok(Write {
-                    update_mask: None,
-                    update_transforms: encode_field_transforms(
-                        project_id,
-                        &transforms,
-                        max_value_depth,
-                    )?,
-                    current_document: None,
-                    operation: Some(write::Operation::Update(Document {
-                        name: document_name(project_id, path),
-                        fields,
-                        create_time: None,
-                        update_time: None,
-                    })),
-                })
-            }
-        }
-        WriteOp::Update { path, data } => {
-            build_masked_write(project_id, path, data, true, max_value_depth)
-        }
-        WriteOp::Delete { path } => Ok(Write {
+    match &plan.change {
+        Change::Delete => Ok(Write {
             update_mask: None,
             update_transforms: vec![],
             current_document: None,
-            operation: Some(write::Operation::Delete(document_name(project_id, path))),
+            operation: Some(write::Operation::Delete(document_name(
+                project_id, &plan.path,
+            ))),
         }),
+        Change::Replace(values) => {
+            // 置換 set: キーはリテラルのフィールド名として保存する。
+            // センチネル変換は、非単純名でも Firestore がリテラル名と
+            // 解釈できる quoted field path にして送る。
+            let transforms: Vec<_> = values
+                .transforms
+                .iter()
+                .map(|(key, value)| (quote_field_name(key), value.clone()))
+                .collect();
+            let fields = encode_fields_bounded(project_id, &values.plain, 0, max_value_depth)?;
+            Ok(Write {
+                update_mask: None,
+                update_transforms: encode_field_transforms(
+                    project_id,
+                    &transforms,
+                    max_value_depth,
+                )?,
+                current_document: None,
+                operation: Some(write::Operation::Update(Document {
+                    name: document_name(project_id, &plan.path),
+                    fields,
+                    create_time: None,
+                    update_time: None,
+                })),
+            })
+        }
+        Change::Merge { values, must_exist } => {
+            build_masked_write(project_id, &plan.path, values, *must_exist, max_value_depth)
+        }
     }
 }
 
 /// merge `set` と `update` の共通組み立て。違いは存在事前条件の有無だけ。
 /// マスクには plain と delete のキーが入り、payload は plain をネスト化した
-/// ものになる。フィールド path と mask 内の overlap は in-memory と同じ共通
-/// helper で、RPC を送る前に検証する。
+/// ものになる。
 fn build_masked_write(
     project_id: &str,
     path: &str,
-    data: &BTreeMap<String, Value>,
+    values: &WriteValues,
     require_existing: bool,
     max_value_depth: usize,
 ) -> Result<Write, Box<dyn Error>> {
-    let split = plan_update_writes(data)?;
-    // DeleteField は update_mask に含めつつ fields から除外する。
-
-    let mut field_paths: Vec<String> = split.plain.keys().cloned().collect();
-    field_paths.extend(split.deletes);
+    let mut field_paths: Vec<String> = values.plain.keys().cloned().collect();
+    field_paths.extend(values.deletes.iter().cloned());
     let fields = encode_fields_bounded(
         project_id,
-        &nest_field_paths(split.plain)?,
+        &nest_field_paths(values.plain.clone())?,
         0,
         max_value_depth,
     )?;
     Ok(Write {
         update_mask: Some(DocumentMask { field_paths }),
-        update_transforms: encode_field_transforms(project_id, &split.transforms, max_value_depth)?,
+        update_transforms: encode_field_transforms(
+            project_id,
+            &values.transforms,
+            max_value_depth,
+        )?,
         current_document: require_existing.then_some(Precondition {
             condition_type: Some(precondition::ConditionType::Exists(true)),
         }),
@@ -435,6 +322,17 @@ fn encode_field_transform(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::firestore::WriteOp;
+
+    fn write_ops_to_sdk_writes(
+        project_id: &str,
+        ops: &[WriteOp],
+        max_value_depth: usize,
+    ) -> Result<Vec<Write>, Box<dyn Error>> {
+        ops.iter()
+            .map(|op| build_write(project_id, &WritePlan::new(op.clone())?, max_value_depth))
+            .collect()
+    }
 
     /// The shipped default depth, so the write-shape tests below keep focusing
     /// on their own behaviour rather than on the budget.
@@ -766,14 +664,11 @@ mod tests {
 
     #[test]
     fn delete_write_uses_sdk_delete_operation() {
-        let write = build_write(
-            "p",
-            &WriteOp::Delete {
-                path: "users/a?b".to_string(),
-            },
-            crate::limits::DEFAULT_MAX_VALUE_DEPTH,
-        )
+        let plan = WritePlan::new(WriteOp::Delete {
+            path: "users/a?b".to_string(),
+        })
         .unwrap();
+        let write = build_write("p", &plan, crate::limits::DEFAULT_MAX_VALUE_DEPTH).unwrap();
         assert!(matches!(write.operation, Some(write::Operation::Delete(_))));
     }
 
@@ -786,16 +681,19 @@ mod tests {
             .collect()
     }
 
-    /// `validate_write_operations` を固定の document で実行する。返した read
+    /// `validate_write_plans` を固定の document で実行する。返した read
     /// 回数も検証に使う。
     fn validate(
         writes: &[WriteOp],
         current: Option<BTreeMap<String, Value>>,
     ) -> (Result<(), Box<dyn Error>>, std::cell::Cell<usize>) {
         let reads = std::cell::Cell::new(0);
-        let result = validate_write_operations(writes, |_path| {
-            reads.set(reads.get() + 1);
-            Ok(current.clone())
+        let plans: Result<Vec<_>, _> = writes.iter().cloned().map(WritePlan::new).collect();
+        let result = plans.and_then(|plans| {
+            validate_write_plans(&plans, |_path| {
+                reads.set(reads.get() + 1);
+                Ok(current.clone())
+            })
         });
         (result, reads)
     }
@@ -1042,22 +940,20 @@ mod tests {
     }
 
     #[test]
-    fn expanded_merge_set_nested_maps_validate_scalar_intermediates() {
+    fn merge_set_nested_maps_validate_scalar_intermediates() {
         let nested_map = BTreeMap::from([(
             "a".to_string(),
             Value::from(BTreeMap::from([("b".to_string(), Value::Int(2))])),
         )]);
-        let expanded = expand_merge_set_writes(vec![WriteOp::Set {
+        let op = WriteOp::Set {
             path: "users/dot".to_string(),
             data: nested_map,
             merge: true,
-        }])
-        .unwrap();
-        let WriteOp::Set { data, .. } = &expanded[0] else {
-            panic!("expected merge set");
         };
-        assert_eq!(data, &BTreeMap::from([("a.b".to_string(), Value::Int(2))]));
-        let (result, reads) = validate(&expanded, Some(document([("a", Value::Int(1))])));
+        let (result, reads) = validate(
+            std::slice::from_ref(&op),
+            Some(document([("a", Value::Int(1))])),
+        );
         assert_eq!(
             result.unwrap_err().to_string(),
             "cannot update field path: field \"a\" is not a map"
@@ -1072,14 +968,13 @@ mod tests {
                 Value::from(BTreeMap::from([("c".to_string(), Value::Int(2))])),
             )])),
         )]);
-        let expanded = expand_merge_set_writes(vec![WriteOp::Set {
+        let op = WriteOp::Set {
             path: "users/dot".to_string(),
             data: nested_child,
             merge: true,
-        }])
-        .unwrap();
+        };
         let (result, _) = validate(
-            &expanded,
+            std::slice::from_ref(&op),
             Some(document([(
                 "a",
                 Value::from(BTreeMap::from([("b".to_string(), Value::Int(5))])),

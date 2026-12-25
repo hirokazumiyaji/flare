@@ -812,11 +812,19 @@ fn emulator_size_depth_path_and_timestamp_limits_match_in_memory() {
     let deep = nested_map_literal(21);
     let long_field = "x".repeat(1501);
 
+    let half_entity_a = "x".repeat(600_000);
+    let half_entity_b = "y".repeat(500_000);
+
     let cases = [
         // 1,048,500 バイトの Str
         format!(r#"set("users/{run}/value", {{payload: "{over_value}"}})"#),
         // entity 合計 > 1 MiB
         format!(r#"set("users/{run}/entity", {{a: "{over_entity_a}", b: "{over_entity_b}"}})"#),
+        // 既存の 600 KB に 500 KB を足して 1 MiB を超える
+        format!(
+            r#"set("users/{run}/grow", {{m: {{a: "{half_entity_a}"}}}})
+update("users/{run}/grow", {{"m.b": "{half_entity_b}"}})"#,
+        ),
         // 21 段の Map
         format!(r#"set("users/{run}/depth", {{v: {deep}}})"#),
         // dotted update key + 20 段の Map は document の 21 段目になる
