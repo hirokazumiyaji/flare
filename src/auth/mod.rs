@@ -19,7 +19,7 @@ use std::error::Error;
 use std::fmt;
 
 use crate::domain::memory::SharedByteBudget;
-use crate::error::BackendByteLimitExceeded;
+use crate::error::BudgetError;
 use crate::value::Value;
 
 pub const DEFAULT_PROJECT_ID: &str = "flare-test";
@@ -66,7 +66,7 @@ pub enum AuthError {
     PasswordTooLong,
     /// The user would not fit into `max_in_memory_backend_bytes`. Scripts see
     /// it as an uncatchable `BudgetError`.
-    MemoryLimit(BackendByteLimitExceeded),
+    MemoryLimit(BudgetError),
     Network(String),
     InvalidResponse(String),
 }

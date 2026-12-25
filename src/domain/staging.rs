@@ -6,7 +6,7 @@ use std::fmt;
 
 use super::memory::{MemoryShare, SharedByteBudget};
 use crate::domain::writes::WriteOp;
-use crate::error::BackendByteLimitExceeded;
+use crate::error::BudgetError;
 
 /// The block a script is in.
 pub(crate) enum Staging {
@@ -158,7 +158,7 @@ impl StagedWrites {
         self.writes.is_empty()
     }
 
-    pub(crate) fn push(&mut self, write: WriteOp) -> Result<(), BackendByteLimitExceeded> {
+    pub(crate) fn push(&mut self, write: WriteOp) -> Result<(), BudgetError> {
         self.memory.resize(0, write.bytes())?;
         self.writes.push(write);
         Ok(())

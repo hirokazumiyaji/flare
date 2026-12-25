@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::accounting::{for_each_value, resized_total, Measure};
-use crate::error::BackendByteLimitExceeded;
+use super::accounting::{for_each_value, resized_total, LimitExceeded, Measure};
+use crate::error::BudgetError;
 use crate::value::Value;
 
 /// Charged for every value, name, and string on top of its content.
@@ -95,9 +95,11 @@ impl SharedByteBudget {
         self.state().max = max;
     }
 
-    fn resize(&self, previous: usize, next: usize) -> Result<(), BackendByteLimitExceeded> {
+    fn resize(&self, previous: usize, next: usize) -> Result<(), BudgetError> {
         let mut state = self.state();
-        state.used = resized_total(state.used, previous, next, state.max)?;
+        state.used = resized_total(state.used, previous, next, state.max).map_err(
+            |LimitExceeded { max }| BudgetError::exceeded("in-memory backend byte", max),
+        )?;
         Ok(())
     }
 
@@ -130,11 +132,7 @@ impl MemoryShare {
 
     /// Replace `previous` bytes of this share with `next`. A refusal changes
     /// nothing.
-    pub(crate) fn resize(
-        &mut self,
-        previous: usize,
-        next: usize,
-    ) -> Result<(), BackendByteLimitExceeded> {
+    pub(crate) fn resize(&mut self, previous: usize, next: usize) -> Result<(), BudgetError> {
         self.ledger.resize(previous, next)?;
         self.held = self.held - previous + next;
         Ok(())
