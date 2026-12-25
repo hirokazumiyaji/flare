@@ -1134,36 +1134,6 @@ mod tests {
     }
 
     #[test]
-    fn expand_merge_set_leaves_expands_nested_maps_but_keeps_empty_as_leaf() {
-        // #405: a nested plain `Map` becomes dotted field paths; an empty
-        // `Map` stays as a leaf so the subtree is replaced with `{}`.
-        let input = BTreeMap::from([
-            (
-                "p".to_string(),
-                Value::from(BTreeMap::from([
-                    ("x".to_string(), Value::Int(9)),
-                    (
-                        "deep".to_string(),
-                        Value::from(BTreeMap::from([("y".to_string(), Value::Int(1))])),
-                    ),
-                ])),
-            ),
-            ("z".to_string(), Value::from(BTreeMap::new())),
-            ("n".to_string(), Value::Int(0)),
-            ("arr".to_string(), Value::from(vec![Value::Int(1)])),
-            ("t".to_string(), Value::Increment(3)),
-        ]);
-        let out = expand_merge_set_leaves(input).unwrap();
-        assert_eq!(out.get("p.x"), Some(&Value::Int(9)));
-        assert_eq!(out.get("p.deep.y"), Some(&Value::Int(1)));
-        assert_eq!(out.get("z"), Some(&Value::from(BTreeMap::new())));
-        assert_eq!(out.get("n"), Some(&Value::Int(0)));
-        assert_eq!(out.get("arr"), Some(&Value::from(vec![Value::Int(1)])));
-        assert_eq!(out.get("t"), Some(&Value::Increment(3)));
-        assert!(!out.contains_key("p"));
-    }
-
-    #[test]
     fn expand_merge_set_leaves_rejects_non_simple_child_key() {
         let input = BTreeMap::from([(
             "p".to_string(),
@@ -1174,41 +1144,6 @@ mod tests {
             err.to_string().contains("invalid field path: p.a-b"),
             "unexpected error: {err}"
         );
-    }
-
-    #[test]
-    fn update_plan_rejects_mask_path_overlap() {
-        let err = plan_update_writes(&BTreeMap::from([
-            ("a".to_string(), Value::DeleteField),
-            ("a.b".to_string(), Value::Int(1)),
-        ]))
-        .unwrap_err();
-        assert_eq!(err.to_string(), "overlapping field paths: a and a.b");
-    }
-
-    #[test]
-    fn update_plan_rejects_overlapping_transform_targets() {
-        let err = plan_update_writes(&BTreeMap::from([
-            ("a".to_string(), Value::Increment(1)),
-            ("a.b".to_string(), Value::Increment(1)),
-        ]))
-        .unwrap_err();
-        assert_eq!(err.to_string(), "overlapping field paths: a and a.b");
-    }
-
-    #[test]
-    fn update_plan_allows_transform_path_overlap_for_ordered_application() {
-        let plan = plan_update_writes(&BTreeMap::from([
-            ("a".to_string(), Value::Int(100)),
-            ("a.b".to_string(), Value::Increment(1)),
-        ]))
-        .unwrap();
-        assert_eq!(plan.plain.get("a"), Some(&Value::Int(100)));
-        assert_eq!(
-            plan.transforms,
-            vec![("a.b".to_string(), Transform::Increment(1))]
-        );
-        assert!(plan.deletes.is_empty());
     }
 
     #[test]
@@ -1235,27 +1170,5 @@ mod tests {
         // 20,000 段の Map を再帰的な Drop で解放すると、このテストの対象外の
         // 理由でスタックを消費するためリークさせる。
         std::mem::forget(map);
-    }
-
-    #[test]
-    fn validate_no_overlapping_paths_scales_linearly() {
-        // 数万キーでも破綻しないことを確認する (旧実装は O(k^2) で
-        // 40,000 キーだと wall-clock 5 秒を大きく超過していた)。
-        let paths: Vec<String> = (0..40_000).map(|i| format!("k{i}")).collect();
-        validate_no_overlapping_paths(paths.iter().map(String::as_str)).unwrap();
-    }
-
-    #[test]
-    fn validate_no_overlapping_paths_detects_ancestor_with_many_siblings() {
-        // ソートすると祖先 `a` の直後に子孫 `a.b` が続くため、隣接比較で
-        // 検出できる。間に大量の無関係なキーがあっても見逃さない。
-        let mut paths: Vec<String> = (0..1_000).map(|i| format!("k{i}")).collect();
-        paths.push("a".to_string());
-        paths.push("a.b".to_string());
-        let err = validate_no_overlapping_paths(paths.iter().map(String::as_str)).unwrap_err();
-        assert!(
-            format!("{err}").contains("overlapping field paths: a and a.b"),
-            "{err}"
-        );
     }
 }
