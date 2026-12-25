@@ -39,10 +39,14 @@ impl RequestTime<'_> {
 
 type DocMap = BTreeMap<String, Value>;
 type DocStore = HashMap<String, Rc<DocMap>>;
+/// Documents as they were before a write, `None` where there was none.
+type Replaced = Vec<(String, Option<Rc<DocMap>>)>;
 
 pub struct InMemoryFirestore {
     docs: DocStore,
-    in_tx: bool,
+    /// The documents that were replaced since the open transaction began, as
+    /// it still has to see them.
+    transaction: Option<HashMap<String, Option<Rc<DocMap>>>>,
     request_clock: RequestClock,
     /// The aggregate `document_bytes` of `docs`.
     memory: MemoryShare,
@@ -68,7 +72,7 @@ impl InMemoryFirestore {
     {
         Self {
             docs: HashMap::new(),
-            in_tx: false,
+            transaction: None,
             request_clock: Arc::new(clock),
             memory: MemoryShare::default(),
         }
@@ -103,7 +107,14 @@ impl Firestore for InMemoryFirestore {
         // prior `Rc<DocMap>` entries so a failed batch rolls back without
         // ever cloning the whole store. Shared payloads stay shared until a
         // write `make_mut`s that entry, as before.
-        apply_writes_in_place(&mut self.docs, writes, &mut request_time, &mut self.memory)
+        let replaced =
+            apply_writes_in_place(&mut self.docs, writes, &mut request_time, &mut self.memory)?;
+        if let Some(snapshot) = &mut self.transaction {
+            for (path, document) in replaced {
+                snapshot.entry(path).or_insert(document);
+            }
+        }
+        Ok(())
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
@@ -142,35 +153,33 @@ impl Firestore for InMemoryFirestore {
     }
 
     fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.in_tx {
+        if self.transaction.is_some() {
             return Err("already in transaction".into());
         }
-        self.in_tx = true;
+        self.transaction = Some(HashMap::new());
         Ok(())
     }
 
     fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
-        if !self.in_tx {
+        let Some(replaced) = &self.transaction else {
             return Err("not in transaction".into());
-        }
-        // The runtime stages writes inside a `transaction {}` block instead
-        // of applying them, so the live store is the pre-transaction view
-        // that `transaction_get` must return.
-        Ok(self
-            .docs
-            .get(path)
-            .map(|doc| Value::from(doc.as_ref().clone())))
+        };
+        let document = match replaced.get(path) {
+            Some(before) => before.as_ref(),
+            None => self.docs.get(path),
+        };
+        Ok(document.map(|doc| Value::from(doc.as_ref().clone())))
     }
 
     fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
         // A failed commit must not consume the transaction: the runtime
         // needs to abort it and a direct caller may retry after correcting
         // the writes.
-        if !self.in_tx {
+        if self.transaction.is_none() {
             return Err("not in transaction".into());
         }
         if writes.is_empty() {
-            self.in_tx = false;
+            self.transaction = None;
             return Ok(());
         }
         // transaction も同じ commit request の clock を全 write で共有する。
@@ -179,12 +188,12 @@ impl Firestore for InMemoryFirestore {
             value: None,
         };
         apply_writes_in_place(&mut self.docs, writes, &mut request_time, &mut self.memory)?;
-        self.in_tx = false;
+        self.transaction = None;
         Ok(())
     }
 
     fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
-        self.in_tx = false;
+        self.transaction = None;
         Ok(())
     }
 }
@@ -207,7 +216,7 @@ impl InMemoryFirestore {
 /// `set` loops into O(N^2) (#400); instead each write saves the previous
 /// `Rc<DocMap>` entry for its path and, on the first failure, rollback
 /// restores those entries in reverse order. Unrelated documents are never
-/// touched, and failed batches leave the store unchanged.
+/// touched, and failed batches leave the store unchanged. The log is returned.
 ///
 /// `memory` follows every write, and a write it refuses is rolled back like
 /// any other failure, so the store never exposes the rejected state (#416).
@@ -216,7 +225,7 @@ fn apply_writes_in_place(
     writes: Vec<WriteOp>,
     request_time: &mut RequestTime<'_>,
     memory: &mut MemoryShare,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Replaced, Box<dyn Error>> {
     let plans: Vec<_> = writes
         .into_iter()
         .map(WritePlan::new)
@@ -235,14 +244,15 @@ fn apply_writes_in_place(
         undo.push((plan.path, prev));
         Ok(())
     });
-    if applied.is_err() {
+    if let Err(error) = applied {
         rollback_writes(docs, undo);
         memory.hold_unchecked(held_before);
+        return Err(error);
     }
-    applied
+    Ok(undo)
 }
 
-fn rollback_writes(docs: &mut DocStore, undo: Vec<(String, Option<Rc<DocMap>>)>) {
+fn rollback_writes(docs: &mut DocStore, undo: Replaced) {
     for (path, prev) in undo.into_iter().rev() {
         match prev {
             Some(doc) => {
@@ -370,6 +380,30 @@ mod tests {
         assert!(fs.get("users/new").unwrap().is_none());
 
         fs.abort_transaction().unwrap();
+    }
+
+    #[test]
+    fn a_transaction_reads_the_documents_from_its_beginning() {
+        let mut fs = InMemoryFirestore::default();
+        fs.apply(vec![set_doc("c/kept", 1), set_doc("c/changed", 1)])
+            .unwrap();
+        fs.begin_transaction().unwrap();
+        fs.apply(vec![set_doc("c/changed", 2), set_doc("c/new", 2)])
+            .unwrap();
+        fs.apply(vec![set_doc("c/changed", 3)]).unwrap();
+
+        let before = |n| Some(Value::from(BTreeMap::from([("n".into(), Value::Int(n))])));
+        for (path, expected) in [
+            ("c/kept", before(1)),
+            ("c/changed", before(1)),
+            ("c/new", None),
+        ] {
+            assert_eq!(fs.transaction_get(path).unwrap(), expected, "{path}");
+        }
+
+        fs.commit_transaction(Vec::new()).unwrap();
+        fs.begin_transaction().unwrap();
+        assert_eq!(fs.transaction_get("c/changed").unwrap(), before(3));
     }
 
     #[test]
