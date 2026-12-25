@@ -90,7 +90,9 @@ impl FromStr for QueryFieldPath {
 }
 
 /// The field that a write changes: `age`, or `address.city` for one in a Map.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Paths are in the order of their names, so those of the fields in a Map come
+/// right after that of the Map.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct UpdateFieldPath(Vec<String>);
 
 impl UpdateFieldPath {
@@ -132,6 +134,11 @@ impl UpdateFieldPath {
 
     pub(crate) fn names(&self) -> &[String] {
         &self.0
+    }
+
+    /// Whether `other` is the same field, or one in it.
+    pub(crate) fn contains(&self, other: &Self) -> bool {
+        other.0.starts_with(&self.0)
     }
 }
 
@@ -206,22 +213,21 @@ fn is_simple_field_name(name: &str) -> bool {
     !name.is_empty() && !starts_with_digit && name.chars().all(is_word)
 }
 
-/// How Firestore spells the name in a field path.
-pub(crate) fn quote_field_name(name: &str) -> String {
-    match is_simple_field_name(name) {
-        true => name.to_string(),
-        false => format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`")),
-    }
-}
-
+/// How Firestore spells the path with these names.
 fn spell(names: &[String]) -> String {
-    let quoted: Vec<_> = names.iter().map(|name| quote_field_name(name)).collect();
-    quoted.join(".")
+    let quote = |name: &String| match is_simple_field_name(name) {
+        true => name.clone(),
+        false => format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`")),
+    };
+    names.iter().map(quote).collect::<Vec<_>>().join(".")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::collection::btree_set;
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn a_path_is_spelled_like_firestore_does() {
@@ -364,5 +370,20 @@ mod tests {
         assert_eq!(path.child("c"), "a.b.c".parse());
         let error = path.child("c.d").unwrap_err().to_string();
         assert!(error.starts_with("invalid field path: a.b.c.d (segment \"c.d\" "));
+    }
+
+    proptest! {
+        #[test]
+        fn a_field_in_another_one_comes_right_after_it(
+            paths in btree_set(r"[ab](\.[ab0]?[ab]){0,3}", 1..8),
+        ) {
+            let paths: BTreeSet<UpdateFieldPath> =
+                paths.iter().filter_map(|path| path.parse().ok()).collect();
+            let paths = Vec::from_iter(paths);
+            let mut later = paths.iter().enumerate().map(|(i, path)| (path, &paths[i + 1..]));
+            let overlap = later.any(|(path, rest)| rest.iter().any(|other| path.contains(other)));
+            let neighbors = paths.windows(2).any(|pair| pair[0].contains(&pair[1]));
+            prop_assert_eq!(neighbors, overlap);
+        }
     }
 }

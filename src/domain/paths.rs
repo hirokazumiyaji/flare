@@ -11,8 +11,6 @@ use crate::value::Text;
 
 mod fields;
 
-#[cfg(feature = "emulator")]
-pub(crate) use fields::quote_field_name;
 pub use fields::QueryFieldPath;
 pub(crate) use fields::{check_field_name, UpdateFieldPath};
 
