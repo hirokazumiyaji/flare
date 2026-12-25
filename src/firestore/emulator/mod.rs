@@ -979,7 +979,146 @@ mod tests {
         }
     }
 
-    fn query() -> QueryRef {
+    fn filter(op: QueryOp, value: Value) -> QueryFilter {
+        QueryFilter {
+            field: "f".to_string(),
+            op,
+            value,
+        }
+    }
+
+    fn time(seconds: i64) -> Value {
+        Value::Timestamp(Timestamp { seconds })
+    }
+
+    /// The operators and values of the comparisons in a filter.
+    fn comparisons(filter: structured_query::Filter) -> Vec<(i32, firestore_value::ValueType)> {
+        use structured_query::filter::FilterType;
+        match filter.filter_type.unwrap() {
+            FilterType::FieldFilter(filter) => {
+                assert_eq!(filter.field.unwrap().field_path, "f");
+                vec![(filter.op, filter.value.unwrap().value_type.unwrap())]
+            }
+            FilterType::CompositeFilter(all) => {
+                all.filters.into_iter().flat_map(comparisons).collect()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_server_gets_the_comparisons_that_mean_the_same_to_it() {
+        use firestore_value::ValueType::{BooleanValue, IntegerValue, StringValue, TimestampValue};
+        use structured_query::field_filter::Operator;
+        let at = |nanos| {
+            TimestampValue(prost_types::Timestamp {
+                seconds: 100,
+                nanos,
+            })
+        };
+        let last = 999_999_999;
+        let cases = [
+            (
+                QueryOp::Eq,
+                Value::Int(3),
+                vec![(Operator::Equal, IntegerValue(3))],
+            ),
+            (
+                QueryOp::Eq,
+                Value::Bool(true),
+                vec![(Operator::Equal, BooleanValue(true))],
+            ),
+            (
+                QueryOp::Ge,
+                Value::from("a"),
+                vec![(Operator::GreaterThanOrEqual, StringValue("a".to_string()))],
+            ),
+            (
+                QueryOp::Eq,
+                time(100),
+                vec![
+                    (Operator::GreaterThanOrEqual, at(0)),
+                    (Operator::LessThanOrEqual, at(last)),
+                ],
+            ),
+            (
+                QueryOp::Gt,
+                time(100),
+                vec![(Operator::GreaterThan, at(last))],
+            ),
+            (
+                QueryOp::Ge,
+                time(100),
+                vec![(Operator::GreaterThanOrEqual, at(0))],
+            ),
+            (QueryOp::Lt, time(100), vec![(Operator::LessThan, at(0))]),
+            (
+                QueryOp::Le,
+                time(100),
+                vec![(Operator::LessThanOrEqual, at(last))],
+            ),
+        ];
+        for (op, value, expected) in cases {
+            let sent = server_filter(&filter(op, value)).unwrap();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(op, value)| (op as i32, value))
+                .collect();
+            assert_eq!(comparisons(sent), expected, "{op:?}");
+        }
+
+        let name = QueryFilter {
+            field: "__name__".to_string(),
+            ..filter(QueryOp::Eq, Value::from("users/a"))
+        };
+        let list = || Value::from(vec![Value::Int(1)]);
+        for filter in [
+            name,
+            filter(QueryOp::Ne, Value::Int(1)),
+            filter(QueryOp::In, list()),
+            filter(QueryOp::NotIn, list()),
+            filter(QueryOp::ArrayContains, Value::Int(1)),
+            filter(QueryOp::ArrayContainsAny, list()),
+            filter(QueryOp::Eq, Value::Nil),
+            filter(QueryOp::Eq, list()),
+            filter(QueryOp::Eq, Value::Bytes(vec![1].into())),
+        ] {
+            assert_eq!(server_filter(&filter), None, "{filter:?}");
+        }
+    }
+
+    #[test]
+    fn the_server_counts_and_pages_only_what_it_selects_exactly() {
+        let text = || filter(QueryOp::Eq, Value::from("a"));
+        // Filters, whether the server can count, and whether it can page.
+        let cases = [
+            (vec![], true, true),
+            (vec![text()], true, true),
+            // The range would have to be in the order.
+            (vec![filter(QueryOp::Ge, Value::from("a"))], true, false),
+            (vec![filter(QueryOp::Eq, time(100))], true, false),
+            // To the server, 1 and 1.0 are equal (#404).
+            (vec![filter(QueryOp::Eq, Value::Int(1))], false, false),
+            // It does not get this one.
+            (
+                vec![filter(QueryOp::ArrayContains, Value::from("a"))],
+                false,
+                false,
+            ),
+            // It gets only the first one (#525).
+            (vec![text(), text()], false, false),
+        ];
+        for (filters, count, page) in cases {
+            assert_eq!(server_selects_exactly(&filters), count, "{filters:?}");
+            let query = QueryRef {
+                filters,
+                ..page_of_users()
+            };
+            assert_eq!(can_push_path_page(&query), page, "{query:?}");
+        }
+    }
+
+    fn page_of_users() -> QueryRef {
         QueryRef {
             source: QuerySource::Collection("users".to_string()),
             filters: vec![],
@@ -990,158 +1129,39 @@ mod tests {
     }
 
     #[test]
-    fn path_page_pushdown_is_limited_to_semantically_safe_queries() {
-        let mut query = query();
-        assert!(can_push_path_page(&query));
+    fn the_server_pages_a_collection_in_the_order_of_the_paths() {
+        let refused = [
+            QueryRef {
+                source: QuerySource::CollectionGroup("users".to_string()),
+                ..page_of_users()
+            },
+            QueryRef {
+                order_by: vec![("ord".to_string(), crate::value::Direction::Asc)],
+                ..page_of_users()
+            },
+            QueryRef {
+                offset: None,
+                limit: None,
+                ..page_of_users()
+            },
+            QueryRef {
+                offset: Some(i32::MAX as usize + 1),
+                ..page_of_users()
+            },
+        ];
+        for query in refused {
+            assert!(!can_push_path_page(&query), "{query:?}");
+        }
 
-        let mut sq = structured_query("users", false, &[]);
-        push_path_page(&query, &mut sq).unwrap();
-        assert_eq!(sq.offset, 2);
-        assert_eq!(sq.limit, Some(3));
-        assert_eq!(sq.order_by.len(), 1);
-        assert_eq!(
-            sq.order_by[0]
-                .field
-                .as_ref()
-                .map(|field| field.field_path.as_str()),
-            Some("__name__")
-        );
-
-        query.filters.push(QueryFilter {
-            field: "age".to_string(),
-            op: QueryOp::Ge,
-            value: Value::Int(20),
-        });
-        assert!(!can_push_path_page(&query));
-
-        query.filters.clear();
-        query
+        let mut query = structured_query("users", false, &[]);
+        push_path_page(&page_of_users(), &mut query).unwrap();
+        assert_eq!((query.offset, query.limit), (2, Some(3)));
+        let order: Vec<_> = query
             .order_by
-            .push(("ord".to_string(), crate::value::Direction::Asc));
-        assert!(!can_push_path_page(&query));
-    }
-
-    #[test]
-    fn path_page_pushdown_requires_fully_server_covered_filters() {
-        let mut query = query();
-        query.filters.push(QueryFilter {
-            field: "kind".to_string(),
-            op: QueryOp::Eq,
-            value: Value::from("match"),
-        });
-        assert!(can_push_path_page(&query));
-
-        // Both filters are server-complete, but candidate narrowing sends
-        // only one, so a server-side page would be sliced before the other
-        // filter is evaluated locally (#525).
-        query.filters.push(QueryFilter {
-            field: "active".to_string(),
-            op: QueryOp::Eq,
-            value: Value::Bool(true),
-        });
-        assert!(!can_push_path_page(&query));
-
-        query.filters.clear();
-        query.filters.push(QueryFilter {
-            field: "tags".to_string(),
-            op: QueryOp::ArrayContains,
-            value: Value::from("z"),
-        });
-        assert!(!can_push_path_page(&query));
-
-        query.filters.push(QueryFilter {
-            field: "kind".to_string(),
-            op: QueryOp::Eq,
-            value: Value::from("match"),
-        });
-        assert!(!can_push_path_page(&query));
-    }
-
-    #[test]
-    fn path_page_pushdown_excludes_timestamp_equality_expanded_to_ranges() {
-        // #525: `server_filter` rewrites Timestamp `==` into `>=`/`<=` bounds.
-        // Adding the `__name__` ORDER BY used by path-page pushdown then
-        // produces a query Firestore rejects.
-        let mut query = query();
-        query.filters.push(QueryFilter {
-            field: "ts".to_string(),
-            op: QueryOp::Eq,
-            value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
-        });
-        assert!(!can_push_path_page(&query));
-    }
-
-    #[test]
-    fn path_page_pushdown_excludes_int_filters_from_server_coverage() {
-        // #404: an `Int` `==` filter narrows candidates but may return a
-        // `Double` row the local matcher drops, so the server's page is not
-        // the final page.
-        let mut query = query();
-        query.filters.push(QueryFilter {
-            field: "n".to_string(),
-            op: QueryOp::Eq,
-            value: Value::Int(1),
-        });
-        assert!(!can_push_path_page(&query));
-    }
-
-    #[test]
-    fn server_selects_exactly_only_when_every_filter_is_transmitted() {
-        assert!(server_selects_exactly(&[]));
-        // Firestore compares `Int` and `Double` as numbers (#404), but the
-        // local matcher treats `Double` as `Opaque`. An `Int` filter still
-        // narrows candidates but cannot be counted as server-complete.
-        assert!(!server_selects_exactly(&[QueryFilter {
-            field: "age".to_string(),
-            op: QueryOp::Ge,
-            value: Value::Int(20),
-        }]));
-        assert!(!server_selects_exactly(&[QueryFilter {
-            field: "age".to_string(),
-            op: QueryOp::Eq,
-            value: Value::Int(1),
-        }]));
-        assert!(server_selects_exactly(&[QueryFilter {
-            field: "name".to_string(),
-            op: QueryOp::Eq,
-            value: Value::from("alice"),
-        }]));
-        assert!(server_selects_exactly(&[QueryFilter {
-            field: "ts".to_string(),
-            op: QueryOp::Eq,
-            value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
-        }]));
-        // Candidate narrowing transmits only the first of these complete
-        // filters; aggregation must fall back instead of over-counting (#525).
-        assert!(!server_selects_exactly(&[
-            QueryFilter {
-                field: "kind".to_string(),
-                op: QueryOp::Eq,
-                value: Value::from("match"),
-            },
-            QueryFilter {
-                field: "active".to_string(),
-                op: QueryOp::Eq,
-                value: Value::Bool(true),
-            },
-        ]));
-        assert!(!server_selects_exactly(&[QueryFilter {
-            field: "tags".to_string(),
-            op: QueryOp::ArrayContains,
-            value: Value::from("x"),
-        }]));
-        assert!(!server_selects_exactly(&[
-            QueryFilter {
-                field: "age".to_string(),
-                op: QueryOp::Ge,
-                value: Value::Int(20),
-            },
-            QueryFilter {
-                field: "active".to_string(),
-                op: QueryOp::Eq,
-                value: Value::Bool(true),
-            },
-        ]));
+            .iter()
+            .map(|order| order.field.as_ref().unwrap().field_path.as_str())
+            .collect();
+        assert_eq!(order, ["__name__"]);
     }
 
     #[test]
@@ -1164,130 +1184,5 @@ mod tests {
         assert_eq!(query.offset, 0);
         assert_eq!(query.limit, None);
         assert!(query.order_by.is_empty());
-    }
-
-    fn field_filters(filter: structured_query::Filter) -> Vec<structured_query::FieldFilter> {
-        match filter.filter_type {
-            Some(structured_query::filter::FilterType::FieldFilter(field_filter)) => {
-                vec![field_filter]
-            }
-            Some(structured_query::filter::FilterType::CompositeFilter(composite)) => composite
-                .filters
-                .into_iter()
-                .map(|part| match part.filter_type {
-                    Some(structured_query::filter::FilterType::FieldFilter(field_filter)) => {
-                        field_filter
-                    }
-                    other => panic!("expected field filter part, got {other:?}"),
-                })
-                .collect(),
-            other => panic!("expected field or composite filter, got {other:?}"),
-        }
-    }
-
-    fn timestamp_parts(value: &gcloud_sdk::google::firestore::v1::Value) -> (i64, i32) {
-        match &value.value_type {
-            Some(firestore_value::ValueType::TimestampValue(ts)) => (ts.seconds, ts.nanos),
-            other => panic!("expected timestamp value, got {other:?}"),
-        }
-    }
-
-    /// Wire bounds for a Flare second: inclusive start/end of that second.
-    fn covers_stored_nanos(seconds: i64, nanos: i32, lower: (i64, i32), upper: (i64, i32)) -> bool {
-        let stored = (seconds, nanos);
-        stored >= lower && stored <= upper
-    }
-
-    #[test]
-    fn server_filter_expands_timestamp_equality_to_the_flare_second() {
-        let filter = server_filter(&QueryFilter {
-            field: "ts".to_string(),
-            op: QueryOp::Eq,
-            value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
-        })
-        .unwrap();
-        let parts = field_filters(filter);
-        assert_eq!(parts.len(), 2);
-        assert_eq!(
-            parts[0].op,
-            structured_query::field_filter::Operator::GreaterThanOrEqual as i32
-        );
-        assert_eq!(
-            parts[1].op,
-            structured_query::field_filter::Operator::LessThanOrEqual as i32
-        );
-        let lower = timestamp_parts(parts[0].value.as_ref().unwrap());
-        let upper = timestamp_parts(parts[1].value.as_ref().unwrap());
-        assert_eq!(lower, (100, 0));
-        assert_eq!(upper, (100, 999_999_999));
-
-        // Second start, mid-second, and adjacent seconds: only the matching
-        // second stays inside the server prefilter window.
-        let fixtures = [
-            (100, 0, true),
-            (100, 500_000_000, true),
-            (100, 999_999_999, true),
-            (99, 999_999_999, false),
-            (101, 0, false),
-        ];
-        for (seconds, nanos, keep) in fixtures {
-            assert_eq!(
-                covers_stored_nanos(seconds, nanos, lower, upper),
-                keep,
-                "seconds={seconds} nanos={nanos}"
-            );
-        }
-    }
-
-    #[test]
-    fn server_filter_timestamp_ranges_match_flare_second_precision() {
-        let cases = [
-            (
-                QueryOp::Ge,
-                structured_query::field_filter::Operator::GreaterThanOrEqual,
-                (100, 0),
-            ),
-            (
-                QueryOp::Gt,
-                structured_query::field_filter::Operator::GreaterThan,
-                (100, 999_999_999),
-            ),
-            (
-                QueryOp::Lt,
-                structured_query::field_filter::Operator::LessThan,
-                (100, 0),
-            ),
-            (
-                QueryOp::Le,
-                structured_query::field_filter::Operator::LessThanOrEqual,
-                (100, 999_999_999),
-            ),
-        ];
-        for (op, wire_op, bound) in cases {
-            let filter = server_filter(&QueryFilter {
-                field: "ts".to_string(),
-                op,
-                value: Value::Timestamp(crate::value::Timestamp { seconds: 100 }),
-            })
-            .unwrap();
-            let parts = field_filters(filter);
-            assert_eq!(parts.len(), 1, "{op:?}");
-            assert_eq!(parts[0].op, wire_op as i32, "{op:?}");
-            assert_eq!(
-                timestamp_parts(parts[0].value.as_ref().unwrap()),
-                bound,
-                "{op:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn timestamp_equality_remains_a_server_prefilter() {
-        assert!(server_filter(&QueryFilter {
-            field: "ts".to_string(),
-            op: QueryOp::Eq,
-            value: Value::Timestamp(crate::value::Timestamp { seconds: 1 }),
-        })
-        .is_some());
     }
 }
