@@ -70,6 +70,9 @@ impl Services<InMemoryFirestore, InMemoryStorage> {
 }
 
 impl Services<UnavailableFirestore, UnavailableStorage> {
+    /// No backend at all: a call that needs Firestore, Storage, Auth, or file
+    /// I/O fails with a `CapabilityError`. Add what a script may use with the
+    /// `with_` methods. [`Services::sandboxed`] keeps the in-memory backends.
     pub fn empty(project: ProjectConfig) -> Self {
         Self {
             firestore: UnavailableFirestore,
