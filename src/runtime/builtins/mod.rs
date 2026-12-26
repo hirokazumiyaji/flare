@@ -58,7 +58,7 @@ pub fn universal_value_builtin(name: &str) -> Option<Builtin> {
     }
 }
 
-pub static BUILTIN_SPECS: [BuiltinSpec; 45] = {
+pub static BUILTIN_SPECS: [BuiltinSpec; 46] = {
     use BuiltinModule::{Auth, File, Firestore, Storage, CSV, IO, JSON, YAML};
     use ServiceId::{
         Auth as AuthService, Firestore as FirestoreService, Storage as StorageService,
@@ -297,6 +297,14 @@ pub static BUILTIN_SPECS: [BuiltinSpec; 45] = {
             CallContract::exact(1),
             Some(StorageService),
             storage::builtin_storage_metadata,
+        ),
+        spec(
+            Some(Storage),
+            "exists",
+            "storage_exists",
+            CallContract::exact(1),
+            Some(StorageService),
+            storage::builtin_storage_exists,
         ),
         spec(
             Some(Storage),

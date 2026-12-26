@@ -102,7 +102,7 @@ Production Firestore and authenticated production Cloud Storage are not supporte
 
 ## Cloud Storage
 
-The MVP Storage CRUD API consists of `Storage.upload`, `Storage.download`, `Storage.metadata`, and `Storage.delete`; the existing global functions remain aliases. `bytes([0, 255])` is a byte sequence, not a UTF-8 string, and downloads are not converted to text. Unlike Firestore document paths, Storage object paths do not require an even or odd number of segments.
+The Storage API provides `Storage.upload`, `Storage.download`, `Storage.metadata`, `Storage.exists`, and `Storage.delete`, each with a global alias. `Storage.exists("avatars/alice.bin")` checks metadata without downloading the object. It returns `false` only for a missing object and propagates other errors. `bytes([0, 255])` is a byte sequence, not a UTF-8 string, and downloads are not converted to text. Unlike Firestore document paths, Storage object paths do not require an even or odd number of segments.
 
 `firebase.emulators.json` configures the local Storage emulator on port 9199 with the allow-all `storage.emulator.rules`. To test Storage by itself:
 

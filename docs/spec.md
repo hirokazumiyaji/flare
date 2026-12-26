@@ -205,7 +205,7 @@ a = 2   # Error: reassignment is not allowed: a
 ```
 
 - Variables cannot be reassigned. Function names share the same namespace and cannot be redefined. An assignment to a name that is taken fails before its right-hand side runs.
-- Defining a function with a built-in name (`puts`, `raise`, `get`, `set`, `update`, `delete`, `batch`, `transaction`, `doc`, `col`, `col_group`, `array`, `range`, `len`, `now`, `timestamp`, `bytes`, `server_timestamp`, `array_union`, `array_remove`, `delete_field`, `increment`, `storage_upload`, `storage_download`, `storage_metadata`, `storage_delete`, `auth_sign_up`, `auth_sign_in`, `auth_current_user`, `auth_sign_out`, `to_s`, `inspect`, `type_of`, `to_i`, or one of the global aliases in [Global Built-in Aliases](#global-built-in-aliases)) errors with `cannot redefine builtin: <name>`. Built-in calls always take precedence.
+- Defining a function with a built-in name (`puts`, `raise`, `get`, `set`, `update`, `delete`, `batch`, `transaction`, `doc`, `col`, `col_group`, `array`, `range`, `len`, `now`, `timestamp`, `bytes`, `server_timestamp`, `array_union`, `array_remove`, `delete_field`, `increment`, `storage_upload`, `storage_download`, `storage_metadata`, `storage_exists`, `storage_delete`, `auth_sign_up`, `auth_sign_in`, `auth_current_user`, `auth_sign_out`, `to_s`, `inspect`, `type_of`, `to_i`, or one of the global aliases in [Global Built-in Aliases](#global-built-in-aliases)) errors with `cannot redefine builtin: <name>`. Built-in calls always take precedence.
 - **Variables and parameters named like a built-in are allowed, but a `name(...)` call always resolves to the built-in.** `len = fn(x) { 99 }\nlen([1])` returns `1` (the built-in `len`), and `fn g(puts) { puts(5) }` calls the built-in `puts` instead of the parameter. For Firestore callbacks this is a trap: a parameter named `get` / `set` / `update` / `delete` can only be read as data; `get(...)` always runs Firestore. Pick a parameter name that is not a built-in when the value is a callable you intend to call.
 - **Module names (`Firestore`, `Auth`, `Storage`, `IO`, `File`, `JSON`, `CSV`, `YAML`) can be rebound as variables.** `JSON = 1\nJSON.parse("1")` errors with `unknown int method: parse` — the local shadows the Module for property access. Module values are not reserved; avoid rebinding them unless you have a specific reason.
 - Assigning to a name visible from an outer scope inside a function errors; shadowing is not allowed. **Function parameters** may have the same names as outer variables.
@@ -799,7 +799,10 @@ The Cloud Storage MVP CRUD API is provided as global functions and uses object p
 | `storage_upload(path, bytes_value, content_type: "image/png")` | Metadata Map | Creates or replaces an object. Content type can also be positional, but positional and keyword values cannot both be supplied. The returned `name`, `bucket`, `content_type`, `size`, etc. can be inspected. |
 | `storage_download(path)` | Bytes | Returns the object bytes unchanged; the HTTP body is not converted to UTF-8. |
 | `storage_metadata(path)` | Metadata Map | Returns object metadata, including `generation`, `metageneration`, `size`, and `content_type`. |
+| `storage_exists(path)` | Bool | Checks metadata without downloading the object. Returns `true` on success or `false` when the object is missing. All other errors propagate, including permission and invalid metadata errors. |
 | `storage_delete(path)` | Nil | Deletes the object. A missing object returns `storage object not found`. |
+
+`Storage.exists("avatars/alice.png")` and `storage_exists("avatars/alice.png")` perform the same check. The object may change between this check and a later operation.
 
 Metadata Map keys use snake_case (`name`, `bucket`, `content_type`, `size`, `generation`, `metageneration`, `time_created`, `updated`, `md5_hash`, `crc32c`, `etag`, `cache_control`, `content_disposition`, `metadata`). Optional values absent from the server response are `nil`. The emulator adapter also verifies that `size` matches the uploaded byte count. Storage APIs are not staged by Firestore `batch` / `transaction`; calling them inside either produces `storage APIs are not allowed inside ...`.
 
@@ -808,7 +811,7 @@ Metadata Map keys use snake_case (`name`, `bucket`, `content_type`, `size`, `gen
 - Invalid paths produce `invalid storage object path: ...`; invalid MIME types produce `invalid storage content type: ...`; malformed JSON produces `invalid storage metadata ...`; and size mismatches produce `storage metadata size mismatch ...`.
 - A 404 from download / metadata / delete is normalized across backends to `storage object not found: <path>`.
 - `StorageEmulator` is created from `FIREBASE_STORAGE_EMULATOR_HOST` and a project ID. Without an explicit authorization header, requests are unauthenticated and governed by Storage emulator rules. The Rust client’s `with_auth_token()` or CLI’s `FIREBASE_STORAGE_AUTH_TOKEN` adds a bearer header for rules testing; production authentication and automatic token acquisition are out of MVP scope.
-- The Storage emulator of the Firebase CLI (seen in 15.31.0) decodes the path in a URL twice. An object whose path has a `%` can be uploaded, but then `storage_download`, `storage_metadata`, and `storage_delete` look for another path. A `%` without two hexadecimal digits after it makes the emulator exit.
+- The Storage emulator of the Firebase CLI (seen in 15.31.0) decodes the path in a URL twice. An object whose path has a `%` can be uploaded, but then `storage_download`, `storage_metadata`, `storage_exists`, and `storage_delete` look for another path. A `%` without two hexadecimal digits after it makes the emulator exit.
 
 ### 16.4 Local Quickstart
 

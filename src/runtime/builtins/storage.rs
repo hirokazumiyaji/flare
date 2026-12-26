@@ -5,7 +5,7 @@ use crate::domain::paths::StorageObjectPath;
 use crate::error::check_limit;
 use crate::runtime::backend_err;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::storage::validate_content_type;
+use crate::storage::{validate_content_type, StorageError, StorageErrorKind};
 use crate::value::Value;
 
 pub fn builtin_storage_upload(
@@ -50,6 +50,22 @@ pub fn builtin_storage_metadata(
         .metadata(&path)
         .map(|metadata| ExecFlow::Value(metadata.to_value()))
         .map_err(backend_err)
+}
+
+pub fn builtin_storage_exists(
+    rt: &mut Evaluator<'_>,
+    args: Vec<Value>,
+    _block: Option<&Block>,
+) -> Result<ExecFlow, Box<dyn Error>> {
+    let path = expect_storage_path(args.first())?;
+    let exists = match rt.services.storage.metadata(&path) {
+        Ok(_) => true,
+        Err(error) => match error.downcast_ref::<StorageError>().map(|e| e.kind) {
+            Some(StorageErrorKind::NotFound) => false,
+            _ => return Err(backend_err(error)),
+        },
+    };
+    Ok(ExecFlow::Value(Value::Bool(exists)))
 }
 
 pub fn builtin_storage_delete(
