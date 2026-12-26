@@ -878,7 +878,7 @@ Flare maps are keyed by strings, while YAML mappings accept arbitrary keys. `YAM
 
 Keys that collide after conversion, such as the number `1` and the string `"1"`, produce `YAML.parse error: duplicate map key "1"`.
 
-`YAML.generate` writes block style. It quotes a string, also as a key, only where a reader of YAML 1.2 could take it for something else, for example `'null'`, `'0x1F'`, `'017'`, or `'<<'`, so converted keys stay strings. The readers of Ruby and Python follow YAML 1.1, which has more rules: they take the strings `no`, `1_000`, `12:30`, and `2026-12-26` for a Boolean, two numbers, and a date. A string with line breaks becomes a literal block (`|`). Characters that YAML cannot hold as they are, such as control characters, are escaped in double quotes.
+`YAML.generate` writes block style. It quotes a string, also as a key, only where a reader could take it for something else, for example `'null'`, `'0x1F'`, `'017'`, or `'<<'`, so converted keys stay strings. This includes readers of YAML 1.1, such as those of Ruby and Python: without quotes they take `no`, `1_000`, `12:30`, and `2026-12-26` for a Boolean, two numbers, and a date. A Timestamp has no quotes, so they take it for a time. A string with line breaks becomes a literal block (`|`). Characters that YAML cannot hold as they are, such as control characters, are escaped in double quotes.
 
 `JSON.parse` applies the same rule: a repeated object key at any depth is `JSON.parse error: duplicate map key "a"`, so importing a JSON document cannot silently drop a repeated field.
 
