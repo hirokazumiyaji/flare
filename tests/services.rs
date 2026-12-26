@@ -265,6 +265,7 @@ fn unavailable_services_report_typed_errors_with_source_spans() {
         ("set(\"users/a\", {n: 1})", ServiceId::Firestore),
         ("auth_current_user()", ServiceId::Auth),
         ("storage_download(\"avatars/a\")", ServiceId::Storage),
+        ("Storage.exists(\"avatars/a\")", ServiceId::Storage),
         ("col(\"users\").get()", ServiceId::Firestore),
         ("col(\"users\").count()", ServiceId::Firestore),
         ("File.read(\"x\")", ServiceId::IO),

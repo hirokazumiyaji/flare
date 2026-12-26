@@ -8,6 +8,57 @@ use flare::{
 };
 
 #[test]
+fn storage_exists_tracks_creation_and_deletion() {
+    let result = run_script(
+        r#"
+before = Storage.exists("file")
+Storage.upload("file", bytes([]))
+present = storage_exists("file")
+Storage.delete("file")
+[before, present, Storage.exists("file")]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Value::from(vec![
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(false)
+        ])
+    );
+}
+
+#[test]
+fn storage_exists_checks_metadata_and_only_treats_not_found_as_absence() {
+    struct Reply(u16);
+    impl StorageTransport for Reply {
+        fn send(
+            &self,
+            req: &StorageRequest,
+        ) -> Result<StorageResponse, Box<dyn std::error::Error>> {
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.target, "/v0/b/p.appspot.com/o/test");
+            Ok(StorageResponse::new(self.0, vec![]))
+        }
+    }
+    for (status, expected) in [
+        (404, Value::Bool(false)),
+        (403, Value::from("storage/permission-denied")),
+        (500, Value::from("storage/backend")),
+        (200, Value::from("storage/invalid-metadata")),
+    ] {
+        let storage = StorageEmulator::with_transport("p", Reply(status)).unwrap();
+        let result = run_script_with_storage(
+            r#"try { Storage.exists("test") } rescue |e| { e.code }"#,
+            storage,
+        )
+        .unwrap();
+        assert_eq!(result, expected, "HTTP {status}");
+    }
+}
+
+#[test]
 fn in_memory_storage_crud_round_trips_binary_content() {
     let script = r#"
 payload = bytes([0, 255, 128, 10])
@@ -62,6 +113,7 @@ fn storage_paths_and_content_have_clear_errors() {
             "duplicate argument content_type",
         ),
         ("storage_delete(\"missing\")", "storage object not found"),
+        ("Storage.exists(\"/bad\")", "invalid storage object path"),
     ] {
         let err = run_script(script).unwrap_err();
         assert!(format!("{err}").contains(expected), "{script}: {err}");

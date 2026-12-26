@@ -1129,10 +1129,12 @@ fn a_block_refuses_every_storage_call_and_query() {
             "storage_upload(\"a\", bytes(\"b\"))",
             "storage_download(\"a\")",
             "storage_metadata(\"a\")",
+            "storage_exists(\"a\")",
             "storage_delete(\"a\")",
             "Storage.upload(\"a\", bytes(\"b\"))",
             "Storage.download(\"a\")",
             "Storage.metadata(\"a\")",
+            "Storage.exists(\"a\")",
             "Storage.delete(\"a\")",
         ] {
             let err = run_script(&format!("{block} {{ {call} }}")).unwrap_err();

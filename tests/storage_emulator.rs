@@ -44,10 +44,11 @@ fn storage_emulator_crud_and_lossless_binary_round_trip() {
     let script = format!(
         r#"
 payload = bytes([0, 255, 128, 10, 0])
+before = Storage.exists("{path}")
 uploaded = storage_upload("{path}", payload, content_type: "application/octet-stream")
 downloaded = storage_download("{path}")
 meta = storage_metadata("{path}")
-[downloaded, meta["name"], meta["content_type"], meta["size"]]
+[downloaded, meta["name"], meta["content_type"], meta["size"], before, Storage.exists("{path}")]
 "#
     );
     let out = run_script_with_storage(&script, storage).unwrap();
@@ -58,6 +59,8 @@ meta = storage_metadata("{path}")
             Value::from(path.clone()),
             Value::from("application/octet-stream"),
             Value::Int(5),
+            Value::Bool(false),
+            Value::Bool(true),
         ])
     );
 }
