@@ -322,7 +322,7 @@ impl<'a> CsvFields<'a> {
     fn line_of_record(&self, position: usize) -> usize {
         let record = self.text[position..].trim_start_matches(['\r', '\n']);
         let before = &self.text[..self.text.len() - record.len()];
-        before.matches('\n').count() + 1
+        before.matches(['\r', '\n']).count() - before.matches("\r\n").count() + 1
     }
 }
 
