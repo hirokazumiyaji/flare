@@ -903,6 +903,25 @@ fn order_by_existence_filter_and_max_query_results_boundary_table() {
 }
 
 #[test]
+fn query_first_respects_the_candidate_limit_and_zero_page_size() {
+    let setup = r#"set("c/a", {n: 1})
+set("c/b", {n: 2})"#;
+    let limits = RuntimeLimits::default().with_max_query_results(1);
+    let err = run_script_with_limits(&format!("{setup}\ncol(\"c\").first()"), limits).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("query result limit exceeded (max 1)"),
+        "{err}"
+    );
+    let out = run_script_with_limits(
+        &format!("{setup}\ncol(\"c\").limit(0).first()"),
+        RuntimeLimits::default().with_max_query_results(0),
+    )
+    .unwrap();
+    assert_eq!(out, Value::Nil);
+}
+
+#[test]
 fn limit_zero_is_an_empty_page_and_is_not_a_budget_violation() {
     // Both backends short-circuit `limit(0)` before scanning, so neither a
     // zero budget nor a collection bigger than the budget can turn it into an
@@ -1145,7 +1164,7 @@ fn a_block_refuses_every_storage_call_and_query() {
             "Firestore.col(\"c\")",
             "col(\"c\").where(\"n\", \"==\", 1)",
         ] {
-            for run in ["get", "count"] {
+            for run in ["get", "count", "first"] {
                 let err = run_script(&format!("{block} {{ {query}.{run}() }}")).unwrap_err();
                 let refusal = format!("queries are not allowed inside {block}");
                 assert!(

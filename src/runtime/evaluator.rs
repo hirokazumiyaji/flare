@@ -1099,7 +1099,7 @@ impl Callee {
             Self::Method(
                 Value::CollectionRef(_) | Value::CollectionGroupRef(_) | Value::QueryRef(_)
             )
-        ) && matches!(name, "get" | "count")
+        ) && matches!(name, "get" | "first" | "count")
     }
 }
 

@@ -15,10 +15,43 @@ pub const PARITY_CASES: &[fn() -> (String, Value)] = &[
     replacement_set_non_simple_transform_keys,
     delete_field_and_increment,
     extended_query,
+    first_document_on_page,
     membership_null_and_empty_array_queries,
     value_validation_valid_write,
     merge_set_expands_nested_map_to_leaf_paths,
 ];
+
+fn first_document_on_page() -> (String, Value) {
+    let group = unique("orders");
+    let collection = format!("users/{group}/{group}");
+    let script = format!(
+        r#"set("{collection}/a", {{n: 2}})
+set("{collection}/b", {{n: 3}})
+set("{collection}/c", {{n: 1}})
+orders = col("{collection}")
+page = orders.where("n", ">=", 1).order_by("n", "desc").offset(1).limit(2)
+[
+  orders.first()["__name__"],
+  col_group("{group}").first()["__name__"],
+  page.first().n,
+  page.get().len(),
+  orders.where("n", "==", 4).first(),
+  orders.offset(3).first(),
+  orders.limit(0).first()
+]"#
+    );
+    let first = Value::from(format!("{collection}/a"));
+    let expected = Value::from(vec![
+        first.clone(),
+        first,
+        Value::Int(2),
+        Value::Int(2),
+        Value::Nil,
+        Value::Nil,
+        Value::Nil,
+    ]);
+    (script, expected)
+}
 
 fn query_field_paths() -> (String, Value) {
     let run = unique("qfp");
