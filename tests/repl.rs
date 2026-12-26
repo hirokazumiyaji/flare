@@ -306,6 +306,108 @@ fn repl_completion_handles_unicode_and_cursor_boundaries() {
 }
 
 #[test]
+fn repl_module_completion_matches_registry() {
+    use flare::repl::FlareHelper;
+    use rustyline::{completion::Completer, history::DefaultHistory, Context};
+
+    let helper = FlareHelper::new();
+    let history = DefaultHistory::new();
+    let ctx = Context::new(&history);
+    let registry = flare::builtin_module_methods();
+    for (module, _) in &registry {
+        let mut expected: Vec<_> = registry
+            .iter()
+            .filter(|(m, _)| m == module)
+            .map(|(_, name)| *name)
+            .collect();
+        expected.sort();
+        expected.dedup();
+        let mut receivers = vec![module.name()];
+        if module.name() == "File" {
+            receivers.push("IO.File");
+        }
+        for receiver in receivers {
+            let line = format!("{receiver}.");
+            let (start, matches) = helper.complete(&line, line.len(), &ctx).unwrap();
+            assert_eq!(start, line.len());
+            let actual: Vec<_> = matches.iter().map(|m| m.replacement.as_str()).collect();
+            assert_eq!(actual, expected, "{line}");
+            assert!(matches.iter().all(|m| m.display == m.replacement));
+        }
+    }
+}
+
+#[test]
+fn repl_module_completion_filters_and_replaces_only_cursor_suffix() {
+    use flare::repl::FlareHelper;
+    use rustyline::{completion::Completer, history::DefaultHistory, Context};
+
+    let helper = FlareHelper::new();
+    let history = DefaultHistory::new();
+    let ctx = Context::new(&history);
+    for (line, suffix, expected) in [
+        ("Storage.up", "up", "upload"),
+        ("JSON.g", "g", "generate"),
+        ("IO.File.re", "re", "read"),
+        ("puts(Storage.up)", "up", "upload"),
+        ("x = [JSON.g]", "g", "generate"),
+        ("x = \"こんにちは\" + Storage.up", "up", "upload"),
+    ] {
+        let pos = line.rfind(suffix).unwrap() + suffix.len();
+        let (start, matches) = helper.complete(line, pos, &ctx).unwrap();
+        assert_eq!(&line[start..pos], suffix);
+        let names: Vec<_> = matches.iter().map(|m| m.replacement.as_str()).collect();
+        assert_eq!(names, [expected], "{line}");
+        let replaced = format!("{}{}{}", &line[..start], names[0], &line[pos..]);
+        assert_eq!(replaced, line.replacen(suffix, expected, 1));
+    }
+    for pos in [1, "あStorage.up".len() + 1] {
+        assert!(helper
+            .complete("あStorage.up", pos, &ctx)
+            .unwrap()
+            .1
+            .is_empty());
+    }
+    assert!(helper
+        .complete("JSON.unknown", 12, &ctx)
+        .unwrap()
+        .1
+        .is_empty());
+}
+
+#[test]
+fn repl_module_completion_preserves_other_receivers_and_globals() {
+    use flare::repl::FlareHelper;
+    use rustyline::{completion::Completer, history::DefaultHistory, Context};
+
+    let helper = FlareHelper::new();
+    helper.set_candidates(vec!["garden".into(), "project".into()]);
+    let history = DefaultHistory::new();
+    let ctx = Context::new(&history);
+    for line in [
+        "unknown.g",
+        "obj.JSON.g",
+        "obj.IO.File.g",
+        "myJSON.g",
+        "日本JSON.g",
+        "g",
+    ] {
+        let (_, matches) = helper.complete(line, line.len(), &ctx).unwrap();
+        let names: Vec<_> = matches.iter().map(|m| m.replacement.as_str()).collect();
+        assert_eq!(names, ["garden"], "{line}");
+    }
+    for line in ["", "unknown.", "obj.JSON.", "obj.IO.File.", "JSON.parse()."] {
+        assert!(helper
+            .complete(line, line.len(), &ctx)
+            .unwrap()
+            .1
+            .is_empty());
+    }
+    let (_, matches) = helper.complete("pr", 2, &ctx).unwrap();
+    assert_eq!(matches[0].replacement, "project");
+}
+
+#[test]
 fn repl_stream_enforces_source_size_budget_on_pending_buffer() {
     let limits = flare::RuntimeLimits::default().with_max_source_bytes(20);
     let mut rt = Runtime::with_limits(InMemoryFirestore::default(), limits);

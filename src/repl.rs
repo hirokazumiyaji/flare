@@ -18,7 +18,7 @@ use crate::lexer::{lex_spanned_with_limits, Token};
 use crate::limits::ParserLimits;
 use crate::runtime::Runtime;
 use crate::storage::Storage;
-use crate::value::Value;
+use crate::value::{BuiltinModule, Value};
 
 pub const KEYWORDS: &[&str] = &[
     "fn", "return", "if", "else", "while", "try", "rescue", "nil", "true", "false",
@@ -104,10 +104,32 @@ impl Completer for FlareHelper {
             .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         let prefix = &line[start..pos];
-        if prefix.is_empty() {
+        let module = sub[..start].strip_suffix('.').and_then(|receiver| {
+            let name = receiver
+                .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
+                .next()?;
+            match name {
+                "IO.File" => Some(BuiltinModule::File),
+                name => BuiltinModule::from_name(name),
+            }
+        });
+        if prefix.is_empty() && module.is_none() {
             return Ok((pos, Vec::new()));
         }
-        let candidates = self.candidates.borrow();
+        let globals = self.candidates.borrow();
+        let mut methods: Vec<String>;
+        let candidates: &[String] = if let Some(module) = module {
+            methods = crate::runtime::builtin_module_methods()
+                .into_iter()
+                .filter(|(m, _)| *m == module)
+                .map(|(_, method)| method.to_string())
+                .collect();
+            methods.sort_unstable();
+            methods.dedup();
+            &methods
+        } else {
+            &globals
+        };
         let matches: Vec<Pair> = candidates
             .iter()
             .filter(|c| c.starts_with(prefix))
