@@ -47,15 +47,21 @@ pub(super) fn check_intermediate_fields<F>(
 where
     F: FnMut(&DocumentPath) -> Result<Option<BTreeMap<String, Value>>, Box<dyn Error>>,
 {
-    // dotted field path が 1 つもなければ中間 Map の判定は不要なので、
-    // 余計な read RPC を発行しない。
-    if !writes.iter().any(uses_field_paths) {
+    let documents: BTreeSet<_> = writes
+        .iter()
+        .filter(|write| uses_field_paths(write))
+        .map(|write| &write.path)
+        .collect();
+    if documents.is_empty() {
         return Ok(());
     }
 
     // document path → projected state (`None` は存在しない)。
     let mut projected: BTreeMap<&DocumentPath, Option<BTreeMap<String, Value>>> = BTreeMap::new();
-    for write in writes {
+    for write in writes
+        .iter()
+        .filter(|write| documents.contains(&write.path))
+    {
         let current = match projected.remove(&write.path) {
             Some(state) => state,
             None if matches!(write.change, Change::Merge { .. }) => read(&write.path)?,
@@ -357,7 +363,11 @@ mod tests {
             update([("active", Value::Bool(true))]),
             update([("profile.name", Value::from("Alice"))]),
             update([("profile.age", Value::Int(30))]),
-            WriteOp::merge("users/c".parse().unwrap(), fields([("age", Value::Int(20))])).unwrap(),
+            WriteOp::merge(
+                "users/c".parse().unwrap(),
+                fields([("age", Value::Int(20))]),
+            )
+            .unwrap(),
         ];
         let mut reads = Vec::new();
         check_intermediate_fields(&writes, |path| {
