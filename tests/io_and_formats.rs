@@ -886,8 +886,8 @@ fn json_and_yaml_generate_outputs_are_byte_identical_to_the_previous_dom() {
             "nested containers + nil",
         ),
         (
-            r#"YAML.generate({"name": "a", "age": 1, "tags": ["x","y"]})"#,
-            "age: 1\nname: a\ntags:\n- x\n- y\n",
+            r#"YAML.generate({"name": "a", "age": 1, "tags": ["x","z"]})"#,
+            "age: 1\nname: a\ntags:\n- x\n- z\n",
             "YAML flat map",
         ),
         (
@@ -896,13 +896,18 @@ fn json_and_yaml_generate_outputs_are_byte_identical_to_the_previous_dom() {
             "YAML Timestamp + DocRef",
         ),
         (
+            r#"YAML.generate({"s": auth_sign_up("a@example.com", "password")})"#,
+            "s:\n  disabled: false\n  email: a@example.com\n  emailVerified: false\n  uid: in-memory-user-1\n",
+            "YAML AuthSession in a map",
+        ),
+        (
             "YAML.generate(bytes([0, 255, 128]))",
             "- 0\n- 255\n- 128\n",
             "YAML Bytes become an integer sequence",
         ),
         (
-            r#"YAML.generate({"nested": {"m": {"k": [1,2]}, "n": nil}})"#,
-            "nested:\n  m:\n    k:\n    - 1\n    - 2\n  n: null\n",
+            r#"YAML.generate({"nested": {"m": {"k": [1,2]}, "o": nil}})"#,
+            "nested:\n  m:\n    k:\n    - 1\n    - 2\n  o: null\n",
             "YAML nested containers + null",
         ),
         (
@@ -940,10 +945,15 @@ fn yaml_generate_quotes_a_string_only_where_a_reader_needs_it() {
         ("a:b#c,[d]", "a:b#c,[d]"),
         ("-a", "-a"),
         ("?a", "?a"),
-        ("yes", "yes"),
-        ("1_000", "1_000"),
+        ("no way", "no way"),
+        ("-true", "-true"),
+        ("_1", "_1"),
         ("0abc", "0abc"),
-        ("2026-12-25", "2026-12-25"),
+        ("1.2.3", "1.2.3"),
+        ("10:30am", "10:30am"),
+        ("2026-12", "2026-12"),
+        ("2026-12-26 a", "2026-12-26 a"),
+        ("090-1234-5678", "090-1234-5678"),
         ("", "''"),
         (" a", "' a'"),
         ("a ", "'a '"),
@@ -963,6 +973,27 @@ fn yaml_generate_quotes_a_string_only_where_a_reader_needs_it() {
         ("1e999", "'1e999'"),
         ("017", "'017'"),
         ("<<", "'<<'"),
+        // Readers of YAML 1.1 take these for something else, or fail.
+        ("=", "'='"),
+        ("y", "'y'"),
+        ("No", "'No'"),
+        ("yes", "'yes'"),
+        ("1_000", "'1_000'"),
+        ("-0_7", "'-0_7'"),
+        ("0x_", "'0x_'"),
+        ("+1_0.5", "'+1_0.5'"),
+        ("12:30", "'12:30'"),
+        ("2026-12-26", "'2026-12-26'"),
+        ("2026-1-2", "'2026-1-2'"),
+        (
+            "2026-02-30T1:00:00.5 +09:00",
+            "'2026-02-30T1:00:00.5 +09:00'",
+        ),
+        // The reader of Ruby does, too.
+        ("nULL", "'nULL'"),
+        (".iNF", "'.iNF'"),
+        ("1,000", "'1,000'"),
+        (":a", "':a'"),
         ("a\tb", r#""a\tb""#),
         ("\u{1}\"\\\r", r#""\x01\"\\\r""#),
         ("a\u{2028}b", r#""a\Lb""#),
@@ -981,6 +1012,14 @@ fn yaml_generate_quotes_a_string_only_where_a_reader_needs_it() {
         let text = yaml_generate(format!("{indicator}a").into());
         assert!(text.starts_with('\''), "{text}");
     }
+}
+
+/// A reader of YAML 1.1 takes the first for a time, and the second for a string.
+#[test]
+fn yaml_generate_tells_a_timestamp_from_its_text() {
+    let text = run_script("t = timestamp(0)\nYAML.generate([t, t.to_rfc3339()])").unwrap();
+    let expected = "- 1970-01-01T00:00:00+00:00\n- '1970-01-01T00:00:00+00:00'\n";
+    assert_eq!(text, Value::from(expected));
 }
 
 #[test]

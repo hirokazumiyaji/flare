@@ -32,6 +32,10 @@ fn write_value(out: &mut impl Write, value: &Value, indent: usize) -> Result<()>
         Value::Nil => out.write_all(b"null")?,
         Value::Bool(flag) => write!(out, "{flag}")?,
         Value::Int(number) => write!(out, "{number}")?,
+        // Without quotes a reader of YAML 1.1 takes it for a time, which it is.
+        Value::Str(text) if matches!(value, Value::Timestamp(_)) => {
+            out.write_all(text.as_bytes())?;
+        }
         Value::Str(text) => write_text(out, text, indent)?,
         Value::Bytes(bytes) => {
             let numbers = bytes.iter().map(|byte| Value::Int(i64::from(*byte)));
@@ -85,11 +89,11 @@ fn write_mapping(
             start_line(out, indent)?;
         }
         out.write_all(b":")?;
-        let value = portable(value);
         // Where a container starts on a line of its own.
-        let column = match &*value {
+        let column = match value {
             _ if !is_implicit => None,
             Value::Map(entries) if !entries.is_empty() => Some(indent + 2),
+            Value::AuthSession(_) => Some(indent + 2),
             Value::Bytes(bytes) if !bytes.is_empty() => Some(indent),
             Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items)
                 if !items.is_empty() =>
@@ -102,7 +106,7 @@ fn write_mapping(
             Some(column) => start_line(out, column)?,
             None => out.write_all(b" ")?,
         }
-        write_value(out, &value, column.unwrap_or(indent + 2))?;
+        write_value(out, value, column.unwrap_or(indent + 2))?;
     }
     Ok(())
 }
@@ -138,20 +142,37 @@ fn is_printable(c: char) -> bool {
 
 /// Whether a line of text needs no quotes.
 fn is_plain(text: &str) -> bool {
-    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    // Some readers take `017` for an octal number.
-    let is_octal = unsigned.len() > 1
-        && unsigned.starts_with('0')
-        && unsigned.bytes().all(|byte| byte.is_ascii_digit());
-    let has_indicator = text.starts_with(|c| ",[]{}#&*!|>'\"%@`".contains(c))
-        || ["- ", "? ", ": ", "---", "...", " "]
+    // Ruby takes `:a` for a symbol.
+    let has_indicator = text.starts_with(|c| ",[]{}#&*!|>'\"%@`:".contains(c))
+        || ["- ", "? ", "---", "...", " "]
             .iter()
             .any(|start| text.starts_with(start))
         || ["-", "?", "<<"].contains(&text)
         || text.contains(": ")
         || text.contains(" #")
         || text.ends_with([':', ' ']);
-    !has_indicator && !is_octal && matches!(resolve(text), Ok(None))
+    !has_indicator && matches!(resolve(text), Ok(None)) && !has_meaning_in_yaml_1_1(text)
+}
+
+/// Whether a reader of YAML 1.1 could take the text for something else, as those
+/// of Ruby and Python do. That of Ruby also reads words in any case, and `1,000`.
+fn has_meaning_in_yaml_1_1(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(&text);
+    if !unsigned.starts_with(|c: char| c == '.' || c.is_ascii_digit()) {
+        let words = [
+            "=", "null", "true", "yes", "y", "on", "false", "no", "n", "off",
+        ];
+        return words.contains(&text.as_str());
+    }
+    let is_date = matches!(
+        unsigned.as_bytes(),
+        [_, _, _, _, b'-', _, b'-', ..] | [_, _, _, _, b'-', _, _, b'-', ..]
+    ) && unsigned.chars().all(|c| "0123456789-:.+tz ".contains(c));
+    // `12:30` is a number to base 60, and `017` one to base 8. `resolve` knows neither.
+    let number = unsigned.replace(['_', ',', ':'], "0");
+    let is_digits = number.bytes().all(|byte| byte.is_ascii_digit());
+    is_date || is_digits || !matches!(resolve(&number), Ok(None))
 }
 
 fn write_literal(out: &mut impl Write, text: &str, indent: usize) -> Result<()> {
