@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::error::Span;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
@@ -15,7 +15,7 @@ impl Expr {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ExprKind {
     Int(i64),
     Str(String),
@@ -75,7 +75,7 @@ pub enum ExprKind {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FuncParam {
     pub name: String,
     pub default: Option<Expr>,
@@ -86,13 +86,21 @@ pub struct FuncParam {
 /// Keeping positional and keyword arguments in one sequence is important:
 /// evaluation must follow source order even though parameter binding gives
 /// positional arguments precedence.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CallArg {
     Positional(Expr),
     Keyword { name: String, value: Expr },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl CallArg {
+    pub(crate) fn value(&self) -> &Expr {
+        match self {
+            Self::Positional(value) | Self::Keyword { value, .. } => value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add,
     Sub,
@@ -109,13 +117,13 @@ pub enum BinOp {
     Or,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnOp {
     Not,
     Neg,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Stmt {
     Expr(Expr),
     Assign {
@@ -146,7 +154,7 @@ impl Stmt {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Block {
     pub params: Vec<String>,
     pub body: Vec<Stmt>,
@@ -173,17 +181,7 @@ impl fmt::Display for BinOp {
     }
 }
 
-impl fmt::Display for UnOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Not => "!",
-            Self::Neg => "-",
-        };
-        write!(f, "{s}")
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StrPiece {
     Lit(String),
     Expr(Expr),

@@ -1,155 +1,52 @@
 use std::cmp::Ordering;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::error::Error;
-use std::hash::{Hash, Hasher};
 
 use crate::ast::Block;
 use crate::domain::accounting::TreeBudget;
-use crate::error::BudgetError;
-use crate::runtime::contract::{check_block_arity, CallContract};
-use crate::runtime::error::RuntimeError;
+use crate::runtime::contract::CallContract;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::value::Value;
+use crate::value::{LimitedText, Value};
 
 use super::{slice_bounds, MethodTable};
 
-const WALL_CLOCK_POLL_INTERVAL: u64 = 1024;
-
-/// Bounds work that runs no `while` / `each` / `map` body and therefore does
-/// not count as loop iterations (§13).
-fn poll_wall_clock(rt: &Evaluator<'_>, work: u64) -> Result<(), Box<dyn Error>> {
-    if work.is_multiple_of(WALL_CLOCK_POLL_INTERVAL) {
-        rt.check_wall_clock()?;
-    }
-    Ok(())
-}
-
-/// Stable sort that calls `poll` with the number of comparisons so far and
-/// fails with its first error.
+/// Stable sort that fails if the time of the script is over.
 ///
-/// It still sorts to the end after an error: the standard library panics if
-/// the comparisons contradict each other, so none may be cut short.
-fn sort_polling<T>(
+/// It still sorts to the end then: the standard library panics if the
+/// comparisons contradict each other, so none may be cut short.
+fn sort_in_time<T>(
+    rt: &Evaluator<'_>,
     items: &mut [T],
-    mut poll: impl FnMut(u64) -> Result<(), Box<dyn Error>>,
     order: impl Fn(&T, &T) -> Ordering,
 ) -> Result<(), Box<dyn Error>> {
-    let mut comparisons = 0;
-    let mut result = Ok(());
+    let mut comparisons = 0u32;
+    let mut in_time = Ok(());
     items.sort_by(|a, b| {
-        comparisons += 1;
-        if result.is_ok() {
-            result = poll(comparisons);
+        // Not `poll_wall_clock`: with its shared count, sorting numbers takes a
+        // fifth longer.
+        comparisons = comparisons.wrapping_add(1);
+        if comparisons.is_multiple_of(1024) {
+            in_time = rt.check_wall_clock();
         }
         order(a, b)
     });
-    result
-}
-
-/// Hash used only to bucket values for `uniq`.
-///
-/// Bucket members are still compared with `PartialEq`, so a hash collision can
-/// make the scan slower but never changes the result. Equal values always hash
-/// equally. Compound variants are walked with an explicit stack so a deeply
-/// nested value cannot overflow the native stack.
-fn value_hash(value: &Value) -> u64 {
-    enum Action<'a> {
-        Value(&'a Value),
-        Bytes(&'a [u8]),
-    }
-
-    let mut hasher = DefaultHasher::new();
-    let mut stack = vec![Action::Value(value)];
-    while let Some(action) = stack.pop() {
-        match action {
-            Action::Bytes(bytes) => bytes.hash(&mut hasher),
-            Action::Value(value) => match value {
-                Value::Int(i) => {
-                    0u8.hash(&mut hasher);
-                    i.hash(&mut hasher);
-                }
-                Value::Str(s) => {
-                    1u8.hash(&mut hasher);
-                    s.hash(&mut hasher);
-                }
-                Value::Bytes(b) => {
-                    2u8.hash(&mut hasher);
-                    b.hash(&mut hasher);
-                }
-                Value::Bool(b) => {
-                    3u8.hash(&mut hasher);
-                    b.hash(&mut hasher);
-                }
-                Value::Nil => 4u8.hash(&mut hasher),
-                Value::Array(items) | Value::ArrayUnion(items) => {
-                    if matches!(value, Value::Array(_)) {
-                        5u8.hash(&mut hasher);
-                    } else {
-                        9u8.hash(&mut hasher);
-                    }
-                    items.len().hash(&mut hasher);
-                    for item in items.iter().rev() {
-                        stack.push(Action::Value(item));
-                    }
-                }
-                Value::ArrayRemove(items) => {
-                    10u8.hash(&mut hasher);
-                    items.len().hash(&mut hasher);
-                    for item in items.iter().rev() {
-                        stack.push(Action::Value(item));
-                    }
-                }
-                Value::Map(map) => {
-                    6u8.hash(&mut hasher);
-                    map.len().hash(&mut hasher);
-                    for (key, value) in map.iter().rev() {
-                        stack.push(Action::Value(value));
-                        stack.push(Action::Bytes(key.as_bytes()));
-                    }
-                }
-                Value::Timestamp(ts) => {
-                    7u8.hash(&mut hasher);
-                    ts.seconds.hash(&mut hasher);
-                }
-                Value::ServerTimestamp => 8u8.hash(&mut hasher),
-                Value::DeleteField => 11u8.hash(&mut hasher),
-                Value::Increment(n) => {
-                    12u8.hash(&mut hasher);
-                    n.hash(&mut hasher);
-                }
-                Value::Opaque(s) => {
-                    13u8.hash(&mut hasher);
-                    s.hash(&mut hasher);
-                }
-                // The remaining variants have no cheap, equality-consistent
-                // structural hash. `inspect` is deterministic and derived from
-                // the same fields `PartialEq` compares, so equal values hash
-                // equally; bucket equality handles any collision.
-                other => {
-                    14u8.hash(&mut hasher);
-                    other.inspect().hash(&mut hasher);
-                }
-            },
-        }
-    }
-    hasher.finish()
+    in_time
 }
 
 pub const ARRAY_METHODS: &MethodTable = &[
-    ("each", CallContract::exact(0).requiring_block()),
-    ("map", CallContract::exact(0).requiring_block()),
-    ("filter", CallContract::exact(0).requiring_block()),
-    ("select", CallContract::exact(0).requiring_block()),
-    ("reject", CallContract::exact(0).requiring_block()),
-    ("find", CallContract::exact(0).requiring_block()),
-    ("each_with_index", CallContract::exact(0).requiring_block()),
-    ("map_with_index", CallContract::exact(0).requiring_block()),
-    ("sort_by", CallContract::exact(0).requiring_block()),
-    ("any", CallContract::exact(0).requiring_block()),
-    ("all", CallContract::exact(0).requiring_block()),
-    ("reduce", CallContract::range(0, 1).requiring_block()),
-    ("inject", CallContract::range(0, 1).requiring_block()),
+    ("each", CallContract::exact(0).with_block(1, 1)),
+    ("map", CallContract::exact(0).with_block(1, 1)),
+    ("filter", CallContract::exact(0).with_block(1, 1)),
+    ("select", CallContract::exact(0).with_block(1, 1)),
+    ("reject", CallContract::exact(0).with_block(1, 1)),
+    ("find", CallContract::exact(0).with_block(1, 1)),
+    ("each_with_index", CallContract::exact(0).with_block(2, 2)),
+    ("map_with_index", CallContract::exact(0).with_block(2, 2)),
+    ("sort_by", CallContract::exact(0).with_block(1, 1)),
+    ("any", CallContract::exact(0).with_block(1, 1)),
+    ("all", CallContract::exact(0).with_block(1, 1)),
+    ("reduce", CallContract::range(0, 1).with_block(2, 2)),
+    ("inject", CallContract::range(0, 1).with_block(2, 2)),
     ("len", CallContract::exact(0)),
     ("sort", CallContract::exact(0)),
     ("reverse", CallContract::exact(0)),
@@ -162,172 +59,126 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("join", CallContract::range(0, 1)),
 ];
 
+/// The methods that call a block for the items.
+pub fn eval_array_block_method(
+    rt: &mut Evaluator<'_>,
+    items: &[Value],
+    name: &str,
+    args: Vec<Value>,
+    block: &Block,
+) -> Result<ExecFlow, Box<dyn Error>> {
+    match name {
+        "each" | "each_with_index" => {
+            for (item, index) in items.iter().zip(0..) {
+                rt.consume_loop_iteration()?;
+                match rt.call_block(block, [item.clone(), Value::Int(index)])? {
+                    ExecFlow::Value(_) => {}
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            Ok(ExecFlow::Value(Value::Nil))
+        }
+        "map" | "map_with_index" => {
+            let mut out = vec![];
+            let mut budget = TreeBudget::container(rt.limits.value_cost());
+            for (item, index) in items.iter().zip(0..) {
+                rt.consume_loop_iteration()?;
+                match rt.call_block(block, [item.clone(), Value::Int(index)])? {
+                    ExecFlow::Value(v) => {
+                        budget.charge_value(&v)?;
+                        out.push(v);
+                    }
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            Ok(ExecFlow::Value(Value::from(out)))
+        }
+        "filter" | "select" | "reject" => {
+            let kept = name != "reject";
+            let mut out = vec![];
+            for item in items {
+                rt.consume_loop_iteration()?;
+                match rt.call_block(block, [item.clone()])? {
+                    ExecFlow::Value(v) if v.truthy() == kept => out.push(item.clone()),
+                    ExecFlow::Value(_) => {}
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            Ok(ExecFlow::Value(Value::from(out)))
+        }
+        "find" => {
+            for item in items {
+                rt.consume_loop_iteration()?;
+                match rt.call_block(block, [item.clone()])? {
+                    ExecFlow::Value(v) if v.truthy() => return Ok(ExecFlow::Value(item.clone())),
+                    ExecFlow::Value(_) => {}
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            Ok(ExecFlow::Value(Value::Nil))
+        }
+        "any" | "all" => {
+            // The first item with this answer decides.
+            let decisive = name == "any";
+            for item in items {
+                rt.consume_loop_iteration()?;
+                match rt.call_block(block, [item.clone()])? {
+                    ExecFlow::Value(v) if v.truthy() == decisive => {
+                        return Ok(ExecFlow::Value(Value::Bool(decisive)))
+                    }
+                    ExecFlow::Value(_) => {}
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            Ok(ExecFlow::Value(Value::Bool(!decisive)))
+        }
+        "reduce" | "inject" => {
+            let mut items = items.iter();
+            let Some(mut acc) = args.into_iter().next().or_else(|| items.next().cloned()) else {
+                return Ok(ExecFlow::Value(Value::Nil));
+            };
+            for item in items {
+                rt.consume_loop_iteration()?;
+                match rt.call_block(block, [acc, item.clone()])? {
+                    ExecFlow::Value(v) => acc = v,
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            Ok(ExecFlow::Value(acc))
+        }
+        "sort_by" => {
+            let mut keyed = Vec::with_capacity(items.len());
+            // The sort keys are temporary values, but every one is a clone the
+            // script can make the block return; charge them against the same
+            // budget so `sort_by { b }` cannot hold one clone per element.
+            let mut key_budget = TreeBudget::new(rt.limits.value_cost());
+            for item in items {
+                match rt.call_block(block, [item.clone()])? {
+                    ExecFlow::Value(k) => {
+                        key_budget.charge_value(&k)?;
+                        keyed.push((k, item));
+                    }
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            sort_in_time(rt, &mut keyed, |(a, _), (b, _)| a.cmp_for_order(b))?;
+            let sorted = keyed.into_iter().map(|(_, item)| item.clone()).collect();
+            Ok(ExecFlow::Value(Value::Array(sorted)))
+        }
+        _ => unreachable!("no contract for {name}"),
+    }
+}
+
+/// The methods that take no block.
 pub fn eval_array_method(
     rt: &mut Evaluator<'_>,
     items: &[Value],
     name: &str,
     args: Vec<Value>,
-    block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
-        "each" => {
-            let Some(block) = block else {
-                return Err(RuntimeError::RequiresBlock("each".to_string()).into());
-            };
-            // 空配列でも呼び出し側の引数個数違反を検出できるよう、
-            // ループの前にブロック引数の個数を検証する。
-            check_block_arity(block, 1)?;
-            for item in items {
-                rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item.clone()])? {
-                    ExecFlow::Value(_) => {}
-                    ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                }
-            }
-            Ok(ExecFlow::Value(Value::Nil))
-        }
-        "map" => {
-            let Some(block) = block else {
-                return Err(RuntimeError::RequiresBlock("map".to_string()).into());
-            };
-            check_block_arity(block, 1)?;
-            let mut out = vec![];
-            let mut budget = TreeBudget::container(rt.limits.value_cost());
-            for item in items {
-                rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item.clone()])? {
-                    ExecFlow::Value(v) => {
-                        budget.charge_value(&v)?;
-                        out.push(v);
-                    }
-                    ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                }
-            }
-            Ok(ExecFlow::Value(Value::from(out)))
-        }
-        "filter" | "select" => {
-            let Some(block) = block else {
-                return Err(RuntimeError::RequiresBlock(name.to_string()).into());
-            };
-            check_block_arity(block, 1)?;
-            let mut out = vec![];
-            for item in items {
-                rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item.clone()])? {
-                    ExecFlow::Value(v) => {
-                        if v.truthy() {
-                            out.push(item.clone());
-                        }
-                    }
-                    ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                }
-            }
-            Ok(ExecFlow::Value(Value::from(out)))
-        }
-        "reject" => {
-            let Some(block) = block else {
-                return Err(RuntimeError::RequiresBlock("reject".to_string()).into());
-            };
-            check_block_arity(block, 1)?;
-            let mut out = vec![];
-            for item in items {
-                rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item.clone()])? {
-                    ExecFlow::Value(v) => {
-                        if !v.truthy() {
-                            out.push(item.clone());
-                        }
-                    }
-                    ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                }
-            }
-            Ok(ExecFlow::Value(Value::from(out)))
-        }
-        "each_with_index" => {
-            let Some(block) = block else {
-                return Err(RuntimeError::RequiresBlock("each_with_index".to_string()).into());
-            };
-            check_block_arity(block, 2)?;
-            for (i, item) in items.iter().enumerate() {
-                rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item.clone(), Value::Int(i as i64)])? {
-                    ExecFlow::Value(_) => {}
-                    ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                }
-            }
-            Ok(ExecFlow::Value(Value::Nil))
-        }
-        "map_with_index" => {
-            let Some(block) = block else {
-                return Err(RuntimeError::RequiresBlock("map_with_index".to_string()).into());
-            };
-            check_block_arity(block, 2)?;
-            let mut out = Vec::with_capacity(items.len());
-            let mut budget = TreeBudget::container(rt.limits.value_cost());
-            for (i, item) in items.iter().enumerate() {
-                rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item.clone(), Value::Int(i as i64)])? {
-                    ExecFlow::Value(v) => {
-                        budget.charge_value(&v)?;
-                        out.push(v);
-                    }
-                    ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                }
-            }
-            Ok(ExecFlow::Value(Value::from(out)))
-        }
-        "reduce" | "inject" => {
-            let Some(block) = block else {
-                return Err(RuntimeError::RequiresBlock(name.to_string()).into());
-            };
-            check_block_arity(block, 2)?;
-            if let Some(init) = args.into_iter().next() {
-                let mut acc = init;
-                for item in items {
-                    rt.consume_loop_iteration()?;
-                    match rt.call_block(block, vec![acc, item.clone()])? {
-                        ExecFlow::Value(v) => acc = v,
-                        ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                    }
-                }
-                Ok(ExecFlow::Value(acc))
-            } else {
-                let mut iter = items.iter();
-                let Some(first) = iter.next() else {
-                    return Ok(ExecFlow::Value(Value::Nil));
-                };
-                let mut acc = first.clone();
-                for item in iter {
-                    rt.consume_loop_iteration()?;
-                    match rt.call_block(block, vec![acc, item.clone()])? {
-                        ExecFlow::Value(v) => acc = v,
-                        ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                    }
-                }
-                Ok(ExecFlow::Value(acc))
-            }
-        }
-        "find" => {
-            let Some(block) = block else {
-                return Err(RuntimeError::RequiresBlock("find".to_string()).into());
-            };
-            check_block_arity(block, 1)?;
-            for item in items {
-                rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item.clone()])? {
-                    ExecFlow::Value(v) => {
-                        if v.truthy() {
-                            return Ok(ExecFlow::Value(item.clone()));
-                        }
-                    }
-                    ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                }
-            }
-            Ok(ExecFlow::Value(Value::Nil))
-        }
         "contains" => {
-            let target = args.first().ok_or("contains requires 1 argument")?;
-            let found = items.iter().any(|item| item == target);
+            let found = items.contains(&args[0]);
             Ok(ExecFlow::Value(Value::Bool(found)))
         }
         "join" => {
@@ -336,63 +187,20 @@ pub fn eval_array_method(
                 Some(_) => return Err("join separator must be a string".into()),
                 None => "",
             };
-            let max = rt.limits.max_string_bytes.unwrap_or(usize::MAX);
-            let mut out = String::new();
+            let mut text = LimitedText::new(rt.limits.max_string_bytes);
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
-                    if out.len().saturating_add(sep.len()) > max {
-                        return Err(BudgetError::new(format!(
-                            "string size limit exceeded (max {max})"
-                        ))
-                        .into());
-                    }
-                    out.push_str(sep);
+                    text.push_str(sep)?;
                 }
-                item.write_display_bounded(&mut out, max).map_err(|limit| {
-                    BudgetError::new(format!("string size limit exceeded (max {limit})"))
-                })?;
+                text.push(item)?;
             }
-            Ok(ExecFlow::Value(Value::from(out)))
+            Ok(ExecFlow::Value(Value::from(text.into_string())))
         }
         "len" => Ok(ExecFlow::Value(Value::Int(items.len() as i64))),
         "sort" => {
             let mut sorted = items.to_vec();
-            sort_polling(
-                &mut sorted,
-                |n| poll_wall_clock(rt, n),
-                Value::cmp_for_order,
-            )?;
+            sort_in_time(rt, &mut sorted, Value::cmp_for_order)?;
             Ok(ExecFlow::Value(Value::from(sorted)))
-        }
-        "sort_by" => {
-            let Some(block) = block else {
-                return Err(RuntimeError::RequiresBlock("sort_by".to_string()).into());
-            };
-            check_block_arity(block, 1)?;
-            let mut keyed = Vec::with_capacity(items.len());
-            let mut key_evaluations = 0u64;
-            // The sort keys are temporary values, but every one is a clone the
-            // script can make the block return; charge them against the same
-            // budget so `sort_by { b }` cannot hold one clone per element.
-            let mut key_budget = TreeBudget::new(rt.limits.value_cost());
-            for item in items {
-                key_evaluations = key_evaluations.saturating_add(1);
-                poll_wall_clock(rt, key_evaluations)?;
-                match rt.call_block(block, vec![item.clone()])? {
-                    ExecFlow::Value(k) => {
-                        key_budget.charge_value(&k)?;
-                        keyed.push((k, item));
-                    }
-                    ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                }
-            }
-            sort_polling(
-                &mut keyed,
-                |n| poll_wall_clock(rt, n),
-                |(a, _), (b, _)| a.cmp_for_order(b),
-            )?;
-            let sorted = keyed.into_iter().map(|(_, item)| item.clone()).collect();
-            Ok(ExecFlow::Value(Value::Array(sorted)))
         }
         "reverse" => {
             let rev = items.iter().rev().cloned().collect();
@@ -409,14 +217,11 @@ pub fn eval_array_method(
             Ok(ExecFlow::Value(Value::from(items[start..end].to_vec())))
         }
         "uniq" => {
-            let mut out: Vec<Value> = Vec::new();
-            let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
-            for (item, work) in items.iter().zip(1..) {
-                poll_wall_clock(rt, work)?;
-                let bucket = seen.entry(value_hash(item)).or_default();
-                let duplicate = bucket.iter().any(|&index| out[index] == *item);
-                if !duplicate {
-                    bucket.push(out.len());
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for item in items {
+                rt.poll_wall_clock()?;
+                if seen.insert(item) {
                     out.push(item.clone());
                 }
             }
@@ -424,8 +229,8 @@ pub fn eval_array_method(
         }
         "flatten" => {
             let mut out = Vec::new();
-            for (item, work) in items.iter().zip(1..) {
-                poll_wall_clock(rt, work)?;
+            for item in items {
+                rt.poll_wall_clock()?;
                 match item {
                     Value::Array(nested) => out.extend(nested.iter().cloned()),
                     other => out.push(other.clone()),
@@ -433,47 +238,7 @@ pub fn eval_array_method(
             }
             Ok(ExecFlow::Value(Value::from(out)))
         }
-        "any" => {
-            let Some(block) = block else {
-                return Err(RuntimeError::RequiresBlock("any".to_string()).into());
-            };
-            check_block_arity(block, 1)?;
-            for item in items {
-                rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item.clone()])? {
-                    ExecFlow::Value(v) => {
-                        if v.truthy() {
-                            return Ok(ExecFlow::Value(Value::Bool(true)));
-                        }
-                    }
-                    ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                }
-            }
-            Ok(ExecFlow::Value(Value::Bool(false)))
-        }
-        "all" => {
-            let Some(block) = block else {
-                return Err(RuntimeError::RequiresBlock("all".to_string()).into());
-            };
-            check_block_arity(block, 1)?;
-            for item in items {
-                rt.consume_loop_iteration()?;
-                match rt.call_block(block, vec![item.clone()])? {
-                    ExecFlow::Value(v) => {
-                        if !v.truthy() {
-                            return Ok(ExecFlow::Value(Value::Bool(false)));
-                        }
-                    }
-                    ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
-                }
-            }
-            Ok(ExecFlow::Value(Value::Bool(true)))
-        }
-        _ => Err(RuntimeError::UnknownMethod {
-            receiver: "array".to_string(),
-            name: name.to_string(),
-        }
-        .into()),
+        _ => unreachable!("no contract for {name}"),
     }
 }
 
@@ -484,6 +249,7 @@ mod tests {
     use crate::error::Span;
     use crate::firestore::InMemoryFirestore;
     use crate::limits::RuntimeLimits;
+    use crate::runtime::methods::eval_method_call;
     use crate::runtime::Runtime;
     use std::time::{Duration, Instant};
 
@@ -507,7 +273,7 @@ mod tests {
         let mut runtime = backdated_runtime();
         let err = {
             let mut rt = runtime.evaluator();
-            match eval_array_method(&mut rt, &items, name, Vec::new(), block) {
+            match eval_method_call(&mut rt, Value::from(items), name, vec![], block) {
                 Ok(_) => panic!("{name} must stop at the wall-clock limit"),
                 Err(err) => err,
             }

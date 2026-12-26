@@ -1,92 +1,52 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::error::Error;
 
 use crate::ast::{Block, CallArg, FuncParam};
 use crate::runtime::error::RuntimeError;
-use crate::value::Value;
 
-/// The positional part of a call contract.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PositionalArity {
-    Exact(usize),
-    Range(usize, usize),
-    Any,
+/// The fewest and the most arguments of a call, or parameters of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arity {
+    pub min: usize,
+    pub max: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BlockPolicy {
-    Forbidden,
-    Required,
-}
-
-/// Runtime validation shared by builtin functions and built-in methods.
-///
-/// `keywords` is intentionally small: the language's builtin API is
-/// positional except for `set(..., merge: true)`.  `array` and `puts` use
-/// `PositionalArity::Any` because their variable-arity behavior is part of
-/// the API.
+/// What a call of a builtin function or of a method may pass.
 #[derive(Clone, Copy)]
 pub struct CallContract {
-    pub positional: PositionalArity,
-    pub keywords: &'static [&'static str],
-    pub block: BlockPolicy,
-    /// Keywords that occupy the same slot as a positional argument.
-    pub positional_keyword_conflicts: &'static [(&'static str, usize)],
-    /// Optional compatibility/detail hint for a missing argument.
-    pub missing_hint: Option<&'static str>,
+    pub positional: Arity,
+    /// The name of the last argument, if a call may pass it by its name.
+    pub keyword: Option<&'static str>,
+    /// The parameters of the block, if the call needs one.
+    pub block: Option<Arity>,
 }
 
 impl CallContract {
-    pub const fn exact(positional: usize) -> Self {
+    pub const fn range(min: usize, max: usize) -> Self {
         Self {
-            positional: PositionalArity::Exact(positional),
-            keywords: &[],
-            block: BlockPolicy::Forbidden,
-            positional_keyword_conflicts: &[],
-            missing_hint: None,
+            positional: Arity { min, max },
+            keyword: None,
+            block: None,
         }
     }
 
-    pub const fn range(min: usize, max: usize) -> Self {
-        Self {
-            positional: PositionalArity::Range(min, max),
-            keywords: &[],
-            block: BlockPolicy::Forbidden,
-            positional_keyword_conflicts: &[],
-            missing_hint: None,
-        }
+    pub const fn exact(count: usize) -> Self {
+        Self::range(count, count)
     }
 
     pub const fn any() -> Self {
-        Self {
-            positional: PositionalArity::Any,
-            keywords: &[],
-            block: BlockPolicy::Forbidden,
-            positional_keyword_conflicts: &[],
-            missing_hint: None,
-        }
+        Self::range(0, usize::MAX)
     }
 
-    pub const fn with_keywords(mut self, keywords: &'static [&'static str]) -> Self {
-        self.keywords = keywords;
+    /// One more argument, which a call may leave out or pass by its name.
+    pub const fn with_optional(mut self, name: &'static str) -> Self {
+        self.positional.max += 1;
+        self.keyword = Some(name);
         self
     }
 
-    pub const fn with_positional_keyword_conflicts(
-        mut self,
-        conflicts: &'static [(&'static str, usize)],
-    ) -> Self {
-        self.positional_keyword_conflicts = conflicts;
-        self
-    }
-
-    pub const fn with_missing_hint(mut self, hint: &'static str) -> Self {
-        self.missing_hint = Some(hint);
-        self
-    }
-
-    pub const fn requiring_block(mut self) -> Self {
-        self.block = BlockPolicy::Required;
+    pub const fn with_block(mut self, min: usize, max: usize) -> Self {
+        self.block = Some(Arity { min, max });
         self
     }
 }
@@ -144,11 +104,11 @@ pub fn validate_func_params(params: &[FuncParam], kind: &str) -> Result<(), Box<
     Ok(())
 }
 
-pub fn keyword_names(args: &[CallArg]) -> BTreeMap<String, Value> {
+fn keyword_names(args: &[CallArg]) -> BTreeSet<&str> {
     args.iter()
         .filter_map(|arg| match arg {
-            CallArg::Keyword { name, .. } => Some((name.clone(), Value::Nil)),
-            _ => None,
+            CallArg::Keyword { name, .. } => Some(name.as_str()),
+            CallArg::Positional(_) => None,
         })
         .collect()
 }
@@ -162,133 +122,77 @@ pub fn validate_user_call_contract(
     if block.is_some() {
         return Err(RuntimeError::BlockNotAllowed(name.to_string()).into());
     }
-    let has_keywords = args
-        .iter()
-        .any(|arg| matches!(arg, CallArg::Keyword { .. }));
-    if !has_keywords {
-        let pos_len = args.len();
-        if pos_len > params.len() {
-            return Err(RuntimeError::TooManyPositionalArgs.into());
-        }
-        for param in &params[pos_len..] {
-            if param.default.is_none() {
-                return Err(RuntimeError::MissingArgument(param.name.clone()).into());
-            }
-        }
-        return Ok(());
-    }
     let positional_count = positional_arg_count(args);
     if positional_count > params.len() {
         return Err(RuntimeError::TooManyPositionalArgs.into());
     }
-    let mut kwargs = keyword_names(args);
-    let mut idx = 0;
-    for param in params {
-        if idx < positional_count {
-            if kwargs.contains_key(&param.name) {
+    let mut keywords = keyword_names(args);
+    let mut missing = None;
+    for (index, param) in params.iter().enumerate() {
+        let by_keyword = keywords.remove(param.name.as_str());
+        if index < positional_count {
+            if by_keyword {
                 return Err(RuntimeError::DuplicateArgument(param.name.clone()).into());
             }
-            idx += 1;
-            continue;
+        } else if !by_keyword && param.default.is_none() {
+            missing = missing.or(Some(param));
         }
-        if kwargs.remove(&param.name).is_some() {
-            continue;
-        }
-        if param.default.is_some() {
-            continue;
-        }
-        return Err(RuntimeError::MissingArgument(param.name.clone()).into());
     }
-    if !kwargs.is_empty() {
-        let keys: Vec<String> = kwargs.keys().cloned().collect();
-        return Err(RuntimeError::UnknownKeywordArguments(keys).into());
+    // Before a missing argument, which a misspelled name also causes.
+    reject_unknown_keywords(keywords)?;
+    match missing {
+        Some(param) => Err(RuntimeError::MissingArgument(param.name.clone()).into()),
+        None => Ok(()),
     }
-    Ok(())
 }
 
+fn reject_unknown_keywords(names: BTreeSet<&str>) -> Result<(), Box<dyn Error>> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let names = names.into_iter().map(str::to_string).collect();
+    Err(RuntimeError::UnknownKeywordArguments(names).into())
+}
+
+/// Checks a call of a builtin function or of a method. `label` names it in an error.
 pub fn validate_call_contract(
-    name: &str,
-    positional_len: usize,
-    kwargs: &BTreeMap<String, Value>,
+    label: impl Fn() -> String,
+    contract: &CallContract,
+    args: &[CallArg],
     block: Option<&Block>,
-    contract: CallContract,
 ) -> Result<(), Box<dyn Error>> {
-    // Check this before arity/type checks so a call which supplies the same
-    // option in two ways always gets the actionable duplicate-argument error.
-    for (keyword, position) in contract.positional_keyword_conflicts {
-        if positional_len > *position && kwargs.contains_key(*keyword) {
-            return Err(RuntimeError::DuplicateArgument((*keyword).to_string()).into());
+    let Arity { min, max } = contract.positional;
+    let actual = positional_arg_count(args);
+    let mut keywords = keyword_names(args);
+    if let Some(keyword) = contract.keyword {
+        // Before the count, so that a value passed in both ways is always called that.
+        if keywords.remove(keyword) && actual >= max {
+            return Err(RuntimeError::DuplicateArgument(keyword.to_string()).into());
         }
     }
-
-    match contract.positional {
-        PositionalArity::Any => {}
-        PositionalArity::Exact(expected) => {
-            if positional_len != expected {
-                return Err(RuntimeError::PositionalArityMismatch {
-                    name: name.to_string(),
-                    expected,
-                    actual: positional_len,
-                    exact: true,
-                    hint: contract.missing_hint,
-                }
-                .into());
-            }
+    if !(min..=max).contains(&actual) {
+        return Err(RuntimeError::PositionalArityMismatch {
+            name: label(),
+            min,
+            max,
+            actual,
         }
-        PositionalArity::Range(min, max) => {
-            if positional_len < min {
-                return Err(format!(
-                    "{name} expects at least {min} positional arguments, got {positional_len}"
-                )
-                .into());
-            }
-            if positional_len > max {
-                return Err(RuntimeError::PositionalArityMismatch {
-                    name: name.to_string(),
-                    expected: max,
-                    actual: positional_len,
-                    exact: false,
-                    hint: None,
-                }
-                .into());
-            }
-        }
-    }
-
-    let unknown: Vec<&str> = kwargs
-        .keys()
-        .filter(|key| {
-            !contract
-                .keywords
-                .iter()
-                .any(|allowed| allowed == &key.as_str())
-        })
-        .map(String::as_str)
-        .collect();
-    if !unknown.is_empty() {
-        return Err(RuntimeError::UnknownKeywordArguments(
-            unknown.iter().map(|k| k.to_string()).collect(),
-        )
         .into());
     }
-
+    reject_unknown_keywords(keywords)?;
     match (contract.block, block) {
-        (BlockPolicy::Forbidden, Some(_)) => {
-            Err(RuntimeError::BlockNotAllowed(name.to_string()).into())
+        (None, None) => Ok(()),
+        (None, Some(_)) => Err(RuntimeError::BlockNotAllowed(label()).into()),
+        (Some(_), None) => Err(RuntimeError::RequiresBlock(label()).into()),
+        (Some(Arity { min, max }), Some(block)) => {
+            let expected = block.params.len();
+            if max == 0 && expected > 0 {
+                return Err(RuntimeError::BlockTakesNoParameters(label()).into());
+            }
+            if !(min..=max).contains(&expected) {
+                return Err(RuntimeError::WrongBlockArity { expected, got: max }.into());
+            }
+            validate_unique_params(&block.params, "block")
         }
-        (BlockPolicy::Required, None) => Err(RuntimeError::RequiresBlock(name.to_string()).into()),
-        _ => Ok(()),
-    }
-}
-
-pub fn check_block_arity(block: &Block, yielded: usize) -> Result<(), Box<dyn Error>> {
-    if block.params.len() != yielded {
-        Err(RuntimeError::WrongBlockArity {
-            expected: block.params.len(),
-            got: yielded,
-        }
-        .into())
-    } else {
-        Ok(())
     }
 }

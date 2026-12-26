@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::error::Error;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::path::PathBuf;
 
 use rustyline::completion::{Completer, Pair};
@@ -11,7 +11,8 @@ use rustyline::history::FileHistory;
 use rustyline::validate::Validator;
 use rustyline::{Config, Context, Editor, Helper};
 
-use crate::error::{BudgetError, Span};
+use crate::auth::mentions_sign_in;
+use crate::error::{is_output_closed, FlareError, Span};
 use crate::firestore::Firestore;
 use crate::lexer::{lex_spanned_with_limits, Token};
 use crate::limits::ParserLimits;
@@ -102,9 +103,6 @@ impl Completer for FlareHelper {
             .rfind(|(_, c)| !c.is_alphanumeric() && *c != '_')
             .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
-        if start > pos || !line.is_char_boundary(start) {
-            return Ok((pos, Vec::new()));
-        }
         let prefix = &line[start..pos];
         if prefix.is_empty() {
             return Ok((pos, Vec::new()));
@@ -147,26 +145,9 @@ pub fn is_complete_input_with_limits(source: &str, limits: ParserLimits) -> bool
         return true;
     }
 
-    if let Some(max) = limits.max_source_bytes {
-        if source.len() > max {
-            return true;
-        }
-    }
-
     let spanned = match lex_spanned_with_limits(source, limits) {
         Ok(tokens) => tokens,
-        Err(err) => {
-            let msg = err.to_string();
-            if msg.contains("source size limit exceeded") {
-                return true;
-            }
-            if msg.contains("unterminated string")
-                || msg.contains("unterminated string interpolation")
-            {
-                return false;
-            }
-            return true;
-        }
+        Err(err) => return !err.to_string().contains("unterminated string"),
     };
 
     let mut open_delim = 0isize;
@@ -180,9 +161,6 @@ pub fn is_complete_input_with_limits(source: &str, limits: ParserLimits) -> bool
             }
             _ => {}
         }
-    }
-    if open_delim > 0 {
-        return false;
     }
 
     let last_meaningful = spanned
@@ -305,81 +283,13 @@ impl ReplOptions {
     }
 }
 
-/// Check if the input contains sensitive authentication commands that should not
-/// be saved to command history (e.g., auth_sign_in, auth_sign_up, Auth.sign_*).
-pub fn is_sensitive_input(input: &str) -> bool {
-    // 1. Try tokenizing with lexer for precise AST identifier checks
-    if let Ok(spanned) = lex_spanned_with_limits(input, ParserLimits::default()) {
-        let tokens: Vec<&Token> = spanned
-            .iter()
-            .map(|st| &st.token)
-            .filter(|t| !matches!(t, Token::Newline))
-            .collect();
-
-        for (i, tok) in tokens.iter().enumerate() {
-            if let Token::Ident(name) = tok {
-                if name.eq_ignore_ascii_case("auth_sign_up")
-                    || name.eq_ignore_ascii_case("auth_sign_in")
-                    || name.eq_ignore_ascii_case("sign_up")
-                    || name.eq_ignore_ascii_case("sign_in")
-                {
-                    return true;
-                }
-                if name.eq_ignore_ascii_case("Auth") && i + 2 < tokens.len() {
-                    if let (Token::Dot, Token::Ident(method)) = (tokens[i + 1], tokens[i + 2]) {
-                        if is_sensitive_auth_method(method) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Fallback in case lexing failed on partial or malformed input
-    let lower = input.to_ascii_lowercase();
-    if contains_ident_word(&lower, "auth_sign_up")
-        || contains_ident_word(&lower, "auth_sign_in")
-        || contains_ident_word(&lower, "sign_up")
-        || contains_ident_word(&lower, "sign_in")
-    {
-        return true;
-    }
-
-    let stripped: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-    stripped.contains("auth.sign_in")
-        || stripped.contains("auth.sign_up")
-        || stripped.contains("auth.auth_sign_in")
-        || stripped.contains("auth.auth_sign_up")
-}
-
-fn is_sensitive_auth_method(method: &str) -> bool {
-    let m = method.to_ascii_lowercase();
-    m.starts_with("sign_in")
-        || m.starts_with("sign_up")
-        || m.starts_with("auth_sign_in")
-        || m.starts_with("auth_sign_up")
-}
-
-fn contains_ident_word(text: &str, word: &str) -> bool {
-    let mut start = 0;
-    while let Some(pos) = text[start..].find(word) {
-        let abs_pos = start + pos;
-        let before_ok = abs_pos == 0 || {
-            let prev = text[..abs_pos].chars().next_back().unwrap();
-            !prev.is_alphanumeric() && prev != '_'
-        };
-        let end_pos = abs_pos + word.len();
-        let after_ok = end_pos == text.len() || {
-            let next = text[end_pos..].chars().next().unwrap();
-            !next.is_alphanumeric() && next != '_'
-        };
-        if before_ok && after_ok {
-            return true;
-        }
-        start = abs_pos + word.len();
-    }
-    false
+/// Whether an input may have a password in it.
+///
+/// This goes by the text, not by its tokens: they can lack a name with a typo,
+/// such as `Auth.sign _in`.
+fn may_have_password(input: &str) -> bool {
+    let text = String::from_iter(input.split_whitespace());
+    mentions_sign_in(&text.to_ascii_lowercase())
 }
 
 /// Inspect `path` without following symbolic links.
@@ -418,47 +328,16 @@ fn inspect_history_file(path: &std::path::Path) -> std::io::Result<Option<std::f
 }
 
 /// Create any missing parent directories for the history file.
-///
-/// On Unix the previous 0700 fix-up is preserved, but only for a real
-/// directory: a symlinked parent (for example `/tmp` on macOS) is followed as
-/// usual and is never chmodded.
 fn create_history_parents(path: &std::path::Path) -> std::io::Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    if !parent.exists() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            std::io::Error::new(
-                err.kind(),
-                format!("create_dir_all failed for {}: {err}", parent.display()),
-            )
-        })?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = std::fs::symlink_metadata(parent) {
-            if metadata.file_type().is_dir() {
-                let mode = metadata.permissions().mode();
-                // If the directory lacks user execute permission (e.g. created while
-                // another thread temporarily set a restrictive umask), ensure the
-                // user has 0700.
-                if mode & 0o100 == 0 {
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode | 0o700))
-                        .map_err(|err| {
-                            std::io::Error::new(
-                                err.kind(),
-                                format!("set_permissions failed for {}: {err}", parent.display()),
-                            )
-                        })?;
-                }
-            }
-        }
-    }
-    Ok(())
+    std::fs::create_dir_all(parent).map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!("create_dir_all failed for {}: {err}", parent.display()),
+        )
+    })
 }
 
 /// Ensure `path` is a regular file with mode 0600.
@@ -595,11 +474,10 @@ fn format_result<F: Firestore, S: Storage>(
     rt: &Runtime<F, S>,
     value: &Value,
 ) -> Result<String, Box<dyn Error>> {
-    let max_bytes = rt.limits().max_string_bytes.unwrap_or(usize::MAX);
     value
-        .inspect_bounded(usize::MAX, max_bytes)
-        .map_err(|limit| {
-            BudgetError::new(format!("string size limit exceeded (max {limit})"))
+        .inspect_within(rt.limits().max_string_bytes)
+        .map_err(|error| {
+            FlareError::budget(error.message)
                 .with_span(Span::new(1, 1))
                 .into()
         })
@@ -626,88 +504,23 @@ where
 {
     rt.set_repl_mode(true);
     let mut buffer = String::new();
-
     loop {
         let prompt = if buffer.is_empty() { "fl> " } else { "fl* " };
-        let readline = readline(rt, prompt);
-
-        match readline {
+        match readline(rt, prompt) {
             Ok(line) => {
-                let trimmed = line.trim();
-                if buffer.is_empty() && (trimmed == "exit" || trimmed == "quit") {
+                let (out, err) = (&mut stdout, &mut stderr);
+                if !take_line(rt, &mut buffer, &line, &mut add_history, out, err, quiet)? {
                     break;
-                }
-
-                let parser_limits = rt.limits().parser_limits();
-                if let Some(max) = parser_limits.max_source_bytes {
-                    let next_len = if buffer.is_empty() {
-                        line.len()
-                    } else {
-                        buffer.len() + 1 + line.len()
-                    };
-                    if next_len > max {
-                        writeln!(stderr, "error: source size limit exceeded (max {max})")?;
-                        buffer.clear();
-                        continue;
-                    }
-                }
-
-                // Multiline commands are buffered until complete. Continuation lines are
-                // not added individually to history; instead, the entire completed input
-                // is checked with `is_sensitive_input` before deciding whether to persist it.
-                if !buffer.is_empty() {
-                    buffer.push('\n');
-                }
-                buffer.push_str(&line);
-
-                if !is_complete_input_with_limits(&buffer, parser_limits) {
-                    continue;
-                }
-
-                let input = std::mem::take(&mut buffer);
-                let trimmed_input = input.trim();
-                if trimmed_input.is_empty() {
-                    continue;
-                }
-
-                let lex_sensitive = is_sensitive_input(trimmed_input);
-                let result = rt.run(&input);
-                let runtime_sensitive = rt.took_sensitive_auth_call();
-                if !lex_sensitive && !runtime_sensitive {
-                    add_history(trimmed_input);
-                }
-                match result {
-                    Ok(val) => {
-                        if !quiet {
-                            match format_result(rt, &val) {
-                                Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
-                                Err(err) => writeln!(stderr, "error: {err}")?,
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        writeln!(stderr, "error: {err}")?;
-                        if let Some(hint) = follow_up_hint(&input) {
-                            writeln!(stderr, "{hint}")?;
-                        }
-                    }
                 }
             }
             Err(ReadlineError::Interrupted) => {
-                if buffer.is_empty() {
-                    writeln!(stdout, "^C")?;
-                } else {
-                    buffer.clear();
-                    writeln!(stdout, "^C")?;
-                }
+                buffer.clear();
+                writeln!(stdout, "^C")?;
             }
+            Err(ReadlineError::Eof) if buffer.is_empty() => break,
             Err(ReadlineError::Eof) => {
-                if !buffer.is_empty() {
-                    buffer.clear();
-                    writeln!(stdout)?;
-                } else {
-                    break;
-                }
+                buffer.clear();
+                writeln!(stdout)?;
             }
             Err(err) => {
                 writeln!(stderr, "error: {err}")?;
@@ -715,8 +528,60 @@ where
             }
         }
     }
-
     Ok(())
+}
+
+/// Add a line to the input in `buffer`. If it is complete then, run it and print
+/// the result. Returns `false` if the input says to leave.
+fn take_line<F: Firestore, S: Storage>(
+    rt: &mut Runtime<F, S>,
+    buffer: &mut String,
+    line: &str,
+    mut add_history: impl FnMut(&str),
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    quiet: bool,
+) -> Result<bool, Box<dyn Error>> {
+    if !buffer.is_empty() {
+        buffer.push('\n');
+    }
+    buffer.push_str(line);
+    let limits = rt.limits().parser_limits();
+    if let Some(max) = limits.max_source_bytes.filter(|max| buffer.len() > *max) {
+        buffer.clear();
+        writeln!(stderr, "error: source size limit exceeded (max {max})")?;
+        return Ok(true);
+    }
+    if !is_complete_input_with_limits(buffer, limits) {
+        return Ok(true);
+    }
+    let input = std::mem::take(buffer);
+    let trimmed = input.trim();
+    match trimmed {
+        "" => return Ok(true),
+        "exit" | "quit" => return Ok(false),
+        _ => {}
+    }
+    let result = rt.run(&input);
+    // A function can hide the call from the first check.
+    if !may_have_password(trimmed) && !rt.took_sensitive_auth_call() {
+        add_history(trimmed);
+    }
+    match result {
+        Ok(_) if quiet => {}
+        Ok(value) => match format_result(rt, &value) {
+            Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
+            Err(err) => writeln!(stderr, "error: {err}")?,
+        },
+        Err(err) if is_output_closed(&*err) => return Err(err),
+        Err(err) => {
+            writeln!(stderr, "error: {err}")?;
+            if let Some(hint) = follow_up_hint(&input) {
+                writeln!(stderr, "{hint}")?;
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn warn_history_load<W: Write + ?Sized>(
@@ -835,9 +700,7 @@ pub fn run_interactive_with_options<F: Firestore, S: Storage>(
             rl_ref.readline(prompt)
         },
         |entry| {
-            if !is_sensitive_input(entry) {
-                let _ = rl.borrow_mut().add_history_entry(entry);
-            }
+            let _ = rl.borrow_mut().add_history_entry(entry);
         },
         std::io::stdout(),
         std::io::stderr(),
@@ -863,143 +726,42 @@ pub fn run_interactive_with_options<F: Firestore, S: Storage>(
     res
 }
 
-enum StreamLine {
-    Line(String),
-    TooLong,
-    Eof,
-}
-
-/// Read physical lines without letting a single over-budget line grow the
-/// process memory past the source budget.
-///
-/// `next_line` returns [`StreamLine::TooLong`] as soon as more than the
-/// allowed number of bytes has arrived, without waiting for a newline or EOF.
-/// The unread remainder of that physical line is drained in constant memory
-/// before another line is returned. With no source limit (`--unlimited`) this
-/// delegates to `BufRead::read_line` and keeps the historical unbounded read.
-struct BoundedStreamLines<R> {
+/// The lines of a stream. A line can be longer than a source may be.
+struct StreamLines<R> {
     reader: R,
-    discard_until_newline: bool,
+    /// The last line was too long, and the reader is still in the middle of it.
+    in_long_line: bool,
 }
 
-impl<R: BufRead> BoundedStreamLines<R> {
-    fn new(reader: R) -> Self {
-        Self {
-            reader,
-            discard_until_newline: false,
+impl<R: BufRead> StreamLines<R> {
+    /// The next line without its end.
+    ///
+    /// Of a line that is longer than `max`, this is only the beginning, which is
+    /// longer than `max` too. The memory must not grow with such a line, and
+    /// nobody should have to wait for its end to get the error.
+    fn next_line(&mut self, max: Option<usize>) -> std::io::Result<Option<String>> {
+        if std::mem::take(&mut self.in_long_line) {
+            self.reader.skip_until(b'\n')?;
         }
+        // The longest line that is allowed may end with "\r\n".
+        let most = max.map_or(u64::MAX, |max| (max as u64).saturating_add(2));
+        let mut line = Vec::new();
+        if (&mut self.reader).take(most).read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
+        }
+        let has_end = line.pop_if(|byte| *byte == b'\n').is_some();
+        if has_end {
+            line.pop_if(|byte| *byte == b'\r');
+        }
+        if max.is_some_and(|max| line.len() > max) {
+            self.in_long_line = !has_end;
+            // The cut can be in the middle of a character.
+            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+        }
+        let invalid =
+            |_| std::io::Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8");
+        String::from_utf8(line).map(Some).map_err(invalid)
     }
-
-    fn next_line(&mut self, max_source_bytes: Option<usize>) -> std::io::Result<StreamLine> {
-        if self.discard_until_newline {
-            self.drain_physical_line()?;
-            self.discard_until_newline = false;
-        }
-        match max_source_bytes {
-            Some(max) => self.read_bounded_line(max),
-            None => self.read_unlimited_line(),
-        }
-    }
-
-    /// Consume the rest of an over-budget physical line, including its newline,
-    /// using only `BufRead`'s own fixed-size buffer.
-    fn drain_physical_line(&mut self) -> std::io::Result<()> {
-        loop {
-            let available = self.reader.fill_buf()?;
-            if available.is_empty() {
-                return Ok(());
-            }
-            if let Some(newline) = available.iter().position(|&byte| byte == b'\n') {
-                self.reader.consume(newline + 1);
-                return Ok(());
-            }
-            let consumed = available.len();
-            self.reader.consume(consumed);
-        }
-    }
-
-    fn read_unlimited_line(&mut self) -> std::io::Result<StreamLine> {
-        let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            return Ok(StreamLine::Eof);
-        }
-        if line.ends_with('\n') {
-            line.pop();
-            if line.ends_with('\r') {
-                line.pop();
-            }
-        }
-        Ok(StreamLine::Line(line))
-    }
-
-    fn read_bounded_line(&mut self, max_source_bytes: usize) -> std::io::Result<StreamLine> {
-        // One extra byte is kept to recognize a trailing `\r` that may be part
-        // of a CRLF terminator rather than content. The budget counts the
-        // decoded line bytes excluding the terminator, matching `lines()`.
-        let max_raw_bytes = max_source_bytes.saturating_add(1);
-        let mut bytes = Vec::new();
-        loop {
-            let available = self.reader.fill_buf()?;
-            if available.is_empty() {
-                if bytes.is_empty() {
-                    return Ok(StreamLine::Eof);
-                }
-                if bytes.len() > max_source_bytes {
-                    return Ok(StreamLine::TooLong);
-                }
-                return stream_line_from_bytes(bytes);
-            }
-
-            if let Some(newline) = available.iter().position(|&byte| byte == b'\n') {
-                let raw_len = bytes.len().saturating_add(newline);
-                let trailing_cr = if newline > 0 {
-                    available[newline - 1] == b'\r'
-                } else {
-                    bytes.last() == Some(&b'\r')
-                };
-                let content_len = raw_len.saturating_sub(usize::from(trailing_cr));
-                if content_len > max_source_bytes {
-                    self.reader.consume(newline + 1);
-                    return Ok(StreamLine::TooLong);
-                }
-                bytes.extend_from_slice(&available[..newline]);
-                if trailing_cr {
-                    bytes.pop();
-                }
-                self.reader.consume(newline + 1);
-                return stream_line_from_bytes(bytes);
-            }
-
-            let allowance = max_raw_bytes.saturating_sub(bytes.len());
-            if available.len() <= allowance {
-                bytes.extend_from_slice(available);
-                let consumed = available.len();
-                self.reader.consume(consumed);
-                if bytes.len() == max_raw_bytes && bytes.last() != Some(&b'\r') {
-                    self.discard_until_newline = true;
-                    return Ok(StreamLine::TooLong);
-                }
-                continue;
-            }
-
-            // There is no newline in this buffer and it contains more bytes
-            // than the line may still hold. Retain at most the budget (+ one
-            // lookahead byte) and discard the remainder on the next call.
-            bytes.extend_from_slice(&available[..allowance]);
-            self.reader.consume(allowance);
-            self.discard_until_newline = true;
-            return Ok(StreamLine::TooLong);
-        }
-    }
-}
-
-fn stream_line_from_bytes(bytes: Vec<u8>) -> std::io::Result<StreamLine> {
-    String::from_utf8(bytes).map(StreamLine::Line).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "stream did not contain valid UTF-8",
-        )
-    })
 }
 
 /// Run REPL over a plain input reader and separate output writers (e.g., piped
@@ -1013,78 +775,22 @@ pub fn run_stream<F: Firestore, S: Storage, R: BufRead, W: Write, E: Write>(
     quiet: bool,
 ) -> Result<(), Box<dyn Error>> {
     rt.set_repl_mode(true);
-
     let mut buffer = String::new();
-    let mut lines = BoundedStreamLines::new(reader);
-    loop {
-        let parser_limits = rt.limits().parser_limits();
-        let line = match lines.next_line(parser_limits.max_source_bytes)? {
-            StreamLine::Line(line) => line,
-            StreamLine::TooLong => {
-                let max = parser_limits
-                    .max_source_bytes
-                    .expect("a source limit is present when a line is too long");
-                writeln!(stderr, "error: source size limit exceeded (max {max})")?;
-                buffer.clear();
-                continue;
-            }
-            StreamLine::Eof => break,
-        };
-        let trimmed = line.trim();
-        if buffer.is_empty() && (trimmed == "exit" || trimmed == "quit") {
-            break;
-        }
-
-        if let Some(max) = parser_limits.max_source_bytes {
-            let next_len = if buffer.is_empty() {
-                line.len()
-            } else {
-                buffer.len() + 1 + line.len()
-            };
-            if next_len > max {
-                writeln!(stderr, "error: source size limit exceeded (max {max})")?;
-                buffer.clear();
-                continue;
-            }
-        }
-
-        if !buffer.is_empty() {
-            buffer.push('\n');
-        }
-        buffer.push_str(&line);
-
-        if !is_complete_input_with_limits(&buffer, parser_limits) {
-            continue;
-        }
-
-        let input = std::mem::take(&mut buffer);
-        if input.trim().is_empty() {
-            continue;
-        }
-
-        match rt.run(&input) {
-            Ok(val) => {
-                if !quiet {
-                    match format_result(rt, &val) {
-                        Ok(rendered) => writeln!(stdout, "=> {rendered}")?,
-                        Err(err) => writeln!(stderr, "error: {err}")?,
-                    }
-                }
-            }
-            Err(err) => {
-                writeln!(stderr, "error: {err}")?;
-                if let Some(hint) = follow_up_hint(&input) {
-                    writeln!(stderr, "{hint}")?;
-                }
-            }
+    let mut lines = StreamLines {
+        reader,
+        in_long_line: false,
+    };
+    while let Some(line) = lines.next_line(rt.limits().max_source_bytes)? {
+        let (out, err) = (&mut stdout, &mut stderr);
+        if !take_line(rt, &mut buffer, &line, |_| {}, out, err, quiet)? {
+            return Ok(());
         }
     }
-
-    if !buffer.is_empty() {
-        return Err("incomplete input at end of stream".into());
+    if buffer.is_empty() {
+        Ok(())
+    } else {
+        Err("incomplete input at end of stream".into())
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1139,95 +845,45 @@ mod tests {
     }
 
     #[test]
-    fn bounded_stream_lines_reports_over_budget_without_waiting_for_eof() {
-        struct CountingReader {
-            remaining: usize,
-            bytes_read: usize,
-        }
+    fn a_line_that_is_too_long_ends_with_the_limit() {
+        // Without an end, as if the writer were still busy with it.
+        let endless = std::io::repeat(b'a').take(10_000);
+        let mut lines = StreamLines {
+            reader: std::io::BufReader::with_capacity(64, endless),
+            in_long_line: false,
+        };
+        let line = lines.next_line(Some(1024)).unwrap().unwrap();
+        assert_eq!(line.len(), 1026);
+        let unread = lines.reader.get_ref().limit();
+        assert!(unread >= 10_000 - 1026 - 64, "{unread}");
+        assert_eq!(lines.next_line(Some(1024)).unwrap(), None);
+    }
 
-        impl std::io::Read for CountingReader {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.remaining == 0 {
-                    return Ok(0);
-                }
-                let count = buf.len().min(self.remaining).min(64);
-                buf[..count].fill(b'a');
-                self.remaining -= count;
-                self.bytes_read += count;
-                Ok(count)
+    #[test]
+    fn lines_have_no_ends() {
+        let text = "12345\r\n1234\r\n\r\nééé\n1\r2\n1234567\n1234";
+        for (max, expected) in [
+            (
+                Some(4),
+                vec!["12345\r", "1234", "", "ééé", "1\r2", "123456", "1234"],
+            ),
+            (
+                Some(5),
+                vec!["12345", "1234", "", "ééé", "1\r2", "1234567", "1234"],
+            ),
+            (
+                None,
+                vec!["12345", "1234", "", "ééé", "1\r2", "1234567", "1234"],
+            ),
+        ] {
+            for capacity in 1..8 {
+                let mut lines = StreamLines {
+                    reader: std::io::BufReader::with_capacity(capacity, text.as_bytes()),
+                    in_long_line: false,
+                };
+                let read: Vec<_> = std::iter::from_fn(|| lines.next_line(max).unwrap()).collect();
+                assert_eq!(read, expected, "{max:?} {capacity}");
             }
         }
-
-        let reader = CountingReader {
-            remaining: 10_000,
-            bytes_read: 0,
-        };
-        let mut lines = BoundedStreamLines::new(std::io::BufReader::with_capacity(64, reader));
-
-        // The input is a single 10,000-byte physical line with no newline and
-        // no EOF yet. The budget breach must be reported after reading only
-        // the budget plus a bounded amount of buffered lookahead.
-        assert!(matches!(
-            lines.next_line(Some(1024)).unwrap(),
-            StreamLine::TooLong
-        ));
-        let bytes_read = lines.reader.get_ref().bytes_read;
-        assert!(
-            (1025..=1024 + 64 + 1).contains(&bytes_read),
-            "over-budget line should stop near the budget, read {bytes_read} bytes"
-        );
-
-        // The next call drains the unread remainder without allocating it,
-        // reaches EOF, and reports no further physical line.
-        assert!(matches!(
-            lines.next_line(Some(1024)).unwrap(),
-            StreamLine::Eof
-        ));
-        assert_eq!(lines.reader.get_ref().bytes_read, 10_000);
-        assert!(!lines.discard_until_newline);
-    }
-
-    #[test]
-    fn bounded_stream_lines_drains_over_budget_line_and_preserves_line_endings() {
-        let input = b"aaaaa\r\n1234\r\n\r\n";
-        let mut lines = BoundedStreamLines::new(std::io::BufReader::with_capacity(3, &input[..]));
-
-        assert!(matches!(
-            lines.next_line(Some(4)).unwrap(),
-            StreamLine::TooLong
-        ));
-        match lines.next_line(Some(4)).unwrap() {
-            StreamLine::Line(line) => assert_eq!(line, "1234"),
-            _ => panic!("expected the exact-limit CRLF line after draining the overlong line"),
-        }
-        match lines.next_line(Some(4)).unwrap() {
-            StreamLine::Line(line) => assert_eq!(line, ""),
-            _ => panic!("expected the trailing empty CRLF line"),
-        }
-        assert!(matches!(lines.next_line(Some(4)).unwrap(), StreamLine::Eof));
-
-        // An exact-limit physical line at EOF is accepted without a terminator.
-        let mut at_eof =
-            BoundedStreamLines::new(std::io::BufReader::with_capacity(2, &b"1234"[..]));
-        match at_eof.next_line(Some(4)).unwrap() {
-            StreamLine::Line(line) => assert_eq!(line, "1234"),
-            _ => panic!("exact-limit line at EOF must be accepted"),
-        }
-        assert!(matches!(
-            at_eof.next_line(Some(4)).unwrap(),
-            StreamLine::Eof
-        ));
-    }
-
-    #[test]
-    fn bounded_stream_lines_keeps_unlimited_lines_unbounded() {
-        let long = "x".repeat(5_000);
-        let input = format!("{long}\r\n");
-        let mut lines = BoundedStreamLines::new(std::io::Cursor::new(input));
-        match lines.next_line(None).unwrap() {
-            StreamLine::Line(line) => assert_eq!(line, long),
-            _ => panic!("unlimited mode should keep the complete physical line"),
-        }
-        assert!(matches!(lines.next_line(None).unwrap(), StreamLine::Eof));
     }
 }

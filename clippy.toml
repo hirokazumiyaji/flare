@@ -1,0 +1,2 @@
+# `Shared` remembers the measure of its content, which is no part of its hash.
+ignore-interior-mutability = ["flare::value::shared::Shared", ".."]

@@ -1,5 +1,5 @@
 use std::error::Error;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
@@ -7,13 +7,11 @@ use std::ffi::OsString;
 #[cfg(unix)]
 use std::fs::{File, FileType, Metadata, OpenOptions};
 #[cfg(unix)]
-use std::io::Write;
-#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{file_io_budget_error, Io};
+use super::{check_file_size, Io};
 
 /// Prefix an operating-system error with the path the operation was issued
 /// against, e.g. `"/tmp/missing.txt: No such file or directory (os error 2)"`.
@@ -22,6 +20,15 @@ use super::{file_io_budget_error, Io};
 /// on it while users can see which path failed.
 fn error_with_path(path: &Path, error: std::io::Error) -> Box<dyn Error> {
     std::io::Error::new(error.kind(), format!("{}: {error}", path.display())).into()
+}
+
+/// The stream of this process that `path` names, wherever it goes.
+fn standard_stream(path: &Path) -> Option<Box<dyn Write>> {
+    match path.to_str()? {
+        "/dev/stdout" => Some(Box::new(std::io::stdout())),
+        "/dev/stderr" => Some(Box::new(std::io::stderr())),
+        _ => None,
+    }
 }
 
 /// Open `path` without waiting, and only if the file has an allowed type.
@@ -75,33 +82,20 @@ impl Io for StdIo {
         let opened = open_checked(OpenOptions::new().read(true), path, FileType::is_file);
         #[cfg(not(unix))]
         let opened = std::fs::File::open(path);
-        let mut file = opened.map_err(|e| error_with_path(path, e))?;
+        let file = opened.map_err(|e| error_with_path(path, e))?;
         if let Ok(metadata) = file.metadata() {
-            if let Some(limit) = max_bytes {
-                if metadata.len() > limit as u64 {
-                    return Err(file_io_budget_error(limit).into());
-                }
-            }
+            let bytes = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+            check_file_size(bytes, max_bytes)?;
         }
-        let mut buf = Vec::new();
-        match max_bytes {
-            Some(limit) => {
-                // `usize::MAX` is a valid explicit budget (notably on 64-bit
-                // hosts). Adding one must not overflow in debug builds or
-                // wrap to `take(0)` (silently reading nothing) in release.
-                let mut take = file.take((limit as u64).saturating_add(1));
-                take.read_to_end(&mut buf)
-                    .map_err(|e| error_with_path(path, e))?;
-                if buf.len() > limit {
-                    return Err(file_io_budget_error(limit).into());
-                }
-            }
-            None => {
-                file.read_to_end(&mut buf)
-                    .map_err(|e| error_with_path(path, e))?;
-            }
-        }
-        Ok(buf)
+        // The file can be larger than its metadata says, for example when
+        // something is still writing to it.
+        let readable = max_bytes.map_or(u64::MAX, |max| (max as u64).saturating_add(1));
+        let mut content = Vec::new();
+        file.take(readable)
+            .read_to_end(&mut content)
+            .map_err(|e| error_with_path(path, e))?;
+        check_file_size(content.len(), max_bytes)?;
+        Ok(content)
     }
 
     fn write(
@@ -112,10 +106,14 @@ impl Io for StdIo {
     ) -> Result<(), Box<dyn Error>> {
         // The budget must be checked before touching the filesystem so an
         // over-budget write never creates directories or replaces a file.
-        if let Some(limit) = max_bytes {
-            if content.len() > limit {
-                return Err(file_io_budget_error(limit).into());
-            }
+        check_file_size(content.len(), max_bytes)?;
+        // Opened as a file, the end of a pipe would be refused, and a file that
+        // the output is redirected to would be replaced.
+        if let Some(mut stream) = standard_stream(path) {
+            return stream
+                .write_all(content)
+                .and_then(|()| stream.flush())
+                .map_err(|e| error_with_path(path, e));
         }
         // Follow a symlink to its target before doing anything else: renaming
         // over the link path would replace the link instead of updating the
@@ -292,6 +290,44 @@ mod tests {
         assert_eq!(io.read(&path, Some(usize::MAX - 1)).unwrap(), b"abc");
         assert_eq!(io.read(&path, Some(3)).unwrap(), b"abc");
         let err = io.read(&path, Some(2)).unwrap_err().to_string();
-        assert!(err.contains("max file io bytes (2)"), "{err}");
+        assert_eq!(err, "file size limit exceeded (max 2)");
+    }
+
+    /// A process that is killed leaves its temporary file behind, and another
+    /// one can get the same number later.
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_file_does_not_replace_one_that_is_left_over() {
+        let dir = tempfile::tempdir().unwrap();
+        // Other tests take some of the next numbers at the same time.
+        let next = NEXT_TEMP_FILE_ID.load(Ordering::Relaxed);
+        let left_over: Vec<_> = (next..next + 16)
+            .map(|id| {
+                dir.path()
+                    .join(format!(".fl-tmp.{}.{id}", std::process::id()))
+            })
+            .collect();
+        for path in &left_over {
+            std::fs::write(path, b"left over").unwrap();
+        }
+        let path = dir.path().join("data.txt");
+        StdIo.write(&path, b"new", None).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        for path in &left_over {
+            assert_eq!(std::fs::read(path).unwrap(), b"left over");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_that_is_not_possible_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let err = StdIo.write(&file.join("data.txt"), b"new", None);
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("Not a directory"), "{err}");
+        let err = create_temp_file(&dir.path().join("missing/data.txt"), 0o600);
+        assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 }

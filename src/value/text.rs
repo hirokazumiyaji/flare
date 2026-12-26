@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// Scripts count in characters. How many there are is counted once; text with
 /// as many characters as bytes is ASCII, so each of its characters can be
 /// found without walking over the ones before it.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Text {
     text: Arc<str>,
     chars: usize,
@@ -84,6 +84,16 @@ impl fmt::Debug for Text {
 mod tests {
     use super::Text;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_host_can_use_it_like_a_string() {
+        let text = Text::from("naïve");
+        assert_eq!(text, "naïve");
+        assert_eq!(text, *"naïve");
+        assert_ne!(text, "naive");
+        assert_ne!(text, *"naive");
+        assert_eq!(format!("{text} {text:?}"), "naïve \"naïve\"");
+    }
 
     proptest! {
         #[test]

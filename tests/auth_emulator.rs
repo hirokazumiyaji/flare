@@ -8,6 +8,7 @@
 //! The assertions deliberately mirror `tests/auth.rs`: both backends must
 //! agree on the visible script contract.
 
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,9 +17,13 @@ use std::time::Duration;
 
 use flare::runtime::Runtime;
 use flare::{
-    run_script_with_auth, Auth, AuthEmulator, AuthEmulatorOptions, AuthError, AuthErrorKind,
-    FlareError, InMemoryFirestore,
+    run_script_with_auth, Auth, AuthEmulator, AuthEmulatorOptions, AuthError, AuthUser,
+    InMemoryAuth, InMemoryFirestore,
 };
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::sample::select;
+use proptest::test_runner::{Config, TestRunner};
 
 fn emulator() -> Option<AuthEmulator> {
     AuthEmulator::from_env().expect("FIREBASE_AUTH_EMULATOR_HOST must be valid UTF-8 when set")
@@ -89,77 +94,53 @@ fn emulator_sign_up_sign_in_and_sign_out() {
     );
 }
 
+/// `tests/auth.rs` tests what the in-memory backend does.
 #[test]
-fn emulator_maps_user_not_found() {
-    let Some(auth) = emulator() else {
+fn emulator_agrees_with_in_memory() {
+    let Some(emulator) = emulator() else {
         eprintln!("skip: FIREBASE_AUTH_EMULATOR_HOST is not set");
         return;
     };
-    let email = unique_email("missing");
-    let err = run_script_with_auth(&format!("auth_sign_in(\"{email}\", \"password\")"), auth)
-        .unwrap_err();
-    let ferr = err.downcast_ref::<FlareError>().unwrap();
-    assert_eq!(ferr.auth_kind(), Some(AuthErrorKind::UserNotFound), "{err}");
-    assert_eq!(ferr.span, Some(flare::Span::new(1, 1)), "{err}");
-}
-
-#[test]
-fn emulator_maps_invalid_credentials_and_duplicate_sign_up() {
-    let Some(auth) = emulator() else {
-        eprintln!("skip: FIREBASE_AUTH_EMULATOR_HOST is not set");
-        return;
-    };
-    let email = unique_email("dup");
-    let mut runtime = Runtime::new_with_auth(InMemoryFirestore::default(), auth);
-
-    runtime
-        .run(&format!("auth_sign_up(\"{email}\", \"password\")"))
-        .unwrap();
-
-    let err = runtime
-        .run(&format!("auth_sign_in(\"{email}\", \"wrong-password\")"))
-        .unwrap_err();
-    assert_eq!(
-        err.downcast_ref::<FlareError>().unwrap().auth_kind(),
-        Some(AuthErrorKind::InvalidCredentials),
-        "{err}"
-    );
-
-    let err = runtime
-        .run(&format!("auth_sign_up(\"{email}\", \"password\")"))
-        .unwrap_err();
-    assert_eq!(
-        err.downcast_ref::<FlareError>().unwrap().auth_kind(),
-        Some(AuthErrorKind::UserAlreadyExists),
-        "{err}"
-    );
-}
-
-#[test]
-fn emulator_validation_matches_in_memory_validation() {
-    let Some(auth) = emulator() else {
-        eprintln!("skip: FIREBASE_AUTH_EMULATOR_HOST is not set");
-        return;
-    };
-    let mut runtime = Runtime::new_with_auth(InMemoryFirestore::default(), auth);
-
-    for (script, kind) in [
-        (
-            "auth_sign_up(\"not-an-email\", \"password\")",
-            AuthErrorKind::InvalidEmail,
-        ),
-        (
-            "auth_sign_up(\"weak@example.com\", \"12345\")",
-            AuthErrorKind::WeakPassword,
-        ),
-    ] {
-        let err = runtime.run(script).unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<FlareError>().unwrap().auth_kind(),
-            Some(kind),
-            "{script}: {err}"
-        );
-    }
+    let emulator = RefCell::new(emulator);
+    let domain = select(vec![
+        "@example.com",
+        "@Example.Com",
+        "@É.É",
+        "@x",
+        "@x.y@z",
+        "",
+    ]);
+    let email = ("[aAéÉΣ+. ]{0,3}", domain);
+    let password = prop_oneof![4 => "[aAé ]{4,8}", 1 => "a{4095,4098}"];
+    let call = (any::<bool>(), 0..2usize, 0..2usize);
+    let case = (vec(email, 2), vec(password, 2), vec(call, 1..10));
+    let outcome = TestRunner::new(Config::with_cases(300)).run(&case, |case| {
+        let (emails, passwords, calls) = case;
+        let mut memory = InMemoryAuth::default();
+        let emulator = &mut *emulator.borrow_mut();
+        emulator.sign_out().unwrap();
+        // The emulator remembers the users of all cases.
+        let id = unique_email("").replace("@example.com", "");
+        for (sign_up, email, password) in calls {
+            let (local, domain) = &emails[email];
+            let email = format!("{local}{id}{domain}");
+            let run = |auth: &mut dyn Auth| {
+                let result = match sign_up {
+                    true => auth.sign_up(&email, &passwords[password]),
+                    false => auth.sign_in(&email, &passwords[password]),
+                };
+                let without_uid = |user| AuthUser {
+                    uid: String::new(),
+                    ..user
+                };
+                let user = auth.current_user().unwrap().map(without_uid);
+                (result.map(|session| without_uid(session.user)), user)
+            };
+            prop_assert_eq!(run(&mut memory), run(emulator));
+        }
+        Ok(())
+    });
+    outcome.unwrap_or_else(|failure| panic!("{failure}"));
 }
 
 #[test]
@@ -445,41 +426,4 @@ fn auth_emulator_does_not_follow_redirects() {
             "HTTP {status}: credentials were forwarded to the redirect target"
         );
     }
-}
-
-#[test]
-fn emulator_user_record_key_set_matches_in_memory_contract() {
-    // Mirrors `tests/auth.rs::user_record_key_set_matches_auth_emulator_contract`:
-    // both backends must emit exactly the key set the emulator's
-    // signUp / signInWithPassword responses can populate, so a script sees
-    // the same shape whichever backend is active.
-    let Some(auth) = emulator() else {
-        eprintln!("skip: FIREBASE_AUTH_EMULATOR_HOST is not set");
-        return;
-    };
-    let email = unique_email("contract");
-    let mut runtime = Runtime::new_with_auth(InMemoryFirestore::default(), auth);
-
-    let expected: std::collections::BTreeSet<&str> = ["uid", "email", "emailVerified", "disabled"]
-        .into_iter()
-        .collect();
-
-    let sign_up_user = runtime
-        .run(&format!("auth_sign_up(\"{email}\", \"password\").user"))
-        .unwrap();
-    let flare::Value::Map(up) = sign_up_user else {
-        panic!("expected Map, got {sign_up_user:?}");
-    };
-    let up_keys: std::collections::BTreeSet<&str> = up.keys().map(String::as_str).collect();
-    assert_eq!(up_keys, expected, "sign_up: {up_keys:?}");
-
-    runtime.run("auth_sign_out()").unwrap();
-    let sign_in_user = runtime
-        .run(&format!("auth_sign_in(\"{email}\", \"password\").user"))
-        .unwrap();
-    let flare::Value::Map(ins) = sign_in_user else {
-        panic!("expected Map, got {sign_in_user:?}");
-    };
-    let in_keys: std::collections::BTreeSet<&str> = ins.keys().map(String::as_str).collect();
-    assert_eq!(in_keys, expected, "sign_in: {in_keys:?}");
 }

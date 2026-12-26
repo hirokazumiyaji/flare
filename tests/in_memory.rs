@@ -6,14 +6,14 @@ use std::time::Duration;
 #[macro_use]
 mod common;
 
-use common::parity::PARITY_OK_CASES;
+use common::parity::PARITY_CASES;
 use common::{assert_runtime_write_error, document_path, nested_map_literal, nested_map_value};
 use flare::run_script;
 use flare::run_script_with_firestore;
 use flare::run_script_with_limits;
 use flare::runtime::Runtime;
 use flare::value::Timestamp;
-use flare::{InMemoryFirestore, RuntimeLimits, Value};
+use flare::{DocumentPath, InMemoryFirestore, RuntimeLimits, Value};
 
 /// 同じ `Runtime` で複数スクリプトを続けて評価する(状態保持のテスト用)。
 fn run_in(
@@ -28,11 +28,11 @@ fn firestore_parity_scripts_run_against_in_memory() {
     // Each shared parity script's in-memory side runs here so regressions in
     // the in-memory backend surface in the default-feature test job, not only
     // when the emulator parity tests run under `--features emulator`.
-    for case in PARITY_OK_CASES {
-        let (script, expected) = (case.build)();
+    for case in PARITY_CASES {
+        let (script, expected) = case();
         let actual = run_script_with_firestore(&script, InMemoryFirestore::default())
-            .unwrap_or_else(|e| panic!("{}: {e}", case.name));
-        assert_eq!(actual, expected, "{}", case.name);
+            .unwrap_or_else(|e| panic!("{e}: {script}"));
+        assert_eq!(actual, expected, "{script}");
     }
 }
 
@@ -85,21 +85,18 @@ fn leading_utf8_bom_is_stripped_once_by_lexer_and_runtime() {
     }
 
     // Raw source bytes, including the BOM, are checked before stripping.
+    let up_to = |bytes| ParserLimits {
+        max_source_bytes: Some(bytes),
+        ..ParserLimits::default()
+    };
     let raw_limit = source.len() - 1;
-    let err = lex_spanned_with_limits(
-        source,
-        ParserLimits::default().with_max_source_bytes(raw_limit),
-    )
-    .unwrap_err();
+    let err = lex_spanned_with_limits(source, up_to(raw_limit)).unwrap_err();
     assert_eq!(
         err.to_string(),
         format!("1:1: source exceeds maximum size of {raw_limit} bytes")
     );
-    let limits = ParserLimits::default().with_max_source_bytes(source.len());
-    assert_eq!(
-        lex_spanned_with_limits(source, limits).unwrap()[0].token,
-        Token::Int(1)
-    );
+    let tokens = lex_spanned_with_limits(source, up_to(source.len())).unwrap();
+    assert_eq!(tokens[0].token, Token::Int(1));
     let err = run_script_with_limits(
         source,
         RuntimeLimits::default().with_max_source_bytes(raw_limit),
@@ -226,6 +223,21 @@ fn supports_array_union_remove_and_update() {
 }
 
 #[test]
+fn a_write_to_a_large_array_takes_less_time_than_a_script_may() {
+    // Nothing can stop a write, so it must not compare all items with each other.
+    let out = run_script(
+        r#"
+        set("a/b", {x: range(0, 40000)})
+        update("a/b", {x: array_union(range(20000, 60000))})
+        update("a/b", {x: array_remove(range(0, 30000))})
+        x = get("a/b").x
+        x == range(30000, 60000)
+        "#,
+    );
+    assert_eq!(out.unwrap(), Value::Bool(true));
+}
+
+#[test]
 fn supports_array_literal() {
     let out = run_script("[1, 2, \"\"]").unwrap();
     assert_eq!(
@@ -318,14 +330,11 @@ b = bytes([102, 105, 114, 101])
         ])
     );
 
-    let values = (0u8..40)
-        .map(|n| n.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let out = run_script(&format!("bytes([{values}])")).unwrap();
-    let prefix = (0u8..32).map(|n| format!("{n:02x}")).collect::<String>();
-    assert_eq!(out.inspect(), format!("Bytes({prefix}, 8 more bytes)"));
-    assert!(out.inspect().len() < 128);
+    let shown = (0..32).map(|n| format!("{n:02x}")).collect::<String>();
+    for (count, rest) in [(32, ""), (40, ", 8 more bytes")] {
+        let out = run_script(&format!("bytes(range(0, {count}))")).unwrap();
+        assert_eq!(out.inspect(), format!("Bytes({shown}{rest})"));
+    }
 
     for source in [
         "bytes()",
@@ -987,6 +996,8 @@ fn query_limit_is_deterministic_by_path() {
 fn supports_ruby_style_string_interpolation() {
     let out = run_script("name = \"fire\"\n\"hello #{name} #{1 + 2}\"").unwrap();
     assert_eq!(out, Value::from("hello fire 3"));
+    let out = run_script(r##""a#{1}b#{2}#{3}c""##).unwrap();
+    assert_eq!(out, Value::from("a1b23c"));
 }
 
 #[test]
@@ -1024,43 +1035,20 @@ fn batch_with_failing_update_persists_nothing() {
 }
 
 #[test]
-fn nested_batch_is_rejected() {
-    let err = run_script("batch { batch { set(\"users/n\", {x: 1}) } }").unwrap_err();
-    assert_eq!(
-        format!("{err}"),
-        "1:9: nested batch is not allowed",
-        "{err}"
-    );
-}
-
-#[test]
-fn nested_transaction_is_rejected() {
-    let err = run_script("transaction { transaction { set(\"users/n\", {x: 1}) } }").unwrap_err();
-    assert_eq!(
-        format!("{err}"),
-        "1:15: nested transaction is not allowed",
-        "{err}"
-    );
-}
-
-#[test]
-fn batch_inside_transaction_is_rejected() {
-    let err = run_script("transaction { batch { set(\"users/n\", {x: 1}) } }").unwrap_err();
-    assert_eq!(
-        format!("{err}"),
-        "1:15: nested batch is not allowed",
-        "{err}"
-    );
-}
-
-#[test]
-fn transaction_inside_batch_is_rejected() {
-    let err = run_script("batch { transaction { set(\"users/n\", {x: 1}) } }").unwrap_err();
-    assert_eq!(
-        format!("{err}"),
-        "1:9: nested transaction is not allowed",
-        "{err}"
-    );
+fn a_block_cannot_open_another_one() {
+    for outer in ["batch", "transaction"] {
+        for inner in ["batch", "transaction"] {
+            let mut runtime = Runtime::new(InMemoryFirestore::default());
+            let script = format!("{outer} {{ {inner} {{ set(\"users/n\", {{x: 1}}) }} }}");
+            let column = outer.len() + 4;
+            assert_eq!(
+                run_in(&mut runtime, &script).unwrap_err().to_string(),
+                format!("1:{column}: nested {inner} is not allowed")
+            );
+            // The backend is ready for the next one.
+            run_in(&mut runtime, "transaction { }").unwrap();
+        }
+    }
 }
 
 #[test]
@@ -1234,8 +1222,14 @@ fn interpolation_in_map_key_is_rejected() {
 
 #[test]
 fn unterminated_interpolation_fails_at_lex_time() {
-    let err = flare::lexer::lex("\"#{1 + 2\"").unwrap_err();
-    assert!(format!("{err}").contains("unterminated"), "{err}");
+    for (source, error) in [
+        ("\"ab#{1 + 2", "1:4: unterminated string interpolation"),
+        // The quote starts another string.
+        ("\"ab#{1 + 2\"", "1:11: unterminated string literal"),
+    ] {
+        let err = flare::lexer::lex(source).unwrap_err();
+        assert_eq!(err.to_string(), error);
+    }
 }
 
 #[test]
@@ -1440,6 +1434,10 @@ fn method_calls_in_conditions_do_not_consume_control_flow_braces() {
 fn block_calls_still_work_outside_conditions() {
     let out = run_script("batch { set(\"users/bb\", {n: 1}) }\nget(\"users/bb\")[\"n\"]").unwrap();
     assert_eq!(out, Value::Int(1));
+    for before in ["if true { 1 }", "while false { 1 }"] {
+        let out = run_script(&format!("{before}\n[1].each {{ |x| x }}")).unwrap();
+        assert_eq!(out, Value::Nil, "{before}");
+    }
 }
 
 #[test]
@@ -1668,7 +1666,7 @@ fn builtin_call_contracts_reject_excess_arguments_and_keywords() {
         ("timestamp(1).add_seconds()", "missing positional arguments"),
         (
             "set(\"users/1\")",
-            "expects at least 2 positional arguments",
+            "missing positional arguments: expected at least 2, got 1",
         ),
         ("get(\"users/1\", 99)", "too many positional arguments"),
         ("now(1)", "too many positional arguments"),
@@ -1777,6 +1775,10 @@ fn user_and_unknown_call_contracts_validate_before_evaluation() {
             "fn f(x) { x }\nf(replacement(), 2)",
             "too many positional args",
         ),
+        (
+            "fn f(name) { name }\nf(nmae: replacement())",
+            "unknown keyword arguments: nmae",
+        ),
         ("missing(replacement())", "undefined function: missing"),
         (
             "fn f(x) { x }\nf(1) { set(\"users/user-block-effect\", {written: true}) }",
@@ -1832,16 +1834,26 @@ fn unknown_method_is_reported_before_block_or_kwarg_error() {
         ("col(\"a\").each { |x| x }", "unknown query method: each"),
         ("[1].nope { |x| x }", "unknown array method: nope"),
         ("{a: 1}.each(foo: 1)", "unknown map method: each"),
+        ("timestamp(1).nope()", "unknown timestamp method: nope"),
+        ("bytes([1]).nope()", "unknown bytes method: nope"),
+        (
+            "auth_sign_up(\"a@example.com\", \"secret1\").nope()",
+            "unknown auth session method: nope",
+        ),
+        // 既知のメソッドは、受け手の種類とメソッドの名前で示す。
+        ("[1].len() { }", "array method len does not take a block"),
+        (
+            "col(\"a\").where()",
+            "query method where is missing positional arguments",
+        ),
+        (
+            "col(\"a\").doc()",
+            "collection method doc is missing positional arguments",
+        ),
     ] {
         let err = run_script(source).unwrap_err();
         assert!(format!("{err}").contains(expected), "{source}: {err}");
     }
-    // 既知のメソッドがブロックを拒否する場合は、従来のメッセージを保つ。
-    let err = run_script("[1].len() { }").unwrap_err();
-    assert!(
-        format!("{err}").contains("array method len does not take a block"),
-        "{err}"
-    );
 }
 
 #[test]
@@ -1895,6 +1907,8 @@ fn multiline_nested_literals_parse() {
 fn newlines_still_separate_statements_outside_brackets() {
     let out = run_script("a = 1\nb = a + 1\nb").unwrap();
     assert_eq!(out, Value::Int(2));
+    let err = run_script("a =\n1").unwrap_err();
+    assert_eq!(err.to_string(), "1:4: unexpected token: newline");
 }
 
 #[test]
@@ -1912,6 +1926,8 @@ fn newlines_inside_contained_expressions_are_ignored() {
     assert_eq!(out, Value::Int(2));
     let out = run_script("(1 +\n -2)").unwrap();
     assert_eq!(out, Value::Int(-1));
+    let out = run_script("(-\n2)").unwrap();
+    assert_eq!(out, Value::Int(-2));
     let out = run_script("[1 +\n -0]").unwrap();
     assert_eq!(out, Value::from(vec![Value::Int(1)]));
     let out = run_script("[\n !false]").unwrap();
@@ -2530,7 +2546,7 @@ fn legacy_datastore_numeric_ids_are_accepted() {
         Value::from(vec![
             Value::Int(1),
             Value::DocRef(flare::value::DocRef {
-                path: "users/__id123__".to_string()
+                path: "users/__id123__".parse().unwrap()
             }),
         ])
     );
@@ -2780,6 +2796,55 @@ fn update_field_paths_require_simple_field_grammar() {
             format!("{err}").contains("invalid field path"),
             "{src}: {err}"
         );
+    }
+}
+
+#[test]
+fn a_wrong_key_is_an_error_of_the_write_that_has_it() {
+    use flare::{ErrorKind, FlareError, Span};
+
+    let no_name = "must match [A-Za-z_][A-Za-z0-9_]*)";
+    for (write, message) in [
+        (
+            r#"update("a/1", {"a-b": 1})"#,
+            format!("invalid field path: a-b (segment \"a-b\" {no_name}"),
+        ),
+        (
+            r#"set("a/1", {a: {"b-c": 1}}, merge: true)"#,
+            format!("invalid field path: a.b-c (segment \"b-c\" {no_name}"),
+        ),
+        (
+            r#"set("a/1", {"": 1})"#,
+            "The property.name is the empty string.".into(),
+        ),
+        (
+            r#"set("a/1", {a: delete_field()})"#,
+            "delete_field() cannot be used with set() without merge".into(),
+        ),
+        (
+            r#"update("a/1", {a: 1, "a.b": 2})"#,
+            "overlapping field paths: a and a.b".into(),
+        ),
+        (
+            r#"set("a/1", {a: {b: 1}, "a.b": 2}, merge: true)"#,
+            "merge set produced duplicate field path \"a.b\"".into(),
+        ),
+    ] {
+        for (script, span) in [
+            (write.to_string(), Span::new(1, 1)),
+            (format!("batch {{\n  {write}\n}}"), Span::new(2, 3)),
+            (format!("transaction {{\n  {write}\n}}"), Span::new(2, 3)),
+        ] {
+            let error = run_script(&script).unwrap_err();
+            let error = error.downcast_ref::<FlareError>().unwrap();
+            assert_eq!(error.message, message);
+            assert_eq!((error.kind, error.span), (ErrorKind::Runtime, Some(span)));
+        }
+        let rescued = format!(
+            r#"batch {{ set("a/2", {{n: 1}}); try {{ {write} }} rescue |e| {{ nil }} }}
+get("a/2")["n"]"#
+        );
+        assert_eq!(run_script(&rescued).unwrap(), Value::Int(1), "{write}");
     }
 }
 
@@ -3247,6 +3312,39 @@ fn inspect_and_to_s_follow_ruby_style() {
 }
 
 #[test]
+fn inspect_shows_every_kind_of_value() {
+    for (source, shown) in [
+        ("nil", "nil"),
+        ("false", "false"),
+        ("[-7]", "[-7]"),
+        ("[]", "[]"),
+        ("{}", "{}"),
+        ("[[], {}, [1, nil]]", "[[], {}, [1, nil]]"),
+        (
+            r##"{"a\"\#{b}": "\\\r\t#"}"##,
+            r##"{"a\"\#{b}" => "\\\r\t#"}"##,
+        ),
+        ("bytes([0, 35]).to_str()", r##""\u{0000}#""##),
+        ("timestamp(5)", "Timestamp(5)"),
+        (r#"bytes("ab")"#, "Bytes(6162)"),
+        ("server_timestamp()", "ServerTimestamp"),
+        ("delete_field()", "DeleteField"),
+        ("increment(-1)", "Increment(-1)"),
+        ("array_union([])", "ArrayUnion([])"),
+        ("array_union([1, [2]])", "ArrayUnion([1, [2]])"),
+        ("array_remove([])", "ArrayRemove([])"),
+        (r#"array_remove(["x", {}])"#, r#"ArrayRemove(["x", {}])"#),
+        ("JSON", "JSON"),
+        (r#"col("users").limit(1)"#, "#<QueryRef>"),
+        ("fn f() { 1 }\nf", "<func>"),
+    ] {
+        assert_eq!(run_script(source).unwrap().inspect(), shown, "{source}");
+        let text = run_script(&format!("{source}.inspect()")).unwrap();
+        assert_eq!(text, Value::from(shown), "{source}");
+    }
+}
+
+#[test]
 fn delete_field_removes_fields_via_update_and_merge_set() {
     // emulator テスト(emulator_delete_field_and_increment_match_in_memory)と
     // 同じケース。update / merge set でフィールドを削除できる。
@@ -3291,7 +3389,7 @@ fn increment_adds_to_numeric_fields() {
     assert_eq!(out.inspect(), "{\"stats\" => {\"m\" => 4, \"n\" => 3}}");
     // 引数なしはエラー。非 Int やオーバーフローは Firestore と同様に上書き・飽和する。
     let err = run_script("increment()").unwrap_err();
-    assert!(format!("{err}").contains("expected int argument"), "{err}");
+    assert!(format!("{err}").contains("expected 1, got 0"), "{err}");
     let out = run_script(
         "set(\"users/ic3\", {name: \"a\"})\nupdate(\"users/ic3\", {name: increment(1)})\nget(\"users/ic3\")",
     )
@@ -3850,6 +3948,11 @@ fn string_comparison_operators_support_utf8_lexicographical_order() {
     let out = run_script("\"あ\" < \"い\"").unwrap();
     assert_eq!(out, Value::Bool(true));
     // Cross-type errors
+    let err = run_script("true < false").unwrap_err();
+    assert!(
+        format!("{err}").contains("unsupported operands for <: Bool and Bool"),
+        "{err}"
+    );
     let err = run_script("\"a\" < 1").unwrap_err();
     assert!(
         format!("{err}").contains("unsupported operands for <: Str and Int"),
@@ -3985,7 +4088,7 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     // 引数 0 個はエラー
     let err = run_script("col(\"users\").order_by()").unwrap_err();
     assert!(
-        format!("{err}").contains("expects at least 1 positional arguments, got 0"),
+        format!("{err}").contains("missing positional arguments: expected at least 1, got 0"),
         "{err}"
     );
 }
@@ -4056,7 +4159,6 @@ fn where_supports_not_equal_and_membership_operators() {
             Value::Int(0),
         ])
     );
-    // 配列でなければ実行時エラー、11 要素以上もエラー。
     let setup_nil = "set(\"items/1\", {val: nil})\nset(\"items/2\", {val: 10})";
     let out = run_script(&format!(
         "{setup_nil}\n[col(\"items\").where(\"val\", \"not-in\", []).get().len(), col(\"items\").where(\"val\", \"!=\", nil).get().len(), col(\"items\").where(\"val\", \"not-in\", [nil]).get().len()]"
@@ -4064,7 +4166,7 @@ fn where_supports_not_equal_and_membership_operators() {
     .unwrap();
     assert_eq!(
         out,
-        Value::from(vec![Value::Int(2), Value::Int(1), Value::Int(0)])
+        Value::from(vec![Value::Int(1), Value::Int(1), Value::Int(0)])
     );
     let err = run_script("col(\"users\").where(\"age\", \"in\", 5).get()").unwrap_err();
     assert!(
@@ -4076,15 +4178,24 @@ fn where_supports_not_equal_and_membership_operators() {
         format!("{err}").contains("not-in filter requires an array value"),
         "{err}"
     );
-    let many = (0..11)
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let err = run_script(&format!(
-        "col(\"users\").where(\"age\", \"in\", [{many}]).get()"
-    ))
-    .unwrap_err();
-    assert!(format!("{err}").contains("at most 10 elements"), "{err}");
+}
+
+#[test]
+fn membership_filters_limit_the_number_of_values() {
+    for (op, max) in [("in", 30), ("array_contains_any", 30), ("not-in", 10)] {
+        let query = |count: usize| {
+            let values = vec!["1"; count].join(", ");
+            run_script(&format!(
+                r#"col("a").where("n", "{op}", [{values}]).count()"#
+            ))
+        };
+        query(max).unwrap();
+        let error = query(max + 1).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("{op} filters support at most {max} elements")),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -4158,51 +4269,6 @@ set("users/m", {v: 2, tags: ["x"], active: true})"#;
             Value::Int(1),
             Value::Int(1),
             Value::Int(2),
-        ])
-    );
-}
-
-#[test]
-fn membership_null_and_empty_array_queries_match_emulator_matrix() {
-    // Keep this matrix in lockstep with
-    // `emulator_membership_null_and_empty_array_queries_match_in_memory`.
-    let script = r#"set("items/n1", {v: 1, tags: [1, nil]})
-set("items/n2", {v: nil, tags: [nil]})
-set("items/n3", {v: "1", tags: []})
-set("items/n4", {tags: [2]})
-set("items/n5", {v: 2, tags: [1, 2]})
-[
-  col("items").where("v", "!=", nil).get().len(),
-  col("items").where("v", "!=", 1).get().len(),
-  col("items").where("v", "not-in", [1]).get().len(),
-  col("items").where("v", "in", [nil]).get().len(),
-  col("items").where("v", "not-in", []).get().len(),
-  col("items").where("v", "not-in", [1, nil]).get().len(),
-  col("items").where("tags", "array_contains", nil).get().len(),
-  col("items").where("tags", "array_contains_any", [nil]).get().len(),
-  col("items").where("tags", "array_contains_any", []).get().len(),
-  col("items").where("v", "in", []).get().len(),
-  col("items").where("v", "!=", 1).where("v", "!=", 2).get().len(),
-  col("items").where("v", "in", [1, 2]).where("v", "not-in", [2]).get().len(),
-  col("items").where("tags", "array_contains_any", [1]).where("tags", "array_contains_any", [2]).get().len(),
-]"#;
-    let out = run_script(script).unwrap();
-    assert_eq!(
-        out,
-        Value::from(vec![
-            Value::Int(3),
-            Value::Int(3),
-            Value::Int(3),
-            Value::Int(1),
-            Value::Int(4),
-            Value::Int(0),
-            Value::Int(2),
-            Value::Int(2),
-            Value::Int(0),
-            Value::Int(0),
-            Value::Int(2),
-            Value::Int(1),
-            Value::Int(1),
         ])
     );
 }
@@ -4601,22 +4667,19 @@ test_find_return()
 #[test]
 fn string_extended_methods_and_indexing_work() {
     // split
-    let out = run_script("\"a,b,c\".split(\",\")").unwrap();
-    assert_eq!(
-        out,
-        Value::from(vec![Value::from("a"), Value::from("b"), Value::from("c"),])
-    );
-    let out = run_script("\"hello\".split(\"\")").unwrap();
-    assert_eq!(
-        out,
-        Value::from(vec![
-            Value::from("h"),
-            Value::from("e"),
-            Value::from("l"),
-            Value::from("l"),
-            Value::from("o"),
-        ])
-    );
+    for (script, expected) in [
+        (r#""a,b,c".split(",")"#, &["a", "b", "c"][..]),
+        (r#""a,,b,".split(",")"#, &["a", "", "b", ""]),
+        (r#""".split(",")"#, &[""]),
+        (
+            "\"\u{65e5}\u{672c}\".split(\"\")",
+            &["\u{65e5}", "\u{672c}"],
+        ),
+        (r#""".split("")"#, &[]),
+    ] {
+        let expected: Vec<Value> = expected.iter().copied().map(Value::from).collect();
+        assert_eq!(run_script(script).unwrap(), Value::from(expected));
+    }
 
     // starts_with & ends_with
     let out = run_script("[\"hello\".starts_with(\"he\"), \"hello\".starts_with(\"wo\")]").unwrap();
@@ -4800,6 +4863,21 @@ fn range_builtin_generates_bounded_int_arrays() {
         ])
     );
 
+    // The end is never part of it. What would come after it may not even be an Int.
+    for (range, expected) in [
+        ("range(0, 10, 5)", "[0, 5]"),
+        ("range(0, 11, 5)", "[0, 5, 10]"),
+        ("range(10, 0, -5)", "[10, 5]"),
+        ("range(10, -1, -5)", "[10, 5, 0]"),
+        (
+            "range(9223372036854775804, 9223372036854775807, 2)",
+            "[9223372036854775804, 9223372036854775806]",
+        ),
+    ] {
+        let numbers = run_script(range).unwrap();
+        assert_eq!(numbers, run_script(expected).unwrap(), "{range}");
+    }
+
     let out = run_script("range(3, 3)").unwrap();
     assert_eq!(out, Value::from(vec![]));
 
@@ -4893,12 +4971,12 @@ test_times_collect()
     // block arity check (> 1 params rejected)
     let err = run_script("3.times { |a, b| a }").unwrap_err();
     assert!(
-        format!("{err}").contains("block expects 0 or 1 argument(s), got 2"),
+        format!("{err}").contains("block expects 2 argument(s), got 1"),
         "{err}"
     );
     let err = run_script("0.times { |a, b| a }").unwrap_err();
     assert!(
-        format!("{err}").contains("block expects 0 or 1 argument(s), got 2"),
+        format!("{err}").contains("block expects 2 argument(s), got 1"),
         "{err}"
     );
 
@@ -5738,7 +5816,7 @@ fn try_rescue_catches_backend_errors_with_budget_phrases() {
         inner: InMemoryFirestore,
     }
     impl flare::firestore::Firestore for ErroringFirestore {
-        fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        fn get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             Err("resource limit exceeded: firestore quota exhausted".into())
         }
         fn apply(
@@ -5756,7 +5834,10 @@ fn try_rescue_catches_backend_errors_with_budget_phrases() {
         fn begin_transaction(&mut self) -> Result<(), Box<dyn std::error::Error>> {
             self.inner.begin_transaction()
         }
-        fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        fn transaction_get(
+            &self,
+            path: &DocumentPath,
+        ) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             self.inner.transaction_get(path)
         }
         fn commit_transaction(
@@ -5805,20 +5886,18 @@ fn array_extended_methods_issue_182() {
         ])
     );
 
-    // sort() with mixed types follows cmp_for_order (Nil < Bool < Int < Str < Array)
-    let out = run_script(r#"[ [1], "b", 2, nil, true, 1, "a", false ].sort()"#).unwrap();
+    // Values of different types have an order too (§7).
+    let out = run_script(
+        r#"[
+          Auth, {a: 1}, [1], doc("a/b"), bytes([1]), "b", "a", timestamp(1), 2, 1, true, false, nil
+        ].sort().map { |value| value.inspect() }.join(" ")"#,
+    )
+    .unwrap();
     assert_eq!(
         out,
-        Value::from(vec![
-            Value::Nil,
-            Value::Bool(false),
-            Value::Bool(true),
-            Value::Int(1),
-            Value::Int(2),
-            Value::from("a"),
-            Value::from("b"),
-            Value::from(vec![Value::Int(1)]),
-        ])
+        Value::from(
+            r#"nil false true 1 2 Timestamp(1) "a" "b" Bytes(01) #<DocRef path="a/b"> [1] {"a" => 1} Auth"#
+        )
     );
 
     // sort() on nested arrays orders elements lexicographically
@@ -6082,6 +6161,10 @@ fn str_extended_methods_issue_182() {
     assert_eq!(
         run_script(r#""hello".replace("xyz", "abc")"#).unwrap(),
         Value::from("hello")
+    );
+    assert_eq!(
+        run_script(r#""ab".replace("", "-")"#).unwrap(),
+        Value::from("-a-b-")
     );
 
     // slice

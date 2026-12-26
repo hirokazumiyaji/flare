@@ -1,8 +1,10 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::domain::accounting::CostLimits;
+use crate::domain::accounting::{CostLimits, Measure};
 #[doc(hidden)]
 pub use crate::domain::memory::SharedByteBudget;
+use crate::error::{check_limit, BudgetError};
+use crate::value::Value;
 
 /// Conservative defaults used by the library and the `fl` command line.
 ///
@@ -66,6 +68,11 @@ pub const DEFAULT_MAX_EVAL_DEPTH: usize = 160;
 /// matching the documented trusted-script opt-in.
 pub const NATIVE_STACK_RED_ZONE_BYTES: usize = 512 * 1024;
 
+/// The native stack that is left without the reserve, if the platform can tell.
+pub(crate) fn native_stack_left() -> Option<usize> {
+    stacker::remaining_stack().map(|left| left.saturating_sub(NATIVE_STACK_RED_ZONE_BYTES))
+}
+
 /// How deeply a parsed document may nest on the current thread.
 ///
 /// Parsing recurses, and so does whatever happens to the value later: copying,
@@ -73,9 +80,7 @@ pub const NATIVE_STACK_RED_ZONE_BYTES: usize = 512 * 1024;
 /// one level, even in a debug build.
 pub(crate) fn native_stack_levels() -> usize {
     const WHEN_UNKNOWN: usize = 128;
-    stacker::remaining_stack().map_or(WHEN_UNKNOWN, |left| {
-        left.saturating_sub(NATIVE_STACK_RED_ZONE_BYTES) / (4 * 1024)
-    })
+    native_stack_left().map_or(WHEN_UNKNOWN, |left| left / 4096)
 }
 
 pub const DEFAULT_MAX_STEPS: u64 = 1_000_000;
@@ -324,12 +329,6 @@ impl RuntimeLimits {
         }
     }
 
-    /// Alias for [`RuntimeLimits::unlimited`] emphasizing that this should only
-    /// be used for trusted scripts.
-    pub fn trusted() -> Self {
-        Self::unlimited()
-    }
-
     pub fn with_max_call_depth(mut self, limit: usize) -> Self {
         self.max_call_depth = Some(limit);
         self
@@ -352,11 +351,6 @@ impl RuntimeLimits {
 
     pub fn with_max_wall_clock(mut self, limit: Duration) -> Self {
         self.max_wall_clock = Some(limit);
-        self
-    }
-
-    pub fn with_max_wall_clock_ms(mut self, limit: u64) -> Self {
-        self.max_wall_clock = Some(Duration::from_millis(limit));
         self
     }
 
@@ -449,6 +443,20 @@ impl RuntimeLimits {
         self
     }
 
+    /// Check a value against the limits for a single one, and return how deeply
+    /// it nests.
+    ///
+    /// A value may reach a limit. The root counts as one node and has depth 0.
+    pub fn check_value(&self, value: &Value) -> Result<usize, BudgetError> {
+        let measure = Measure::of(value);
+        check_limit("value nesting", measure.depth, self.max_value_depth)?;
+        check_limit("string size", measure.longest_string, self.max_string_bytes)?;
+        check_limit("bytes size", measure.longest_bytes, self.max_bytes_size)?;
+        check_limit("value byte", measure.cost.bytes, self.max_value_bytes)?;
+        check_limit("value node", measure.cost.nodes, self.max_value_nodes)?;
+        Ok(measure.depth)
+    }
+
     /// The subset passed to the lexer and parser.
     pub fn parser_limits(&self) -> ParserLimits {
         ParserLimits {
@@ -522,34 +530,22 @@ impl Default for ParserLimits {
     }
 }
 
-impl ParserLimits {
-    pub fn unlimited() -> Self {
-        Self {
-            max_depth: None,
-            max_source_bytes: None,
-            max_tokens: None,
-            max_interpolation_depth: None,
+/// The time that a running script has.
+#[derive(Debug, Clone, Copy)]
+pub struct WallClock {
+    pub(crate) started_at: Instant,
+    pub(crate) limit: Duration,
+}
+
+impl WallClock {
+    /// Fails if the time is over.
+    pub fn check(&self) -> Result<(), BudgetError> {
+        if self.started_at.elapsed() < self.limit {
+            return Ok(());
         }
-    }
-
-    pub fn with_max_depth(mut self, limit: usize) -> Self {
-        self.max_depth = Some(limit);
-        self
-    }
-
-    pub fn with_max_source_bytes(mut self, limit: usize) -> Self {
-        self.max_source_bytes = Some(limit);
-        self
-    }
-
-    pub fn with_max_tokens(mut self, limit: usize) -> Self {
-        self.max_tokens = Some(limit);
-        self
-    }
-
-    pub fn with_max_interpolation_depth(mut self, limit: usize) -> Self {
-        self.max_interpolation_depth = Some(limit);
-        self
+        // `Debug` has the unit that suits the limit: 500µs would be 0ms.
+        let limit = format_args!("{:?}", self.limit);
+        Err(BudgetError::exceeded("wall-clock", limit))
     }
 }
 
@@ -564,22 +560,4 @@ pub struct RuntimeUsage {
     pub max_query_results: usize,
     pub max_value_depth: usize,
     pub elapsed: Duration,
-}
-
-impl RuntimeUsage {
-    pub fn call_depth(&self) -> usize {
-        self.max_call_depth
-    }
-
-    pub fn steps_used(&self) -> u64 {
-        self.steps
-    }
-
-    pub fn loop_iterations_used(&self) -> u64 {
-        self.loop_iterations
-    }
-
-    pub fn query_results_used(&self) -> u64 {
-        self.query_results
-    }
 }

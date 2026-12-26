@@ -15,20 +15,20 @@ const TIGHT_LIMIT: usize = DOCUMENT_COUNT / 2;
 fn main() {
     let payload = "x".repeat(PAYLOAD_BYTES);
     let writes = (0..DOCUMENT_COUNT)
-        .map(|index| WriteOp::Set {
-            path: format!("items/{index:05}"),
-            data: BTreeMap::from([
+        .map(|index| {
+            let path = format!("items/{index:05}").parse().unwrap();
+            let data = BTreeMap::from([
                 ("active".to_string(), Value::Bool(true)),
                 ("payload".to_string(), Value::from(payload.clone())),
-            ]),
-            merge: false,
+            ]);
+            WriteOp::set(path, data).unwrap()
         })
         .collect();
     let mut firestore = InMemoryFirestore::default();
     firestore.apply(writes).unwrap();
 
     let all = QueryRef {
-        source: QuerySource::Collection("items".to_string()),
+        source: QuerySource::Collection("items".parse().unwrap()),
         filters: vec![],
         order_by: vec![],
         offset: None,
