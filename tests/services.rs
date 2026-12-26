@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::rc::Rc;
 use std::time::Duration;
@@ -7,8 +8,9 @@ use flare::value::QueryRef;
 use flare::{
     firestore::{QueryCandidates, WriteOp},
     run_script_with_services, run_script_with_services_and_limits, Auth, AuthError, AuthSession,
-    AuthUser, CapabilityError, Firestore, InMemoryFirestore, InMemoryStorage, ProjectConfig,
-    Runtime, RuntimeLimits, ServiceId, Services, Storage, StorageMetadata, Value,
+    AuthUser, CapabilityError, DocumentPath, Firestore, InMemoryFirestore, InMemoryStorage,
+    ProjectConfig, Runtime, RuntimeLimits, ServiceId, Services, Storage, StorageMetadata,
+    StorageObjectPath, Value,
 };
 
 #[derive(Default)]
@@ -20,7 +22,7 @@ struct RecordingFirestore {
 }
 
 impl Firestore for RecordingFirestore {
-    fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         self.reads.set(self.reads.get() + 1);
         self.inner.borrow().get(path)
     }
@@ -38,7 +40,7 @@ impl Firestore for RecordingFirestore {
         self.inner.borrow_mut().begin_transaction()
     }
 
-    fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn transaction_get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         self.inner.borrow().transaction_get(path)
     }
 
@@ -94,22 +96,22 @@ impl Storage for RecordingStorage {
 
     fn upload(
         &mut self,
-        _path: &str,
+        _path: &StorageObjectPath,
         _data: &[u8],
         _content_type: &str,
     ) -> Result<StorageMetadata, Box<dyn Error>> {
         Err("unused in this test".into())
     }
 
-    fn download(&self, _path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    fn download(&self, _path: &StorageObjectPath) -> Result<Vec<u8>, Box<dyn Error>> {
         Err("unused in this test".into())
     }
 
-    fn metadata(&self, _path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
+    fn metadata(&self, _path: &StorageObjectPath) -> Result<StorageMetadata, Box<dyn Error>> {
         Err("unused in this test".into())
     }
 
-    fn delete(&mut self, _path: &str) -> Result<(), Box<dyn Error>> {
+    fn delete(&mut self, _path: &StorageObjectPath) -> Result<(), Box<dyn Error>> {
         Err("unused in this test".into())
     }
 }
@@ -137,7 +139,10 @@ storage_upload("avatars/alice", bytes([1, 2]))
 
     assert_eq!(
         result,
-        Value::Array(vec![Value::Str("Alice".into()), Value::Bytes(vec![1, 2])])
+        Value::from(vec![
+            Value::Str("Alice".into()),
+            Value::Bytes(vec![1, 2].into())
+        ])
     );
     assert_eq!(
         runtime.auth().current_user().unwrap().unwrap().email,
@@ -146,7 +151,10 @@ storage_upload("avatars/alice", bytes([1, 2]))
     drop(runtime);
     assert_eq!(firestore.reads.get(), 1);
     assert_eq!(firestore.writes.get(), 1);
-    assert_eq!(storage.download("avatars/alice").unwrap(), vec![1, 2]);
+    assert_eq!(
+        storage.download(&"avatars/alice".parse().unwrap()).unwrap(),
+        vec![1, 2]
+    );
 }
 
 #[test]
@@ -156,7 +164,7 @@ fn runtime_borrows_firestore_so_caller_can_inspect_after_run() {
         .run(r#"set("users/1", {name: "Ada"})"#)
         .unwrap();
     assert_eq!(
-        fs.get("users/1").unwrap(),
+        fs.get(&"users/1".parse().unwrap()).unwrap(),
         Some(Value::Map(
             [("name".to_string(), Value::Str("Ada".into()))]
                 .into_iter()
@@ -247,8 +255,8 @@ fn services_sandboxed_blocks_file_io_but_keeps_other_services_available() {
         panic!("expected array result");
     };
     assert_eq!(items[0], Value::Int(1));
-    assert_eq!(items[1], Value::Str("user@example.com".to_string()));
-    assert_eq!(items[2], Value::Str("{\"ok\":true}".to_string()));
+    assert_eq!(items[1], Value::from("user@example.com"));
+    assert_eq!(items[2], Value::from("{\"ok\":true}"));
 }
 
 #[test]
@@ -351,15 +359,21 @@ fn firestore_references_and_query_builders_do_not_require_a_backend() {
 }
 
 #[test]
-fn runtime_reports_timeout_support_for_selected_services() {
-    let mut runtime = Runtime::from_services_with_limits(
-        Services::in_memory(),
-        RuntimeLimits::default().with_backend_timeout(Duration::from_millis(123)),
-    );
-    assert!(!runtime.service_backend_timeout_supported(ServiceId::Auth));
-    assert!(!runtime.service_backend_timeout_supported(ServiceId::Storage));
+fn the_in_memory_services_do_not_support_a_timeout() {
+    let runtime = Runtime::from_services(Services::in_memory());
     assert_eq!(runtime.project_config(), &ProjectConfig::default());
-    runtime.set_limits(RuntimeLimits::default().without_backend_timeout());
+    assert!(!runtime.backend_timeout_supported());
+    for service in [
+        ServiceId::Firestore,
+        ServiceId::Auth,
+        ServiceId::Storage,
+        ServiceId::IO,
+    ] {
+        assert!(
+            !runtime.service_backend_timeout_supported(service),
+            "{service:?}"
+        );
+    }
 }
 
 #[test]
@@ -377,82 +391,60 @@ fn boxed_firestore_preserves_service_hooks_and_query_methods() {
 
 #[test]
 fn firestore_timeout_override_applies_only_to_firestore() {
-    let firestore_timeout = Rc::new(core::cell::Cell::new(None));
-    let auth_timeout = Rc::new(core::cell::Cell::new(None));
-    let storage_timeout = Rc::new(core::cell::Cell::new(None));
+    let [firestore, auth, storage] = [(); 3].map(|()| Rc::new(core::cell::Cell::new(None)));
     let services = Services::in_memory()
         .with_firestore(RecordingFirestore {
-            inner: RefCell::default(),
-            reads: Rc::new(core::cell::Cell::new(0)),
-            writes: Rc::new(core::cell::Cell::new(0)),
-            timeout: Rc::clone(&firestore_timeout),
+            timeout: Rc::clone(&firestore),
+            ..RecordingFirestore::default()
         })
         .with_auth(RecordingAuth {
-            timeout: Rc::clone(&auth_timeout),
+            timeout: Rc::clone(&auth),
         })
         .with_storage(RecordingStorage {
-            timeout: Rc::clone(&storage_timeout),
+            timeout: Rc::clone(&storage),
         });
-    let limits = RuntimeLimits::default()
-        .with_backend_timeout(Duration::from_secs(5))
-        .with_firestore_timeout(Duration::from_millis(25));
-    let runtime: Runtime<_, _> = Runtime::from_services_with_limits(services, limits);
-    assert_eq!(runtime.limits(), limits);
+    let mut runtime = Runtime::from_services(services);
 
-    // The Firestore-specific deadline wins for Firestore only; Auth and
-    // Storage keep the shared backend timeout instead of inheriting the
-    // emulator flag.
-    assert_eq!(
-        firestore_timeout.get(),
-        Some(Some(Duration::from_millis(25)))
-    );
-    assert_eq!(auth_timeout.get(), Some(Some(Duration::from_secs(5))));
-    assert_eq!(storage_timeout.get(), Some(Some(Duration::from_secs(5))));
-
-    // Without an override the shared timeout still reaches Firestore.
-    let fallback = Rc::new(core::cell::Cell::new(None));
-    let services = Services::in_memory().with_firestore(RecordingFirestore {
-        inner: RefCell::default(),
-        reads: Rc::new(core::cell::Cell::new(0)),
-        writes: Rc::new(core::cell::Cell::new(0)),
-        timeout: Rc::clone(&fallback),
-    });
-    let _runtime: Runtime<_, _> =
-        Runtime::from_services_with_limits(services, RuntimeLimits::default());
-    assert_eq!(
-        fallback.get(),
-        Some(Some(Duration::from_millis(
-            flare::DEFAULT_BACKEND_TIMEOUT_MS
-        )))
-    );
+    let shipped = Some(Duration::from_millis(flare::DEFAULT_BACKEND_TIMEOUT_MS));
+    let (short, long) = (Duration::from_secs(1), Duration::from_secs(60));
+    let limits = RuntimeLimits::default();
+    for (limits, for_firestore, for_the_others) in [
+        (limits, shipped, shipped),
+        (limits.with_firestore_timeout(short), Some(short), shipped),
+        (limits.with_backend_timeout(long), Some(long), Some(long)),
+        (limits.without_backend_timeout(), None, None),
+    ] {
+        runtime.set_limits(limits);
+        assert_eq!(runtime.limits(), limits);
+        assert_eq!(firestore.get(), Some(for_firestore), "{limits:?}");
+        assert_eq!(auth.get(), Some(for_the_others), "{limits:?}");
+        assert_eq!(storage.get(), Some(for_the_others), "{limits:?}");
+    }
 }
 
 #[test]
-fn rescue_map_exposes_capability_code_for_unavailable_services() {
-    let out = run_script_with_services(
-        r#"try { auth_sign_in("missing@example.com", "password") } rescue |e| { e }"#,
-        Services::empty(ProjectConfig::default()),
-    )
-    .unwrap();
-    let Value::Map(m) = out else {
-        panic!("expected Map");
-    };
-    assert_eq!(m.get("kind"), Some(&Value::Str("Runtime".into())));
-    assert_eq!(
-        m.get("code"),
-        Some(&Value::Str("capability/auth-unavailable".into()))
-    );
-
-    let out = run_script_with_services(
-        r#"try { storage_download("x/y") } rescue |e| { e }"#,
-        Services::empty(ProjectConfig::default()),
-    )
-    .unwrap();
-    let Value::Map(m) = out else {
-        panic!("expected Map");
-    };
-    assert_eq!(
-        m.get("code"),
-        Some(&Value::Str("capability/storage-unavailable".into()))
-    );
+fn rescue_says_which_service_is_unavailable() {
+    for (call, service, code) in [
+        (r#"get("a/b")"#, "Firestore", "firestore-unavailable"),
+        ("auth_current_user()", "Auth", "auth-unavailable"),
+        (r#"storage_download("x")"#, "Storage", "storage-unavailable"),
+        (r#"File.read("x")"#, "IO", "io-unavailable"),
+    ] {
+        let error = run_script_with_services(
+            &format!("try {{ {call} }} rescue |e| {{ e }}"),
+            Services::empty(ProjectConfig::default()),
+        );
+        let expected = BTreeMap::from([
+            ("kind".to_string(), Value::from("Runtime")),
+            (
+                "message".to_string(),
+                Value::from(format!("service unavailable: {service}")),
+            ),
+            (
+                "code".to_string(),
+                Value::from(format!("capability/{code}")),
+            ),
+        ]);
+        assert_eq!(error.unwrap(), Value::from(expected));
+    }
 }

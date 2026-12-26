@@ -4,12 +4,13 @@
 //! `Runtime` kind and a source position -- never a panic, a stack overflow, or
 //! a hang.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use flare::firestore::{Firestore, QueryCandidates, WriteOp};
 use flare::runtime::Runtime;
-use flare::value::QueryRef;
-use flare::{ErrorKind, FlareError, InMemoryFirestore, RuntimeLimits, Value};
+use flare::value::{QueryRef, Timestamp};
+use flare::{DocumentPath, ErrorKind, FlareError, InMemoryFirestore, RuntimeLimits, Value};
 
 fn runtime_with(limits: RuntimeLimits) -> Runtime<InMemoryFirestore> {
     Runtime::with_limits(InMemoryFirestore::default(), limits)
@@ -104,18 +105,40 @@ fn step_budget_bounds_statement_count() {
 }
 
 #[test]
-fn wall_clock_budget_bounds_a_slow_script() {
-    // Disable the count budgets so only the wall clock can stop the script.
-    // `m` is never reassigned (variables are immutable), so the loop body is
-    // legal and the wall clock is the only possible failure.
-    let mut rt = runtime_with(
-        RuntimeLimits::default()
-            .with_max_loop_iterations(u64::MAX)
-            .with_max_steps(u64::MAX)
-            .with_max_wall_clock(Duration::from_nanos(1)),
-    );
-    let err = rt.run("m = 1\nwhile true { [1, 2, 3] }").unwrap_err();
-    assert_budget_error(err, "wall-clock limit exceeded");
+fn a_run_applies_the_limits_of_the_lexer() {
+    let limits = RuntimeLimits::default();
+    for (limits, source, error) in [
+        (
+            limits.with_max_source_bytes(2),
+            "1+1",
+            "source exceeds maximum size of 2 bytes",
+        ),
+        (
+            limits.with_max_tokens(2),
+            "1 + 1",
+            "token limit exceeded (max 2)",
+        ),
+        (
+            limits.with_max_interpolation_depth(1),
+            r##""#{"#{"x"}"}""##,
+            "interpolation nesting limit exceeded (max 1)",
+        ),
+    ] {
+        let err = runtime_with(limits).run(source).unwrap_err();
+        assert!(err.to_string().contains(error), "{err}");
+    }
+    let mut rt = runtime_with(limits.with_max_interpolation_depth(1));
+    let side_by_side = rt.run(r##""#{1}#{2}#{3}""##).unwrap();
+    assert_eq!(side_by_side, Value::from("123"));
+}
+
+#[test]
+fn the_wall_clock_alone_stops_an_endless_loop() {
+    let limits = RuntimeLimits::unlimited().with_max_wall_clock(Duration::from_millis(20));
+    for source in ["while true { }", "9223372036854775807.times { }"] {
+        let err = runtime_with(limits).run(source).unwrap_err();
+        assert_budget_error(err, "wall-clock limit exceeded");
+    }
 }
 
 #[test]
@@ -247,7 +270,7 @@ fn normal_recursion_and_loops_still_work() {
     let out = rt.run("[1, 2, 3, 4].map { |n| n * 2 }").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Int(4),
             Value::Int(6),
@@ -421,21 +444,14 @@ fn raised_parser_depth_stays_safe_on_a_2_mib_stack() {
 
 #[test]
 fn chain_nesting_is_released_between_sibling_expressions() {
-    // Each array item holds a 20-operand chain, well under the default of 32.
+    // Each array item holds a chain of 20 links, well under the default of 32.
     // If a completed chain did not return its nesting charges, the later
     // siblings would inherit them and be rejected incorrectly.
-    let item = vec!["1"; 20].join(" + ");
-    let src = format!("[{}]", vec![item; 4].join(", "));
-    let value = flare::run_script(&src).unwrap();
-    assert_eq!(
-        value,
-        Value::Array(vec![
-            Value::Int(20),
-            Value::Int(20),
-            Value::Int(20),
-            Value::Int(20),
-        ])
-    );
+    for link in [" + 1", " * 1", " && 1", " || 1", ".a", "[0]", "()"] {
+        let item = format!("x{}", link.repeat(20));
+        let items = vec![item; 4].join(", ");
+        flare::run_script(&format!("fn unused(x) {{ [{items}] }}")).expect(link);
+    }
 }
 
 #[test]
@@ -496,6 +512,27 @@ fn deep_else_if_chain_does_not_overflow_the_stack() {
     let err = flare::run_script(&src).unwrap_err();
     let text = format!("{err}");
     assert!(text.contains("parser nesting limit exceeded"), "{text:?}");
+}
+
+#[test]
+fn an_else_if_chain_that_can_be_parsed_does_not_overflow_the_stack_later() {
+    // A level costs the parser less here than in any other construct, so what
+    // comes after the parser has to do with even less.
+    let run = || {
+        let limits = RuntimeLimits::default()
+            .with_max_parser_depth(100_000)
+            .with_max_tokens(1_000_000);
+        for levels in (1_000..20_000).step_by(100) {
+            let source = "if false { 1 } else ".repeat(levels) + "{ 1 }";
+            let err = runtime_with(limits).run(&source).unwrap_err();
+            if err.to_string().contains("native stack limit exceeded") {
+                break;
+            }
+            assert_budget_error(err, "evaluation nesting limit exceeded");
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(8 << 20).spawn(run);
+    thread.unwrap().join().unwrap();
 }
 
 #[test]
@@ -622,19 +659,25 @@ fn expression_nesting_inside_a_call_is_a_controlled_error_on_a_small_stack() {
 }
 
 /// Recurse on a 2 MiB thread with depth budgets that stack cannot hold, so
-/// only the direct remaining-stack check can stop the script.
+/// only the direct remaining-stack check can stop the script. It does as long
+/// as there is one of the two budgets.
 fn assert_native_stack_check_stops(src: &str) {
     let src = src.to_string();
     on_two_mib_stack(move || {
-        let limits = RuntimeLimits::default()
+        let both = RuntimeLimits::default()
             .with_max_call_depth(1_000_000)
             .with_max_eval_depth(1_000_000);
-        let err = runtime_with(limits).run(&src).unwrap_err();
-        assert!(
-            err.to_string().starts_with("1:"),
-            "error must carry a position: {err}"
-        );
-        assert_budget_error(err, "native stack limit exceeded");
+        let [mut calls, mut expressions] = [both; 2];
+        calls.max_eval_depth = None;
+        expressions.max_call_depth = None;
+        for limits in [both, calls, expressions] {
+            let err = runtime_with(limits).run(&src).unwrap_err();
+            assert!(
+                err.to_string().starts_with("1:"),
+                "error must carry a position: {err}"
+            );
+            assert_budget_error(err, "native stack limit exceeded");
+        }
     });
 }
 
@@ -652,6 +695,94 @@ fn mixed_interpolation_recursion_hits_the_native_stack_budget_on_a_small_stack()
     assert_native_stack_check_stops(
         "fn f(n) { if n <= 0 { 0 } else { [\"#{try { [1].map { |x| [1].map { |y| [1].map { |z| [f(n - 1)] } } } } rescue { 0 }}\"] } }\nf(100000)",
     );
+}
+
+/// `depth` levels around a `0`, in the ways JSON and YAML can nest.
+fn nested(depth: usize) -> [(&'static str, String); 7] {
+    let around = |open: [&str; 2], close: [&str; 2]| {
+        let open: String = (0..depth).map(|level| open[level % 2]).collect();
+        let close: String = (0..depth).rev().map(|level| close[level % 2]).collect();
+        format!("{open}0{close}")
+    };
+    let arrays = around(["[", "["], ["]", "]"]);
+    let maps = around([r#"{"a":"#, r#"{"a":"#], ["}", "}"]);
+    let mixed = around(["[", r#"{"a":"#], ["]", "}"]);
+    [
+        ("JSON", arrays.clone()),
+        ("JSON", maps.clone()),
+        ("JSON", mixed.clone()),
+        ("YAML", arrays),
+        ("YAML", maps),
+        ("YAML", mixed),
+        ("YAML", around(["- ", "- "], ["", ""])),
+    ]
+}
+
+#[test]
+fn json_and_yaml_may_nest_as_deeply_as_a_literal() {
+    let texts = [
+        "0",
+        "[]",
+        "[[]]",
+        "[[0]]",
+        "[[-0, -0]]",
+        "{}",
+        r#"{"a": {}}"#,
+        r#"{"a": [{"b": 0}]}"#,
+        r#"{"a": -0}"#,
+    ];
+    for limit in 0..4 {
+        let limits = RuntimeLimits::default().with_max_value_depth(limit);
+        for text in texts {
+            let literal = runtime_with(limits).run(text).is_ok();
+            for codec in ["JSON", "YAML"] {
+                let parsed = runtime_with(limits).run(&format!("{codec}.parse({text:?})"));
+                assert_eq!(parsed.is_ok(), literal, "{codec} {text} with limit {limit}");
+            }
+        }
+    }
+}
+
+#[test]
+fn parsed_nesting_is_limited_by_the_budget_and_the_native_stack_only() {
+    let parse =
+        |limits, codec, text: &str| runtime_with(limits).run(&format!("{codec}.parse({text:?})"));
+    let limits = RuntimeLimits::default().with_max_value_depth(300);
+    on_two_mib_stack(move || {
+        for (codec, text) in nested(300) {
+            parse(limits, codec, &text).unwrap();
+            parse(RuntimeLimits::unlimited(), codec, &text).unwrap();
+        }
+        for (codec, text) in nested(301) {
+            let err = parse(limits, codec, &text).unwrap_err();
+            assert_budget_error(err, "value nesting limit exceeded (max 300)");
+        }
+        for (codec, text) in nested(1_000_000) {
+            let err = parse(RuntimeLimits::unlimited(), codec, &text).unwrap_err();
+            assert_budget_error(err, "native stack limit exceeded");
+        }
+    });
+}
+
+#[test]
+fn whatever_is_parsed_can_be_used_without_a_stack_overflow() {
+    on_two_mib_stack(|| {
+        for shape in 0..nested(0).len() {
+            let run = |depth: usize, rest: &str| {
+                let (codec, text) = &nested(depth)[shape];
+                runtime_with(RuntimeLimits::unlimited())
+                    .run(&format!("x = {codec}.parse({text:?})\n{rest}"))
+            };
+            let depths: Vec<usize> = (1..2_000).collect();
+            let deepest = depths.partition_point(|depth| run(*depth, "x").is_ok());
+            run(
+                deepest,
+                r##"y = x
+[x == y, "#{x}", x.inspect(), JSON.generate(x), YAML.generate(x), [x, y].sort().uniq().flatten()]"##,
+            )
+            .unwrap();
+        }
+    });
 }
 
 #[test]
@@ -690,7 +821,7 @@ fn deeply_nested_expressions_within_the_parser_budget_still_evaluate() {
                 .unwrap();
             let mut expected = Value::Int(1);
             for _ in 0..60 {
-                expected = Value::Array(vec![expected]);
+                expected = Value::from(vec![expected]);
             }
             assert_eq!(out, expected);
 
@@ -766,47 +897,29 @@ fn embedding_entry_points_accept_limits() {
 }
 
 #[test]
-fn value_depth_limit_is_inclusive_of_the_deepest_existing_level() {
-    use flare::validate_value_limits;
-    let leaf = Value::Int(1);
-    let one_deep = Value::Array(vec![leaf.clone()]);
-    let two_deep = Value::Array(vec![one_deep.clone()]);
-
-    // The root is depth 0, so `[1]` puts a leaf at depth 1 and is valid at a
-    // limit of 1. Only a child that actually exists may push the depth over.
-    assert_eq!(validate_value_limits(&one_deep, Some(1), None).unwrap(), 1);
-    assert!(validate_value_limits(&two_deep, Some(1), None)
-        .unwrap_err()
-        .to_string()
-        .contains("value nesting limit exceeded"));
-    // An empty container has no children, so it is valid even at a limit of
-    // zero.
-    assert_eq!(
-        validate_value_limits(&Value::Array(vec![]), Some(0), None).unwrap(),
-        0
-    );
-    assert_eq!(validate_value_limits(&leaf, Some(0), None).unwrap(), 0);
-}
-
-#[test]
-fn value_node_limit_is_enforced_while_enqueuing_children() {
-    use flare::validate_value_limits;
-    // A backend-supplied value far wider than the budget must be rejected
-    // without the traversal first enqueueing every child.
-    let wide = Value::Array((0..10_000).map(Value::Int).collect());
-    let err = validate_value_limits(&wide, None, Some(64)).unwrap_err();
-    assert!(
-        format!("{err}").contains("value node limit exceeded (max 64)"),
-        "{err}"
-    );
-    let wide_map = Value::Map(
-        (0..10_000)
-            .map(|index| (format!("k{index}"), Value::Int(index)))
-            .collect(),
-    );
-    assert!(validate_value_limits(&wide_map, None, Some(64)).is_err());
-    // The root counts as one node, so a zero budget rejects even a leaf.
-    assert!(validate_value_limits(&Value::Int(1), None, Some(0)).is_err());
+fn a_value_may_reach_a_limit_but_not_exceed_it() {
+    use RuntimeLimits as Limits;
+    type With = fn(Limits, usize) -> Limits;
+    let nested = Value::from(vec![Value::from(vec![Value::Int(1)])]);
+    let map = Value::from(BTreeMap::from([("key".to_string(), Value::from("four"))]));
+    let bytes = Value::from(vec![Value::Bytes(vec![0; 4].into())]);
+    let cases: [(_, With, _, _); 6] = [
+        (&nested, Limits::with_max_value_depth, 2, "value nesting"),
+        (&nested, Limits::with_max_value_nodes, 3, "value node"),
+        (&Value::Nil, Limits::with_max_value_nodes, 1, "value node"),
+        (&map, Limits::with_max_string_bytes, 4, "string size"),
+        (&map, Limits::with_max_value_bytes, 7, "value byte"),
+        (&bytes, Limits::with_max_bytes_size, 4, "bytes size"),
+    ];
+    for (value, with_limit, used, name) in cases {
+        let check = |max| with_limit(Limits::unlimited(), max).check_value(value);
+        check(used).unwrap();
+        let expected = format!("{name} limit exceeded (max {})", used - 1);
+        assert_eq!(check(used - 1).unwrap_err().to_string(), expected);
+    }
+    // A container without content has no level below it.
+    let flat = Limits::unlimited().with_max_value_depth(0);
+    assert_eq!(flat.check_value(&Value::from(vec![])), Ok(0));
 }
 
 #[test]
@@ -852,40 +965,86 @@ fn external_asts_are_depth_checked_before_evaluation() {
     std::mem::forget(stmt);
 }
 
+#[test]
+fn the_parameters_of_an_external_ast_are_checked() {
+    use flare::ast::{Block, CallArg, Expr, ExprKind, FuncParam, Stmt};
+    use flare::Span;
+
+    let span = Span::new(1, 1);
+    let nil = Expr::new(ExprKind::Nil, span);
+    let param = |name: &str, default| FuncParam {
+        name: name.into(),
+        default,
+    };
+    let function = |params: Vec<FuncParam>| Stmt::Def {
+        name: "f".into(),
+        params: params.into(),
+        body: [].into(),
+        span,
+    };
+    let call = ExprKind::Call {
+        receiver: Some(Box::new(Expr::new(ExprKind::Array(vec![]), span))),
+        name: "reduce".into(),
+        args: vec![CallArg::Positional(nil.clone())],
+        block: Some(Block {
+            params: vec!["a".into(), "a".into()],
+            body: vec![],
+        }),
+    };
+    for (statement, expected) in [
+        (
+            function(vec![param("a", None), param("a", None)]),
+            "duplicate function parameter: a",
+        ),
+        (
+            function(vec![param("a", Some(nil)), param("b", None)]),
+            "parameter without default cannot follow parameter with default",
+        ),
+        (
+            Stmt::Expr(Expr::new(call, span)),
+            "duplicate block parameter: a",
+        ),
+    ] {
+        let mut rt = runtime_with(RuntimeLimits::default());
+        let err = rt.eval_program(&[statement]).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
+/// Longer than the script may take, which has to be enough for a busy computer
+/// to get to the write.
+const SLOW_WRITE: Duration = Duration::from_millis(250);
+const LESS_THAN_A_WRITE: Duration = Duration::from_millis(200);
+
 /// A backend whose `apply` sleeps past the wall-clock budget and then
 /// succeeds, so a post-write deadline check would report a persistent write as
 /// a timeout.
 struct SlowSuccessfulWrite {
-    stored: std::collections::BTreeMap<String, Value>,
+    stored: BTreeMap<DocumentPath, BTreeMap<String, Value>>,
 }
 
 impl SlowSuccessfulWrite {
     fn new() -> Self {
         Self {
-            stored: std::collections::BTreeMap::new(),
+            stored: BTreeMap::new(),
         }
     }
 }
 
 impl Firestore for SlowSuccessfulWrite {
-    fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
-        Ok(self.stored.get(path).cloned())
+    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        Ok(self.stored.get(path).cloned().map(Value::from))
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn std::error::Error>> {
-        std::thread::sleep(Duration::from_millis(30));
-        for op in writes {
-            match op {
-                WriteOp::Set { path, data, .. } => {
-                    self.stored.insert(path, Value::Map(data));
-                }
-                WriteOp::Update { path, data, .. } => {
-                    self.stored.insert(path, Value::Map(data));
-                }
-                WriteOp::Delete { path } => {
-                    self.stored.remove(&path);
-                }
-            }
+        std::thread::sleep(SLOW_WRITE);
+        for write in writes {
+            let current = self.stored.get(write.path());
+            let now = || Ok(Timestamp { seconds: 0 });
+            match write.apply(current, now)? {
+                Some(document) => self.stored.insert(write.path().clone(), document),
+                None => self.stored.remove(write.path()),
+            };
         }
         Ok(())
     }
@@ -898,7 +1057,10 @@ impl Firestore for SlowSuccessfulWrite {
         Err("transactions are not used by this test".into())
     }
 
-    fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    fn transaction_get(
+        &self,
+        _path: &DocumentPath,
+    ) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Err("transactions are not used by this test".into())
     }
 
@@ -920,14 +1082,43 @@ fn a_successful_write_is_never_reported_as_a_timeout() {
     // only be checked before the call. Reporting a timeout after a write that
     // already persisted would make a retry apply `increment()` twice, so the
     // result of a completed write is returned as-is.
-    let limits = RuntimeLimits::default().with_max_wall_clock(Duration::from_millis(10));
+    let limits = RuntimeLimits::default().with_max_wall_clock(LESS_THAN_A_WRITE);
     let mut rt = Runtime::with_limits(SlowSuccessfulWrite::new(), limits);
-    // The write sleeps 30ms, so the budget is long expired by the time the
-    // backend returns success. The run must still report success; the write is
-    // already persistent, and a timeout here would invite a retry that applies
-    // `increment()` twice.
     rt.run("set(\"users/slow\", {visits: increment(1)})")
         .unwrap();
+}
+
+#[test]
+fn a_commit_in_memory_stops_when_the_time_is_over() {
+    for block in ["batch", "transaction"] {
+        let mut firestore = InMemoryFirestore::with_clock(|| {
+            std::thread::sleep(SLOW_WRITE);
+            Ok(Timestamp { seconds: 0 })
+        });
+        let limits = RuntimeLimits::default().with_max_wall_clock(LESS_THAN_A_WRITE);
+        let script = format!(
+            r#"{block} {{
+              set("a/slow", {{time: server_timestamp()}})
+              set("a/next", {{}})
+            }}"#
+        );
+        let result = Runtime::with_limits(&mut firestore, limits).run(&script);
+        assert_budget_error(result.unwrap_err(), "wall-clock limit exceeded");
+        let [slow, next] = ["a/slow", "a/next"].map(|path| path.parse().unwrap());
+        assert_eq!(firestore.get(&slow).unwrap(), None, "{block}");
+        // The time was for the script, not for the host.
+        let write = WriteOp::set(next, BTreeMap::new()).unwrap();
+        firestore.apply(vec![write]).unwrap();
+    }
+}
+
+#[test]
+fn the_wall_clock_stops_a_script_that_makes_no_call() {
+    let limits = RuntimeLimits::default().with_max_wall_clock(LESS_THAN_A_WRITE);
+    let mut rt = Runtime::with_limits(SlowSuccessfulWrite::new(), limits);
+    // The write uses up the time, but nobody looks at the clock after it.
+    let script = format!("set(\"users/slow\", {{}})\n{}", "1\n".repeat(16));
+    assert_budget_error(rt.run(&script).unwrap_err(), "wall-clock limit exceeded");
 }
 
 #[test]
@@ -940,7 +1131,7 @@ fn a_transaction_that_outruns_its_budget_is_aborted_before_commit() {
     }
 
     impl Firestore for SlowBegin {
-        fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             self.inner.get(path)
         }
         fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn std::error::Error>> {
@@ -968,7 +1159,10 @@ fn a_transaction_that_outruns_its_budget_is_aborted_before_commit() {
             std::thread::sleep(Duration::from_millis(20));
             Ok(())
         }
-        fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        fn transaction_get(
+            &self,
+            path: &DocumentPath,
+        ) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             self.inner.transaction_get(path)
         }
         fn commit_transaction(
@@ -989,11 +1183,13 @@ fn a_transaction_that_outruns_its_budget_is_aborted_before_commit() {
         },
         limits,
     );
-    assert_budget_error(
-        rt.run("transaction { set(\"users/tx_slow\", {x: 1}) }")
-            .unwrap_err(),
-        "wall-clock limit exceeded",
-    );
+    // No statement of an empty block notices the time before the commit does.
+    for block in [
+        "transaction { }",
+        "transaction { set(\"users/tx_slow\", {x: 1}) }",
+    ] {
+        assert_budget_error(rt.run(block).unwrap_err(), "wall-clock limit exceeded");
+    }
     // Same runtime, budget restored: a left-behind transaction would make the
     // next one fail with "already in transaction", and the write from the
     // aborted transaction must not have persisted.
@@ -1018,7 +1214,7 @@ fn string_size_budget_enforces_limit_on_concat_and_interpolation() {
 
     // Concat within limit
     let out = rt.run("\"hello\" + \"!\"").unwrap();
-    assert_eq!(out, Value::Str("hello!".to_string()));
+    assert_eq!(out, Value::from("hello!"));
 
     // Interpolation exceeding limit
     let err = rt.run("x = \"world\"\n\"hello #{x}!\"").unwrap_err();
@@ -1111,7 +1307,7 @@ fn join_checks_result_size_before_allocating() {
 
     // The same values without the separator stay within the budget.
     let out = rt.run("[\"12345\", \"67890\"].join(\"\")").unwrap();
-    assert_eq!(out, Value::Str("1234567890".to_string()));
+    assert_eq!(out, Value::from("1234567890"));
 
     // Every element fits the 20 KB budget, but their joined sum does not.
     let src = format!(
@@ -1144,14 +1340,14 @@ fn split_checks_node_budget_before_allocating() {
         Value::Array(
             "abcdefghij"
                 .chars()
-                .map(|c| Value::Str(c.to_string()))
+                .map(|c| Value::from(c.to_string()))
                 .collect()
         )
     );
     let out = rt.run("\"a,a,a,a,a,a,a,a,a,a\".split(\",\")").unwrap();
     assert_eq!(
         out,
-        Value::Array((0..10).map(|_| Value::Str("a".to_string())).collect())
+        Value::Array((0..10).map(|_| Value::from("a")).collect())
     );
 }
 
@@ -1168,59 +1364,59 @@ fn string_method_edges_close_to_the_string_budget_are_unchanged() {
         Value::Array(
             "abcdefghij"
                 .chars()
-                .map(|c| Value::Str(c.to_string()))
+                .map(|c| Value::from(c.to_string()))
                 .collect()
         )
     );
     // Existing edge cases: no leading/trailing empties for an empty
     // separator, but they are kept for a non-empty one.
-    assert_eq!(rt.run("\"\".split(\"\")").unwrap(), Value::Array(vec![]));
+    assert_eq!(rt.run("\"\".split(\"\")").unwrap(), Value::from(vec![]));
     assert_eq!(
         rt.run("\"\".split(\",\")").unwrap(),
-        Value::Array(vec![Value::Str(String::new())])
+        Value::from(vec![Value::from(String::new())])
     );
     assert_eq!(
         rt.run("\",a,\".split(\",\")").unwrap(),
-        Value::Array(vec![
-            Value::Str(String::new()),
-            Value::Str("a".to_string()),
-            Value::Str(String::new()),
+        Value::from(vec![
+            Value::from(String::new()),
+            Value::from("a"),
+            Value::from(String::new()),
         ])
     );
 
     // `join` edges: omitted and empty separators, an empty array, and a
     // result exactly at the limit.
+    assert_eq!(rt.run("[\"a\", \"b\"].join()").unwrap(), Value::from("ab"));
     assert_eq!(
-        rt.run("[\"a\", \"b\"].join()").unwrap(),
-        Value::Str("ab".to_string())
+        rt.run("[].join(\",\")").unwrap(),
+        Value::from(String::new())
     );
-    assert_eq!(rt.run("[].join(\",\")").unwrap(), Value::Str(String::new()));
     assert_eq!(
         rt.run("[1, 2, 3].join(\"-\")").unwrap(),
-        Value::Str("1-2-3".to_string())
+        Value::from("1-2-3")
     );
     assert_eq!(
         rt.run("[\"\", \"\"].join(\",\")").unwrap(),
-        Value::Str(",".to_string())
+        Value::from(",")
     );
 
     // `replace` edges: shorter replacements shrink, an empty pattern inserts
     // at every char boundary, and a result exactly at the limit is allowed.
     assert_eq!(
         rt.run(r#""banana".replace("a", "o")"#).unwrap(),
-        Value::Str("bonono".to_string())
+        Value::from("bonono")
     );
     assert_eq!(
         rt.run(r#""abc".replace("", "-")"#).unwrap(),
-        Value::Str("-a-b-c-".to_string())
+        Value::from("-a-b-c-")
     );
     assert_eq!(
         rt.run(r#""aaaaaaaaaa".replace("aa", "")"#).unwrap(),
-        Value::Str(String::new())
+        Value::from(String::new())
     );
     assert_eq!(
         rt.run(r#""aaaaa".replace("a", "aa")"#).unwrap(),
-        Value::Str("a".repeat(10))
+        Value::from("a".repeat(10))
     );
 }
 
@@ -1232,7 +1428,7 @@ fn replace_result_within_string_budget_is_unchanged() {
     );
     let mut rt = runtime_with(RuntimeLimits::default().with_max_string_bytes(256));
     let out = rt.run(&src).unwrap();
-    assert_eq!(out, Value::Str("b".repeat(256)));
+    assert_eq!(out, Value::from("b".repeat(256)));
 }
 
 #[test]
@@ -1246,7 +1442,7 @@ fn bytes_size_budget_enforces_limit_on_bytes_and_storage() {
 
     // bytes(...) within limit
     let out = rt.run("bytes([1, 2, 3, 4, 5])").unwrap();
-    assert_eq!(out, Value::Bytes(vec![1, 2, 3, 4, 5]));
+    assert_eq!(out, Value::Bytes(vec![1, 2, 3, 4, 5].into()));
 
     // storage_download exceeding limit
     let mut storage_rt = Runtime::new_unlimited(InMemoryFirestore::default());
@@ -1259,22 +1455,6 @@ fn bytes_size_budget_enforces_limit_on_bytes_and_storage() {
         .run("storage_download(\"test.bin\")")
         .unwrap_err();
     assert_budget_error(err, "bytes size limit exceeded");
-}
-
-#[test]
-fn validate_value_limits_with_sizes_checks_bounds() {
-    use flare::validate_value_limits_with_sizes;
-
-    let leaf_str = Value::Str("hello world".to_string());
-    assert!(validate_value_limits_with_sizes(&leaf_str, None, None, Some(5), None).is_err());
-    assert!(validate_value_limits_with_sizes(&leaf_str, None, None, Some(20), None).is_ok());
-
-    let leaf_bytes = Value::Bytes(vec![0; 10]);
-    assert!(validate_value_limits_with_sizes(&leaf_bytes, None, None, None, Some(5)).is_err());
-    assert!(validate_value_limits_with_sizes(&leaf_bytes, None, None, None, Some(20)).is_ok());
-
-    let nested = Value::Array(vec![Value::Str("toolarge".to_string())]);
-    assert!(validate_value_limits_with_sizes(&nested, None, None, Some(4), None).is_err());
 }
 
 #[test]
@@ -1302,19 +1482,26 @@ fn array_concatenation_respects_value_depth_budget() {
 }
 
 #[test]
-fn extended_array_methods_charge_loop_iterations() {
-    let items: Vec<String> = (0..50).rev().map(|i| i.to_string()).collect();
-    // `sort` / `sort_by` deliberately do not charge loop iterations (see the
-    // sorting tests below); the elementwise array methods still do.
-    let src = format!("[{}].uniq()", items.join(","));
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(5));
-    let err = rt.run(&src).unwrap_err();
-    assert_budget_error(err, "loop iteration limit exceeded");
+fn uniq_and_flatten_do_not_consume_loop_iterations() {
+    let items: Vec<String> = (0..200).rev().map(|i| i.to_string()).collect();
+    let array = format!("[{}]", items.join(","));
+    let expected: Vec<Value> = (0..200).rev().map(Value::Int).collect();
 
-    let src = format!("[{}].flatten()", items.join(","));
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(5));
-    let err = rt.run(&src).unwrap_err();
-    assert_budget_error(err, "loop iteration limit exceeded");
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(0));
+    let out = rt.run(&format!("{array}.uniq()")).unwrap();
+    assert_eq!(out, Value::from(expected.clone()));
+    assert_eq!(rt.usage().loop_iterations, 0);
+
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_loop_iterations(0));
+    let out = rt.run(&format!("{array}.flatten()")).unwrap();
+    assert_eq!(out, Value::from(expected));
+    assert_eq!(rt.usage().loop_iterations, 0);
+
+    // Together more elements than the default budget has iterations (#563).
+    let mut rt = runtime_with(RuntimeLimits::default());
+    let out = rt.run("range(60000).uniq().flatten().len()").unwrap();
+    assert_eq!(out, Value::Int(60_000));
+    assert_eq!(rt.usage().loop_iterations, 0);
 }
 
 /// Deterministic permutation of `0..n` used to force the general sort path
@@ -1392,7 +1579,7 @@ fn small_sorts_keep_their_ordering() {
     let out = rt.run("[3, 1, 2, 1].sort()").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(1),
             Value::Int(1),
             Value::Int(2),
@@ -1414,11 +1601,7 @@ fn small_sorts_keep_their_ordering() {
         .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Str("c".to_string()),
-            Value::Str("a".to_string()),
-            Value::Str("b".to_string()),
-        ])
+        Value::from(vec![Value::from("c"), Value::from("a"), Value::from("b"),])
     );
 }
 #[test]
@@ -1437,11 +1620,11 @@ fn default_value_byte_budget_is_finite_and_covers_one_max_payload() {
 #[test]
 fn value_bytes_counts_strings_bytes_and_map_keys() {
     let mut map = std::collections::BTreeMap::new();
-    map.insert("key".to_string(), Value::Str("value".to_string()));
-    let value = Value::Array(vec![
-        Value::Str("abc".to_string()),
-        Value::Bytes(vec![0; 4]),
-        Value::Map(map),
+    map.insert("key".to_string(), Value::from("value"));
+    let value = Value::from(vec![
+        Value::from("abc"),
+        Value::Bytes(vec![0; 4].into()),
+        Value::from(map),
         Value::Int(1),
         Value::Bool(true),
     ]);
@@ -1449,25 +1632,11 @@ fn value_bytes_counts_strings_bytes_and_map_keys() {
     assert_eq!(flare::value_bytes(&value), 15);
     assert_eq!(flare::value_bytes(&Value::Int(1)), 0);
     assert_eq!(
-        flare::value_bytes(&Value::ArrayUnion(vec![Value::Bytes(vec![1, 2])])),
+        flare::value_bytes(&Value::ArrayUnion(
+            vec![Value::Bytes(vec![1, 2].into())].into()
+        )),
         2
     );
-}
-
-#[test]
-fn validate_value_limits_with_bytes_enforces_the_aggregate_budget() {
-    use flare::validate_value_limits_with_bytes;
-
-    let nested = Value::Array(vec![Value::Str("toolarge".to_string())]);
-    assert!(validate_value_limits_with_bytes(&nested, None, None, None, None, Some(8)).is_ok());
-    assert!(validate_value_limits_with_bytes(&nested, None, None, None, None, Some(7)).is_err());
-
-    let map = Value::Map(std::collections::BTreeMap::from([(
-        "key".to_string(),
-        Value::Int(1),
-    )]));
-    assert!(validate_value_limits_with_bytes(&map, None, None, None, None, Some(3)).is_ok());
-    assert!(validate_value_limits_with_bytes(&map, None, None, None, None, Some(2)).is_err());
 }
 
 #[test]
@@ -1516,7 +1685,7 @@ fn map_keys_count_toward_the_value_byte_budget() {
     let out = rt.run("{\"abcd\": 1}").unwrap();
     assert_eq!(
         out,
-        Value::Map(std::collections::BTreeMap::from([(
+        Value::from(std::collections::BTreeMap::from([(
             "abcd".to_string(),
             Value::Int(1)
         )]))
@@ -1530,26 +1699,26 @@ fn normal_arrays_and_maps_still_fit_the_value_byte_budget() {
     let src = "b = range(1, 8).reduce(\"a\") { |acc, i| acc + acc }\n\
                [b, b, {name: \"flare\", tags: [\"a\", b]}]";
     let out = rt.run(src).unwrap();
-    let b = Value::Str("a".repeat(128));
+    let b = Value::from("a".repeat(128));
     let mut map = std::collections::BTreeMap::new();
-    map.insert("name".to_string(), Value::Str("flare".to_string()));
+    map.insert("name".to_string(), Value::from("flare"));
     map.insert(
         "tags".to_string(),
-        Value::Array(vec![Value::Str("a".to_string()), b.clone()]),
+        Value::from(vec![Value::from("a"), b.clone()]),
     );
-    assert_eq!(out, Value::Array(vec![b.clone(), b, Value::Map(map)]));
+    assert_eq!(out, Value::from(vec![b.clone(), b, Value::from(map)]));
 }
 
 #[test]
 fn value_nodes_counts_a_tree_iteratively() {
     use flare::value_nodes;
     assert_eq!(value_nodes(&Value::Int(1)), 1);
-    assert_eq!(value_nodes(&Value::Array(vec![])), 1);
-    let tree = Value::Array(vec![
+    assert_eq!(value_nodes(&Value::from(vec![])), 1);
+    let tree = Value::from(vec![
         Value::Int(1),
-        Value::Map(std::collections::BTreeMap::from([(
+        Value::from(std::collections::BTreeMap::from([(
             "k".to_string(),
-            Value::Array(vec![Value::Int(2), Value::Int(3)]),
+            Value::from(vec![Value::Int(2), Value::Int(3)]),
         )])),
     ]);
     // array root + Int + Map + nested Array + two Ints = 6.
@@ -1581,7 +1750,7 @@ fn array_and_map_literals_charge_nodes_per_element() {
     let mut ok_rt = runtime_with(limits);
     assert_eq!(
         ok_rt.run("a = range(0, 4)\n[a]").unwrap(),
-        Value::Array(vec![Value::Array(vec![
+        Value::from(vec![Value::from(vec![
             Value::Int(0),
             Value::Int(1),
             Value::Int(2),
@@ -1644,7 +1813,7 @@ fn bytes_to_array_rejects_over_budget_result_before_allocating() {
     // 3 bytes -> root + 3 Int leaves = 4 nodes, exactly at the limit.
     assert_eq!(
         rt.run("bytes(\"abc\").to_array()").unwrap(),
-        Value::Array(vec![Value::Int(97), Value::Int(98), Value::Int(99)])
+        Value::from(vec![Value::Int(97), Value::Int(98), Value::Int(99)])
     );
     // 4 bytes -> 5 nodes; reject before collecting the Vec.
     let err = rt.run("bytes(\"abcd\").to_array()").unwrap_err();
@@ -1714,29 +1883,27 @@ fn raised_step_limit_message_is_runtime_not_budget() {
 }
 
 #[test]
-fn eval_program_and_run_return_the_same_error_type() {
-    // `Runtime::eval_program` must normalise failures the same way `run` does,
-    // so an embedder that feeds a pre-parsed AST sees FlareError::budget and
-    // FlareError::runtime, not the raw BudgetError / UserRaisedError.
-    use flare::lexer::lex;
+fn eval_program_and_run_fail_with_the_same_error() {
+    use flare::lexer::lex_spanned;
     use flare::parser::Parser;
-    let src = "a = 1\nb = 2\nc = 3\nd = 4";
-    let tokens = lex(src).unwrap();
-    let program = Parser::new(tokens).parse_program().unwrap();
 
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_steps(2));
-    let err = rt.eval_program(&program).unwrap_err();
-    let ferr = err
-        .downcast_ref::<FlareError>()
-        .expect("eval_program should normalise BudgetError to FlareError");
-    assert_eq!(ferr.kind, ErrorKind::Budget, "{ferr}");
-
-    let mut rt = runtime_with(RuntimeLimits::default().with_max_steps(2));
-    let err = rt.run(src).unwrap_err();
-    let ferr = err
-        .downcast_ref::<FlareError>()
-        .expect("run should normalise BudgetError to FlareError");
-    assert_eq!(ferr.kind, ErrorKind::Budget, "{ferr}");
+    let limits = RuntimeLimits::default().with_max_steps(3);
+    for (source, kind) in [
+        ("a = 1\nb = 2\nc = 3\n\nd = 4", ErrorKind::Budget),
+        ("a = 1\n\n\nraise(\"wrong\")", ErrorKind::Runtime),
+        ("a = 1\n\n\na = 2", ErrorKind::Runtime),
+        ("a = 1\n\n\nupdate(\"a/b\", {})", ErrorKind::Backend),
+    ] {
+        let tokens = lex_spanned(source).unwrap();
+        let program = Parser::from_spanned(tokens).parse_program().unwrap();
+        let by_run = runtime_with(limits).run(source).unwrap_err();
+        let error = by_run.downcast_ref::<FlareError>().unwrap();
+        assert_eq!(error.kind, kind, "{error}");
+        // Each of them fails in its last line.
+        assert_eq!(error.span.unwrap().line, source.lines().count());
+        let by_program = runtime_with(limits).eval_program(&program).unwrap_err();
+        assert_eq!(by_program.downcast_ref::<FlareError>(), Some(error));
+    }
 }
 
 #[test]
@@ -1814,7 +1981,7 @@ fn live_binding_nodes_cover_default_parameters_and_release_on_scope_drop() {
 
     // A block local holding a 15,000-node array is released each iteration.
     let src = "3.times { |_| xs = range(0, 14999) }\n\"ok\"";
-    assert_eq!(rt.run(src).unwrap(), Value::Str("ok".to_string()));
+    assert_eq!(rt.run(src).unwrap(), Value::from("ok"));
 }
 
 #[test]
@@ -1827,7 +1994,7 @@ fn staged_block_scopes_release_live_binding_bytes_and_nodes() {
     let literal = "y".repeat(40);
     for block in ["batch", "transaction"] {
         let src = format!("5.times {{ |_| {block} {{ b = \"{literal}\" }} }}\n\"{block} ok\"");
-        assert_eq!(rt.run(&src).unwrap(), Value::Str(format!("{block} ok")));
+        assert_eq!(rt.run(&src).unwrap(), Value::from(format!("{block} ok")));
     }
 
     // Node charges are also released for batch and transaction success/error
@@ -1909,6 +2076,8 @@ fn assert_ceiling_refuses(rt: &mut Runtime<InMemoryFirestore>, script: &str, lim
 fn stored_memory_is_content_plus_a_fixed_share_per_value() {
     const SLOT: usize = 64;
     const RECORD: usize = 512;
+    // Of every array and Map.
+    const SHARED: usize = 128;
     const EMPTY_DOCUMENT: usize = RECORD + SLOT + 3;
     for (script, expected) in [
         (r#"set("c/a", {})"#, EMPTY_DOCUMENT),
@@ -1917,11 +2086,11 @@ fn stored_memory_is_content_plus_a_fixed_share_per_value() {
         (r#"set("c/a", {v: "abc"})"#, EMPTY_DOCUMENT + 2 * SLOT + 4),
         (
             r#"set("c/a", {v: [nil, 1]})"#,
-            EMPTY_DOCUMENT + 4 * SLOT + 1,
+            EMPTY_DOCUMENT + 2 * SLOT + 1 + SHARED + 2 * SLOT,
         ),
         (
             r#"set("c/a", {v: {k: 1}})"#,
-            EMPTY_DOCUMENT + 2 * SLOT + 1 + RECORD + 2 * SLOT + 1,
+            EMPTY_DOCUMENT + 2 * SLOT + 1 + SHARED + RECORD + 2 * SLOT + 1,
         ),
         // Data, path, name, bucket, content type, generation, metageneration.
         (
@@ -2237,12 +2406,9 @@ storage_upload("o/replace", bytes("b"))"#,
 fn a_seeded_backend_over_the_ceiling_can_shrink() {
     let mut fs = InMemoryFirestore::default();
     for path in ["a/1", "a/2"] {
-        fs.apply(vec![WriteOp::Set {
-            path: path.into(),
-            data: [("x".to_string(), Value::Str("a".repeat(20)))].into(),
-            merge: false,
-        }])
-        .unwrap();
+        let data = [("x".to_string(), Value::from("a".repeat(20)))].into();
+        let write = WriteOp::set(path.parse().unwrap(), data).unwrap();
+        fs.apply(vec![write]).unwrap();
     }
     let set = r#"set("a/3", {x: "b"})"#;
     let limit = memory_needed(set);

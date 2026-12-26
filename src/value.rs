@@ -1,27 +1,36 @@
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::Stmt;
-use crate::domain::accounting::{cost_of, CostLimits, NodeCost, TreeBudget, ValueCost};
+use crate::domain::accounting::Measure;
+use crate::domain::paths::{CollectionGroupId, CollectionPath, DocumentPath, QueryFieldPath};
+pub use crate::domain::query::QueryFilter;
 
-#[derive(Debug, Clone, PartialEq)]
+mod inspect;
+mod shared;
+mod text;
+
+pub(crate) use inspect::LimitedText;
+pub use shared::Shared;
+pub use text::Text;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Value {
     Int(i64),
-    Str(String),
+    Str(Text),
     /// UTF-8 ではないデータも失わず保持するバイナリ値。
     /// `bytes([0, 255])` で生成し、Storage の内容として往返する。
-    Bytes(Vec<u8>),
+    Bytes(Arc<[u8]>),
     Bool(bool),
     Nil,
-    Array(Vec<Value>),
-    Map(BTreeMap<String, Value>),
+    Array(Shared<Vec<Value>>),
+    Map(Shared<BTreeMap<String, Value>>),
     Timestamp(Timestamp),
     ServerTimestamp,
-    ArrayUnion(Vec<Value>),
-    ArrayRemove(Vec<Value>),
+    ArrayUnion(Shared<Vec<Value>>),
+    ArrayRemove(Shared<Vec<Value>>),
     DeleteField,
     Increment(i64),
     /// emulator が読んだ flare 外の型(double / geo_point)の表示専用値。
@@ -38,7 +47,7 @@ pub enum Value {
     DocRef(DocRef),
     CollectionRef(CollectionRef),
     CollectionGroupRef(CollectionGroupRef),
-    QueryRef(Box<QueryRef>),
+    QueryRef(Shared<QueryRef>),
     Func(Arc<UserFunc>),
 }
 
@@ -87,42 +96,42 @@ impl BuiltinModule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Timestamp {
     pub seconds: i64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DocRef {
-    pub path: String,
+    pub path: DocumentPath,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CollectionRef {
-    pub path: String,
+    pub path: CollectionPath,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CollectionGroupRef {
-    pub id: String,
+    pub id: CollectionGroupId,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QueryRef {
     pub source: QuerySource,
     pub filters: Vec<QueryFilter>,
-    pub order_by: Vec<(String, Direction)>,
+    pub order_by: Vec<(QueryFieldPath, Direction)>,
     pub offset: Option<usize>,
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum QuerySource {
-    Collection(String),
-    CollectionGroup(String),
+    Collection(CollectionPath),
+    CollectionGroup(CollectionGroupId),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QueryOp {
     Eq,
     Ne,
@@ -154,7 +163,7 @@ impl QueryOp {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
     Asc,
     Desc,
@@ -175,14 +184,7 @@ impl Direction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct QueryFilter {
-    pub field: String,
-    pub op: QueryOp,
-    pub value: Value,
-}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UserFunc {
     pub params: Arc<[crate::ast::FuncParam]>,
     pub body: Arc<[Stmt]>,
@@ -200,29 +202,6 @@ impl UserFunc {
     }
 }
 
-/// Validate a runtime value without recursively walking its Rust data
-/// structure.  Runtime values can come from a backend, so checking only
-/// parser-generated literals is not sufficient.  The root has depth zero;
-/// nested arrays/maps increase the depth by one.
-pub fn validate_value_depth(value: &Value, max_depth: usize) -> Result<(), Box<dyn Error>> {
-    validate_value_limits(value, Some(max_depth), None).map(|_| ())
-}
-
-/// Reject a value that nests deeper than `max_depth` allows.
-///
-/// The limit is inclusive: a value at exactly `max_depth` is valid, which is
-/// why the caller checks the depth of a child *when the child exists* rather
-/// than predicting it from the parent.
-fn check_value_depth_budget(depth: usize, max_depth: Option<usize>) -> Result<(), Box<dyn Error>> {
-    match max_depth {
-        Some(max) if depth > max => Err(crate::error::BudgetError::new(format!(
-            "value nesting limit exceeded (max {max})"
-        ))
-        .into()),
-        _ => Ok(()),
-    }
-}
-
 /// Total content bytes of a value tree.
 ///
 /// Counts every string and byte sequence the tree holds, at any nesting
@@ -232,7 +211,7 @@ fn check_value_depth_budget(depth: usize, max_depth: Option<usize>) -> Result<()
 /// Container overhead (`Vec` / `BTreeMap` bookkeeping and enum tags),
 /// numbers, booleans, timestamps, and function bodies count zero.
 pub fn value_bytes(value: &Value) -> usize {
-    cost_of(value).bytes
+    Measure::of(value).cost.bytes
 }
 
 /// Total number of nodes in a value tree.
@@ -241,137 +220,7 @@ pub fn value_bytes(value: &Value) -> usize {
 /// one and every array element, map value, and query filter value adds its own
 /// subtree. Each `order_by` entry of a query adds one more.
 pub fn value_nodes(value: &Value) -> usize {
-    cost_of(value).nodes
-}
-
-/// Validate both nesting and total node count of a runtime value in a single
-/// pass and return the observed maximum depth.
-///
-/// The root is depth 0 and counts as one node, so `max_depth = 0` accepts only
-/// a value that has no children (a leaf, an empty array, or an empty map).
-pub fn validate_value_limits(
-    value: &Value,
-    max_depth: Option<usize>,
-    max_nodes: Option<usize>,
-) -> Result<usize, Box<dyn Error>> {
-    validate_value_limits_with_sizes(value, max_depth, max_nodes, None, None)
-}
-
-/// Reject a node whose own string or byte sequence is too long by itself.
-fn check_node_sizes(
-    node: &NodeCost,
-    max_string_bytes: Option<usize>,
-    max_bytes_size: Option<usize>,
-) -> Result<(), Box<dyn Error>> {
-    if let Some(max) = max_string_bytes.filter(|max| node.longest_string > *max) {
-        return Err(crate::error::BudgetError::new(format!(
-            "string size limit exceeded (max {max})"
-        ))
-        .into());
-    }
-    if let Some(max) = max_bytes_size.filter(|max| node.longest_bytes > *max) {
-        return Err(crate::error::BudgetError::new(format!(
-            "bytes size limit exceeded (max {max})"
-        ))
-        .into());
-    }
-    Ok(())
-}
-
-/// Validate a leaf value: it counts as the one root node and its own payload
-/// must fit both the per-value size limits and the aggregate byte budget.
-/// Kept apart from the tree walk so the hot scalar path allocates nothing.
-pub(crate) fn check_leaf_value_limits(
-    value: &Value,
-    limits: CostLimits,
-    max_string_bytes: Option<usize>,
-    max_bytes_size: Option<usize>,
-) -> Result<(), Box<dyn Error>> {
-    let node = NodeCost::of(value);
-    check_node_sizes(&node, max_string_bytes, max_bytes_size)?;
-    TreeBudget::new(limits).charge(node.own)
-}
-
-/// Validate nesting, total node count, and individual string/bytes sizes of a runtime
-/// value in a single bounded pass.
-///
-/// This is the individual-size validator; use
-/// [`validate_value_limits_with_bytes`] to also enforce the aggregate
-/// value-byte budget.
-pub fn validate_value_limits_with_sizes(
-    value: &Value,
-    max_depth: Option<usize>,
-    max_nodes: Option<usize>,
-    max_string_bytes: Option<usize>,
-    max_bytes_size: Option<usize>,
-) -> Result<usize, Box<dyn Error>> {
-    validate_value_limits_with_bytes(
-        value,
-        max_depth,
-        max_nodes,
-        max_string_bytes,
-        max_bytes_size,
-        None,
-    )
-}
-
-/// Validate nesting, total node count, individual string/bytes sizes, and the
-/// aggregate content-byte budget of a runtime value in a single bounded pass.
-///
-/// `max_value_nodes` and `max_value_bytes` count what [`value_nodes`] and
-/// [`value_bytes`] count, and `max_string_bytes` applies to every string
-/// [`value_bytes`] counts except session tokens. Costs accumulate as nodes
-/// are visited, so a value far over the budget is rejected before the walk
-/// completes. The budgets are inclusive: exactly the limit is valid.
-pub fn validate_value_limits_with_bytes(
-    value: &Value,
-    max_depth: Option<usize>,
-    max_nodes: Option<usize>,
-    max_string_bytes: Option<usize>,
-    max_bytes_size: Option<usize>,
-    max_value_bytes: Option<usize>,
-) -> Result<usize, Box<dyn Error>> {
-    let limits = CostLimits {
-        name: "value",
-        nodes: max_nodes,
-        bytes: max_value_bytes,
-    };
-    if !value.is_composite() {
-        check_leaf_value_limits(value, limits, max_string_bytes, max_bytes_size)?;
-        return Ok(0);
-    }
-
-    // A value is counted when it is enqueued, so one that is far wider than
-    // the budget cannot allocate traversal memory proportional to its size.
-    const ENQUEUED: ValueCost = ValueCost { nodes: 1, bytes: 0 };
-    let mut budget = TreeBudget::new(limits);
-    let mut stack = vec![(value, 0usize)];
-    let mut observed_depth = 0usize;
-    budget.charge(ENQUEUED)?;
-
-    while let Some((value, depth)) = stack.pop() {
-        check_value_depth_budget(depth, max_depth)?;
-        observed_depth = observed_depth.max(depth);
-        let node = NodeCost::of(value);
-        check_node_sizes(&node, max_string_bytes, max_bytes_size)?;
-        budget.charge(ValueCost {
-            nodes: node.own.nodes - ENQUEUED.nodes,
-            bytes: node.own.bytes,
-        })?;
-        let Some(children) = value.children() else {
-            continue;
-        };
-        let child_depth = depth.saturating_add(1);
-        for item in children {
-            // Bound each real child as it is enqueued: an empty container at
-            // the limit is valid, so the depth check must not run for children
-            // that do not exist.
-            check_value_depth_budget(child_depth, max_depth)?;
-            budget.charge(ENQUEUED)?;
-            stack.push((item, child_depth));
-        }
-    }
-    Ok(observed_depth)
+    Measure::of(value).cost.nodes
 }
 
 impl Timestamp {
@@ -414,8 +263,32 @@ impl<'a> Iterator for ValueChildren<'a> {
         match self {
             Self::Array(iter) => iter.next(),
             Self::Map(iter) => iter.next(),
-            Self::Filters(iter) => iter.next().map(|filter| &filter.value),
+            Self::Filters(iter) => iter.next().map(QueryFilter::value),
         }
+    }
+}
+
+impl From<&str> for Value {
+    fn from(text: &str) -> Self {
+        Self::Str(text.into())
+    }
+}
+
+impl From<String> for Value {
+    fn from(text: String) -> Self {
+        Self::Str(text.into())
+    }
+}
+
+impl From<Vec<Value>> for Value {
+    fn from(items: Vec<Value>) -> Self {
+        Self::Array(items.into())
+    }
+}
+
+impl From<BTreeMap<String, Value>> for Value {
+    fn from(map: BTreeMap<String, Value>) -> Self {
+        Self::Map(map.into())
     }
 }
 
@@ -424,19 +297,23 @@ impl Value {
         !matches!(self, Value::Bool(false) | Value::Nil)
     }
 
-    /// Direct children of a composite value, or `None` for a leaf.
+    /// The direct children of a container and the place its measure is kept, or
+    /// `None` for a value without children.
     ///
     /// This is the single source of truth for the variants that hold other
-    /// values: the budget validator and every budget walk descend through
-    /// this iterator. What a node holds besides its children is counted by
-    /// [`NodeCost::of`]. A function body is an AST the parser already bounded.
-    pub(crate) fn children(&self) -> Option<ValueChildren<'_>> {
+    /// values: every budget descends through it. What a node holds besides its
+    /// children is counted by [`Measure::of_node`]. A function body is an AST
+    /// the parser already bounded.
+    pub(crate) fn container(&self) -> Option<(ValueChildren<'_>, &OnceLock<Measure>)> {
         match self {
             Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
-                Some(ValueChildren::Array(items.iter()))
+                Some((ValueChildren::Array(items.iter()), items.measure()))
             }
-            Value::Map(map) => Some(ValueChildren::Map(map.values())),
-            Value::QueryRef(query) => Some(ValueChildren::Filters(query.filters.iter())),
+            Value::Map(map) => Some((ValueChildren::Map(map.values()), map.measure())),
+            Value::QueryRef(query) => Some((
+                ValueChildren::Filters(query.filters.iter()),
+                query.measure(),
+            )),
             Value::Int(_)
             | Value::Str(_)
             | Value::Bytes(_)
@@ -455,12 +332,6 @@ impl Value {
             | Value::CollectionGroupRef(_)
             | Value::Func(_) => None,
         }
-    }
-
-    /// Whether this value is a container whose children count against the
-    /// value budgets.
-    pub fn is_composite(&self) -> bool {
-        self.children().is_some()
     }
 
     /// クエリ `order_by` 用の全順序。同型は自然順(Int 数値順 / Str 辞書順 /
@@ -549,121 +420,6 @@ impl CollectionGroupRef {
     }
 }
 
-/// Default nesting depth ceiling for [`Value::inspect`].
-///
-/// Compound values deeper than this limit are truncated with `[...]` or `{...}`
-/// to prevent unbounded memory growth and stack exhaustion during formatting.
-pub const DEFAULT_MAX_INSPECT_DEPTH: usize = 64;
-
-enum InspectAction<'a> {
-    Value(&'a Value, usize),
-    OwnedValue(Box<Value>, usize),
-    Str(&'static str),
-    String(String),
-    EscapedStr(&'a str),
-    OwnedEscapedStr(String),
-}
-
-fn format_leaf_value(val: &Value, out: &mut String, max_bytes: usize) -> Result<bool, usize> {
-    use std::fmt::Write;
-    match val {
-        Value::Int(i) => {
-            let _ = write!(out, "{i}");
-            check_inspect_budget(out, max_bytes)?;
-            Ok(true)
-        }
-        Value::Str(s) => {
-            write_inspect_str(out, s, max_bytes)?;
-            Ok(true)
-        }
-        Value::Bool(b) => {
-            push_str_checked(out, if *b { "true" } else { "false" }, max_bytes)?;
-            Ok(true)
-        }
-        Value::Nil => {
-            push_str_checked(out, "nil", max_bytes)?;
-            Ok(true)
-        }
-        Value::Timestamp(ts) => {
-            let _ = write!(out, "Timestamp({})", ts.seconds);
-            check_inspect_budget(out, max_bytes)?;
-            Ok(true)
-        }
-        Value::Bytes(b) => {
-            write_inspect_bytes(out, b, max_bytes)?;
-            Ok(true)
-        }
-        Value::ServerTimestamp => {
-            push_str_checked(out, "ServerTimestamp", max_bytes)?;
-            Ok(true)
-        }
-        Value::DeleteField => {
-            push_str_checked(out, "DeleteField", max_bytes)?;
-            Ok(true)
-        }
-        Value::Increment(n) => {
-            let _ = write!(out, "Increment({n})");
-            check_inspect_budget(out, max_bytes)?;
-            Ok(true)
-        }
-        Value::Opaque(s) => {
-            push_str_checked(out, s, max_bytes)?;
-            Ok(true)
-        }
-        Value::RedactedToken(name) => {
-            let _ = write!(out, "<redacted:{name}>");
-            check_inspect_budget(out, max_bytes)?;
-            Ok(true)
-        }
-        Value::Module(module) => {
-            push_str_checked(out, module.name(), max_bytes)?;
-            Ok(true)
-        }
-        Value::DocRef(d) => {
-            push_str_checked(out, "#<DocRef path=", max_bytes)?;
-            write_inspect_str(out, &d.path, max_bytes)?;
-            push_str_checked(out, ">", max_bytes)?;
-            Ok(true)
-        }
-        Value::CollectionRef(c) => {
-            push_str_checked(out, "#<CollectionRef path=", max_bytes)?;
-            write_inspect_str(out, &c.path, max_bytes)?;
-            push_str_checked(out, ">", max_bytes)?;
-            Ok(true)
-        }
-        Value::CollectionGroupRef(cg) => {
-            push_str_checked(out, "#<CollectionGroupRef id=", max_bytes)?;
-            write_inspect_str(out, &cg.id, max_bytes)?;
-            push_str_checked(out, ">", max_bytes)?;
-            Ok(true)
-        }
-        Value::QueryRef(_) => {
-            push_str_checked(out, "#<QueryRef>", max_bytes)?;
-            Ok(true)
-        }
-        Value::Func(_) => {
-            push_str_checked(out, "<func>", max_bytes)?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
-}
-
-#[inline]
-fn check_inspect_budget(out: &str, max_bytes: usize) -> Result<(), usize> {
-    if out.len() > max_bytes {
-        Err(max_bytes)
-    } else {
-        Ok(())
-    }
-}
-
-#[inline]
-fn push_str_checked(out: &mut String, piece: &str, max_bytes: usize) -> Result<(), usize> {
-    out.push_str(piece);
-    check_inspect_budget(out, max_bytes)
-}
-
 impl Value {
     /// Flare の型名を返す。`type_of(v)` および `v.type_of()` に使う。
     pub fn type_name(&self) -> &'static str {
@@ -692,231 +448,6 @@ impl Value {
             Self::Func(_) => "Function",
         }
     }
-
-    /// Ruby の `inspect` 風の開発者向け表現。`fl` の最終結果・複合値の
-    /// `to_s` に使う。Str はダブルクォート付き、それ以外は素直な文字列表現。
-    ///
-    /// 再帰呼び出しではなく明示的なヒープスタックで走査するため、
-    /// ネイティブスタックを消費せず、実行時設定された深いネスト値も切り捨てずに
-    /// 安全にフォーマットできます。深さ制限を設けて省略表示したい場合は
-    /// [`Value::inspect_with_depth`] を使用してください。
-    pub fn inspect(&self) -> String {
-        self.inspect_with_depth(usize::MAX)
-    }
-
-    /// `inspect` with a configurable nesting depth limit.
-    ///
-    /// Compound values (Array, Map, ArrayUnion, ArrayRemove) that reach `max_depth`
-    /// truncate their contents to `[...]` or `{...}`. The traversal is iterative
-    /// on the heap to prevent stack overflow even on deeply nested values.
-    pub fn inspect_with_depth(&self, max_depth: usize) -> String {
-        self.inspect_bounded(max_depth, usize::MAX)
-            .expect("inspect with usize::MAX budget cannot overflow")
-    }
-
-    /// `inspect` that stops as soon as the output exceeds `max_bytes`.
-    ///
-    /// Callers in the CLI/REPL result display and in `to_s` / `inspect` /
-    /// `"#{}"` / `raise` / `Array#join` use this to turn a
-    /// `string size limit exceeded` into a budget error before the full
-    /// inflated representation is materialized.
-    pub fn inspect_bounded(&self, max_depth: usize, max_bytes: usize) -> Result<String, usize> {
-        let mut out = String::new();
-        let mut stack = vec![InspectAction::Value(self, 0)];
-        inspect_loop(&mut out, &mut stack, max_depth, max_bytes)?;
-        Ok(out)
-    }
-}
-
-fn inspect_loop(
-    out: &mut String,
-    stack: &mut Vec<InspectAction<'_>>,
-    max_depth: usize,
-    max_bytes: usize,
-) -> Result<(), usize> {
-    while let Some(action) = stack.pop() {
-        match action {
-            InspectAction::Str(s) => push_str_checked(out, s, max_bytes)?,
-            InspectAction::String(s) => push_str_checked(out, &s, max_bytes)?,
-            InspectAction::EscapedStr(s) => write_inspect_str(out, s, max_bytes)?,
-            InspectAction::OwnedEscapedStr(s) => write_inspect_str(out, &s, max_bytes)?,
-            InspectAction::Value(val, depth) => {
-                if format_leaf_value(val, out, max_bytes)? {
-                    continue;
-                }
-                match val {
-                    Value::Array(items) => {
-                        if items.is_empty() {
-                            push_str_checked(out, "[]", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "[...]", max_bytes)?;
-                        } else {
-                            push_str_checked(out, "[", max_bytes)?;
-                            stack.push(InspectAction::Str("]"));
-                            for (i, item) in items.iter().enumerate().rev() {
-                                if i + 1 < items.len() {
-                                    stack.push(InspectAction::Str(", "));
-                                }
-                                stack.push(InspectAction::Value(item, depth + 1));
-                            }
-                        }
-                    }
-                    Value::Map(m) => {
-                        if m.is_empty() {
-                            push_str_checked(out, "{}", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "{...}", max_bytes)?;
-                        } else {
-                            push_str_checked(out, "{", max_bytes)?;
-                            stack.push(InspectAction::Str("}"));
-                            for (i, (k, v)) in m.iter().enumerate().rev() {
-                                if i + 1 < m.len() {
-                                    stack.push(InspectAction::Str(", "));
-                                }
-                                stack.push(InspectAction::Value(v, depth + 1));
-                                stack.push(InspectAction::Str(" => "));
-                                stack.push(InspectAction::EscapedStr(k));
-                            }
-                        }
-                    }
-                    Value::ArrayUnion(items) => {
-                        if items.is_empty() {
-                            push_str_checked(out, "ArrayUnion([])", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "ArrayUnion([...])", max_bytes)?;
-                        } else {
-                            push_str_checked(out, "ArrayUnion([", max_bytes)?;
-                            stack.push(InspectAction::Str("])"));
-                            for (i, item) in items.iter().enumerate().rev() {
-                                if i + 1 < items.len() {
-                                    stack.push(InspectAction::Str(", "));
-                                }
-                                stack.push(InspectAction::Value(item, depth + 1));
-                            }
-                        }
-                    }
-                    Value::ArrayRemove(items) => {
-                        if items.is_empty() {
-                            push_str_checked(out, "ArrayRemove([])", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "ArrayRemove([...])", max_bytes)?;
-                        } else {
-                            push_str_checked(out, "ArrayRemove([", max_bytes)?;
-                            stack.push(InspectAction::Str("])"));
-                            for (i, item) in items.iter().enumerate().rev() {
-                                if i + 1 < items.len() {
-                                    stack.push(InspectAction::Str(", "));
-                                }
-                                stack.push(InspectAction::Value(item, depth + 1));
-                            }
-                        }
-                    }
-                    Value::AuthSession(session) => {
-                        push_str_checked(out, "AuthSession(user=", max_bytes)?;
-                        stack.push(InspectAction::String(format!(
-                            ", id_token=<redacted>, refresh_token=<redacted>, expires_at={})",
-                            session.expires_at
-                        )));
-                        stack.push(InspectAction::OwnedValue(
-                            Box::new(session.user.to_value()),
-                            depth + 1,
-                        ));
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            InspectAction::OwnedValue(val, depth) => {
-                if format_leaf_value(&val, out, max_bytes)? {
-                    continue;
-                }
-                match *val {
-                    Value::Array(items) => {
-                        if items.is_empty() {
-                            push_str_checked(out, "[]", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "[...]", max_bytes)?;
-                        } else {
-                            push_str_checked(out, "[", max_bytes)?;
-                            stack.push(InspectAction::Str("]"));
-                            let len = items.len();
-                            for (i, item) in items.into_iter().enumerate().rev() {
-                                if i + 1 < len {
-                                    stack.push(InspectAction::Str(", "));
-                                }
-                                stack.push(InspectAction::OwnedValue(Box::new(item), depth + 1));
-                            }
-                        }
-                    }
-                    Value::Map(m) => {
-                        if m.is_empty() {
-                            push_str_checked(out, "{}", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "{...}", max_bytes)?;
-                        } else {
-                            push_str_checked(out, "{", max_bytes)?;
-                            stack.push(InspectAction::Str("}"));
-                            let len = m.len();
-                            for (i, (k, v)) in m.into_iter().enumerate().rev() {
-                                if i + 1 < len {
-                                    stack.push(InspectAction::Str(", "));
-                                }
-                                stack.push(InspectAction::OwnedValue(Box::new(v), depth + 1));
-                                stack.push(InspectAction::Str(" => "));
-                                stack.push(InspectAction::OwnedEscapedStr(k));
-                            }
-                        }
-                    }
-                    Value::ArrayUnion(items) => {
-                        if items.is_empty() {
-                            push_str_checked(out, "ArrayUnion([])", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "ArrayUnion([...])", max_bytes)?;
-                        } else {
-                            push_str_checked(out, "ArrayUnion([", max_bytes)?;
-                            stack.push(InspectAction::Str("])"));
-                            let len = items.len();
-                            for (i, item) in items.into_iter().enumerate().rev() {
-                                if i + 1 < len {
-                                    stack.push(InspectAction::Str(", "));
-                                }
-                                stack.push(InspectAction::OwnedValue(Box::new(item), depth + 1));
-                            }
-                        }
-                    }
-                    Value::ArrayRemove(items) => {
-                        if items.is_empty() {
-                            push_str_checked(out, "ArrayRemove([])", max_bytes)?;
-                        } else if depth >= max_depth {
-                            push_str_checked(out, "ArrayRemove([...])", max_bytes)?;
-                        } else {
-                            push_str_checked(out, "ArrayRemove([", max_bytes)?;
-                            stack.push(InspectAction::Str("])"));
-                            let len = items.len();
-                            for (i, item) in items.into_iter().enumerate().rev() {
-                                if i + 1 < len {
-                                    stack.push(InspectAction::Str(", "));
-                                }
-                                stack.push(InspectAction::OwnedValue(Box::new(item), depth + 1));
-                            }
-                        }
-                    }
-                    Value::AuthSession(session) => {
-                        push_str_checked(out, "AuthSession(user=", max_bytes)?;
-                        stack.push(InspectAction::String(format!(
-                            ", id_token=<redacted>, refresh_token=<redacted>, expires_at={})",
-                            session.expires_at
-                        )));
-                        stack.push(InspectAction::OwnedValue(
-                            Box::new(session.user.to_value()),
-                            depth + 1,
-                        ));
-                    }
-                    _ => unreachable!(),
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Drop a `Value` iteratively using an explicit heap stack, avoiding native stack
@@ -924,119 +455,23 @@ fn inspect_loop(
 pub fn drop_value_iteratively(value: Value) {
     let mut stack = vec![value];
     while let Some(val) = stack.pop() {
+        // Content that something else still owns does not end here.
         match val {
-            Value::Array(mut items) => {
-                while let Some(child) = items.pop() {
-                    stack.push(child);
-                }
+            Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
+                stack.extend(items.try_into_inner().into_iter().flatten());
             }
-            Value::Map(mut m) => {
-                while let Some((_, child)) = m.pop_first() {
-                    stack.push(child);
-                }
+            Value::Map(map) => {
+                stack.extend(
+                    map.try_into_inner()
+                        .into_iter()
+                        .flat_map(BTreeMap::into_values),
+                );
             }
-            Value::ArrayUnion(mut items) | Value::ArrayRemove(mut items) => {
-                while let Some(child) = items.pop() {
-                    stack.push(child);
-                }
-            }
-            Value::QueryRef(mut q) => {
-                for filter in std::mem::take(&mut q.filters) {
-                    stack.push(filter.value);
-                }
+            Value::QueryRef(query) => {
+                let filters = query.try_into_inner().map(|query| query.filters);
+                stack.extend(filters.into_iter().flatten().map(QueryFilter::into_value));
             }
             _ => {}
-        }
-    }
-}
-
-const BYTES_INSPECT_LIMIT: usize = 32;
-
-fn write_inspect_bytes(out: &mut String, bytes: &[u8], max_bytes: usize) -> Result<(), usize> {
-    use std::fmt::Write;
-    let shown = bytes.len().min(BYTES_INSPECT_LIMIT);
-    out.push_str("Bytes(");
-    check_inspect_budget(out, max_bytes)?;
-    for byte in &bytes[..shown] {
-        let _ = write!(out, "{byte:02x}");
-        check_inspect_budget(out, max_bytes)?;
-    }
-    let omitted = bytes.len() - shown;
-    if omitted > 0 {
-        let _ = write!(out, ", {omitted} more bytes");
-        check_inspect_budget(out, max_bytes)?;
-    }
-    out.push(')');
-    check_inspect_budget(out, max_bytes)
-}
-
-fn write_inspect_str(out: &mut String, s: &str, max_bytes: usize) -> Result<(), usize> {
-    use std::fmt::Write;
-    out.push('"');
-    check_inspect_budget(out, max_bytes)?;
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '#' if chars.peek() == Some(&'{') => out.push_str("\\#"),
-            other if other.is_control() => {
-                let _ = write!(out, "\\u{{{:04x}}}", other as u32);
-            }
-            other => out.push(other),
-        }
-        check_inspect_budget(out, max_bytes)?;
-    }
-    out.push('"');
-    check_inspect_budget(out, max_bytes)
-}
-
-impl fmt::Display for Value {
-    /// Ruby の `to_s` 風: Str は素で出し、それ以外は `inspect` と同じ。
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Value::Str(s) => write!(f, "{s}"),
-            other => write!(f, "{}", other.inspect()),
-        }
-    }
-}
-
-impl Value {
-    /// `Display`-style conversion that stops once the output exceeds
-    /// `max_bytes`. Used by `to_s` / `"#{}"` / `raise` / `Array#join` so an
-    /// oversized value never allocates its full inflated representation.
-    pub fn display_bounded(&self, max_bytes: usize) -> Result<String, usize> {
-        match self {
-            Value::Str(s) if s.len() > max_bytes => Err(max_bytes),
-            Value::Str(s) => Ok(s.clone()),
-            other => other.inspect_bounded(usize::MAX, max_bytes),
-        }
-    }
-
-    /// Append `display_bounded` output to `out`, propagating the budget.
-    pub fn write_display_bounded(&self, out: &mut String, max_bytes: usize) -> Result<(), usize> {
-        match self {
-            Value::Str(s) => {
-                if out.len().saturating_add(s.len()) > max_bytes {
-                    return Err(max_bytes);
-                }
-                out.push_str(s);
-                Ok(())
-            }
-            other => {
-                let remaining = max_bytes.saturating_sub(out.len());
-                let s = other
-                    .inspect_bounded(usize::MAX, remaining)
-                    .map_err(|_| max_bytes)?;
-                if out.len().saturating_add(s.len()) > max_bytes {
-                    return Err(max_bytes);
-                }
-                out.push_str(&s);
-                Ok(())
-            }
         }
     }
 }
@@ -1047,56 +482,22 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn inspect_truncates_at_max_depth() {
-        let nested_array =
-            Value::Array(vec![Value::Array(vec![Value::Array(vec![Value::Int(1)])])]);
-        assert_eq!(nested_array.inspect_with_depth(2), "[[[...]]]");
-        assert_eq!(nested_array.inspect_with_depth(1), "[[...]]");
-        assert_eq!(nested_array.inspect_with_depth(0), "[...]");
-        assert_eq!(nested_array.inspect_with_depth(3), "[[[1]]]");
-
-        let mut inner_map = BTreeMap::new();
-        inner_map.insert("b".to_string(), Value::Int(2));
-        let mut outer_map = BTreeMap::new();
-        outer_map.insert("a".to_string(), Value::Map(inner_map));
-        let map_val = Value::Map(outer_map);
-        assert_eq!(map_val.inspect_with_depth(1), "{\"a\" => {...}}");
-        assert_eq!(map_val.inspect_with_depth(2), "{\"a\" => {\"b\" => 2}}");
-
-        let union_val = Value::ArrayUnion(vec![Value::Array(vec![Value::Int(1)])]);
-        assert_eq!(union_val.inspect_with_depth(1), "ArrayUnion([[...]])");
-
-        let remove_val = Value::ArrayRemove(vec![Value::Array(vec![Value::Int(1)])]);
-        assert_eq!(remove_val.inspect_with_depth(1), "ArrayRemove([[...]])");
+    fn debug_output_shows_the_content_of_a_container() {
+        let map = BTreeMap::from([("a".to_string(), Value::Int(1))]);
+        let value = Value::from(vec![Value::from(map), Value::from("b")]);
+        assert_eq!(
+            format!("{value:?}"),
+            r#"Array([Map({"a": Int(1)}), Str("b")])"#
+        );
     }
 
     #[test]
-    fn inspect_empty_containers_are_not_truncated() {
-        let empty_arr = Value::Array(vec![Value::Array(vec![])]);
-        assert_eq!(empty_arr.inspect_with_depth(1), "[[]]");
-
-        let mut outer_map = BTreeMap::new();
-        outer_map.insert("a".to_string(), Value::Map(BTreeMap::new()));
-        let empty_map = Value::Map(outer_map);
-        assert_eq!(empty_map.inspect_with_depth(1), "{\"a\" => {}}");
-    }
-
-    #[test]
-    fn inspect_does_not_truncate_accepted_values_beyond_default_depth() {
-        // A value 70 levels deep (allowed when runtime limit is configured higher or unlimited)
-        // should not be truncated by inspect(), keeping full-output behavior.
-        let mut val = Value::Int(1);
-        for _ in 0..70 {
-            val = Value::Array(vec![val]);
-        }
-        let inspected = val.inspect();
-        assert!(!inspected.contains("[...]"));
-        assert!(inspected.contains("1"));
-        assert_eq!(inspected.len(), 141); // 70 * '[' + '1' + 70 * ']'
-
-        // But inspect_with_depth can still truncate when explicitly requested.
-        let truncated = val.inspect_with_depth(DEFAULT_MAX_INSPECT_DEPTH);
-        assert!(truncated.contains("[...]"));
+    fn the_hash_of_a_container_depends_on_its_content() {
+        use std::hash::{BuildHasher, RandomState};
+        let state = RandomState::new();
+        let hash = |item| state.hash_one(Value::from(vec![Value::Int(item)]));
+        assert_eq!(hash(1), hash(1));
+        assert_ne!(hash(1), hash(2));
     }
 
     #[test]
@@ -1105,47 +506,37 @@ mod tests {
         // overflow the native thread stack if inspect() or drop were recursive.
         let mut deep_array = Value::Int(42);
         for _ in 0..10_000 {
-            deep_array = Value::Array(vec![deep_array]);
+            deep_array = Value::from(vec![deep_array]);
         }
 
-        let inspected = deep_array.inspect();
-        assert!(inspected.starts_with("[[[[[[["));
-        assert!(inspected.ends_with("]]]]]]]"));
-        assert!(inspected.contains("42"));
-        assert!(!inspected.contains("[...]"));
-
-        let truncated = deep_array.inspect_with_depth(DEFAULT_MAX_INSPECT_DEPTH);
-        assert!(truncated.contains("[...]"));
-
+        let brackets = |bracket: &str| bracket.repeat(10_000);
+        assert_eq!(
+            deep_array.inspect(),
+            format!("{}42{}", brackets("["), brackets("]"))
+        );
         drop_value_iteratively(deep_array);
 
         let mut deep_map = Value::Int(100);
         for i in 0..10_000 {
             let mut m = BTreeMap::new();
             m.insert(format!("k{i}"), deep_map);
-            deep_map = Value::Map(m);
+            deep_map = Value::from(m);
         }
 
-        let map_inspected = deep_map.inspect();
-        assert!(map_inspected.contains("100"));
-        assert!(!map_inspected.contains("{...}"));
-
-        let truncated_map = deep_map.inspect_with_depth(DEFAULT_MAX_INSPECT_DEPTH);
-        assert!(truncated_map.contains("{...}"));
-
+        assert!(deep_map
+            .inspect()
+            .ends_with(&format!("100{}", brackets("}"))));
         drop_value_iteratively(deep_map);
 
         let mut deep_in_query = Value::Int(1);
         for _ in 0..10_000 {
-            deep_in_query = Value::Array(vec![deep_in_query]);
+            deep_in_query = Value::from(vec![deep_in_query]);
         }
-        let query_val = Value::QueryRef(Box::new(QueryRef {
-            source: QuerySource::Collection("users".into()),
-            filters: vec![QueryFilter {
-                field: "tags".into(),
-                op: QueryOp::In,
-                value: deep_in_query,
-            }],
+        let query_val = Value::QueryRef(Shared::from(QueryRef {
+            source: QuerySource::Collection("users".parse().unwrap()),
+            filters: vec![
+                QueryFilter::new("tags".parse().unwrap(), QueryOp::In, deep_in_query).unwrap(),
+            ],
             order_by: vec![],
             offset: None,
             limit: None,

@@ -1,45 +1,31 @@
 //! Firebase Storage emulator adapter.
 //!
-//! The Firebase Storage REST emulator API is small enough for the MVP to use
-//! a synchronous, dependency-free HTTP/1.1 transport. `StorageTransport` is a
-//! seam for deterministic fake-transport tests; production/authenticated
-//! Storage is intentionally not wired here.
+//! The Firebase Storage REST emulator API is small enough for a synchronous,
+//! dependency-free HTTP/1.1 transport. `StorageTransport` is a seam for
+//! deterministic fake-transport tests; production/authenticated Storage is
+//! intentionally not wired here.
+
+mod http;
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::fmt::Display;
+use std::time::Duration;
 
-/// Upper bound for establishing the emulator TCP connection. An unreachable
-/// or blackholed host must fail fast instead of stalling startup for the
-/// operating system's multi-minute TCP timeout.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+use serde_json::{Map, Value as JsonValue};
 
+use super::{validate_content_type, Storage, StorageError, StorageErrorKind, StorageMetadata};
+use crate::domain::paths::StorageObjectPath;
+use crate::error::BudgetError;
 use crate::limits::DEFAULT_MAX_BYTES_SIZE;
 
-/// Default maximum allowed object-body size for storage emulator responses (50 MiB).
-pub const DEFAULT_MAX_STORAGE_BODY_BYTES: usize = DEFAULT_MAX_BYTES_SIZE;
+pub use http::HttpStorageTransport;
 
-/// Maximum allowed JSON metadata response size. Kept separate from the object
-/// body budget so a tight `--max-bytes-size` does not reject a normal upload
-/// or metadata reply.
-pub const DEFAULT_MAX_STORAGE_METADATA_BYTES: usize = 1024 * 1024;
+/// The longest reply that is not an object. A tight `--max-bytes-size` must not
+/// reject the metadata of an upload.
+const MAX_METADATA_BYTES: usize = 1024 * 1024;
 
-/// Additional byte allowance for HTTP status line and response headers (64 KiB).
-pub const STORAGE_HEADER_ALLOWANCE_BYTES: usize = 64 * 1024;
-
-/// Default maximum allowed total raw response size (headers + body).
-pub const DEFAULT_MAX_STORAGE_RESPONSE_BYTES: usize =
-    DEFAULT_MAX_STORAGE_BODY_BYTES + STORAGE_HEADER_ALLOWANCE_BYTES;
-
-fn transport_body_limit(max_object_bytes: Option<usize>) -> Option<usize> {
-    max_object_bytes.map(|max| max.max(DEFAULT_MAX_STORAGE_METADATA_BYTES))
-}
-
-use serde_json::Value as JsonValue;
-
-use super::{validate_content_type, validate_storage_path, Storage, StorageError, StorageMetadata};
+const MAX_ERROR_DETAIL_BYTES: usize = 200;
 
 /// A request made by [`StorageEmulator`]. Paths are already URL escaped and
 /// do not include the emulator host.
@@ -49,6 +35,9 @@ pub struct StorageRequest {
     pub target: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// The longest response body the sender accepts. `HttpStorageTransport`
+    /// stops receiving as soon as it is exceeded.
+    pub response_body_limit: Option<usize>,
 }
 
 impl StorageRequest {
@@ -58,14 +47,12 @@ impl StorageRequest {
             target: target.into(),
             headers: vec![],
             body,
+            response_body_limit: None,
         }
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
+        header(&self.headers, name)
     }
 }
 
@@ -88,11 +75,14 @@ impl StorageResponse {
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
+        header(&self.headers, name)
     }
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let mut headers = headers.iter();
+    let (_, value) = headers.find(|(key, _)| key.eq_ignore_ascii_case(name))?;
+    Some(value)
 }
 
 /// Synchronous transport seam. A fake can implement this without opening a
@@ -100,267 +90,12 @@ impl StorageResponse {
 pub trait StorageTransport {
     fn send(&self, request: &StorageRequest) -> Result<StorageResponse, Box<dyn Error>>;
     fn set_timeout(&mut self, _timeout: Option<Duration>) {}
-    fn set_limits(&mut self, _max_body_bytes: Option<usize>, _header_allowance: usize) {}
-}
-
-/// Minimal HTTP transport for `FIREBASE_STORAGE_EMULATOR_HOST` (which is an
-/// HTTP endpoint, normally `127.0.0.1:9199`).
-#[derive(Debug)]
-pub struct HttpStorageTransport {
-    address: String,
-    host_header: String,
-    timeout: Option<Duration>,
-    max_body_bytes: Option<usize>,
-    max_response_bytes: Option<usize>,
-}
-
-impl HttpStorageTransport {
-    pub fn new(host: impl AsRef<str>) -> Result<Self, StorageError> {
-        let raw = host.as_ref().trim();
-        if raw.is_empty() || raw.chars().any(|c| c.is_control()) {
-            return Err(StorageError::backend(
-                "storage emulator host must not be empty",
-            ));
-        }
-        let without_scheme = if let Some(rest) = raw.strip_prefix("http://") {
-            rest
-        } else if raw.starts_with("https://") {
-            return Err(StorageError::backend(
-                "storage emulator host must use http:// (TLS is not supported by the local emulator transport)",
-            ));
-        } else {
-            raw
-        };
-        let without_path = without_scheme.trim_end_matches('/');
-        if without_path.is_empty() || without_path.contains('/') {
-            return Err(StorageError::backend(format!(
-                "invalid storage emulator host: {raw} (expected host:port)"
-            )));
-        }
-        crate::services::validate_emulator_host(without_path)
-            .map_err(|e| StorageError::backend(format!("storage emulator host is invalid: {e}")))?;
-        // `TcpStream::connect` accepts the familiar host:port spelling,
-        // including bracketed IPv6 addresses.
-        Ok(Self {
-            address: without_path.to_string(),
-            host_header: without_path.to_string(),
-            timeout: Some(Duration::from_secs(30)),
-            max_body_bytes: Some(DEFAULT_MAX_STORAGE_BODY_BYTES),
-            max_response_bytes: Some(DEFAULT_MAX_STORAGE_RESPONSE_BYTES),
-        })
-    }
-
-    pub fn with_limits(
-        mut self,
-        max_body_bytes: impl Into<Option<usize>>,
-        header_allowance: usize,
-    ) -> Self {
-        self.set_limits(max_body_bytes, header_allowance);
-        self
-    }
-
-    pub fn set_limits(
-        &mut self,
-        max_body_bytes: impl Into<Option<usize>>,
-        header_allowance: usize,
-    ) {
-        let max_body_bytes = max_body_bytes.into();
-        self.max_body_bytes = max_body_bytes;
-        self.max_response_bytes = max_body_bytes.map(|max| max.saturating_add(header_allowance));
-    }
-
-    pub fn max_body_bytes(&self) -> Option<usize> {
-        self.max_body_bytes
-    }
-
-    pub fn max_response_bytes(&self) -> Option<usize> {
-        self.max_response_bytes
-    }
-
-    pub fn address(&self) -> &str {
-        &self.address
-    }
-
-    /// Verify that the configured emulator endpoint accepts TCP connections.
-    /// The actual HTTP request is still deferred until a CRUD operation.
-    pub fn probe(&self) -> Result<(), StorageError> {
-        self.connect().map(|_| ()).map_err(|e| {
-            StorageError::backend(format!(
-                "storage emulator connection failed for {}: {e}",
-                self.address
-            ))
-        })
-    }
-
-    fn connect(&self) -> Result<TcpStream, std::io::Error> {
-        self.connect_with_deadline(Some(Instant::now() + CONNECT_TIMEOUT))
-    }
-
-    fn connect_with_deadline(
-        &self,
-        deadline: Option<Instant>,
-    ) -> Result<TcpStream, std::io::Error> {
-        let mut last_err = std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("storage emulator host did not resolve: {}", self.address),
-        );
-        for addr in self.address.to_socket_addrs()? {
-            let timeout = deadline
-                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or(CONNECT_TIMEOUT);
-            if timeout.is_zero() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "operation deadline elapsed",
-                ));
-            }
-            match TcpStream::connect_timeout(&addr, timeout.min(CONNECT_TIMEOUT)) {
-                Ok(stream) => return Ok(stream),
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
-    }
-
-    fn send_http(&self, request: &StorageRequest) -> Result<StorageResponse, StorageError> {
-        let deadline = self
-            .timeout
-            .and_then(|timeout| Instant::now().checked_add(timeout));
-        let mut stream = self.connect_with_deadline(deadline).map_err(|e| {
-            StorageError::backend(format!(
-                "storage emulator connection failed for {}: {e}",
-                self.address
-            ))
-        })?;
-        let mut wire = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-            request.method, request.target, self.host_header
-        );
-        for (name, value) in &request.headers {
-            if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("connection") {
-                continue;
-            }
-            wire.push_str(name);
-            wire.push_str(": ");
-            wire.push_str(value);
-            wire.push_str("\r\n");
-        }
-        if !request
-            .headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        {
-            wire.push_str("Content-Length: ");
-            wire.push_str(&request.body.len().to_string());
-            wire.push_str("\r\n");
-        }
-        wire.push_str("\r\n");
-        write_with_deadline(&mut stream, wire.as_bytes(), deadline)?;
-        write_with_deadline(&mut stream, &request.body, deadline)?;
-
-        let mut recv = HttpResponseRecv::new(self.max_body_bytes);
-        let mut buffer = [0_u8; 8192];
-        loop {
-            set_remaining_timeout(&stream, deadline, true)?;
-            let read = stream.read(&mut buffer).map_err(|e| {
-                if is_timeout_error(&e) {
-                    StorageError::backend("storage emulator operation timed out")
-                } else {
-                    StorageError::backend(format!("storage emulator response read failed: {e}"))
-                }
-            })?;
-            if read == 0 {
-                break;
-            }
-            // Framed bodies can finish before the peer closes the socket.
-            if recv.push(&buffer[..read], self.max_response_bytes)? {
-                break;
-            }
-        }
-        // Framed bodies (Content-Length / chunked) require their end marker.
-        // Connection-delimited bodies complete on EOF with complete == false.
-        recv.ensure_head()?;
-        let framed = match recv.head.as_ref().map(|head| head.framing) {
-            Some(BodyFraming::UntilClose) | None => false,
-            Some(_) => true,
-        };
-        let complete = recv.body_is_complete()?;
-        if framed && !complete {
-            return Err(StorageError::backend(
-                "storage emulator response body incomplete",
-            ));
-        }
-        Ok(recv.into_response()?.0)
-    }
-}
-
-fn set_remaining_timeout(
-    stream: &TcpStream,
-    deadline: Option<Instant>,
-    read: bool,
-) -> Result<(), StorageError> {
-    let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-    if timeout.is_some_and(|timeout| timeout.is_zero()) {
-        return Err(StorageError::backend(
-            "storage emulator operation timed out",
-        ));
-    }
-    let result = if read {
-        stream.set_read_timeout(timeout)
-    } else {
-        stream.set_write_timeout(timeout)
-    };
-    result.map_err(|error| {
-        StorageError::backend(format!("storage emulator timeout setup failed: {error}"))
-    })
-}
-
-fn is_timeout_error(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-    )
-}
-
-fn write_with_deadline(
-    stream: &mut TcpStream,
-    mut bytes: &[u8],
-    deadline: Option<Instant>,
-) -> Result<(), StorageError> {
-    while !bytes.is_empty() {
-        set_remaining_timeout(stream, deadline, false)?;
-        let written = stream.write(bytes).map_err(|error| {
-            StorageError::backend(format!("storage emulator request failed: {error}"))
-        })?;
-        if written == 0 {
-            return Err(StorageError::backend(
-                "storage emulator request failed: write returned zero",
-            ));
-        }
-        bytes = &bytes[written..];
-    }
-    Ok(())
-}
-
-impl StorageTransport for HttpStorageTransport {
-    fn send(&self, request: &StorageRequest) -> Result<StorageResponse, Box<dyn Error>> {
-        self.send_http(request).map_err(Into::into)
-    }
-
-    fn set_timeout(&mut self, timeout: Option<Duration>) {
-        self.timeout = timeout;
-    }
-
-    fn set_limits(&mut self, max_body_bytes: Option<usize>, header_allowance: usize) {
-        HttpStorageTransport::set_limits(self, max_body_bytes, header_allowance);
-    }
 }
 
 /// Storage emulator backend. `T` is replaceable to make the REST contract
 /// testable without requiring Firebase CLI in every unit-test environment.
 pub struct StorageEmulator<T = HttpStorageTransport> {
     transport: T,
-    project_id: String,
     bucket: String,
     auth_token: Option<String>,
     max_bytes_size: Option<usize>,
@@ -404,12 +139,9 @@ impl StorageEmulator<HttpStorageTransport> {
 
     /// Read `FIREBASE_STORAGE_EMULATOR_HOST` and a project ID. The project
     /// ID lookup intentionally supports the Firebase CLI's common variable
-    /// names, with the same local-test default as Firestore.
-    pub fn from_env() -> Option<Self> {
-        Self::try_from_env().ok().flatten()
-    }
-
-    pub fn try_from_env() -> Result<Option<Self>, Box<dyn Error>> {
+    /// names, with the same local-test default as Firestore. `None` means that
+    /// there is no host.
+    pub fn from_env() -> Result<Option<Self>, Box<dyn Error>> {
         let Some(host) = std::env::var("FIREBASE_STORAGE_EMULATOR_HOST").ok() else {
             return Ok(None);
         };
@@ -431,80 +163,20 @@ impl StorageEmulator<HttpStorageTransport> {
 impl<T: StorageTransport> StorageEmulator<T> {
     pub fn with_transport(
         project_id: impl Into<String>,
-        mut transport: T,
+        transport: T,
     ) -> Result<Self, StorageError> {
-        let project_id = project_id.into();
-        if project_id.trim().is_empty()
-            || project_id.contains('/')
-            || project_id
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(StorageError::backend(format!(
-                "invalid storage project id: {project_id:?}"
-            )));
-        }
-        transport.set_limits(
-            transport_body_limit(Some(DEFAULT_MAX_STORAGE_BODY_BYTES)),
-            STORAGE_HEADER_ALLOWANCE_BYTES,
-        );
-        let bucket = format!("{project_id}.appspot.com");
+        let project_id = checked_name("project id", project_id.into())?;
         Ok(Self {
             transport,
-            project_id,
-            bucket,
+            bucket: format!("{project_id}.appspot.com"),
             auth_token: None,
-            max_bytes_size: Some(DEFAULT_MAX_STORAGE_BODY_BYTES),
+            max_bytes_size: Some(DEFAULT_MAX_BYTES_SIZE),
         })
-    }
-
-    pub fn new_with_transport(
-        project_id: impl Into<String>,
-        transport: T,
-    ) -> Result<Self, StorageError> {
-        Self::with_transport(project_id, transport)
-    }
-
-    pub fn from_transport(
-        project_id: impl Into<String>,
-        transport: T,
-    ) -> Result<Self, StorageError> {
-        Self::with_transport(project_id, transport)
-    }
-
-    pub fn with_max_bytes_size(mut self, max: impl Into<Option<usize>>) -> Self {
-        self.set_max_bytes_size(max);
-        self
-    }
-
-    pub fn set_max_bytes_size(&mut self, max: impl Into<Option<usize>>) {
-        let max = max.into();
-        self.max_bytes_size = max;
-        self.transport
-            .set_limits(transport_body_limit(max), STORAGE_HEADER_ALLOWANCE_BYTES);
-    }
-
-    pub fn max_bytes_size(&self) -> Option<usize> {
-        self.max_bytes_size
-    }
-
-    fn metadata_response_limit(&self) -> Option<usize> {
-        self.max_bytes_size
-            .map(|_| DEFAULT_MAX_STORAGE_METADATA_BYTES)
     }
 
     /// Override the emulator bucket. Normally it is `{project_id}.appspot.com`.
     pub fn with_bucket(mut self, bucket: impl Into<String>) -> Result<Self, StorageError> {
-        let bucket = bucket.into();
-        if bucket.trim().is_empty()
-            || bucket.contains('/')
-            || bucket.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(StorageError::backend(format!(
-                "invalid storage bucket: {bucket:?}"
-            )));
-        }
-        self.bucket = bucket;
+        self.bucket = checked_name("bucket", bucket.into())?;
         Ok(self)
     }
 
@@ -527,158 +199,93 @@ impl<T: StorageTransport> StorageEmulator<T> {
         Ok(self)
     }
 
-    pub fn project_id(&self) -> &str {
-        &self.project_id
-    }
-
-    pub fn bucket(&self) -> &str {
-        &self.bucket
-    }
-
     pub fn transport(&self) -> &T {
         &self.transport
     }
 
-    fn object_target(&self, path: &str, media: bool) -> String {
-        let mut target = format!(
-            "/v0/b/{}/o/{}",
-            percent_encode(&self.bucket),
-            percent_encode(path)
-        );
-        if media {
-            target.push_str("?alt=media");
-        }
-        target
+    fn object_target(&self, path: &str) -> String {
+        let bucket = percent_encode(&self.bucket);
+        format!("/v0/b/{bucket}/o/{}", percent_encode(path))
     }
 
-    fn upload_target(&self, path: &str) -> String {
-        format!(
-            "/v0/b/{}/o?uploadType=media&name={}",
-            percent_encode(&self.bucket),
-            percent_encode(path)
-        )
+    fn request(&self, method: &str, target: String) -> StorageRequest {
+        let mut request = StorageRequest::new(method, target, vec![]);
+        request.response_body_limit = Some(MAX_METADATA_BYTES);
+        let mut header = |name: &str, value: &str| {
+            request.headers.push((name.to_string(), value.to_string()));
+        };
+        header("Accept", "application/json");
+        header("X-Goog-Upload-Protocol", "raw");
+        match &self.auth_token {
+            Some(token) if token.starts_with("Bearer ") => header("Authorization", token),
+            Some(token) => header("Authorization", &format!("Bearer {token}")),
+            None => {}
+        }
+        request
     }
 
-    fn request_headers(&self, content_type: Option<&str>) -> Vec<(String, String)> {
-        let mut headers = vec![
-            ("Accept".to_string(), "application/json".to_string()),
-            ("X-Goog-Upload-Protocol".to_string(), "raw".to_string()),
-        ];
-        if let Some(content_type) = content_type {
-            headers.push(("Content-Type".to_string(), content_type.to_string()));
-        }
-        if let Some(token) = &self.auth_token {
-            let value = if token.starts_with("Bearer ") {
-                token.clone()
-            } else {
-                format!("Bearer {token}")
-            };
-            headers.push(("Authorization".to_string(), value));
-        }
-        headers
-    }
-
-    fn send_checked(
-        &self,
-        request: &StorageRequest,
-        path: &str,
-        max_response_body: Option<usize>,
-        op: StorageOp,
-    ) -> Result<StorageResponse, Box<dyn Error>> {
-        let response = self.transport.send(request)?;
-        if let Some(max) = max_response_body {
-            if response.body.len() > max {
-                return Err(StorageError::backend(format!(
-                    "storage emulator response body size exceeds limit: {} (max {max})",
-                    response.body.len()
-                ))
-                .into());
-            }
-        }
-        if (200..300).contains(&response.status) {
-            return Ok(response);
-        }
-        let detail = emulator_error_detail(&response.body);
-        if response.status == 404 {
-            return match op {
-                StorageOp::Upload => Err(StorageError::backend(format!(
-                    "storage emulator upload failed with HTTP 404 (bucket {} or endpoint not found){}",
-                    self.bucket,
-                    append_detail(&detail),
-                ))
-                .into()),
-                _ => Err(StorageError::not_found(path).into()),
-            };
-        }
-        if response.status == 401 || response.status == 403 {
-            return Err(StorageError::permission_denied(format!(
-                "storage emulator request rejected with HTTP {}{}",
-                response.status,
-                append_detail(&detail),
-            ))
-            .into());
-        }
-        if response.status == 413 {
-            return Err(StorageError::invalid_data(
-                "storage object exceeds the emulator size limit",
-            )
-            .into());
-        }
-        if response.status == 415 {
-            return Err(
-                StorageError::invalid_content_type("emulator rejected content type").into(),
-            );
-        }
-        Err(StorageError::backend(format!(
-            "storage emulator request failed with HTTP {}{}",
-            response.status,
-            append_detail(&detail),
-        ))
-        .into())
+    fn send(&self, request: &StorageRequest, path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+        let StorageResponse { status, body, .. } = self.transport.send(request)?;
+        // Not every transport heeds the limit of a request.
+        check_body_size(body.len(), request.response_body_limit)?;
+        let detail = error_detail(&body);
+        let error = match status {
+            200..300 => return Ok(body),
+            404 if request.method == "POST" => StorageError::backend(format!(
+                "storage emulator upload failed with HTTP 404 (bucket {} or endpoint not found){detail}",
+                self.bucket,
+            )),
+            404 => StorageError::not_found(path),
+            401 | 403 => StorageError::permission_denied(format!(
+                "storage emulator request rejected with HTTP {status}{detail}"
+            )),
+            413 => StorageError::invalid_data("storage object exceeds the emulator size limit"),
+            _ => StorageError::backend(format!(
+                "storage emulator request failed with HTTP {status}{detail}"
+            )),
+        };
+        Err(error.into())
     }
 }
 
-#[derive(Clone, Copy)]
-enum StorageOp {
-    Upload,
-    Download,
-    Metadata,
-    Delete,
+fn checked_name(what: &str, name: String) -> Result<String, StorageError> {
+    let unusable = |c: char| c == '/' || c.is_control() || c.is_whitespace();
+    if name.is_empty() || name.contains(unusable) {
+        return Err(StorageError::backend(format!(
+            "invalid storage {what}: {name:?}"
+        )));
+    }
+    Ok(name)
 }
 
-const EMULATOR_ERROR_DETAIL_MAX: usize = 200;
-
-fn emulator_error_detail(body: &[u8]) -> Option<String> {
-    let parsed: JsonValue = serde_json::from_slice(body).ok()?;
-    let message = parsed
-        .get("error")
-        .and_then(|error| error.get("message"))
-        .and_then(JsonValue::as_str)?;
-    let mut cleaned: String = message
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .to_string();
-    if cleaned.is_empty() {
-        return None;
+fn check_body_size(size: usize, limit: Option<usize>) -> Result<(), StorageError> {
+    match limit {
+        Some(max) if size > max => Err(StorageError::too_large(format!(
+            "storage emulator response body size exceeds limit: {size} (max {max})"
+        ))),
+        _ => Ok(()),
     }
-    if cleaned.len() > EMULATOR_ERROR_DETAIL_MAX {
-        let mut end = EMULATOR_ERROR_DETAIL_MAX;
-        while !cleaned.is_char_boundary(end) {
-            end -= 1;
-        }
-        cleaned.truncate(end);
-        cleaned.push('…');
-    }
-    Some(cleaned)
 }
 
-fn append_detail(detail: &Option<String>) -> String {
-    detail
-        .as_deref()
-        .map(|d| format!(": {d}"))
-        .unwrap_or_default()
+fn is_too_large(error: &(dyn Error + 'static)) -> bool {
+    error
+        .downcast_ref::<StorageError>()
+        .is_some_and(|error| error.kind == StorageErrorKind::TooLarge)
+}
+
+/// What the server says about an error. Of a body that is not an error message
+/// of the emulator, nothing is shown.
+fn error_detail(body: &[u8]) -> String {
+    let body: JsonValue = serde_json::from_slice(body).unwrap_or_default();
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    let message: String = message.chars().filter(|c| !c.is_control()).collect();
+    let message = message.trim();
+    let shown = &message[..message.floor_char_boundary(MAX_ERROR_DETAIL_BYTES)];
+    match shown {
+        "" => String::new(),
+        _ if shown == message => format!(": {shown}"),
+        _ => format!(": {shown}…"),
+    }
 }
 
 impl<T: StorageTransport> Storage for StorageEmulator<T> {
@@ -687,7 +294,7 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
     }
 
     fn set_max_bytes_size(&mut self, max_bytes_size: Option<usize>) {
-        self.set_max_bytes_size(max_bytes_size);
+        self.max_bytes_size = max_bytes_size;
     }
 
     fn supports_backend_timeout(&self) -> bool {
@@ -696,228 +303,116 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
 
     fn upload(
         &mut self,
-        path: &str,
+        path: &StorageObjectPath,
         data: &[u8],
         content_type: &str,
     ) -> Result<StorageMetadata, Box<dyn Error>> {
-        validate_storage_path(path)?;
         validate_content_type(content_type)?;
-        let request = StorageRequest {
-            method: "POST".to_string(),
-            target: self.upload_target(path),
-            headers: self.request_headers(Some(content_type)),
-            body: data.to_vec(),
-        };
-        let response = self.send_checked(
-            &request,
-            path,
-            self.metadata_response_limit(),
-            StorageOp::Upload,
-        )?;
-        parse_metadata(
-            &response.body,
-            path,
-            &self.bucket,
-            Some(data.len() as u64),
-            Some(content_type),
-        )
-    }
-
-    fn download(&self, path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-        validate_storage_path(path)?;
-        let request = StorageRequest {
-            method: "GET".to_string(),
-            target: self.object_target(path, true),
-            headers: self.request_headers(None),
-            body: vec![],
-        };
-        Ok(self
-            .send_checked(&request, path, self.max_bytes_size, StorageOp::Download)?
-            .body)
-    }
-
-    fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
-        validate_storage_path(path)?;
-        let request = StorageRequest {
-            method: "GET".to_string(),
-            target: self.object_target(path, false),
-            headers: self.request_headers(None),
-            body: vec![],
-        };
-        let response = self.send_checked(
-            &request,
-            path,
-            self.metadata_response_limit(),
-            StorageOp::Metadata,
-        )?;
-        parse_metadata(&response.body, path, &self.bucket, None, None)
-    }
-
-    fn delete(&mut self, path: &str) -> Result<(), Box<dyn Error>> {
-        validate_storage_path(path)?;
-        let request = StorageRequest {
-            method: "DELETE".to_string(),
-            target: self.object_target(path, false),
-            headers: self.request_headers(None),
-            body: vec![],
-        };
-        self.send_checked(
-            &request,
-            path,
-            self.metadata_response_limit(),
-            StorageOp::Delete,
-        )?;
-        Ok(())
-    }
-}
-
-fn parse_metadata(
-    body: &[u8],
-    path: &str,
-    bucket: &str,
-    expected_size: Option<u64>,
-    expected_content_type: Option<&str>,
-) -> Result<StorageMetadata, Box<dyn Error>> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Err(StorageError::invalid_metadata(
-            "invalid storage metadata: response body is empty",
-        )
-        .into());
-    }
-    let json: JsonValue = serde_json::from_slice(body).map_err(|e| {
-        StorageError::invalid_metadata(format!("invalid storage metadata JSON: {e}"))
-    })?;
-    let Some(object) = json.as_object() else {
-        return Err(StorageError::invalid_metadata(
-            "invalid storage metadata: expected a JSON object",
-        )
-        .into());
-    };
-    for required in ["name", "contentType", "size"] {
-        if object.get(required).is_none() || object.get(required) == Some(&JsonValue::Null) {
-            return Err(StorageError::invalid_metadata(format!(
-                "invalid storage metadata: missing field {required}"
-            ))
-            .into());
-        }
-    }
-
-    let name =
-        optional_json_string(object.get("name"), "name")?.unwrap_or_else(|| path.to_string());
-    if name != path {
-        return Err(StorageError::invalid_metadata(format!(
-            "storage metadata name mismatch: requested {path}, got {name}"
-        ))
-        .into());
-    }
-    let content_type = optional_json_string(object.get("contentType"), "contentType")?
-        .or_else(|| expected_content_type.map(str::to_string))
-        .unwrap_or_else(|| "application/octet-stream".to_string());
-    if let Some(expected) = expected_content_type {
-        if content_type != expected {
-            return Err(StorageError::invalid_metadata(format!(
-                "storage content type mismatch for {path}: expected {expected}, got {content_type}"
-            ))
-            .into());
-        }
-    }
-    let size = match object.get("size") {
-        Some(value) => parse_size(value, "size")?,
-        None => expected_size.unwrap_or(0),
-    };
-    if size > i64::MAX as u64 {
-        return Err(StorageError::invalid_metadata(format!(
-            "storage metadata size for {path} exceeds the script Int range"
-        ))
-        .into());
-    }
-    if let Some(expected) = expected_size {
-        if size != expected {
-            return Err(StorageError::invalid_metadata(format!(
-                "storage metadata size mismatch for {path}: expected {expected}, got {size}"
-            ))
-            .into());
-        }
-    }
-    let generation = optional_json_string(object.get("generation"), "generation")?
-        .unwrap_or_else(|| "0".to_string());
-    let metageneration = optional_json_string(object.get("metageneration"), "metageneration")?
-        .unwrap_or_else(|| "1".to_string());
-    let custom_metadata = match object.get("metadata") {
-        None | Some(JsonValue::Null) => BTreeMap::new(),
-        Some(JsonValue::Object(values)) => {
-            let mut out = BTreeMap::new();
-            for (key, value) in values {
-                let value =
-                    optional_json_string(Some(value), "metadata value")?.ok_or_else(|| {
-                        StorageError::invalid_metadata(format!(
-                            "invalid storage metadata value for {key:?}"
-                        ))
-                    })?;
-                out.insert(key.clone(), value);
-            }
-            out
-        }
-        Some(_) => {
-            return Err(StorageError::invalid_metadata(
-                "invalid storage metadata: metadata must be an object",
-            )
-            .into())
-        }
-    };
-    Ok(StorageMetadata {
-        name,
-        bucket: optional_json_string(object.get("bucket"), "bucket")?
-            .unwrap_or_else(|| bucket.to_string()),
-        content_type,
-        size,
-        generation,
-        metageneration,
-        time_created: optional_json_string(object.get("timeCreated"), "timeCreated")?,
-        updated: optional_json_string(object.get("updated"), "updated")?,
-        md5_hash: optional_json_string(object.get("md5Hash"), "md5Hash")?,
-        crc32c: optional_json_string(object.get("crc32c"), "crc32c")?,
-        etag: optional_json_string(object.get("etag"), "etag")?,
-        cache_control: optional_json_string(object.get("cacheControl"), "cacheControl")?,
-        content_disposition: optional_json_string(
-            object.get("contentDisposition"),
-            "contentDisposition",
-        )?,
-        metadata: custom_metadata,
-    })
-}
-
-fn parse_size(value: &JsonValue, field: &str) -> Result<u64, Box<dyn Error>> {
-    match value {
-        JsonValue::Number(number) => number.as_u64().ok_or_else(|| {
+        let bucket = percent_encode(&self.bucket);
+        let name = percent_encode(path);
+        let target = format!("/v0/b/{bucket}/o?uploadType=media&name={name}");
+        let mut request = self.request("POST", target);
+        let content_type_header = ("Content-Type".to_string(), content_type.to_string());
+        request.headers.push(content_type_header);
+        request.body = data.to_vec();
+        let metadata = parse_metadata(&self.send(&request, path)?, path, &self.bucket)?;
+        let mismatch = |what: &str, expected: &dyn Display, got: &dyn Display| {
             StorageError::invalid_metadata(format!(
-                "invalid storage metadata {field}: expected a non-negative integer"
+                "storage {what} mismatch for {path}: expected {expected}, got {got}"
             ))
-            .into()
-        }),
-        JsonValue::String(text) => text.parse::<u64>().map_err(|e| {
-            StorageError::invalid_metadata(format!("invalid storage metadata {field}: {e}")).into()
-        }),
-        _ => Err(StorageError::invalid_metadata(format!(
-            "invalid storage metadata {field}: expected a number"
-        ))
-        .into()),
+        };
+        if metadata.content_type != content_type {
+            let got = &metadata.content_type;
+            return Err(mismatch("content type", &content_type, got).into());
+        }
+        if metadata.size != data.len() as u64 {
+            return Err(mismatch("metadata size", &data.len(), &metadata.size).into());
+        }
+        Ok(metadata)
+    }
+
+    fn download(&self, path: &StorageObjectPath) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut request = self.request("GET", self.object_target(path) + "?alt=media");
+        // Leaves room for an error message longer than the largest object.
+        request.response_body_limit = self.max_bytes_size.map(|max| max.max(MAX_METADATA_BYTES));
+        self.send(&request, path)
+            .and_then(|body| {
+                check_body_size(body.len(), self.max_bytes_size)?;
+                Ok(body)
+            })
+            .map_err(|error| match self.max_bytes_size {
+                Some(max) if is_too_large(&*error) => {
+                    BudgetError::exceeded("bytes size", max).into()
+                }
+                _ => error,
+            })
+    }
+
+    fn metadata(&self, path: &StorageObjectPath) -> Result<StorageMetadata, Box<dyn Error>> {
+        let request = self.request("GET", self.object_target(path));
+        let body = self.send(&request, path)?;
+        Ok(parse_metadata(&body, path, &self.bucket)?)
+    }
+
+    fn delete(&mut self, path: &StorageObjectPath) -> Result<(), Box<dyn Error>> {
+        let request = self.request("DELETE", self.object_target(path));
+        self.send(&request, path).map(drop)
     }
 }
 
-fn optional_json_string(
-    value: Option<&JsonValue>,
-    field: &str,
-) -> Result<Option<String>, Box<dyn Error>> {
-    match value {
+fn parse_metadata(body: &[u8], path: &str, bucket: &str) -> Result<StorageMetadata, StorageError> {
+    let invalid =
+        |what: String| StorageError::invalid_metadata(format!("invalid storage metadata: {what}"));
+    let object: Map<String, JsonValue> =
+        serde_json::from_slice(body).map_err(|error| invalid(error.to_string()))?;
+    // The API writes a 64-bit number as a string, the emulator not always.
+    let text = |field: &str, value: Option<&JsonValue>| match value {
         None | Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::String(value)) => Ok(Some(value.clone())),
         Some(JsonValue::Number(value)) => Ok(Some(value.to_string())),
-        Some(_) => Err(StorageError::invalid_metadata(format!(
-            "invalid storage metadata {field}: expected string"
-        ))
-        .into()),
+        Some(_) => Err(invalid(format!("{field} is not a string"))),
+    };
+    let optional = |field| text(field, object.get(field));
+    let required = |field| optional(field)?.ok_or_else(|| invalid(format!("no {field}")));
+
+    let name = required("name")?;
+    if name != path {
+        return Err(StorageError::invalid_metadata(format!(
+            "storage metadata name mismatch: requested {path}, got {name}"
+        )));
     }
+    let size = required("size")?;
+    let Some(size) = size.parse().ok().filter(|size| *size <= i64::MAX as u64) else {
+        return Err(invalid(format!("size {size}")));
+    };
+    let mut metadata = BTreeMap::new();
+    match object.get("metadata") {
+        None | Some(JsonValue::Null) => {}
+        Some(JsonValue::Object(values)) => {
+            for (key, value) in values {
+                let value = text(key, Some(value))?;
+                let value = value.ok_or_else(|| invalid(format!("{key} is null")))?;
+                metadata.insert(key.clone(), value);
+            }
+        }
+        Some(_) => return Err(invalid("metadata is not an object".to_string())),
+    }
+    Ok(StorageMetadata {
+        name,
+        bucket: optional("bucket")?.unwrap_or_else(|| bucket.to_string()),
+        content_type: required("contentType")?,
+        size,
+        generation: optional("generation")?.unwrap_or_else(|| "0".to_string()),
+        metageneration: optional("metageneration")?.unwrap_or_else(|| "1".to_string()),
+        time_created: optional("timeCreated")?,
+        updated: optional("updated")?,
+        md5_hash: optional("md5Hash")?,
+        crc32c: optional("crc32c")?,
+        etag: optional("etag")?,
+        cache_control: optional("cacheControl")?,
+        content_disposition: optional("contentDisposition")?,
+        metadata,
+    })
 }
 
 fn percent_encode(value: &str) -> String {
@@ -933,1344 +428,289 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BodyFraming {
-    ContentLength(usize),
-    Chunked,
-    UntilClose,
-}
-
-#[derive(Debug, Clone)]
-struct ParsedResponseHead {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body_start: usize,
-    framing: BodyFraming,
-}
-
-/// Cursor of [`ChunkedBodyScan`]. Offsets are relative to the response body.
-#[derive(Debug, Clone, Copy)]
-enum ChunkScanState {
-    /// Looking for the CRLF that terminates the next chunk-size line.
-    SizeLine { start: usize, search_from: usize },
-    /// Size line parsed; waiting for `size` data bytes and the CRLF after them.
-    Data { position: usize, size: usize },
-    /// The zero-size terminal chunk was scanned.
-    Complete,
-}
-
-/// Incremental chunked-body scanner. The cursor lives in the receive state so a
-/// read only examines bytes appended since the previous call, which keeps
-/// completeness checks linear in the response size.
-#[derive(Debug)]
-struct ChunkedBodyScan {
-    state: ChunkScanState,
-    /// Decoded bytes from chunks whose terminator has been validated.
-    decoded_len: usize,
-    max_body_bytes: Option<usize>,
-    /// Populated only when the caller also wants the decoded body.
-    output: Option<Vec<u8>>,
-}
-
-impl ChunkedBodyScan {
-    fn new(max_body_bytes: Option<usize>) -> Self {
-        Self {
-            state: ChunkScanState::SizeLine {
-                start: 0,
-                search_from: 0,
-            },
-            decoded_len: 0,
-            max_body_bytes,
-            output: None,
-        }
-    }
-
-    fn decoding(max_body_bytes: Option<usize>) -> Self {
-        Self {
-            output: Some(Vec::new()),
-            ..Self::new(max_body_bytes)
-        }
-    }
-
-    fn into_body(self) -> Vec<u8> {
-        self.output.unwrap_or_default()
-    }
-
-    /// Advance the scan over `body` and report whether the terminal chunk has
-    /// been reached. A read that ends inside framing is not an error: the
-    /// cursor is kept so the next call resumes where this one stopped.
-    fn scan(&mut self, body: &[u8]) -> Result<bool, StorageError> {
-        loop {
-            match self.state {
-                ChunkScanState::Complete => return Ok(true),
-                ChunkScanState::SizeLine { start, search_from } => {
-                    // Re-check a trailing `\r` once the following byte arrives.
-                    let from = search_from.max(start).min(body.len());
-                    let Some(offset) = find_bytes(&body[from..], b"\r\n") else {
-                        self.state = ChunkScanState::SizeLine {
-                            start,
-                            search_from: body.len().saturating_sub(1).max(start),
-                        };
-                        return Ok(false);
-                    };
-                    let line_end = from + offset;
-                    let line = std::str::from_utf8(&body[start..line_end]).map_err(|e| {
-                        StorageError::backend(format!("invalid storage emulator chunk header: {e}"))
-                    })?;
-                    let size_text = line.split(';').next().unwrap_or("").trim();
-                    let size = usize::from_str_radix(size_text, 16).map_err(|e| {
-                        StorageError::backend(format!("invalid storage emulator chunk size: {e}"))
-                    })?;
-                    if let Some(max) = self.max_body_bytes {
-                        if self.decoded_len.saturating_add(size) > max {
-                            return Err(StorageError::backend(format!(
-                                "storage emulator chunked response size exceeds limit (max {max} bytes)"
-                            )));
-                        }
-                    }
-                    if size == 0 {
-                        self.state = ChunkScanState::Complete;
-                        return Ok(true);
-                    }
-                    self.state = ChunkScanState::Data {
-                        position: line_end + 2,
-                        size,
-                    };
-                }
-                ChunkScanState::Data { position, size } => {
-                    if body.len().saturating_sub(position) < size {
-                        return Ok(false);
-                    }
-                    let data_end = position + size;
-                    let terminator = &body[data_end..];
-                    if terminator.len() >= 2 {
-                        if &terminator[..2] != b"\r\n" {
-                            return Err(StorageError::backend(
-                                "invalid storage emulator chunk terminator",
-                            ));
-                        }
-                    } else if terminator.first().is_some_and(|byte| *byte != b'\r') {
-                        return Err(StorageError::backend(
-                            "invalid storage emulator chunk terminator",
-                        ));
-                    } else {
-                        return Ok(false);
-                    }
-                    if let Some(output) = &mut self.output {
-                        output.extend_from_slice(&body[position..data_end]);
-                    }
-                    self.decoded_len = self.decoded_len.saturating_add(size);
-                    let next = data_end + 2;
-                    self.state = ChunkScanState::SizeLine {
-                        start: next,
-                        search_from: next,
-                    };
-                }
-            }
-        }
-    }
-}
-
-/// Incremental HTTP response receiver. Parses headers once and tracks framing
-/// progress so each read does not copy the cumulative body.
-#[derive(Debug)]
-struct HttpResponseRecv {
-    raw: Vec<u8>,
-    head: Option<ParsedResponseHead>,
-    max_body_bytes: Option<usize>,
-    /// Cursor for chunked framing so completeness checks resume, not rescan.
-    chunked: Option<ChunkedBodyScan>,
-}
-
-impl HttpResponseRecv {
-    fn new(max_body_bytes: Option<usize>) -> Self {
-        Self {
-            raw: Vec::new(),
-            head: None,
-            max_body_bytes,
-            chunked: None,
-        }
-    }
-
-    /// Append a read chunk. Returns `true` when a framed body is complete.
-    fn push(
-        &mut self,
-        chunk: &[u8],
-        max_response_bytes: Option<usize>,
-    ) -> Result<bool, StorageError> {
-        if let Some(max_response_bytes) = max_response_bytes {
-            if self.raw.len().saturating_add(chunk.len()) > max_response_bytes {
-                return Err(StorageError::backend(format!(
-                    "storage emulator response size limit exceeded (max {max_response_bytes} bytes)",
-                )));
-            }
-        }
-        self.raw.extend_from_slice(chunk);
-        self.ensure_head()?;
-        self.body_is_complete()
-    }
-
-    fn ensure_head(&mut self) -> Result<(), StorageError> {
-        if self.head.is_some() {
-            return Ok(());
-        }
-        match parse_response_head(&self.raw, self.max_body_bytes) {
-            Ok(head) => {
-                self.head = Some(head);
-                Ok(())
-            }
-            Err(error) => {
-                if find_bytes(&self.raw, b"\r\n\r\n").is_none() {
-                    if self.raw.len() > STORAGE_HEADER_ALLOWANCE_BYTES {
-                        return Err(StorageError::backend(
-                            "storage emulator response headers exceeded size limit",
-                        ));
-                    }
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            }
-        }
-    }
-
-    fn body_is_complete(&mut self) -> Result<bool, StorageError> {
-        let Some(head) = self.head.as_ref() else {
-            return Ok(false);
-        };
-        let body_start = head.body_start;
-        let framing = head.framing;
-        match framing {
-            BodyFraming::ContentLength(length) => {
-                Ok(self.raw.len().saturating_sub(body_start) >= length)
-            }
-            BodyFraming::Chunked => {
-                let max_body_bytes = self.max_body_bytes;
-                let scan = self
-                    .chunked
-                    .get_or_insert_with(|| ChunkedBodyScan::new(max_body_bytes));
-                scan.scan(&self.raw[body_start..])
-            }
-            BodyFraming::UntilClose => {
-                let body = &self.raw[body_start..];
-                if let Some(max) = self.max_body_bytes {
-                    if body.len() > max {
-                        return Err(StorageError::backend(format!(
-                            "storage emulator response body size exceeds limit: {} (max {max})",
-                            body.len()
-                        )));
-                    }
-                }
-                Ok(false)
-            }
-        }
-    }
-
-    fn into_response(mut self) -> Result<(StorageResponse, usize), StorageError> {
-        self.ensure_head()?;
-        let head = self.head.take().ok_or_else(|| {
-            StorageError::backend(
-                "invalid storage emulator response: missing HTTP header terminator",
-            )
-        })?;
-        let body = &self.raw[head.body_start..];
-        let (materialized, _complete) = materialize_body(body, head.framing, self.max_body_bytes)?;
-        let body_bytes_copied = materialized.len();
-        Ok((
-            StorageResponse {
-                status: head.status,
-                headers: head.headers,
-                body: materialized,
-            },
-            body_bytes_copied,
-        ))
-    }
-}
-
-fn parse_response_head(
-    raw: &[u8],
-    max_body_bytes: Option<usize>,
-) -> Result<ParsedResponseHead, StorageError> {
-    let Some(header_end) = find_bytes(raw, b"\r\n\r\n") else {
-        return Err(StorageError::backend(
-            "invalid storage emulator response: missing HTTP header terminator",
-        ));
-    };
-    if header_end > STORAGE_HEADER_ALLOWANCE_BYTES {
-        return Err(StorageError::backend(
-            "storage emulator response headers exceeded size limit",
-        ));
-    }
-    let header_text = std::str::from_utf8(&raw[..header_end]).map_err(|e| {
-        StorageError::backend(format!("invalid storage emulator response headers: {e}"))
-    })?;
-    let mut lines = header_text.split("\r\n");
-    let status_line = lines.next().unwrap_or_default();
-    let mut status_parts = status_line.splitn(3, ' ');
-    let version = status_parts.next().unwrap_or_default();
-    if !version.starts_with("HTTP/") {
-        return Err(StorageError::backend(format!(
-            "invalid storage emulator response status line: {status_line:?}"
-        )));
-    }
-    let status = status_parts
-        .next()
-        .and_then(|value| value.parse::<u16>().ok())
-        .ok_or_else(|| {
-            StorageError::backend(format!(
-                "invalid storage emulator response status line: {status_line:?}"
-            ))
-        })?;
-    let mut headers = vec![];
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            return Err(StorageError::backend(format!(
-                "invalid storage emulator response header: {line:?}"
-            )));
-        };
-        headers.push((name.trim().to_string(), value.trim().to_string()));
-    }
-    let framing = body_framing_from_headers(&headers, max_body_bytes)?;
-    Ok(ParsedResponseHead {
-        status,
-        headers,
-        body_start: header_end + 4,
-        framing,
-    })
-}
-
-fn body_framing_from_headers(
-    headers: &[(String, String)],
-    max_body_bytes: Option<usize>,
-) -> Result<BodyFraming, StorageError> {
-    // Transfer-coding names are case-insensitive RFC 9110 tokens. Only a
-    // single `chunked` coding is supported by this dependency-free client;
-    // other or stacked codings must fail explicitly rather than letting
-    // framing bytes leak into the downloaded body.
-    let mut codings = Vec::new();
-    for (name, value) in headers {
-        if !name.eq_ignore_ascii_case("transfer-encoding") {
-            continue;
-        }
-        for coding in value.split(',') {
-            let coding = coding.trim();
-            if coding.is_empty() {
-                return Err(StorageError::backend(
-                    "invalid storage emulator Transfer-Encoding header: empty coding",
-                ));
-            }
-            codings.push(coding);
-        }
-    }
-    if !codings.is_empty() {
-        if codings.len() == 1 && codings[0].eq_ignore_ascii_case("chunked") {
-            return Ok(BodyFraming::Chunked);
-        }
-        return Err(StorageError::backend(format!(
-            "unsupported storage emulator Transfer-Encoding: {}",
-            codings.join(", ")
-        )));
-    }
-    let content_length = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .map(|(_, value)| {
-            value.parse::<usize>().map_err(|e| {
-                StorageError::backend(format!(
-                    "invalid storage emulator Content-Length header: {e}"
-                ))
-            })
-        });
-    match content_length {
-        Some(Ok(length)) => {
-            if let Some(max) = max_body_bytes {
-                if length > max {
-                    return Err(StorageError::backend(format!(
-                        "storage emulator response Content-Length exceeds limit: {length} (max {max})"
-                    )));
-                }
-            }
-            Ok(BodyFraming::ContentLength(length))
-        }
-        Some(Err(error)) => Err(error),
-        None => Ok(BodyFraming::UntilClose),
-    }
-}
-
-fn materialize_body(
-    body: &[u8],
-    framing: BodyFraming,
-    max_body_bytes: Option<usize>,
-) -> Result<(Vec<u8>, bool), StorageError> {
-    match framing {
-        BodyFraming::ContentLength(length) => {
-            if body.len() < length {
-                return Ok((Vec::new(), false));
-            }
-            Ok((body[..length].to_vec(), true))
-        }
-        BodyFraming::Chunked => decode_chunked_body(body, max_body_bytes),
-        BodyFraming::UntilClose => {
-            if let Some(max) = max_body_bytes {
-                if body.len() > max {
-                    return Err(StorageError::backend(format!(
-                        "storage emulator response body size exceeds limit: {} (max {max})",
-                        body.len()
-                    )));
-                }
-            }
-            Ok((body.to_vec(), false))
-        }
-    }
-}
-
-pub fn parse_http_response(raw: &[u8]) -> Result<(StorageResponse, bool), StorageError> {
-    parse_http_response_with_limit(raw, Some(DEFAULT_MAX_STORAGE_BODY_BYTES))
-}
-
-pub fn parse_http_response_with_limit(
-    raw: &[u8],
-    max_body_bytes: impl Into<Option<usize>>,
-) -> Result<(StorageResponse, bool), StorageError> {
-    let max_body_bytes = max_body_bytes.into();
-    let head = parse_response_head(raw, max_body_bytes)?;
-    let body = &raw[head.body_start..];
-    let (materialized, complete) = materialize_body(body, head.framing, max_body_bytes)?;
-    Ok((
-        StorageResponse {
-            status: head.status,
-            headers: head.headers,
-            body: materialized,
-        },
-        complete,
-    ))
-}
-
-fn decode_chunked_body(
-    body: &[u8],
-    max_body_bytes: Option<usize>,
-) -> Result<(Vec<u8>, bool), StorageError> {
-    let mut scan = ChunkedBodyScan::decoding(max_body_bytes);
-    let complete = scan.scan(body)?;
-    Ok((scan.into_body(), complete))
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::StorageErrorKind;
 
+    const METADATA: &str = r#"{"name":"a/b.png","contentType":"image/png","size":3}"#;
+
+    /// Gives the same response to each request.
     struct FakeTransport {
         requests: RefCell<Vec<StorageRequest>>,
-        responses: RefCell<Vec<StorageResponse>>,
-    }
-
-    impl FakeTransport {
-        fn new(responses: Vec<StorageResponse>) -> Self {
-            Self {
-                requests: RefCell::new(vec![]),
-                responses: RefCell::new(responses),
-            }
-        }
+        response: StorageResponse,
     }
 
     impl StorageTransport for FakeTransport {
         fn send(&self, request: &StorageRequest) -> Result<StorageResponse, Box<dyn Error>> {
             self.requests.borrow_mut().push(request.clone());
-            let mut responses = self.responses.borrow_mut();
-            if responses.is_empty() {
-                return Err("fake transport ran out of responses".into());
-            }
-            Ok(responses.remove(0))
+            Ok(self.response.clone())
         }
     }
 
-    fn metadata_body() -> Vec<u8> {
-        br#"{"name":"avatars/a.png","bucket":"p.appspot.com","contentType":"image/png","size":3,"generation":"7","metageneration":"1"}"#.to_vec()
+    fn answering(status: u16, body: impl Into<Vec<u8>>) -> StorageEmulator<FakeTransport> {
+        let transport = FakeTransport {
+            requests: RefCell::default(),
+            response: StorageResponse::new(status, body),
+        };
+        StorageEmulator::with_transport("p", transport).unwrap()
+    }
+
+    fn path() -> StorageObjectPath {
+        "a/b.png".parse().unwrap()
+    }
+
+    fn storage_error(error: Box<dyn Error>) -> StorageError {
+        *error.downcast().unwrap()
     }
 
     #[test]
-    fn new_fails_fast_without_emulator() {
-        let result = StorageEmulator::new("127.0.0.1:9", "p");
-        assert!(result.is_err());
+    fn a_client_checks_its_settings_before_there_is_a_connection() {
+        // Nothing listens on the discard port.
+        assert!(StorageEmulator::new("127.0.0.1:9", "p").is_err());
+        let client = |project| StorageEmulator::new_unconnected("127.0.0.1:9", project);
+        assert!(client("p").unwrap().probe().is_err());
+        for name in ["", " ", "a/b", "a b", "a\n"] {
+            let expected = format!("invalid storage project id: {name:?}");
+            assert_eq!(client(name).err().unwrap().message, expected);
+            let expected = format!("invalid storage bucket: {name:?}");
+            let bucket = client("p").unwrap().with_bucket(name);
+            assert_eq!(bucket.err().unwrap().message, expected);
+        }
+        for token in ["", " ", " a", "a\r\nX: y", "é"] {
+            let error = client("p").unwrap().with_auth_token(token).err();
+            assert!(error.unwrap().message.contains("header-safe"), "{token:?}");
+        }
     }
 
     #[test]
-    fn unconnected_construction_validates_without_probing() {
-        // `new_unconnected` is the deferred-probe half of `new`: it must
-        // accept a syntactically valid endpoint even when nothing is
-        // listening, so a CLI can reject configuration errors before it blocks
-        // on input.
-        let storage = StorageEmulator::new_unconnected("127.0.0.1:9", "p").unwrap();
-        assert!(storage.probe().is_err());
-        assert!(StorageEmulator::new_unconnected("127.0.0.1:9", "bad/project").is_err());
-        assert!(storage.with_bucket("bad/bucket").is_err());
-    }
+    fn each_operation_is_one_request() {
+        let mut storage = answering(200, METADATA);
+        let (path, data) = (&path(), [0, 0xff, 0x80]);
+        let metadata = storage.upload(path, &data, "image/png").unwrap();
+        assert_eq!(storage.metadata(path).unwrap(), metadata);
+        assert_eq!(storage.download(path).unwrap(), METADATA.as_bytes());
+        storage.delete(path).unwrap();
 
-    #[test]
-    fn fake_transport_preserves_binary_and_builds_crud_requests() {
-        let transport = FakeTransport::new(vec![
-            StorageResponse::new(200, metadata_body()),
-            StorageResponse::new(200, vec![0x00, 0xff, 0x80]),
-            StorageResponse::new(200, metadata_body()),
-            StorageResponse::new(204, vec![]),
-        ]);
-        let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
-        let data = [0x00, 0xff, 0x80];
-        let metadata = emulator
-            .upload("avatars/a.png", &data, "image/png")
-            .unwrap();
-        assert_eq!(metadata.size, 3);
-        assert_eq!(emulator.download("avatars/a.png").unwrap(), data);
-        assert_eq!(emulator.metadata("avatars/a.png").unwrap().generation, "7");
-        emulator.delete("avatars/a.png").unwrap();
-        let requests = emulator.transport().requests.borrow();
-        assert_eq!(requests[0].method, "POST");
-        assert!(requests[0].target.contains("uploadType=media"));
-        assert!(requests[0].target.contains("name=avatars%2Fa.png"));
-        assert_eq!(requests[0].body, data);
-        assert_eq!(requests[0].header("Content-Type"), Some("image/png"));
-        assert_eq!(requests[1].method, "GET");
-        assert!(requests[1].target.ends_with("?alt=media"));
-        assert_eq!(requests[2].method, "GET");
-        assert!(!requests[2].target.contains("alt=media"));
-        assert_eq!(requests[3].method, "DELETE");
-    }
-
-    #[test]
-    fn auth_header_is_only_sent_when_explicitly_configured() {
-        let transport = FakeTransport::new(vec![StorageResponse::new(200, metadata_body())]);
-        let mut emulator = StorageEmulator::with_transport("p", transport)
-            .unwrap()
-            .with_auth_token("owner")
-            .unwrap();
-        emulator
-            .upload("avatars/a.png", &[0, 1, 2], "image/png")
-            .unwrap();
+        let requests = storage.transport.requests.borrow();
+        let sent: Vec<_> = requests
+            .iter()
+            .map(|request| (&*request.method, &*request.target, &request.body[..]))
+            .collect();
+        let object = "/v0/b/p.appspot.com/o/a%2Fb.png";
+        let media = format!("{object}?alt=media");
+        let upload = "/v0/b/p.appspot.com/o?uploadType=media&name=a%2Fb.png";
         assert_eq!(
-            emulator.transport().requests.borrow()[0].header("Authorization"),
-            Some("Bearer owner")
+            sent,
+            [
+                ("POST", upload, &data[..]),
+                ("GET", object, &[]),
+                ("GET", &media, &[]),
+                ("DELETE", object, &[]),
+            ]
         );
-    }
-
-    #[test]
-    fn http_404_is_a_storage_not_found_error() {
-        let transport = FakeTransport::new(vec![StorageResponse::new(404, b"missing")]);
-        let emulator = StorageEmulator::with_transport("p", transport).unwrap();
-        let err = emulator.download("missing").unwrap_err();
-        assert!(
-            format!("{err}").contains("storage object not found"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn http_error_bodies_are_not_exposed() {
-        let transport = FakeTransport::new(vec![StorageResponse::new(500, "private-token")]);
-        let emulator = StorageEmulator::with_transport("p", transport).unwrap();
-        let err = emulator.download("object").unwrap_err().to_string();
-        assert!(err.contains("HTTP 500"), "{err}");
-        assert!(!err.contains("private-token"), "{err}");
-    }
-
-    #[test]
-    fn upload_404_reports_bucket_or_endpoint_not_object_missing() {
-        let transport = FakeTransport::new(vec![StorageResponse::new(404, b"")]);
-        let mut emulator = StorageEmulator::with_transport("missing-project", transport).unwrap();
-        let err = emulator
-            .upload("x/y", &[1], "application/octet-stream")
-            .unwrap_err();
-        let storage = err.downcast_ref::<StorageError>().expect("storage error");
-        assert_eq!(storage.kind, StorageErrorKind::Backend);
-        let text = err.to_string();
-        assert!(text.contains("HTTP 404"), "{text}");
-        assert!(text.contains("bucket"), "{text}");
-        assert!(text.contains("missing-project.appspot.com"), "{text}");
-        assert!(!text.contains("storage object not found"), "{text}");
-    }
-
-    #[test]
-    fn upload_401_and_403_become_permission_denied_with_server_message() {
-        for status in [401_u16, 403] {
-            let body =
-                br#"{"error":{"code":403,"message":"Permission denied. No WRITE permission."}}"#
-                    .to_vec();
-            let transport = FakeTransport::new(vec![StorageResponse::new(status, body)]);
-            let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
-            let err = emulator
-                .upload("x/y", &[1], "application/octet-stream")
-                .unwrap_err();
-            let storage = err.downcast_ref::<StorageError>().expect("storage error");
-            assert_eq!(storage.kind, StorageErrorKind::PermissionDenied);
-            let text = err.to_string();
-            assert!(text.contains(&format!("HTTP {status}")), "{text}");
-            assert!(text.contains("Permission denied"), "{text}");
+        assert_eq!(requests[0].header("content-type"), Some("image/png"));
+        for request in &*requests {
+            assert_eq!(request.header("Authorization"), None);
         }
     }
 
     #[test]
-    fn server_error_message_strips_control_characters_and_truncates() {
-        let long_message = "x".repeat(400);
-        let body =
-            format!(r#"{{"error":{{"code":400,"message":"line1\nline2\t{long_message}"}}}}"#,);
-        let transport =
-            FakeTransport::new(vec![StorageResponse::new(400, body.as_bytes().to_vec())]);
-        let emulator = StorageEmulator::with_transport("p", transport).unwrap();
-        let text = emulator.download("file").unwrap_err().to_string();
-        assert!(text.contains("HTTP 400"), "{text}");
-        assert!(!text.contains('\n'), "{text}");
-        assert!(!text.contains('\t'), "{text}");
-        assert!(text.ends_with('…'), "{text}");
-    }
-
-    #[test]
-    fn authorization_token_never_leaks_into_any_error() {
-        let secret = "hunter2-token-abcdefghij";
-        for status in [401_u16, 403, 404, 500] {
-            let body = br#"{"error":{"code":403,"message":"policy denied"}}"#.to_vec();
-            let transport = FakeTransport::new(vec![StorageResponse::new(status, body)]);
-            let mut emulator = StorageEmulator::with_transport("p", transport)
-                .unwrap()
-                .with_auth_token(secret)
-                .unwrap();
-            let err = emulator
-                .upload("x/y", &[1], "application/octet-stream")
-                .unwrap_err()
-                .to_string();
-            assert!(!err.contains(secret), "status {status}: {err}");
-            assert!(!err.contains("Bearer"), "status {status}: {err}");
+    fn a_token_is_sent_and_never_shown() {
+        for token in ["hunter2", "Bearer hunter2"] {
+            let body = r#"{"error":{"message":"policy denied"}}"#;
+            let storage = answering(403, body).with_auth_token(token).unwrap();
+            let error = storage.metadata(&path()).unwrap_err().to_string();
+            assert!(!error.contains("hunter2"), "{error}");
+            let requests = storage.transport.requests.borrow();
+            let sent = requests[0].header("Authorization");
+            assert_eq!(sent, Some("Bearer hunter2"));
         }
     }
 
     #[test]
-    fn incremental_response_uses_one_operation_deadline() {
-        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("skip: sandbox does not permit local TCP listeners");
-                return;
-            }
-            Err(error) => panic!("could not bind local test server: {error}"),
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\na")
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(20));
-            let _ = stream.write_all(b"b");
-            std::thread::sleep(Duration::from_millis(20));
-            let _ = stream.write_all(b"b");
-        });
-        let mut transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        transport.set_timeout(Some(Duration::from_millis(30)));
-        let error = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("timed out"), "{error}");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn metadata_size_and_name_mismatches_are_rejected() {
-        let transport = FakeTransport::new(vec![StorageResponse::new(
-            200,
-            br#"{"name":"wrong","size":99,"contentType":"image/png"}"#,
-        )]);
-        let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
-        let err = emulator
-            .upload("avatars/a.png", &[0, 1, 2], "image/png")
-            .unwrap_err();
-        assert!(format!("{err}").contains("metadata name mismatch"), "{err}");
-    }
-
-    #[test]
-    fn metadata_size_mismatch_is_rejected() {
-        let transport = FakeTransport::new(vec![StorageResponse::new(
-            200,
-            br#"{"name":"avatars/a.png","contentType":"image/png","size":99}"#,
-        )]);
-        let mut emulator = StorageEmulator::with_transport("p", transport).unwrap();
-        let err = emulator
-            .upload("avatars/a.png", &[0, 1, 2], "image/png")
-            .unwrap_err();
-        assert!(format!("{err}").contains("size mismatch"), "{err}");
-    }
-
-    #[test]
-    fn percent_encoding_preserves_unicode_and_slash_separation() {
-        assert_eq!(percent_encode("a/b c"), "a%2Fb%20c");
-        assert_eq!(percent_encode("é"), "%C3%A9");
-    }
-
-    #[test]
-    fn fake_transport_response_exceeding_max_bytes_size_is_rejected() {
-        let transport = FakeTransport::new(vec![StorageResponse::new(200, vec![0xaa; 100])]);
-        let emulator = StorageEmulator::with_transport("p", transport)
-            .unwrap()
-            .with_max_bytes_size(50);
-        let err = emulator.download("test.bin").unwrap_err().to_string();
-        assert!(err.contains("response body size exceeds limit"), "{err}");
-    }
-
-    #[test]
-    fn parse_http_response_rejects_massive_content_length() {
-        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n";
-        let err = parse_http_response_with_limit(raw, 1024)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("Content-Length exceeds limit"), "{err}");
-    }
-
-    #[test]
-    fn parse_http_response_rejects_chunked_size_exceeding_limit() {
-        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n100\r\n";
-        let err = parse_http_response_with_limit(raw, 50)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("chunked response size exceeds limit"), "{err}");
-    }
-
-    #[test]
-    fn parse_http_response_rejects_unbounded_body_without_content_length() {
-        let raw = b"HTTP/1.1 200 OK\r\n\r\n12345678901234567890";
-        let err = parse_http_response_with_limit(raw, 10)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("response body size exceeds limit"), "{err}");
-    }
-
-    #[test]
-    fn parse_http_response_handles_chunked_transfer_coding_case_insensitively() {
-        for value in ["chunked", "Chunked", "CHUNKED", " chunked "] {
-            let raw = format!(
-                "HTTP/1.1 200 OK\r\nTransfer-Encoding: {value}\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
-            );
-            let (response, complete) =
-                parse_http_response_with_limit(raw.as_bytes(), 1024).unwrap();
-            assert!(complete, "Transfer-Encoding: {value} must be complete");
-            assert_eq!(
-                response.body,
-                b"abc".to_vec(),
-                "Transfer-Encoding: {value} must decode chunk framing"
-            );
-        }
-
-        for value in ["gzip", "notchunked", "gzip, chunked", "chunked, gzip", ""] {
-            let raw = format!(
-                "HTTP/1.1 200 OK\r\nTransfer-Encoding: {value}\r\nConnection: close\r\n\r\nabc"
-            );
-            let err = parse_http_response_with_limit(raw.as_bytes(), 1024)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains("Transfer-Encoding"),
-                "unsupported/invalid coding {value:?} must not return raw framing as body: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn http_transport_decodes_mixed_case_chunked_transfer_encoding() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
-                )
-                .unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let response = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap();
-        assert_eq!(response.body, b"abc");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn parse_http_response_treats_chunk_framing_boundaries_as_incomplete() {
-        // A read that ends right after chunk data, before its CRLF, is a valid
-        // partial read rather than a protocol error (issue #322).
-        let partial = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc";
-        let (response, complete) = parse_http_response_with_limit(partial, 1024).unwrap();
-        assert!(!complete);
-        assert_eq!(response.status, 200);
-
-        // Every framing boundary: size line, chunk data, and each CRLF.
-        for tail in [
-            &b"3"[..],
-            &b"3\r"[..],
-            &b"3\r\nab"[..],
-            &b"3\r\nabc"[..],
-            &b"3\r\nabc\r"[..],
-            &b"3\r\nabc\r\n3"[..],
-            &b"3\r\nabc\r\n3\r"[..],
-            &b"3\r\nabc\r\n3\r\nde"[..],
+    fn a_status_becomes_an_error() {
+        use StorageErrorKind::*;
+        let failed = "storage emulator request failed with HTTP";
+        let rejected = "storage emulator request rejected with HTTP";
+        let long = "é".repeat(150);
+        for (status, message, kind, expected) in [
+            (404, "x", NotFound, "storage object not found: a/b.png"),
+            (401, "x", PermissionDenied, &*format!("{rejected} 401: x")),
+            (
+                403,
+                " a\\n\\tb ",
+                PermissionDenied,
+                &format!("{rejected} 403: ab"),
+            ),
+            (
+                413,
+                "x",
+                InvalidData,
+                "storage object exceeds the emulator size limit",
+            ),
+            (500, "", Backend, &format!("{failed} 500")),
+            (
+                302,
+                &long,
+                Backend,
+                &format!("{failed} 302: {}…", "é".repeat(100)),
+            ),
         ] {
-            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
-            raw.extend_from_slice(tail);
-            let (_, complete) = parse_http_response_with_limit(&raw, 1024)
-                .unwrap_or_else(|error| panic!("tail {tail:?} must be incomplete: {error}"));
-            assert!(!complete, "tail {tail:?} must be incomplete");
-        }
-    }
-
-    #[test]
-    fn parse_http_response_never_errors_on_chunked_prefixes() {
-        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n";
-        let body_start = find_bytes(raw, b"\r\n\r\n").unwrap() + 4;
-        let terminal_end = body_start + b"3\r\nabc\r\n3\r\ndef\r\n0\r\n".len();
-        for end in body_start..=raw.len() {
-            let (_, complete) = parse_http_response_with_limit(&raw[..end], 1024)
-                .unwrap_or_else(|error| panic!("prefix ending at {end} failed: {error}"));
-            assert_eq!(complete, end >= terminal_end, "prefix ending at {end}");
-        }
-        let (response, complete) = parse_http_response_with_limit(raw, 1024).unwrap();
-        assert!(complete);
-        assert_eq!(response.body, b"abcdef");
-    }
-
-    #[test]
-    fn malformed_chunk_framing_still_reports_protocol_errors() {
-        let bad_size = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nnot-hex\r\n";
-        let error = parse_http_response_with_limit(bad_size, 1024)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("invalid storage emulator chunk size"),
-            "{error}"
-        );
-
-        // With both terminator bytes present, a non-CRLF terminator stays a
-        // protocol error instead of being retried forever.
-        let bad_terminator = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX";
-        let error = parse_http_response_with_limit(bad_terminator, 1024)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("invalid storage emulator chunk terminator"),
-            "{error}"
-        );
-
-        // The incremental receive path reports the same error.
-        let mut recv = HttpResponseRecv::new(Some(1024));
-        let error = recv.push(bad_terminator, None).unwrap_err().to_string();
-        assert!(
-            error.contains("invalid storage emulator chunk terminator"),
-            "{error}"
-        );
-    }
-
-    fn bind_local_listener() -> Option<std::net::TcpListener> {
-        match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => Some(listener),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("skip: sandbox does not permit local TCP listeners");
-                None
+            let body = format!(r#"{{"error":{{"message":"{message}"}}}}"#);
+            let mut storage = answering(status, body);
+            let error = storage_error(storage.metadata(&path()).unwrap_err());
+            assert_eq!((error.kind, &*error.message), (kind, expected));
+            if status != 404 {
+                let upload = storage.upload(&path(), &[], "image/png").unwrap_err();
+                assert_eq!(storage_error(upload), error);
             }
-            Err(error) => panic!("could not bind local test server: {error}"),
         }
-    }
-
-    #[test]
-    fn http_transport_rejects_truncated_content_length_body() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhi")
-                .unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let err = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("response body incomplete"), "{err}");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_rejects_truncated_chunked_body() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n",
-                )
-                .unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let err = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("response body incomplete"), "{err}");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_accepts_connection_delimited_body_across_split_reads() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nab")
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-            stream.write_all(b"cdef").unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let response = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap();
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body, b"abcdef");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_reassembles_split_content_length_reads() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nab")
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-            stream.write_all(b"cd").unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-            stream.write_all(b"ef").unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let response = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap();
-        assert_eq!(response.body, b"abcdef");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_reassembles_split_chunked_reads() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n",
-                )
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-            stream.write_all(b"3\r\ndef\r\n0\r\n\r\n").unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let response = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap();
-        assert_eq!(response.body, b"abcdef");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_accepts_chunk_data_split_before_terminator() {
-        let Some(listener) = bind_local_listener() else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            // Stop right after chunk data, before its CRLF terminator.
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc",
-                )
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-            stream.write_all(b"\r\n3\r\ndef\r\n0\r\n\r\n").unwrap();
-        });
-        let transport = HttpStorageTransport::new(address.to_string()).unwrap();
-        let response = transport
-            .send(&StorageRequest::new("GET", "/object", vec![]))
-            .unwrap();
-        assert_eq!(response.body, b"abcdef");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_aborts_immediately_on_content_length_exceeding_limit() {
-        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("skip: sandbox does not permit local TCP listeners");
-                return;
-            }
-            Err(error) => panic!("could not bind local test server: {error}"),
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n",
-                )
-                .unwrap();
-            // Keep connection open without writing more bytes; client must fail immediately
-            std::thread::sleep(Duration::from_millis(50));
-        });
-
-        let mut transport = HttpStorageTransport::new(address.to_string())
-            .unwrap()
-            .with_limits(1024, 1024);
-        transport.set_timeout(Some(Duration::from_secs(5)));
-        let err = transport
-            .send(&StorageRequest::new("GET", "/test", vec![]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("Content-Length exceeds limit"), "{err}");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn http_transport_aborts_when_raw_stream_exceeds_max_response_bytes() {
-        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("skip: sandbox does not permit local TCP listeners");
-                return;
-            }
-            Err(error) => panic!("could not bind local test server: {error}"),
-        };
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            let _ = stream.write_all(&[b'x'; 200]);
-        });
-
-        let transport = HttpStorageTransport::new(address.to_string())
-            .unwrap()
-            .with_limits(50, 50); // total max_response_bytes = 100
-        let err = transport
-            .send(&StorageRequest::new("GET", "/test", vec![]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("size limit exceeded"), "{err}");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn storage_emulator_with_http_transport_configures_limits_without_recursion() {
-        let transport = HttpStorageTransport::new("127.0.0.1:9199").unwrap();
-        let mut emulator = StorageEmulator::with_transport("project-test", transport)
-            .unwrap()
-            .with_max_bytes_size(4096);
-        assert_eq!(emulator.max_bytes_size(), Some(4096));
-        // Transport must allow metadata replies even when the object budget is tight.
+        let error = answering(500, "private").download(&path()).unwrap_err();
+        assert_eq!(error.to_string(), format!("{failed} 500"));
+        let upload = answering(404, "").upload(&path(), &[], "image/png");
         assert_eq!(
-            emulator.transport().max_body_bytes(),
-            Some(DEFAULT_MAX_STORAGE_METADATA_BYTES)
-        );
-        assert_eq!(
-            emulator.transport().max_response_bytes(),
-            Some(DEFAULT_MAX_STORAGE_METADATA_BYTES + STORAGE_HEADER_ALLOWANCE_BYTES)
-        );
-
-        emulator.set_max_bytes_size(None);
-        assert_eq!(emulator.max_bytes_size(), None);
-        assert_eq!(emulator.transport().max_body_bytes(), None);
-        assert_eq!(emulator.transport().max_response_bytes(), None);
-    }
-
-    #[test]
-    fn upload_within_object_budget_allows_normal_metadata_response() {
-        let meta = br#"{"name":"tiny.bin","bucket":"p.appspot.com","contentType":"application/octet-stream","size":1,"generation":"1","metageneration":"1"}"#;
-        assert!(meta.len() > 1, "fixture must exceed a 1-byte object budget");
-        let transport = FakeTransport::new(vec![StorageResponse::new(200, meta.to_vec())]);
-        let mut emulator = StorageEmulator::with_transport("p", transport)
-            .unwrap()
-            .with_max_bytes_size(1);
-        let metadata = emulator
-            .upload("tiny.bin", b"x", "application/octet-stream")
-            .unwrap();
-        assert_eq!(metadata.size, 1);
-        assert_eq!(metadata.name, "tiny.bin");
-    }
-
-    #[test]
-    fn upload_rejects_oversized_metadata_response_under_separate_cap() {
-        let prefix = concat!(
-            r#"{"name":"tiny.bin","bucket":"p.appspot.com","contentType":"application/octet-stream","#,
-            r#""size":1,"generation":"1","metageneration":"1","metadata":{"pad":""#
-        );
-        let mut huge = prefix.as_bytes().to_vec();
-        huge.extend(std::iter::repeat_n(
-            b'a',
-            DEFAULT_MAX_STORAGE_METADATA_BYTES,
-        ));
-        huge.extend_from_slice(b"\"}}");
-        let transport = FakeTransport::new(vec![StorageResponse::new(200, huge)]);
-        let mut emulator = StorageEmulator::with_transport("p", transport)
-            .unwrap()
-            .with_max_bytes_size(1);
-        let err = emulator
-            .upload("tiny.bin", b"x", "application/octet-stream")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("response body size exceeds limit"), "{err}");
-        assert!(
-            err.contains(&format!("max {DEFAULT_MAX_STORAGE_METADATA_BYTES}")),
-            "{err}"
+            storage_error(upload.unwrap_err()),
+            StorageError::backend(
+                "storage emulator upload failed with HTTP 404 (bucket p.appspot.com or endpoint not found)"
+            )
         );
     }
 
     #[test]
-    fn download_still_enforces_object_body_budget() {
-        let transport = FakeTransport::new(vec![StorageResponse::new(200, vec![0xaa; 8])]);
-        let emulator = StorageEmulator::with_transport("p", transport)
-            .unwrap()
-            .with_max_bytes_size(4);
-        let err = emulator.download("test.bin").unwrap_err().to_string();
-        assert!(err.contains("response body size exceeds limit"), "{err}");
-        assert!(err.contains("max 4"), "{err}");
-    }
-
-    #[test]
-    fn http_storage_transport_rejects_remote_host() {
-        let err = HttpStorageTransport::new("192.168.1.1:9199").unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("emulator host must be a loopback address"),
-            "{err}"
-        );
-    }
-
-    fn content_length_response(body: &[u8]) -> Vec<u8> {
-        let mut raw = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        raw.extend_from_slice(body);
-        raw
-    }
-
-    fn feed_recv(
-        chunks: &[&[u8]],
-        max_body_bytes: Option<usize>,
-        max_response_bytes: Option<usize>,
-    ) -> Result<(StorageResponse, usize), StorageError> {
-        let mut recv = HttpResponseRecv::new(max_body_bytes);
-        for chunk in chunks {
-            if recv.push(chunk, max_response_bytes)? {
-                break;
-            }
-        }
-        recv.into_response()
-    }
-
-    fn split_at_offsets<'a>(raw: &'a [u8], offsets: &[usize]) -> Vec<&'a [u8]> {
-        let mut chunks = Vec::new();
-        let mut start = 0;
-        for &offset in offsets {
-            assert!(offset > start && offset < raw.len());
-            chunks.push(&raw[start..offset]);
-            start = offset;
-        }
-        chunks.push(&raw[start..]);
-        chunks
-    }
-
-    #[test]
-    fn incomplete_content_length_parse_does_not_copy_partial_body() {
-        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabcd";
-        let (response, complete) = parse_http_response_with_limit(raw, 1024).unwrap();
-        assert!(!complete);
-        assert!(response.body.is_empty());
-        assert_eq!(response.status, 200);
-    }
-
-    #[test]
-    fn recv_preserves_result_across_split_positions() {
-        let body = b"abcdefghij";
-        let raw = content_length_response(body);
-        let expected = parse_http_response_with_limit(&raw, 1024).unwrap().0;
-        let splits = [
-            vec![10],
-            vec![raw.len() / 2],
-            vec![raw.len() - 3],
-            vec![5, 12, 20],
-            (1..raw.len()).collect::<Vec<_>>(),
-        ];
-        for offsets in splits {
-            let chunks = split_at_offsets(&raw, &offsets);
-            let (response, copied) = feed_recv(&chunks, Some(1024), None).unwrap();
-            assert_eq!(response, expected);
-            assert_eq!(copied, body.len());
-        }
-    }
-
-    #[test]
-    fn recv_preserves_size_limits_across_split_reads() {
-        let raw = content_length_response(&[b'x'; 40]);
-        let chunks = split_at_offsets(&raw, &[8, 16, 24, 32]);
-        // Allow the full wire so the Content-Length check, not the raw cap, fails.
-        let err = feed_recv(&chunks, Some(16), Some(raw.len()))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("Content-Length exceeds limit"), "{err}");
-
-        let oversized = {
-            let mut wire = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
-            wire.extend_from_slice(&[b'y'; 80]);
-            wire
+    fn metadata_has_defaults_only_for_what_the_server_may_leave_out() {
+        let parse = |body: &str| parse_metadata(body.as_bytes(), "a/b.png", "b");
+        let least = StorageMetadata {
+            name: "a/b.png".to_string(),
+            bucket: "b".to_string(),
+            content_type: "image/png".to_string(),
+            size: 3,
+            generation: "0".to_string(),
+            metageneration: "1".to_string(),
+            ..StorageMetadata::default()
         };
-        let chunks = split_at_offsets(&oversized, &[10, 30, 50]);
-        let err = feed_recv(&chunks, Some(20), Some(40))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("size limit exceeded"), "{err}");
+        assert_eq!(parse(METADATA).unwrap(), least);
+        let all = r#"{"name":"a/b.png","contentType":"image/png","size":"3","bucket":"c",
+            "generation":7,"metageneration":"2","timeCreated":"t","updated":"u","md5Hash":"m",
+            "crc32c":"r","etag":"e","cacheControl":"h","contentDisposition":"d",
+            "metadata":{"k":"v","n":1}}"#;
+        let text = |value: &str| Some(value.to_string());
+        let expected = StorageMetadata {
+            bucket: "c".to_string(),
+            generation: "7".to_string(),
+            metageneration: "2".to_string(),
+            time_created: text("t"),
+            updated: text("u"),
+            md5_hash: text("m"),
+            crc32c: text("r"),
+            etag: text("e"),
+            cache_control: text("h"),
+            content_disposition: text("d"),
+            metadata: [("k", "v"), ("n", "1")]
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .into(),
+            ..least
+        };
+        assert_eq!(parse(all).unwrap(), expected);
     }
 
     #[test]
-    fn recv_body_copy_stays_linear_across_response_sizes() {
-        // Old receive loop copied the cumulative body on every incomplete
-        // parse. For N one-byte body reads that is N*(N+1)/2 body bytes
-        // copied. The assembler materializes once, so copies equal body len.
-        let sizes = [16_usize, 64, 256, 1024];
-        let mut previous_copied = 0;
-        for &size in &sizes {
-            let body = vec![b'z'; size];
-            let raw = content_length_response(&body);
-            let chunks: Vec<&[u8]> = raw.chunks(1).collect();
-            let (response, copied) = feed_recv(&chunks, Some(size * 2), None).unwrap();
-            assert_eq!(response.body, body);
-            assert_eq!(copied, size);
-            assert!(
-                copied > previous_copied,
-                "larger responses must copy more body bytes once: {copied} vs {previous_copied}"
-            );
-            // Reject the old triangular growth for this size.
-            let triangular = size * (size + 1) / 2;
-            assert!(
-                copied < triangular,
-                "copy volume {copied} must stay below triangular {triangular} for size {size}"
-            );
-            previous_copied = copied;
+    fn unusable_metadata_is_an_error() {
+        let with = |field: &str| METADATA.replace(r#""size":3"#, field);
+        for (body, message) in [
+            ("", "invalid storage metadata: EOF"),
+            ("[]", "invalid storage metadata: invalid type: sequence"),
+            ("{}", "invalid storage metadata: no name"),
+            (&with(r#""size":null"#), "invalid storage metadata: no size"),
+            (&with(r#""size":-1"#), "invalid storage metadata: size -1"),
+            (&with(r#""size":3.5"#), "invalid storage metadata: size 3.5"),
+            (
+                &with(r#""size":"9223372036854775808""#),
+                "invalid storage metadata: size 9223372036854775808",
+            ),
+            (
+                &with(r#""size":3,"etag":[]"#),
+                "invalid storage metadata: etag is not a string",
+            ),
+            (
+                &with(r#""size":3,"metadata":1"#),
+                "invalid storage metadata: metadata is not an object",
+            ),
+            (
+                &with(r#""size":3,"metadata":{"k":null}"#),
+                "invalid storage metadata: k is null",
+            ),
+            (
+                &METADATA.replace("b.png", "c.png"),
+                "storage metadata name mismatch: requested a/b.png, got a/c.png",
+            ),
+        ] {
+            let error = storage_error(answering(200, body).metadata(&path()).unwrap_err());
+            assert_eq!(error.kind, StorageErrorKind::InvalidMetadata);
+            assert!(error.message.starts_with(message), "{body:?}: {error}");
+        }
+        for (data, content_type, message) in [
+            (
+                &[1, 2][..],
+                "image/png",
+                "storage metadata size mismatch for a/b.png: expected 2, got 3",
+            ),
+            (
+                &[1, 2, 3],
+                "image/gif",
+                "storage content type mismatch for a/b.png: expected image/gif, got image/png",
+            ),
+        ] {
+            let upload = answering(200, METADATA).upload(&path(), data, content_type);
+            assert_eq!(upload.unwrap_err().to_string(), message);
         }
     }
 
     #[test]
-    fn recv_reassembles_split_chunked_body_without_early_materialize() {
-        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n";
-        let chunks = split_at_offsets(raw, &[20, 40, 50]);
-        let (response, copied) = feed_recv(&chunks, Some(1024), None).unwrap();
-        assert_eq!(response.body, b"abcdef");
-        assert_eq!(copied, 6);
-    }
-
-    #[test]
-    fn recv_reassembles_chunked_body_split_at_every_byte() {
-        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n";
-        let expected = parse_http_response_with_limit(raw, 1024).unwrap().0;
-        // One-byte reads cross the size line, chunk data, and each CRLF,
-        // including the data terminator boundary from issue #322.
-        let chunks: Vec<&[u8]> = raw.chunks(1).collect();
-        let (response, copied) = feed_recv(&chunks, Some(1024), None).unwrap();
-        assert_eq!(response, expected);
-        assert_eq!(copied, 6);
-    }
-
-    #[test]
-    fn recv_processes_two_mib_in_tiny_chunks_in_linear_time() {
-        const BODY_LEN: usize = 2 * 1024 * 1024;
-        const CHUNK_LEN: usize = 11;
-
-        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
-        let mut expected = Vec::with_capacity(BODY_LEN);
-        let mut offset = 0;
-        while offset < BODY_LEN {
-            let size = (BODY_LEN - offset).min(CHUNK_LEN);
-            raw.extend_from_slice(format!("{size:x}\r\n").as_bytes());
-            for index in offset..offset + size {
-                let byte = (index % 251) as u8;
-                raw.push(byte);
-                expected.push(byte);
-            }
-            raw.extend_from_slice(b"\r\n");
-            offset += size;
+    fn only_downloads_follow_the_object_limit() {
+        let metadata = Some(MAX_METADATA_BYTES);
+        for (object_limit, download) in [
+            (None, None),
+            (Some(50 << 20), Some(50 << 20)),
+            (Some(METADATA.len()), metadata),
+        ] {
+            let mut storage = answering(200, METADATA);
+            storage.set_max_bytes_size(object_limit);
+            let path = &path();
+            storage.upload(path, &[1, 2, 3], "image/png").unwrap();
+            storage.metadata(path).unwrap();
+            storage.download(path).unwrap();
+            storage.delete(path).unwrap();
+            let requests = storage.transport.requests.borrow();
+            let limits: Vec<_> = requests.iter().map(|r| r.response_body_limit).collect();
+            assert_eq!(limits, [metadata, metadata, download, metadata]);
         }
-        raw.extend_from_slice(b"0\r\n\r\n");
+        let error = answering(200, vec![b' '; MAX_METADATA_BYTES + 1])
+            .metadata(&path())
+            .unwrap_err();
+        assert_eq!(storage_error(error).kind, StorageErrorKind::TooLarge);
+    }
 
-        let chunks: Vec<&[u8]> = raw.chunks(CHUNK_LEN).collect();
-        let started = Instant::now();
-        let (response, copied) = feed_recv(&chunks, Some(BODY_LEN), None).unwrap();
-        let elapsed = started.elapsed();
+    #[test]
+    fn an_object_over_the_limit_is_a_budget_error() {
+        for (size, limit) in [(5, 4), (MAX_METADATA_BYTES + 1, MAX_METADATA_BYTES)] {
+            let mut storage = answering(200, vec![0; size]);
+            storage.set_max_bytes_size(Some(limit));
+            let error = storage.download(&path()).unwrap_err();
+            assert!(error.is::<BudgetError>(), "{error}");
+            let expected = format!("bytes size limit exceeded (max {limit})");
+            assert_eq!(error.to_string(), expected);
+        }
+        // The message of an error may be longer than any object.
+        let mut storage = answering(404, r#"{"error":{"message":"Not Found."}}"#);
+        storage.set_max_bytes_size(Some(4));
+        let error = storage_error(storage.download(&path()).unwrap_err());
+        assert_eq!(error.kind, StorageErrorKind::NotFound);
+    }
 
-        assert_eq!(response.body.len(), BODY_LEN);
-        assert_eq!(response.body, expected);
-        assert_eq!(copied, BODY_LEN);
-        // The previous implementation rescanned the cumulative buffer on every
-        // read, taking seconds for this input. Linear scanning needs well under
-        // a second; keep a generous bound so slow CI does not flake.
-        assert!(
-            elapsed < Duration::from_secs(3),
-            "{BODY_LEN} bytes in {CHUNK_LEN}-byte reads took {elapsed:?}"
-        );
+    #[test]
+    fn a_path_is_escaped_byte_by_byte() {
+        assert_eq!(percent_encode("a/b c-._~é%"), "a%2Fb%20c-._~%C3%A9%25");
     }
 }

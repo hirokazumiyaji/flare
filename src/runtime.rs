@@ -2,15 +2,13 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::HashSet;
 use std::error::Error;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::ast::{BinOp, Block, Expr, Stmt};
 use crate::auth::Auth;
-use crate::domain::staging::StagedWrites;
-use crate::error::{BudgetError, CapabilityError, FlareError, ServiceId, Span, UserRaisedError};
-use crate::firestore::{
-    validate_document_path_elements, validate_firestore_id, Firestore, WriteOp,
-};
+use crate::domain::paths::DocumentPath;
+use crate::error::{BudgetError, FlareError, ServiceId};
+use crate::firestore::{Firestore, WriteOp};
 use crate::limits::{RuntimeLimits, RuntimeUsage};
 use crate::parser::Parser;
 use crate::services::ServiceAccess;
@@ -18,6 +16,7 @@ use crate::services::Services;
 use crate::storage::{InMemoryStorage, Storage};
 #[cfg(test)]
 use crate::value::QueryRef;
+use crate::value::Shared;
 use crate::value::Value;
 
 pub(crate) mod builtins;
@@ -28,20 +27,14 @@ pub(crate) mod methods;
 mod state;
 
 use builtins::auth::auth_session_field;
-use builtins::builtin_specs;
 #[cfg(test)]
 use builtins::is_builtin_name;
+use builtins::BUILTIN_SPECS;
 use evaluator::Evaluator;
 #[cfg(test)]
 use evaluator::ScopeGuard;
 pub use methods::value_method_names;
 use state::RuntimeState;
-
-pub(crate) enum ExecCtx {
-    Normal,
-    Batch(StagedWrites),
-    Transaction(StagedWrites),
-}
 
 pub struct Runtime<F: Firestore, S: Storage = InMemoryStorage> {
     services: Services<F, S>,
@@ -67,7 +60,7 @@ impl<F: Firestore> Runtime<F, InMemoryStorage> {
     ///
     /// The backend hook applies to subsequent operations. A
     /// `FirestoreEmulator` that must also apply the same deadline while
-    /// connecting should be created with `FirestoreEmulator::new_with_timeout`.
+    /// connecting needs it in its `EmulatorConfig` as well.
     pub fn with_limits(fs: F, limits: RuntimeLimits) -> Self {
         Self::with_storage_and_limits(fs, InMemoryStorage::default(), limits)
     }
@@ -85,15 +78,6 @@ impl<F: Firestore> Runtime<F, InMemoryStorage> {
     /// can use [`Self::with_storage_and_auth`].
     pub fn new_with_auth<A: Auth + 'static>(fs: F, auth: A) -> Self {
         Self::with_storage_and_auth(fs, InMemoryStorage::default(), auth)
-    }
-
-    /// Alias for [`Runtime::new_with_auth`] that reads naturally at call sites.
-    #[deprecated(
-        since = "0.1.0",
-        note = "use `Runtime::new_with_auth`, or build a `Services` and call `Runtime::from_services`"
-    )]
-    pub fn with_auth<A: Auth + 'static>(fs: F, auth: A) -> Self {
-        Self::new_with_auth(fs, auth)
     }
 }
 
@@ -188,13 +172,7 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         // `--emulator-timeout-ms` / `FIRESTORE_EMULATOR_TIMEOUT_MS`), which
         // must not retime Auth and Storage.
         firestore.set_timeout(limits.firestore_timeout.or(limits.backend_timeout));
-        // The emulator codec recurses while it converts values, so it needs a
-        // finite depth even when the value-depth budget is disabled.
-        firestore.set_max_value_depth(
-            limits
-                .max_value_depth
-                .unwrap_or(crate::limits::DEFAULT_MAX_VALUE_DEPTH),
-        );
+        firestore.set_value_limits(limits.value_limits());
         firestore.set_shared_memory_budget(memory.clone());
 
         let auth = &mut self.services.auth;
@@ -238,28 +216,15 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         self.evaluator().eval_program(stmts)
     }
 
-    pub fn eval_program_with_spans(
-        &mut self,
-        stmts: &[Stmt],
-        spans: &[Span],
-    ) -> Result<Value, Box<dyn Error>> {
-        self.evaluator().eval_program_with_spans(stmts, spans)
-    }
-
     /// Keep top-level variables and functions from one run to the next, and
     /// allow assigning them again.
     pub fn set_repl_mode(&mut self, enabled: bool) {
         self.state.repl_mode = enabled;
     }
 
-    pub fn repl_mode(&self) -> bool {
-        self.state.repl_mode
-    }
-
-    /// Returns `true` if the last `run` invoked a sensitive auth builtin
-    /// (`auth_sign_in`, `auth_sign_up`, or their `Auth.*` method dispatch) —
-    /// used by the REPL to skip persisting that input to history after a
-    /// wrapper function hid the literal method name.
+    /// Whether the last `run` called a function or method that takes a password,
+    /// going by its name. The REPL then leaves its input out of the history,
+    /// because a function can hide such a call.
     pub fn took_sensitive_auth_call(&self) -> bool {
         self.state.sensitive_auth_called
     }
@@ -290,15 +255,12 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
 
 /// Return the list of all global builtin function names.
 pub fn builtin_names() -> Vec<&'static str> {
-    builtin_specs()
-        .iter()
-        .map(|spec| spec.global_name)
-        .collect()
+    BUILTIN_SPECS.iter().map(|spec| spec.global_name).collect()
 }
 
 /// Return the module and method name of every builtin that has one.
 pub fn builtin_module_methods() -> Vec<(crate::value::BuiltinModule, &'static str)> {
-    builtin_specs()
+    BUILTIN_SPECS
         .iter()
         .filter_map(|spec| spec.module.map(|m| (m, spec.method)))
         .collect()
@@ -320,7 +282,7 @@ pub(crate) fn parse_timestamp_arg(v: Option<&Value>) -> Result<i64, Box<dyn Erro
 }
 
 pub(crate) fn check_timestamp_range(seconds: i64) -> Result<(), Box<dyn Error>> {
-    use crate::firestore::limits::{MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS};
+    use crate::domain::firestore_limits::{MAX_TIMESTAMP_SECONDS, MIN_TIMESTAMP_SECONDS};
     if !(MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&seconds) {
         return Err("timestamp out of range (year 0001..=9999)".into());
     }
@@ -368,118 +330,30 @@ pub(crate) fn expect_int(v: Option<&Value>) -> Result<i64, Box<dyn Error>> {
 
 pub(crate) fn expect_map(v: Option<Value>) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
     match v {
-        Some(Value::Map(m)) => Ok(m),
+        Some(Value::Map(m)) => Ok(m.into_inner()),
         _ => Err("expected map argument".into()),
     }
 }
 
-pub(crate) fn expect_array(v: Option<&Value>) -> Result<&Vec<Value>, Box<dyn Error>> {
+pub(crate) fn expect_array(v: Option<&Value>) -> Result<&Shared<Vec<Value>>, Box<dyn Error>> {
     match v {
         Some(Value::Array(a)) => Ok(a),
         _ => Err("expected array argument".into()),
     }
 }
 
-pub(crate) fn expect_doc_path(v: Option<&Value>) -> Result<&str, Box<dyn Error>> {
+pub(crate) fn expect_doc_path(v: Option<&Value>) -> Result<DocumentPath, Box<dyn Error>> {
     match v {
-        Some(Value::Str(s)) => {
-            validate_doc_path(s)?;
-            Ok(s)
-        }
-        Some(Value::DocRef(d)) => {
-            // DocRef は通常 doc() / col().doc() で作られ、その時点で検証済み。
-            // 外部から渡された値でも同じ runtime 制約を適用する。
-            validate_doc_path(&d.path)?;
-            Ok(&d.path)
-        }
+        Some(Value::Str(path)) => Ok(path.clone().try_into()?),
+        Some(Value::DocRef(document)) => Ok(document.path.clone()),
         _ => Err("expected document path string or doc object".into()),
     }
 }
 
-/// 単一 ID 引数(`col().doc()` / `col_group()`)を検証する。
-pub(crate) fn validate_document_id(id: &str) -> Result<(), Box<dyn Error>> {
-    validate_standalone_id(id, "document id")
-}
-
-pub(crate) fn validate_collection_group_id(id: &str) -> Result<(), Box<dyn Error>> {
-    validate_standalone_id(id, "collection group id")
-}
-
-pub(crate) fn validate_standalone_id(id: &str, kind: &str) -> Result<(), Box<dyn Error>> {
-    // 空文字と `/` は既存の error format を保ちつつ、他の ID 制約も同じ
-    // runtime エラーにする。
-    if id.is_empty() || id.contains('/') {
-        return Err(format!("invalid {kind}: {id}").into());
-    }
-    if let Err(reason) = validate_firestore_id(id) {
-        return Err(format!("invalid {kind}: {id} ({reason})").into());
-    }
-    Ok(())
-}
-
-/// ドキュメントパスは偶数個・コレクションパスは奇数個の非空セグメントで
-/// 構成されていなければならない(`users/1`、`teams/t1/members`)。
-/// 各セグメントは Firestore の document / collection ID 制約も満たす。
-/// runtime 層で検証するため、in-memory / emulator のどちらのバックエンド
-/// でも同じエラーになる。
-pub(crate) fn validate_doc_path(path: &str) -> Result<(), Box<dyn Error>> {
-    validate_path(path, false)
-}
-
-pub(crate) fn validate_collection_path(path: &str) -> Result<(), Box<dyn Error>> {
-    validate_path(path, true)
-}
-
-pub(crate) fn validate_path(path: &str, collection: bool) -> Result<(), Box<dyn Error>> {
-    let segments: Vec<&str> = path.split('/').collect();
-    if segments.iter().any(|s| s.is_empty()) {
-        return Err(format!("invalid path: {path} (empty path segment)").into());
-    }
-    let parity_ok = segments.len() % 2 == if collection { 1 } else { 0 };
-    if !parity_ok {
-        let kind = if collection { "collection" } else { "document" };
-        let expected = if collection { "odd" } else { "even" };
-        return Err(format!(
-            "invalid {kind} path: {path} (expected an {expected} number of segments)"
-        )
-        .into());
-    }
-
-    // Firestore の document path は collection/document のペアを最大 100 個
-    // (document で 200 セグメント)。collection は親 document の 100 ペアに
-    // collection ID を 1 つ加えた 201 セグメントまでを許可する。
-    let elements = if collection {
-        segments.len().saturating_sub(1) / 2
-    } else {
-        segments.len() / 2
-    };
-    validate_document_path_elements(elements)?;
-
-    let path_kind = if collection { "collection" } else { "document" };
-    for (index, segment) in segments.iter().enumerate() {
-        // 偶数番目は collection ID、奇数番目は document ID。ID 制約自体は
-        // 両者で同一(spec §6)だが、エラー文でどのセグメントが不正かを
-        // 区別するため id_kind は残す。
-        let id_kind = if index % 2 == 0 {
-            "collection"
-        } else {
-            "document"
-        };
-        if let Err(reason) = validate_firestore_id(segment) {
-            return Err(format!(
-                "invalid {path_kind} path: {path} (segment {segment:?} is an invalid {id_kind} id: {reason})"
-            )
-            .into());
-        }
-    }
-    Ok(())
-}
-
-/// バックエンドが page 処理済みの候補に相対パスの `__name__` を付ける。
-pub(crate) fn wrap_doc(path: &str, doc: &BTreeMap<String, Value>) -> Value {
-    let mut out = doc.clone();
-    out.insert("__name__".to_string(), Value::Str(path.to_string()));
-    Value::Map(out)
+/// What a query gives a script for a document.
+pub(crate) fn wrap_doc(path: DocumentPath, mut fields: BTreeMap<String, Value>) -> Value {
+    fields.insert("__name__".to_string(), Value::Str(path.into()));
+    Value::from(fields)
 }
 
 /// Convert an array index to the host index type. Generic over `T` so a test
@@ -490,48 +364,22 @@ pub(crate) fn checked_array_index<T: TryFrom<i64>>(index: i64) -> Option<T> {
     T::try_from(index).ok()
 }
 
-/// Reject values that carry Auth secrets before they can reach any backend.
-///
-/// Only the secret-bearing Auth variants are checked here.  Broader
-/// "writable value" validation (issue #67) is deliberately left to the
-/// Firestore layer so this check stays a small, security-focused guard.
-pub(crate) fn reject_non_document_value(field: &str, value: &Value) -> Result<(), Box<dyn Error>> {
+/// What `value.name` and `value["name"]` read, if the value has fields at all.
+fn field(value: &Value, name: &str) -> Option<Value> {
     match value {
-        Value::AuthSession(_) => Err(format!(
-            "cannot write auth session to field {field:?}: auth sessions are runtime-only values"
-        )
-        .into()),
-        Value::RedactedToken(_) => Err(format!(
-            "cannot write auth token to field {field:?}: auth tokens are runtime-only values"
-        )
-        .into()),
-        Value::Module(module) => Err(format!(
-            "cannot write module value to field {field:?}: {} is runtime-only",
-            module.name()
-        )
-        .into()),
-        Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => items
-            .iter()
-            .try_for_each(|item| reject_non_document_value(field, item)),
-        Value::Map(map) => map
-            .values()
-            .try_for_each(|item| reject_non_document_value(field, item)),
-        _ => Ok(()),
+        Value::Map(map) => Some(map.get(name).cloned().unwrap_or(Value::Nil)),
+        Value::AuthSession(session) => Some(auth_session_field(session, name)),
+        _ => None,
     }
 }
 
-pub(crate) fn eval_index(base: Value, index: Value) -> Result<Value, Box<dyn Error>> {
-    eval_index_ref(&base, index)
-}
-
-/// Index a value by reference, cloning only the selected element.
-///
-/// `xs[i]` inside a loop is the hot path. Owning the whole base forced a
-/// deep clone of the container on every read; this version lifts the hit.
-pub(crate) fn eval_index_ref(base: &Value, index: Value) -> Result<Value, Box<dyn Error>> {
+pub(crate) fn eval_index(base: &Value, index: Value) -> Result<Value, Box<dyn Error>> {
+    if let Value::Str(name) = &index {
+        if let Some(value) = field(base, name) {
+            return Ok(value);
+        }
+    }
     match (base, index) {
-        (Value::Map(map), Value::Str(key)) => Ok(map.get(&key).cloned().unwrap_or(Value::Nil)),
-        (Value::AuthSession(session), Value::Str(key)) => Ok(auth_session_field(session, &key)),
         (Value::Array(items), Value::Int(i)) => {
             let index = match checked_array_index::<usize>(i) {
                 Some(index) => index,
@@ -544,10 +392,10 @@ pub(crate) fn eval_index_ref(base: &Value, index: Value) -> Result<Value, Box<dy
                 Some(index) => index,
                 None => return Ok(Value::Nil),
             };
-            Ok(s.chars()
-                .nth(index)
-                .map(|c| Value::Str(c.to_string()))
-                .unwrap_or(Value::Nil))
+            Ok(match s.slice_chars(index, 1) {
+                "" => Value::Nil,
+                char => Value::from(char),
+            })
         }
         (Value::Str(_), _) => Err("string index must be an int".into()),
         (Value::Map(_), _) => Err("map index must be a string".into()),
@@ -556,296 +404,62 @@ pub(crate) fn eval_index_ref(base: &Value, index: Value) -> Result<Value, Box<dy
     }
 }
 
+/// Apply an operator to operands that are both evaluated. `&&` and `||` do not
+/// get here.
 pub(crate) fn eval_binary(l: Value, op: BinOp, r: Value) -> Result<Value, Box<dyn Error>> {
-    Ok(match op {
-        BinOp::Add => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => int_binop(a, b, |a, b| a.checked_add(b))?,
-            (Value::Str(a), Value::Str(b)) => Value::Str(format!("{a}{b}")),
-            (Value::Array(mut a), Value::Array(b)) => {
-                a.extend(b);
-                Value::Array(a)
-            }
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for +: {} and {}",
+    match (l, op, r) {
+        (l, BinOp::Eq, r) => Ok(Value::Bool(l == r)),
+        (l, BinOp::Ne, r) => Ok(Value::Bool(l != r)),
+        (Value::Int(a), BinOp::Add, Value::Int(b)) => int_result(a.checked_add(b)),
+        (Value::Str(a), BinOp::Add, Value::Str(b)) => Ok(Value::from(format!("{a}{b}"))),
+        (Value::Array(mut a), BinOp::Add, Value::Array(b)) => {
+            a.make_mut().extend(b.iter().cloned());
+            Ok(Value::Array(a))
+        }
+        (Value::Int(a), BinOp::Sub, Value::Int(b)) => int_result(a.checked_sub(b)),
+        (Value::Timestamp(a), BinOp::Sub, Value::Timestamp(b)) => {
+            int_result(a.seconds.checked_sub(b.seconds))
+        }
+        (Value::Int(a), BinOp::Mul, Value::Int(b)) => int_result(a.checked_mul(b)),
+        (Value::Int(_), BinOp::Div | BinOp::Rem, Value::Int(0)) => Err("division by zero".into()),
+        (Value::Int(a), BinOp::Div, Value::Int(b)) => int_result(a.checked_div(b)),
+        (Value::Int(a), BinOp::Rem, Value::Int(b)) => int_result(a.checked_rem(b)),
+        (l, op, r) => {
+            // A `where` can order Bool values, a script cannot.
+            let ordering = match l {
+                Value::Bool(_) => None,
+                _ => l.cmp_for_where(&r),
+            };
+            match (op, ordering) {
+                (BinOp::Lt, Some(ordering)) => Ok(Value::Bool(ordering.is_lt())),
+                (BinOp::Le, Some(ordering)) => Ok(Value::Bool(ordering.is_le())),
+                (BinOp::Gt, Some(ordering)) => Ok(Value::Bool(ordering.is_gt())),
+                (BinOp::Ge, Some(ordering)) => Ok(Value::Bool(ordering.is_ge())),
+                _ => Err(format!(
+                    "unsupported operands for {op}: {} and {}",
                     l.type_name(),
                     r.type_name()
                 )
-                .into())
+                .into()),
             }
-        },
-        BinOp::Sub => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => int_binop(a, b, |a, b| a.checked_sub(b))?,
-            (Value::Timestamp(a), Value::Timestamp(b)) => {
-                int_binop(a.seconds, b.seconds, |a, b| a.checked_sub(b))?
-            }
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for -: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Mul => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => int_binop(a, b, |a, b| a.checked_mul(b))?,
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for *: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Div => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => {
-                if b == 0 {
-                    return Err("division by zero".into());
-                }
-                int_binop(a, b, |a, b| a.checked_div(b))?
-            }
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for /: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Rem => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => {
-                if b == 0 {
-                    return Err("division by zero".into());
-                }
-                int_binop(a, b, |a, b| a.checked_rem(b))?
-            }
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for %: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Eq => Value::Bool(l == r),
-        BinOp::Ne => Value::Bool(l != r),
-        BinOp::Gt => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => Value::Bool(a > b),
-            (Value::Timestamp(a), Value::Timestamp(b)) => Value::Bool(a.seconds > b.seconds),
-            (Value::Bytes(a), Value::Bytes(b)) => Value::Bool(a > b),
-            (Value::Str(a), Value::Str(b)) => Value::Bool(a > b),
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for >: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Lt => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => Value::Bool(a < b),
-            (Value::Timestamp(a), Value::Timestamp(b)) => Value::Bool(a.seconds < b.seconds),
-            (Value::Bytes(a), Value::Bytes(b)) => Value::Bool(a < b),
-            (Value::Str(a), Value::Str(b)) => Value::Bool(a < b),
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for <: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Ge => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => Value::Bool(a >= b),
-            (Value::Timestamp(a), Value::Timestamp(b)) => Value::Bool(a.seconds >= b.seconds),
-            (Value::Bytes(a), Value::Bytes(b)) => Value::Bool(a >= b),
-            (Value::Str(a), Value::Str(b)) => Value::Bool(a >= b),
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for >=: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        BinOp::Le => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => Value::Bool(a <= b),
-            (Value::Timestamp(a), Value::Timestamp(b)) => Value::Bool(a.seconds <= b.seconds),
-            (Value::Bytes(a), Value::Bytes(b)) => Value::Bool(a <= b),
-            (Value::Str(a), Value::Str(b)) => Value::Bool(a <= b),
-            (l, r) => {
-                return Err(format!(
-                    "unsupported operands for <=: {} and {}",
-                    l.type_name(),
-                    r.type_name()
-                )
-                .into())
-            }
-        },
-        // `eval_expr` が `And` / `Or` を短絡評価して返すため、ここには到達しない。
-        BinOp::And | BinOp::Or => unreachable!("And/Or are short-circuited in eval_expr"),
-    })
+        }
+    }
 }
 
-pub(crate) fn int_binop(
-    a: i64,
-    b: i64,
-    f: impl Fn(i64, i64) -> Option<i64>,
-) -> Result<Value, Box<dyn Error>> {
-    f(a, b)
+fn int_result(result: Option<i64>) -> Result<Value, Box<dyn Error>> {
+    result
         .map(Value::Int)
         .ok_or_else(|| "integer overflow".into())
 }
 
-/// 予算を診断文に出すための表記。
-///
-/// ミリ秒固定だと 500µs のような sub-millisecond 予算が "max 0ms" と
-/// 誤表示され、単位も分からない。`Duration` の `Debug` 表現は設定した
-/// 単位に合わせて出るため、予算と診断文がずれない。
-pub(crate) fn format_duration(duration: Duration) -> String {
-    format!("{duration:?}")
-}
-
 pub(crate) fn backend_err(e: Box<dyn Error>) -> Box<dyn Error> {
-    if e.downcast_ref::<FlareError>().is_some() {
-        return e;
-    }
-    // Backends surface the shared in-memory byte ceiling (#416) as a
-    // typed marker; convert it to a positioned, uncatchable BudgetError
-    // now so `backend_err` does not bury it as a regular backend error.
-    if let Some(limit) = e.downcast_ref::<crate::error::BackendByteLimitExceeded>() {
-        return BudgetError::from(*limit).into();
-    }
-    if e.downcast_ref::<BudgetError>().is_some() {
+    if e.is::<FlareError>() || e.is::<BudgetError>() {
         return e;
     }
     if let Some(serr) = e.downcast_ref::<crate::storage::StorageError>() {
         return FlareError::storage(serr.kind, serr.to_string()).into();
     }
     FlareError::backend(e.to_string()).into()
-}
-
-/// eval 失敗時にトップレベル文の位置を付与する。既に span を持つ
-/// FlareError (lex/parse/backendで付与済み)はそのまま通し、
-/// eval 失敗時にトップレベル文の位置を付与する。既に span を持つ
-/// FlareError (lex/parse/backendで付与済み)はそのまま通し、
-/// span なしの FlareError と String 系エラーは Runtime として包む。
-pub(crate) fn attach_span(e: Box<dyn Error>, span: Option<Span>) -> Box<dyn Error> {
-    let Some(span) = span else {
-        return wrap_as_runtime(e);
-    };
-    match e.downcast::<CapabilityError>() {
-        Ok(mut capability) => {
-            if capability.span.is_none() {
-                capability.span = Some(span);
-            }
-            capability as Box<dyn Error>
-        }
-        Err(e) => match e.downcast::<FlareError>() {
-            Ok(mut ferr) => {
-                if ferr.span.is_none() {
-                    ferr.span = Some(span);
-                }
-                ferr as Box<dyn Error>
-            }
-            Err(e) => match e.downcast::<UserRaisedError>() {
-                Ok(uerr) => {
-                    let err_span = uerr.span.or(Some(span));
-                    FlareError::runtime(uerr.message)
-                        .with_span(err_span.unwrap())
-                        .into()
-                }
-                Err(e) => match e.downcast::<BudgetError>() {
-                    Ok(berr) => {
-                        let err_span = berr.span.or(Some(span));
-                        let mut ferr = FlareError::budget(berr.message);
-                        ferr.span = err_span;
-                        ferr.frames = berr.frames;
-                        ferr.into()
-                    }
-                    Err(e) => storage_runtime_error(&*e, span)
-                        .unwrap_or_else(|| FlareError::runtime(e.to_string()).with_span(span))
-                        .into(),
-                },
-            },
-        },
-    }
-}
-
-/// Keep the `BackendCategory::Storage` sub-category when an argument
-/// validation failure bubbles up to the top. Without this, the rescue
-/// `code` would be `nil` for `storage/invalid-path` and friends.
-fn storage_runtime_error(err: &(dyn Error + 'static), span: Span) -> Option<FlareError> {
-    let serr = err.downcast_ref::<crate::storage::StorageError>()?;
-    let mut ferr = FlareError::runtime(serr.to_string()).with_span(span);
-    ferr.backend = Some(crate::error::BackendCategory::Storage(serr.kind));
-    Some(ferr)
-}
-
-pub(crate) fn attach_expr_span(e: Box<dyn Error>, span: Span) -> Box<dyn Error> {
-    match e.downcast::<CapabilityError>() {
-        Ok(mut capability) => {
-            if capability.span.is_none() {
-                capability.span = Some(span);
-            }
-            capability as Box<dyn Error>
-        }
-        Err(e) => match e.downcast::<FlareError>() {
-            Ok(mut ferr) => {
-                if ferr.span.is_none() {
-                    ferr.span = Some(span);
-                }
-                ferr as Box<dyn Error>
-            }
-            Err(e) => match e.downcast::<BudgetError>() {
-                Ok(mut berr) => {
-                    if berr.span.is_none() {
-                        berr.span = Some(span);
-                    }
-                    berr as Box<dyn Error>
-                }
-                Err(e) => match e.downcast::<UserRaisedError>() {
-                    Ok(mut uerr) => {
-                        if uerr.span.is_none() {
-                            uerr.span = Some(span);
-                        }
-                        uerr as Box<dyn Error>
-                    }
-                    Err(e) => storage_runtime_error(&*e, span)
-                        .unwrap_or_else(|| FlareError::runtime(e.to_string()).with_span(span))
-                        .into(),
-                },
-            },
-        },
-    }
-}
-
-pub(crate) fn wrap_as_runtime(e: Box<dyn Error>) -> Box<dyn Error> {
-    if e.downcast_ref::<FlareError>().is_some() || e.downcast_ref::<CapabilityError>().is_some() {
-        e
-    } else if let Some(uerr) = e.downcast_ref::<UserRaisedError>() {
-        let mut ferr = FlareError::runtime(uerr.message.clone());
-        ferr.span = uerr.span;
-        ferr.into()
-    } else if let Some(berr) = e.downcast_ref::<BudgetError>() {
-        let mut ferr = FlareError::budget(berr.message.clone());
-        ferr.span = berr.span;
-        ferr.frames = berr.frames.clone();
-        ferr.into()
-    } else if let Some(serr) = e.downcast_ref::<crate::storage::StorageError>() {
-        let mut ferr = FlareError::runtime(serr.to_string());
-        ferr.backend = Some(crate::error::BackendCategory::Storage(serr.kind));
-        ferr.into()
-    } else {
-        FlareError::runtime(e.to_string()).into()
-    }
 }
 
 pub(crate) enum ExecFlow {
@@ -864,7 +478,7 @@ impl ExecFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::ExprKind;
+    use crate::domain::staging::{Backend, Staging};
     use crate::firestore::InMemoryFirestore;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -892,7 +506,7 @@ mod tests {
 
     #[test]
     fn builtin_table_matches_name_list() {
-        let specs = builtin_specs();
+        let specs = &BUILTIN_SPECS;
         let names: HashSet<_> = specs.iter().map(|spec| spec.global_name).collect();
         assert_eq!(names.len(), specs.len(), "duplicate builtin names");
         assert!(specs.iter().all(|spec| is_builtin_name(spec.global_name)));
@@ -907,7 +521,7 @@ mod tests {
     }
 
     impl Firestore for FailingCommitFirestore {
-        fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
         fn apply(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -926,7 +540,7 @@ mod tests {
             self.in_tx = true;
             Ok(())
         }
-        fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn transaction_get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
         fn commit_transaction(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -947,19 +561,11 @@ mod tests {
         }
     }
 
-    fn empty_transaction_stmt() -> Stmt {
-        Stmt::Expr(Expr::new(
-            ExprKind::Call {
-                receiver: None,
-                name: "transaction".into(),
-                args: vec![],
-                block: Some(Block {
-                    params: vec![],
-                    body: vec![],
-                }),
-            },
-            Span::new(1, 1),
-        ))
+    fn has_open_transaction<F: Firestore>(runtime: &Runtime<F>) -> bool {
+        matches!(
+            runtime.state.staging,
+            Staging::Normal(Backend::TransactionOpen)
+        )
     }
 
     fn failing_commit_runtime(abort_failures_remaining: usize) -> Runtime<FailingCommitFirestore> {
@@ -974,7 +580,7 @@ mod tests {
     #[test]
     fn transaction_aborts_on_commit_failure() {
         let mut runtime = failing_commit_runtime(0);
-        let res = runtime.eval_program(&[empty_transaction_stmt()]);
+        let res = runtime.run("transaction { }");
         assert!(res.is_err());
         assert_eq!(runtime.services.firestore.abort_calls, 1);
         assert!(runtime.services.firestore.aborted);
@@ -984,9 +590,7 @@ mod tests {
     #[test]
     fn transaction_keeps_commit_error_when_abort_also_fails() {
         let mut runtime = failing_commit_runtime(1);
-        let err = runtime
-            .eval_program(&[empty_transaction_stmt()])
-            .unwrap_err();
+        let err = runtime.run("transaction { }").unwrap_err();
         assert!(err.to_string().contains("commit failed"));
         assert_eq!(runtime.services.firestore.abort_calls, 1);
         // A failed rollback leaves the transaction available for retry.
@@ -1010,16 +614,14 @@ mod tests {
         // `transaction` block succeeds and the block reaches commit instead of
         // failing with "already in transaction".
         let mut runtime = failing_commit_runtime(1);
-        assert!(runtime.eval_program(&[empty_transaction_stmt()]).is_err());
+        assert!(runtime.run("transaction { }").is_err());
         assert!(runtime.services.firestore.in_tx);
-        assert!(runtime.state.pending_rollback);
+        assert!(has_open_transaction(&runtime));
 
         // The fake commit always fails, so this run still errors — but with
         // the commit error, which proves the stale transaction was cleared
         // before `begin_transaction`.
-        let err = runtime
-            .eval_program(&[empty_transaction_stmt()])
-            .unwrap_err();
+        let err = runtime.run("transaction { }").unwrap_err();
         assert!(err.to_string().contains("commit failed"));
         // Abort calls: the failed transaction's rollback, the retry before the
         // new begin, and the rollback after this commit failed too.
@@ -1032,12 +634,10 @@ mod tests {
         // Every rollback fails, so the retry cannot clear the state. The next
         // block must still surface an honest error instead of succeeding.
         let mut runtime = failing_commit_runtime(usize::MAX);
-        assert!(runtime.eval_program(&[empty_transaction_stmt()]).is_err());
-        let err = runtime
-            .eval_program(&[empty_transaction_stmt()])
-            .unwrap_err();
+        assert!(runtime.run("transaction { }").is_err());
+        let err = runtime.run("transaction { }").unwrap_err();
         assert!(err.to_string().contains("already in transaction"), "{err}");
-        assert!(runtime.state.pending_rollback);
+        assert!(has_open_transaction(&runtime));
     }
 
     #[test]
@@ -1062,7 +662,7 @@ mod tests {
     struct PanicQueryFirestore;
 
     impl Firestore for PanicQueryFirestore {
-        fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
         fn apply(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -1077,7 +677,7 @@ mod tests {
         fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
-        fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        fn transaction_get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
         fn commit_transaction(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -1086,44 +686,6 @@ mod tests {
         fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
-    }
-
-    #[test]
-    fn attach_span_prefers_the_error_span_over_the_statement_span() {
-        let error_span = Span::new(2, 3);
-        let statement_span = Span::new(9, 1);
-
-        let raised: Box<dyn Error> = UserRaisedError::new("raised").with_span(error_span).into();
-        let raised = attach_span(raised, Some(statement_span));
-        let raised = raised
-            .downcast_ref::<FlareError>()
-            .expect("user-raised errors become FlareError");
-        assert_eq!(raised.span, Some(error_span));
-        assert_eq!(raised.message, "raised");
-
-        let budget: Box<dyn Error> = BudgetError::new("budget").with_span(error_span).into();
-        let budget = attach_span(budget, Some(statement_span));
-        let budget = budget
-            .downcast_ref::<FlareError>()
-            .expect("budget errors become FlareError");
-        assert_eq!(budget.span, Some(error_span));
-        assert_eq!(budget.message, "budget");
-
-        // Without an inner span the statement span is still used.
-        let raised: Box<dyn Error> = UserRaisedError::new("fallback").into();
-        let raised = attach_span(raised, Some(statement_span));
-        let raised = raised
-            .downcast_ref::<FlareError>()
-            .expect("user-raised errors become FlareError");
-        assert_eq!(raised.span, Some(statement_span));
-
-        let budget: Box<dyn Error> = BudgetError::new("fallback budget").into();
-        let budget = attach_span(budget, Some(statement_span));
-        let budget = budget
-            .downcast_ref::<FlareError>()
-            .expect("budget errors become FlareError");
-        assert_eq!(budget.span, Some(statement_span));
-        assert_eq!(budget.message, "fallback budget");
     }
 
     #[test]
@@ -1168,13 +730,14 @@ mod tests {
         assert!(runtime.run("item").is_err());
     }
 
-    struct PanicTransactionGetFirestore {
+    struct PanicInTransactionFirestore {
+        panics_in: &'static str,
         in_tx: bool,
-        aborted: bool,
+        aborts: usize,
     }
 
-    impl Firestore for PanicTransactionGetFirestore {
-        fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    impl Firestore for PanicInTransactionFirestore {
+        fn get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
             Ok(None)
         }
         fn apply(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -1193,43 +756,50 @@ mod tests {
             self.in_tx = true;
             Ok(())
         }
-        fn transaction_get(&self, _path: &str) -> Result<Option<Value>, Box<dyn Error>> {
-            panic!("transaction get panic")
+        fn transaction_get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
+            assert_ne!(self.panics_in, "get");
+            Ok(None)
         }
         fn commit_transaction(&mut self, _writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
+            assert_ne!(self.panics_in, "commit");
             self.in_tx = false;
             Ok(())
         }
         fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
-            if !self.in_tx {
-                return Ok(());
-            }
             self.in_tx = false;
-            self.aborted = true;
+            self.aborts += 1;
             Ok(())
         }
     }
 
     #[test]
     fn staged_transaction_restores_after_panic_unwind() {
-        let mut runtime = Runtime::new(PanicTransactionGetFirestore {
-            in_tx: false,
-            aborted: false,
-        });
+        for panics_in in ["get", "commit"] {
+            let mut runtime = Runtime::new(PanicInTransactionFirestore {
+                panics_in,
+                in_tx: false,
+                aborts: 0,
+            });
 
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            runtime.run("transaction { get(\"things/doc\") }")
-        }));
-        assert!(result.is_err());
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                runtime.run("transaction { get(\"things/doc\") }")
+            }));
+            assert!(result.is_err());
 
-        assert!(matches!(runtime.state.exec, ExecCtx::Normal));
-        assert!(runtime.state.bindings.only_global());
-        assert!(!runtime.state.execution_active);
-        assert!(!runtime.services.firestore.in_tx);
-        assert!(runtime.services.firestore.aborted);
+            assert!(matches!(
+                runtime.state.staging,
+                Staging::Normal(Backend::Idle)
+            ));
+            assert!(runtime.state.bindings.only_global());
+            assert!(!runtime.state.execution_active);
+            assert!(!runtime.services.firestore.in_tx);
+            assert_eq!(runtime.services.firestore.aborts, 1);
 
-        assert_eq!(runtime.run("1 + 1").unwrap(), Value::Int(2));
-        assert!(runtime.run("transaction { }").is_ok());
-        assert!(!runtime.services.firestore.in_tx);
+            runtime.services.firestore.panics_in = "";
+            assert_eq!(runtime.run("1 + 1").unwrap(), Value::Int(2));
+            assert!(runtime.run("transaction { }").is_ok());
+            assert!(!runtime.services.firestore.in_tx);
+            assert_eq!(runtime.services.firestore.aborts, 1);
+        }
     }
 }

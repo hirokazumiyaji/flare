@@ -14,8 +14,8 @@ pub(crate) const MAX_VALUE_BYTES: usize = 1_048_487;
 
 /// 1 entity(document)の最大バイト数(1 MiB)。
 ///
-/// この validator はフィールド名と値の UTF-8 バイト数の合計で数える
-/// (詳細は [`crate::firestore::validate_firestore_entity_size`])。
+/// フィールド名と値の UTF-8 バイト数の合計で数える
+/// (詳細は `domain::writes::values::check_document_size`)。
 pub(crate) const MAX_ENTITY_BYTES: usize = 1_048_576;
 
 /// Map の最大ネスト段数。
@@ -39,6 +39,9 @@ pub(crate) const MAX_DOCUMENT_PATH_ELEMENTS: usize = 100;
 /// (受け付けるのは 1,499 バイトまで)。メッセージは emulator に合わせる。
 pub(crate) const MAX_FIELD_PATH_BYTES: usize = 1500;
 
+/// The most names that the field path of an `update` or a merge may have.
+pub(crate) const MAX_FIELD_PATH_NAMES: usize = 20;
+
 /// field 名の最大 UTF-8 バイト数。Firestore では field path と同じ上限。
 pub(crate) const MAX_FIELD_NAME_BYTES: usize = MAX_FIELD_PATH_BYTES;
 
@@ -46,6 +49,12 @@ pub(crate) const MAX_FIELD_NAME_BYTES: usize = MAX_FIELD_PATH_BYTES;
 ///
 /// Firestore は 1,500 バイト以上の filter 値・field path を拒否する。
 pub(crate) const MAX_QUERY_STRING_BYTES: usize = 1500;
+
+/// `in` / `array_contains_any` の配列の最大要素数。
+pub(crate) const MAX_IN_FILTER_VALUES: usize = 30;
+
+/// `not-in` の配列の最大要素数。
+pub(crate) const MAX_NOT_IN_FILTER_VALUES: usize = 10;
 
 /// Timestamp が表現できる最小秒 (0001-01-01T00:00:00Z)。
 pub(crate) const MIN_TIMESTAMP_SECONDS: i64 = -62_135_596_800;

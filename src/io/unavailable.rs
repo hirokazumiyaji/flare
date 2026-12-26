@@ -7,9 +7,6 @@ use crate::error::{CapabilityError, ServiceId};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnavailableIO;
 
-#[deprecated(since = "0.1.0", note = "use `UnavailableIO`")]
-pub type UnavailableIo = UnavailableIO;
-
 impl Io for UnavailableIO {
     fn is_available(&self) -> bool {
         false

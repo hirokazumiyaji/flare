@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::runtime::contract::CallContract;
-use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::ExecFlow;
 use crate::value::Value;
 
@@ -19,13 +18,13 @@ pub const MAP_METHODS: &MethodTable = &[
 ];
 
 pub fn eval_map_method(
-    map: BTreeMap<String, Value>,
+    map: &BTreeMap<String, Value>,
     name: &str,
     args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
         "keys" => Ok(ExecFlow::Value(Value::Array(
-            map.keys().cloned().map(Value::Str).collect(),
+            map.keys().map(|key| Value::from(key.as_str())).collect(),
         ))),
         "values" => Ok(ExecFlow::Value(Value::Array(
             map.values().cloned().collect(),
@@ -36,12 +35,12 @@ pub fn eval_map_method(
                 Some(Value::Str(k)) => k,
                 _ => return Err("has_key key must be a string".into()),
             };
-            Ok(ExecFlow::Value(Value::Bool(map.contains_key(key))))
+            Ok(ExecFlow::Value(Value::Bool(map.contains_key(key.as_str()))))
         }
         "entries" => {
             let entries = map
                 .iter()
-                .map(|(k, v)| Value::Array(vec![Value::Str(k.clone()), v.clone()]))
+                .map(|(k, v)| Value::from(vec![Value::from(k.as_str()), v.clone()]))
                 .collect();
             Ok(ExecFlow::Value(Value::Array(entries)))
         }
@@ -51,8 +50,8 @@ pub fn eval_map_method(
                 _ => return Err("delete key must be a string".into()),
             };
             let mut new_map = map.clone();
-            new_map.remove(key);
-            Ok(ExecFlow::Value(Value::Map(new_map)))
+            new_map.remove(key.as_str());
+            Ok(ExecFlow::Value(Value::from(new_map)))
         }
         "merge" => {
             let other = match args.first() {
@@ -60,13 +59,9 @@ pub fn eval_map_method(
                 _ => return Err("merge argument must be a map".into()),
             };
             let mut new_map = map.clone();
-            new_map.extend(other.clone());
-            Ok(ExecFlow::Value(Value::Map(new_map)))
+            new_map.extend(other.iter().map(|(k, v)| (k.clone(), v.clone())));
+            Ok(ExecFlow::Value(Value::from(new_map)))
         }
-        _ => Err(RuntimeError::UnknownMethod {
-            receiver: "map".to_string(),
-            name: name.to_string(),
-        }
-        .into()),
+        _ => unreachable!("no contract for {name}"),
     }
 }

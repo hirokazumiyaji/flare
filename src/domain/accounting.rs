@@ -16,28 +16,82 @@ pub(crate) struct ValueCost {
     pub(crate) bytes: usize,
 }
 
-/// Cost of one value without its [`Value::children`].
-#[derive(Debug, Default)]
-pub(crate) struct NodeCost {
-    pub(crate) own: ValueCost,
-    /// Longest string held directly, for the per-string limit.
+/// What a value tree measures against every limit on values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Measure {
+    pub(crate) cost: ValueCost,
+    /// Levels below the root; 0 for a value without children.
+    pub(crate) depth: usize,
+    /// Longest string, for the per-string limit.
     pub(crate) longest_string: usize,
-    /// Longest byte sequence held directly, for the per-`Bytes` limit.
+    /// Longest byte sequence, for the per-`Bytes` limit.
     pub(crate) longest_bytes: usize,
 }
 
-impl NodeCost {
+impl Measure {
+    /// Measure a value tree. The measure is kept with the value, so only the
+    /// first call has to look at the whole tree.
     pub(crate) fn of(value: &Value) -> Self {
+        Self::known(value).unwrap_or_else(|| Self::of_new(value))
+    }
+
+    /// The measure of a value that has no children or was measured before.
+    fn known(value: &Value) -> Option<Self> {
+        match value.container() {
+            Some((_, measure)) => measure.get().copied(),
+            None => Some(Self::of_node(value)),
+        }
+    }
+
+    /// Measure the deepest containers first. Each one then only adds up its
+    /// direct children, so nesting cannot overflow the native stack.
+    fn of_new(root: &Value) -> Self {
+        let mut total = Self::default();
+        let mut pending = vec![root];
+        while let Some(value) = pending.last().copied() {
+            if let Some(known) = Self::known(value) {
+                total = known;
+                pending.pop();
+                continue;
+            }
+            let (children, measure) = value.container().expect("a leaf is always known");
+            let waiting = pending.len();
+            total = Self::of_node(value);
+            for child in children {
+                match Self::known(child) {
+                    Some(known) => total.add_child(known),
+                    None => pending.push(child),
+                }
+            }
+            if pending.len() == waiting {
+                measure.get_or_init(|| total);
+                pending.pop();
+            }
+        }
+        total
+    }
+
+    fn add_child(&mut self, child: Self) {
+        self.cost.nodes = self.cost.nodes.saturating_add(child.cost.nodes);
+        self.cost.bytes = self.cost.bytes.saturating_add(child.cost.bytes);
+        self.depth = self.depth.max(child.depth + 1);
+        self.longest_string = self.longest_string.max(child.longest_string);
+        self.longest_bytes = self.longest_bytes.max(child.longest_bytes);
+    }
+
+    /// Measure one value without its children.
+    pub(super) fn of_node(value: &Value) -> Self {
         let mut node = Self {
-            own: ValueCost { nodes: 1, bytes: 0 },
+            cost: ValueCost { nodes: 1, bytes: 0 },
             ..Self::default()
         };
-        // No wildcard arm here or in `Value::children`: a new variant must
+        // No wildcard arm here or in `Value::container`: a new variant must
         // state what it holds, or the budgets would silently miss it (#548).
         match value {
-            Value::Str(text) | Value::Opaque(text) => node.add_string(text),
+            Value::Str(text) => node.add_string(text),
+            Value::Opaque(text) => node.add_string(text),
             Value::Bytes(bytes) => {
-                node.own.bytes = bytes.len();
+                node.cost.bytes = bytes.len();
                 node.longest_bytes = bytes.len();
             }
             Value::Map(map) => map.keys().for_each(|key| node.add_string(key)),
@@ -45,15 +99,16 @@ impl NodeCost {
             Value::CollectionRef(collection) => node.add_string(&collection.path),
             Value::CollectionGroupRef(group) => node.add_string(&group.id),
             Value::QueryRef(query) => {
-                let (QuerySource::Collection(source) | QuerySource::CollectionGroup(source)) =
-                    &query.source;
-                node.add_string(source);
+                node.add_string(match &query.source {
+                    QuerySource::Collection(path) => path,
+                    QuerySource::CollectionGroup(id) => id,
+                });
                 for filter in &query.filters {
-                    node.add_string(&filter.field);
+                    node.add_string(filter.field().as_str());
                 }
                 for (field, _) in &query.order_by {
-                    node.own.nodes += 1;
-                    node.add_string(field);
+                    node.cost.nodes += 1;
+                    node.add_string(field.as_str());
                 }
             }
             Value::AuthSession(session) => {
@@ -66,7 +121,7 @@ impl NodeCost {
                 user.strings().for_each(|text| node.add_string(text));
                 // Scripts never see a token, so its length is counted but not
                 // held to the per-string limit.
-                node.own.bytes += id_token.expose().len() + refresh_token.expose().len();
+                node.cost.bytes += id_token.expose().len() + refresh_token.expose().len();
             }
             Value::Int(_)
             | Value::Bool(_)
@@ -86,7 +141,7 @@ impl NodeCost {
     }
 
     fn add_string(&mut self, text: &str) {
-        self.own.bytes += text.len();
+        self.cost.bytes += text.len();
         self.longest_string = self.longest_string.max(text.len());
     }
 }
@@ -100,8 +155,12 @@ pub(super) fn for_each_value(root: &Value, mut visit: impl FnMut(&Value)) {
     let mut next = Some(root);
     while let Some(value) = next {
         visit(value);
-        for child in value.children().into_iter().flatten() {
-            if child.is_composite() {
+        for child in value
+            .container()
+            .into_iter()
+            .flat_map(|(children, _)| children)
+        {
+            if child.container().is_some() {
                 stack.push(child);
             } else {
                 visit(child);
@@ -111,15 +170,9 @@ pub(super) fn for_each_value(root: &Value, mut visit: impl FnMut(&Value)) {
     }
 }
 
-/// Measure a value tree.
+/// What a value tree costs against the budgets.
 pub(crate) fn cost_of(value: &Value) -> ValueCost {
-    let mut total = ValueCost::default();
-    for_each_value(value, |value| {
-        let ValueCost { nodes, bytes } = NodeCost::of(value).own;
-        total.nodes = total.nodes.saturating_add(nodes);
-        total.bytes = total.bytes.saturating_add(bytes);
-    });
-    total
+    Measure::of(value).cost
 }
 
 /// A budget refused to grow past `max`.
@@ -163,7 +216,7 @@ impl CostLimits {
         next: ValueCost,
     ) -> Result<ValueCost, Box<dyn Error>> {
         let error = |unit: &str, LimitExceeded { max }| {
-            BudgetError::new(format!("{} {unit} limit exceeded (max {max})", self.name))
+            BudgetError::exceeded(&format!("{} {unit}", self.name), max)
         };
         Ok(ValueCost {
             bytes: resized_total(used.bytes, previous.bytes, next.bytes, self.bytes)
@@ -216,15 +269,28 @@ impl TreeBudget {
 mod tests {
     use super::*;
     use crate::auth::AuthUser;
+    use crate::domain::paths::CollectionPath;
+    use crate::limits::RuntimeLimits;
     use crate::value::{
-        validate_value_limits_with_bytes, CollectionGroupRef, CollectionRef, Direction, DocRef,
-        QueryFilter, QueryOp, QueryRef, Timestamp,
+        CollectionGroupRef, CollectionRef, Direction, DocRef, QueryFilter, QueryOp, QueryRef,
+        Shared, Timestamp,
     };
     use proptest::collection::{btree_map, vec};
     use proptest::prelude::*;
+    use std::fmt::Debug;
+    use std::str::FromStr;
 
     fn arb_text() -> impl Strategy<Value = String> {
         "[a-zé/]{0,12}"
+    }
+
+    /// Texts of the pattern `valid` as the type that checks them.
+    fn checked<T: FromStr<Err: Debug> + Debug>(valid: &'static str) -> impl Strategy<Value = T> {
+        valid.prop_map(|text| text.parse().unwrap())
+    }
+
+    fn arb_collection() -> impl Strategy<Value = CollectionPath> {
+        prop_oneof![checked("[a-zé]{1,6}"), checked("[a-z]/[a-z]/[a-zé]{1,6}")]
     }
 
     fn arb_session() -> impl Strategy<Value = Value> {
@@ -260,39 +326,36 @@ mod tests {
             Just(Value::Nil),
             Just(Value::ServerTimestamp),
             any::<i64>().prop_map(|seconds| Value::Timestamp(Timestamp { seconds })),
-            vec(any::<u8>(), 0..12).prop_map(Value::Bytes),
-            arb_text().prop_map(Value::Str),
+            vec(any::<u8>(), 0..12).prop_map(|bytes| Value::Bytes(bytes.into())),
+            arb_text().prop_map(Value::from),
             arb_text().prop_map(Value::Opaque),
-            arb_text().prop_map(|path| Value::DocRef(DocRef { path })),
-            arb_text().prop_map(|path| Value::CollectionRef(CollectionRef { path })),
-            arb_text().prop_map(|id| Value::CollectionGroupRef(CollectionGroupRef { id })),
+            checked("[a-zé]{1,6}/[a-zé]{1,6}").prop_map(|path| Value::DocRef(DocRef { path })),
+            arb_collection().prop_map(|path| Value::CollectionRef(CollectionRef { path })),
+            checked("[a-zé]{1,6}")
+                .prop_map(|id| Value::CollectionGroupRef(CollectionGroupRef { id })),
             arb_session(),
         ];
         leaf.prop_recursive(4, 48, 6, |inner| {
             prop_oneof![
-                vec(inner.clone(), 0..6).prop_map(Value::Array),
-                vec(inner.clone(), 0..6).prop_map(Value::ArrayUnion),
-                vec(inner.clone(), 0..6).prop_map(Value::ArrayRemove),
-                btree_map(arb_text(), inner.clone(), 0..6).prop_map(Value::Map),
+                vec(inner.clone(), 0..6).prop_map(Value::from),
+                vec(inner.clone(), 0..6).prop_map(|items| Value::ArrayUnion(items.into())),
+                vec(inner.clone(), 0..6).prop_map(|items| Value::ArrayRemove(items.into())),
+                btree_map(arb_text(), inner.clone(), 0..6).prop_map(Value::from),
                 (
-                    arb_text(),
-                    any::<bool>(),
-                    vec((arb_text(), inner), 0..4),
-                    vec(arb_text(), 0..4),
+                    prop_oneof![
+                        arb_collection().prop_map(QuerySource::Collection),
+                        checked("[a-zé]{1,6}").prop_map(QuerySource::CollectionGroup),
+                    ],
+                    vec((checked("[a-zé]{1,6}"), inner), 0..4),
+                    vec(checked("[a-zé]{1,6}"), 0..4),
                 )
-                    .prop_map(|(source, grouped, filters, order_by)| {
-                        Value::QueryRef(Box::new(QueryRef {
-                            source: if grouped {
-                                QuerySource::CollectionGroup(source)
-                            } else {
-                                QuerySource::Collection(source)
-                            },
+                    .prop_map(|(source, filters, order_by)| {
+                        Value::QueryRef(Shared::from(QueryRef {
+                            source,
                             filters: filters
                                 .into_iter()
-                                .map(|(field, value)| QueryFilter {
-                                    field,
-                                    op: QueryOp::Eq,
-                                    value,
+                                .filter_map(|(field, value)| {
+                                    QueryFilter::new(field, QueryOp::Eq, value).ok()
                                 })
                                 .collect(),
                             order_by: order_by
@@ -307,79 +370,139 @@ mod tests {
         })
     }
 
-    /// Recursive oracle that lists the payload instead of summing it, written
-    /// from the spec §13 wording rather than from `NodeCost::of`.
-    fn collect(value: &Value, nodes: &mut usize, payload: &mut Vec<Vec<u8>>) {
-        *nodes += 1;
-        let mut text = |text: &str| payload.push(text.as_bytes().to_vec());
-        match value {
-            Value::Str(s) | Value::Opaque(s) => text(s),
-            Value::DocRef(DocRef { path }) | Value::CollectionRef(CollectionRef { path }) => {
-                text(path)
+    /// What a recursive walk finds, written from the spec §13 wording rather
+    /// than from [`Measure::of`].
+    #[derive(Default)]
+    struct Seen {
+        nodes: usize,
+        depth: usize,
+        strings: Vec<usize>,
+        tokens: Vec<usize>,
+        byte_sequences: Vec<usize>,
+    }
+
+    impl Seen {
+        fn in_tree(value: &Value) -> Measure {
+            let mut seen = Self::default();
+            seen.visit(value, 0);
+            let content = [&seen.strings, &seen.tokens, &seen.byte_sequences];
+            Measure {
+                cost: ValueCost {
+                    nodes: seen.nodes,
+                    bytes: content.into_iter().flatten().sum(),
+                },
+                depth: seen.depth,
+                longest_string: seen.strings.into_iter().max().unwrap_or(0),
+                longest_bytes: seen.byte_sequences.into_iter().max().unwrap_or(0),
             }
-            Value::CollectionGroupRef(CollectionGroupRef { id }) => text(id),
-            Value::Bytes(bytes) => payload.push(bytes.clone()),
-            Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
-                for item in items {
-                    collect(item, nodes, payload);
-                }
-            }
-            Value::Map(map) => {
-                for (key, item) in map {
-                    payload.push(key.as_bytes().to_vec());
-                    collect(item, nodes, payload);
-                }
-            }
-            Value::QueryRef(query) => {
-                match &query.source {
-                    QuerySource::Collection(s) | QuerySource::CollectionGroup(s) => text(s),
-                }
-                for (field, _) in &query.order_by {
-                    *nodes += 1;
-                    text(field);
-                }
-                for filter in &query.filters {
-                    payload.push(filter.field.as_bytes().to_vec());
-                    collect(&filter.value, nodes, payload);
-                }
-            }
-            Value::AuthSession(session) => {
-                text(session.id_token.expose());
-                text(session.refresh_token.expose());
-                let Value::Map(user) = session.user_value() else {
-                    unreachable!()
-                };
-                for field in user.values() {
-                    if let Value::Str(s) = field {
-                        text(s);
+        }
+
+        fn visit(&mut self, value: &Value, depth: usize) {
+            self.nodes += 1;
+            self.depth = self.depth.max(depth);
+            match value {
+                Value::Str(s) => self.strings.push(s.len()),
+                Value::Opaque(s) => self.strings.push(s.len()),
+                Value::DocRef(DocRef { path }) => self.strings.push(path.len()),
+                Value::CollectionRef(CollectionRef { path }) => self.strings.push(path.len()),
+                Value::CollectionGroupRef(CollectionGroupRef { id }) => self.strings.push(id.len()),
+                Value::Bytes(bytes) => self.byte_sequences.push(bytes.len()),
+                Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
+                    for item in items {
+                        self.visit(item, depth + 1);
                     }
                 }
+                Value::Map(map) => {
+                    for (key, item) in map {
+                        self.strings.push(key.len());
+                        self.visit(item, depth + 1);
+                    }
+                }
+                Value::QueryRef(query) => {
+                    self.strings.push(match &query.source {
+                        QuerySource::Collection(path) => path.len(),
+                        QuerySource::CollectionGroup(id) => id.len(),
+                    });
+                    for (field, _) in &query.order_by {
+                        self.nodes += 1;
+                        self.strings.push(field.as_str().len());
+                    }
+                    for filter in &query.filters {
+                        self.strings.push(filter.field().as_str().len());
+                        self.visit(filter.value(), depth + 1);
+                    }
+                }
+                Value::AuthSession(session) => {
+                    self.tokens.push(session.id_token.expose().len());
+                    self.tokens.push(session.refresh_token.expose().len());
+                    let Value::Map(user) = session.user_value() else {
+                        unreachable!()
+                    };
+                    for field in user.values() {
+                        if let Value::Str(s) = field {
+                            self.strings.push(s.len());
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
+    }
+
+    #[test]
+    fn content_with_many_owners_is_measured_once() {
+        // 2^64 - 1 values in 63 arrays: a walk over all of them would not end.
+        let mut value = Value::Nil;
+        for _ in 0..63 {
+            value = Value::from(vec![value.clone(), value]);
+        }
+        let measure = Measure::of(&value);
+        assert_eq!((measure.cost.nodes, measure.depth), (usize::MAX, 63));
     }
 
     proptest! {
         #[test]
-        fn cost_matches_an_independent_oracle(value in arb_value()) {
-            let (mut nodes, mut payload) = (0, Vec::new());
-            collect(&value, &mut nodes, &mut payload);
-            let bytes = payload.iter().map(Vec::len).sum();
-            prop_assert_eq!(cost_of(&value), ValueCost { nodes, bytes });
+        fn a_measure_matches_an_independent_oracle(value in arb_value()) {
+            prop_assert_eq!(Measure::of(&value), Seen::in_tree(&value));
         }
 
         #[test]
-        fn the_validator_admits_exactly_the_measured_cost(value in arb_value()) {
-            let cost = cost_of(&value);
-            let admits = |nodes, bytes| {
-                validate_value_limits_with_bytes(&value, None, Some(nodes), None, None, Some(bytes))
+        fn the_limits_admit_exactly_what_was_measured(value in arb_value()) {
+            let Measure { cost, depth, longest_string, longest_bytes } = Measure::of(&value);
+            let admits = |[depth, nodes, string, bytes, total]: [usize; 5]| {
+                RuntimeLimits::unlimited()
+                    .with_max_value_depth(depth)
+                    .with_max_value_nodes(nodes)
+                    .with_max_string_bytes(string)
+                    .with_max_bytes_size(bytes)
+                    .with_max_value_bytes(total)
+                    .check_value(&value)
                     .is_ok()
             };
-            prop_assert!(admits(cost.nodes, cost.bytes));
-            prop_assert!(!admits(cost.nodes - 1, cost.bytes));
-            if cost.bytes > 0 {
-                prop_assert!(!admits(cost.nodes, cost.bytes - 1));
+            let exact = [depth, cost.nodes, longest_string, longest_bytes, cost.bytes];
+            prop_assert!(admits(exact));
+            for (index, limit) in exact.into_iter().enumerate().filter(|(_, limit)| *limit > 0) {
+                let mut too_low = exact;
+                too_low[index] = limit - 1;
+                prop_assert!(!admits(too_low), "limit {}", index);
             }
+        }
+
+        /// A remembered measure must not outlive the content it describes,
+        /// whether the changed content had another owner or not.
+        #[test]
+        fn changed_content_is_measured_again(items in vec(arb_value(), 0..4), added in vec(arb_value(), 2)) {
+            let mut changed = Shared::from(items.clone());
+            let other_owner = Value::Array(changed.clone());
+            let before = Measure::of(&other_owner);
+            for item in &added {
+                changed.make_mut().push(item.clone());
+                let changed = Value::Array(changed.clone());
+                prop_assert_eq!(Measure::of(&changed), Seen::in_tree(&changed));
+            }
+            prop_assert_eq!(Value::Array(changed), Value::from([items, added].concat()));
+            prop_assert_eq!(Measure::of(&other_owner), before);
+            prop_assert_eq!(Seen::in_tree(&other_owner), before);
         }
 
         /// Charging values one by one adds up to the cost of the finished
@@ -387,7 +510,7 @@ mod tests {
         /// nothing more.
         #[test]
         fn a_budget_adds_up_and_a_refusal_changes_nothing(items in vec(arb_value(), 0..8)) {
-            let whole = cost_of(&Value::Array(items.clone()));
+            let whole = cost_of(&Value::from(items.clone()));
             let mut budget = TreeBudget::container(CostLimits {
                 name: "value",
                 nodes: Some(whole.nodes),

@@ -1,25 +1,12 @@
 //! Cloud Storage backend contract and the in-memory implementation.
-//!
-//! Storage object names are deliberately different from Firestore document
-//! paths: an object name is a sequence of one or more non-empty slash-
-//! separated segments and has no collection/document parity rule.
 
 mod emulator;
 mod memory;
 mod unavailable;
 
 pub use emulator::{
-    parse_http_response, parse_http_response_with_limit, HttpStorageTransport, StorageEmulator,
-    StorageRequest, StorageResponse, StorageTransport, DEFAULT_MAX_STORAGE_BODY_BYTES,
-    DEFAULT_MAX_STORAGE_METADATA_BYTES, DEFAULT_MAX_STORAGE_RESPONSE_BYTES,
-    STORAGE_HEADER_ALLOWANCE_BYTES,
+    HttpStorageTransport, StorageEmulator, StorageRequest, StorageResponse, StorageTransport,
 };
-
-/// Short aliases for callers that name the transport after its role.
-#[deprecated(since = "0.1.0", note = "use `HttpStorageTransport`")]
-pub type HttpTransport = HttpStorageTransport;
-#[deprecated(since = "0.1.0", note = "use `HttpStorageTransport`")]
-pub type StorageHttpTransport = HttpStorageTransport;
 pub use memory::InMemoryStorage;
 pub use unavailable::UnavailableStorage;
 
@@ -27,6 +14,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
+use crate::domain::paths::StorageObjectPath;
 use crate::value::Value;
 
 /// The stable metadata surface exposed by the MVP Storage API.
@@ -91,20 +79,20 @@ impl StorageMetadata {
     /// Convert backend metadata into the Map shape returned by scripts.
     pub fn to_value(&self) -> Value {
         let mut out = BTreeMap::new();
-        out.insert("name".to_string(), Value::Str(self.name.clone()));
-        out.insert("bucket".to_string(), Value::Str(self.bucket.clone()));
+        out.insert("name".to_string(), Value::from(self.name.as_str()));
+        out.insert("bucket".to_string(), Value::from(self.bucket.as_str()));
         out.insert(
             "content_type".to_string(),
-            Value::Str(self.content_type.clone()),
+            Value::from(self.content_type.as_str()),
         );
         out.insert("size".to_string(), Value::Int(clamp_i64(self.size)));
         out.insert(
             "generation".to_string(),
-            Value::Str(self.generation.clone()),
+            Value::from(self.generation.as_str()),
         );
         out.insert(
             "metageneration".to_string(),
-            Value::Str(self.metageneration.clone()),
+            Value::from(self.metageneration.as_str()),
         );
         out.insert(
             "time_created".to_string(),
@@ -139,18 +127,16 @@ impl StorageMetadata {
             Value::Map(
                 self.metadata
                     .iter()
-                    .map(|(k, v)| (k.clone(), Value::Str(v.clone())))
+                    .map(|(k, v)| (k.clone(), Value::from(v.as_str())))
                     .collect(),
             ),
         );
-        Value::Map(out)
+        Value::from(out)
     }
 }
 
 fn optional_string_value(value: Option<&str>) -> Value {
-    value
-        .map(|value| Value::Str(value.to_string()))
-        .unwrap_or(Value::Nil)
+    value.map(Value::from).unwrap_or(Value::Nil)
 }
 
 /// Script numbers are i64. A Storage object can theoretically be larger than
@@ -172,6 +158,8 @@ pub enum StorageErrorKind {
     NotFound,
     PermissionDenied,
     InvalidMetadata,
+    /// The backend's reply is longer than the caller accepts.
+    TooLarge,
     Backend,
 }
 
@@ -184,6 +172,7 @@ impl fmt::Display for StorageErrorKind {
             Self::NotFound => "not-found",
             Self::PermissionDenied => "permission-denied",
             Self::InvalidMetadata => "invalid-metadata",
+            Self::TooLarge => "too-large",
             Self::Backend => "backend",
         };
         f.write_str(name)
@@ -244,6 +233,10 @@ impl StorageError {
         Self::new(StorageErrorKind::InvalidMetadata, message)
     }
 
+    pub fn too_large(message: impl Into<String>) -> Self {
+        Self::new(StorageErrorKind::TooLarge, message)
+    }
+
     pub fn backend(message: impl Into<String>) -> Self {
         Self::new(StorageErrorKind::Backend, message)
     }
@@ -284,153 +277,85 @@ pub trait Storage {
 
     fn upload(
         &mut self,
-        path: &str,
+        path: &StorageObjectPath,
         data: &[u8],
         content_type: &str,
     ) -> Result<StorageMetadata, Box<dyn Error>>;
 
-    fn download(&self, path: &str) -> Result<Vec<u8>, Box<dyn Error>>;
+    fn download(&self, path: &StorageObjectPath) -> Result<Vec<u8>, Box<dyn Error>>;
 
-    fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>>;
+    fn metadata(&self, path: &StorageObjectPath) -> Result<StorageMetadata, Box<dyn Error>>;
 
-    fn delete(&mut self, path: &str) -> Result<(), Box<dyn Error>>;
+    fn delete(&mut self, path: &StorageObjectPath) -> Result<(), Box<dyn Error>>;
 }
 
-// This forwarding implementation makes the same helper useful with a
-// borrowed test backend (`run_script_with_storage(source, &mut storage)`)
-// without forcing callers to give up ownership of their fixture.
-impl<T: Storage + ?Sized> Storage for Box<T> {
-    fn is_available(&self) -> bool {
-        (**self).is_available()
-    }
+/// A host may choose a backend at run time, or lend its own to a runtime.
+macro_rules! forward {
+    ($pointer:ty) => {
+        impl<T: Storage + ?Sized> Storage for $pointer {
+            fn is_available(&self) -> bool {
+                (**self).is_available()
+            }
 
-    fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
-        (**self).set_timeout(timeout)
-    }
-    fn set_max_bytes_size(&mut self, max_bytes_size: Option<usize>) {
-        (**self).set_max_bytes_size(max_bytes_size)
-    }
-    fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
-        (**self).set_shared_memory_budget(budget)
-    }
-    fn supports_backend_timeout(&self) -> bool {
-        (**self).supports_backend_timeout()
-    }
+            fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
+                (**self).set_timeout(timeout)
+            }
+            fn set_max_bytes_size(&mut self, max_bytes_size: Option<usize>) {
+                (**self).set_max_bytes_size(max_bytes_size)
+            }
+            fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
+                (**self).set_shared_memory_budget(budget)
+            }
+            fn supports_backend_timeout(&self) -> bool {
+                (**self).supports_backend_timeout()
+            }
 
-    fn upload(
-        &mut self,
-        path: &str,
-        data: &[u8],
-        content_type: &str,
-    ) -> Result<StorageMetadata, Box<dyn Error>> {
-        (**self).upload(path, data, content_type)
-    }
+            fn upload(
+                &mut self,
+                path: &StorageObjectPath,
+                data: &[u8],
+                content_type: &str,
+            ) -> Result<StorageMetadata, Box<dyn Error>> {
+                (**self).upload(path, data, content_type)
+            }
 
-    fn download(&self, path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-        (**self).download(path)
-    }
+            fn download(&self, path: &StorageObjectPath) -> Result<Vec<u8>, Box<dyn Error>> {
+                (**self).download(path)
+            }
 
-    fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
-        (**self).metadata(path)
-    }
+            fn metadata(
+                &self,
+                path: &StorageObjectPath,
+            ) -> Result<StorageMetadata, Box<dyn Error>> {
+                (**self).metadata(path)
+            }
 
-    fn delete(&mut self, path: &str) -> Result<(), Box<dyn Error>> {
-        (**self).delete(path)
-    }
-}
-
-impl<T: Storage + ?Sized> Storage for &mut T {
-    fn is_available(&self) -> bool {
-        (**self).is_available()
-    }
-
-    fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
-        (**self).set_timeout(timeout)
-    }
-    fn set_max_bytes_size(&mut self, max_bytes_size: Option<usize>) {
-        (**self).set_max_bytes_size(max_bytes_size)
-    }
-    fn set_shared_memory_budget(&mut self, budget: crate::limits::SharedByteBudget) {
-        (**self).set_shared_memory_budget(budget)
-    }
-    fn supports_backend_timeout(&self) -> bool {
-        (**self).supports_backend_timeout()
-    }
-
-    fn upload(
-        &mut self,
-        path: &str,
-        data: &[u8],
-        content_type: &str,
-    ) -> Result<StorageMetadata, Box<dyn Error>> {
-        (**self).upload(path, data, content_type)
-    }
-
-    fn download(&self, path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-        (**self).download(path)
-    }
-
-    fn metadata(&self, path: &str) -> Result<StorageMetadata, Box<dyn Error>> {
-        (**self).metadata(path)
-    }
-
-    fn delete(&mut self, path: &str) -> Result<(), Box<dyn Error>> {
-        (**self).delete(path)
-    }
-}
-
-/// Validate an object name. Unlike `doc()` / `col()`, no segment parity is
-/// imposed: `avatar`, `avatars/alice.png`, and `a/b/c` are all valid.
-pub fn validate_storage_path(path: &str) -> Result<(), Box<dyn Error>> {
-    if path.is_empty() {
-        return Err(StorageError::invalid_path(path, "path must not be empty").into());
-    }
-    if path.len() > 1024 {
-        return Err(StorageError::invalid_path(path, "path exceeds 1024 bytes").into());
-    }
-    if path.starts_with('/') || path.ends_with('/') {
-        return Err(
-            StorageError::invalid_path(path, "leading or trailing '/' is not allowed").into(),
-        );
-    }
-    if path.contains("//") {
-        return Err(StorageError::invalid_path(path, "empty path segment").into());
-    }
-    if path.contains('\0') {
-        return Err(StorageError::invalid_path(path, "NUL is not allowed").into());
-    }
-    if path.chars().any(|c| c.is_control()) {
-        return Err(StorageError::invalid_path(path, "control characters are not allowed").into());
-    }
-    Ok(())
-}
-
-/// Content types are kept deliberately small and deterministic for MVP. A
-/// media type may include parameters (`; charset=utf-8`); the essence and
-/// control characters are validated, while optional parameter whitespace is
-/// allowed.
-pub fn validate_content_type(content_type: &str) -> Result<(), Box<dyn Error>> {
-    let trimmed = content_type.trim();
-    if trimmed.is_empty() {
-        return Err(StorageError::invalid_content_type(content_type).into());
-    }
-    if content_type != trimmed || !trimmed.is_ascii() || trimmed.chars().any(|c| c.is_control()) {
-        return Err(StorageError::invalid_content_type(content_type).into());
-    }
-    let Some((essence, parameters)) = trimmed.split_once(';') else {
-        if !trimmed.chars().any(char::is_whitespace) && is_media_essence(trimmed) {
-            return Ok(());
+            fn delete(&mut self, path: &StorageObjectPath) -> Result<(), Box<dyn Error>> {
+                (**self).delete(path)
+            }
         }
-        return Err(StorageError::invalid_content_type(content_type).into());
     };
-    if essence.chars().any(char::is_whitespace)
-        || !is_media_essence(essence)
-        || parameters.trim().is_empty()
-        || parameters.contains(';')
-    {
-        return Err(StorageError::invalid_content_type(content_type).into());
+}
+
+forward!(Box<T>);
+forward!(&mut T);
+
+/// A media type such as `image/png`, with at most one parameter, such as
+/// `text/plain; charset=utf-8`. Nobody checks what the parameter says.
+pub fn validate_content_type(content_type: &str) -> Result<(), Box<dyn Error>> {
+    let valid = match content_type.split_once(';') {
+        None => is_media_essence(content_type),
+        Some((essence, parameter)) => {
+            is_media_essence(essence)
+                && !parameter.trim().is_empty()
+                && parameter.trim_end() == parameter
+                && !parameter.contains(|c: char| c == ';' || c.is_control() || !c.is_ascii())
+        }
+    };
+    match valid {
+        true => Ok(()),
+        false => Err(StorageError::invalid_content_type(content_type).into()),
     }
-    Ok(())
 }
 
 /// A media-type essence is exactly one `type/subtype` pair whose parts are
@@ -473,42 +398,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn storage_paths_are_not_firestore_document_paths() {
-        for path in ["avatar", "avatars/alice.png", "a/b/c"] {
-            validate_storage_path(path).unwrap();
-        }
-        for path in ["", "/avatar", "avatar/", "a//b", "a/\0b"] {
-            let err = validate_storage_path(path).unwrap_err();
-            assert!(
-                format!("{err}").contains("invalid storage object path"),
-                "{err}"
-            );
-        }
-    }
-
-    #[test]
-    fn storage_paths_are_limited_to_1024_utf8_bytes() {
-        validate_storage_path(&"a".repeat(1024)).unwrap();
-        let err = validate_storage_path(&"a".repeat(1025)).unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("invalid storage object path"), "{message}");
-        assert!(message.contains("path exceeds 1024 bytes"), "{message}");
-
-        // The limit counts UTF-8 bytes, not characters.
-        validate_storage_path(&"あ".repeat(341)).unwrap();
-        let err = validate_storage_path(&"あ".repeat(342)).unwrap_err();
-        assert!(
-            format!("{err}").contains("path exceeds 1024 bytes"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn content_type_validation_is_clear() {
         validate_content_type("image/png").unwrap();
         validate_content_type("text/plain; charset=utf-8").unwrap();
         for value in [
             "",
+            " image/png",
+            "image/png ",
+            "image/png\u{7f}",
+            "text /plain; charset=utf-8",
+            "text/plain; ",
+            "text/plain; charset=utf-8 ",
+            "text/plain; charset=utf-8; a=b",
+            "text/plain; charset=é",
+            "text/plain;\tcharset=utf-8",
             "image png",
             "image/png;",
             "image/",

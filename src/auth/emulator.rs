@@ -596,7 +596,9 @@ mod tests {
         let error = auth.post("accounts:signUp", json!({})).unwrap_err();
         let elapsed = started.elapsed();
         eprintln!("oversized Auth response rejected after {elapsed:?}");
-        // The server returns once the client drops the connection at the cap.
+        // The connection stays open as long as the client exists, and the server
+        // may still be waiting for someone to read.
+        drop(auth);
         server.join().unwrap();
         Some((error, elapsed))
     }

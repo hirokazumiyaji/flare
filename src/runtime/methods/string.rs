@@ -1,12 +1,11 @@
 use std::error::Error;
 
-use crate::error::BudgetError;
+use crate::error::check_limit;
 use crate::runtime::contract::CallContract;
-use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::value::Value;
+use crate::value::{Text, Value};
 
-use super::MethodTable;
+use super::{slice_bounds, MethodTable};
 
 pub const STR_METHODS: &MethodTable = &[
     ("len", CallContract::exact(0)),
@@ -24,15 +23,15 @@ pub const STR_METHODS: &MethodTable = &[
 
 pub fn eval_string_method(
     rt: &mut Evaluator<'_>,
-    s: String,
+    s: &Text,
     name: &str,
     args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
-        "len" => Ok(ExecFlow::Value(Value::Int(s.chars().count() as i64))),
-        "trim" => Ok(ExecFlow::Value(Value::Str(s.trim().to_string()))),
-        "upcase" => Ok(ExecFlow::Value(Value::Str(s.to_uppercase()))),
-        "downcase" => Ok(ExecFlow::Value(Value::Str(s.to_lowercase()))),
+        "len" => Ok(ExecFlow::Value(Value::Int(s.char_count() as i64))),
+        "trim" => Ok(ExecFlow::Value(Value::from(s.trim()))),
+        "upcase" => Ok(ExecFlow::Value(Value::from(s.to_uppercase()))),
+        "downcase" => Ok(ExecFlow::Value(Value::from(s.to_lowercase()))),
         "replace" => {
             let from = match args.first() {
                 Some(Value::Str(from)) => from,
@@ -42,48 +41,17 @@ pub fn eval_string_method(
                 Some(Value::Str(to)) => to,
                 _ => return Err("replace replacement must be a string".into()),
             };
-            if let Some(max) = rt.limits.max_string_bytes {
-                // `str::replace` rewrites every non-overlapping match of
-                // `from` (and every char boundary when `from` is empty), so
-                // the result length is known before allocating it.  Saturation
-                // keeps the estimate from overflowing; an overflow is far
-                // larger than any finite `max` and is rejected below.
-                let occurrences = s.matches(from.as_str()).count();
-                let result_len = if to.len() >= from.len() {
-                    s.len()
-                        .saturating_add(occurrences.saturating_mul(to.len() - from.len()))
-                } else {
-                    s.len()
-                        .saturating_sub(occurrences.saturating_mul(from.len() - to.len()))
-                };
-                if result_len > max {
-                    return Err(BudgetError::new(format!(
-                        "string size limit exceeded (max {max})"
-                    ))
-                    .into());
-                }
-            }
-            Ok(ExecFlow::Value(Value::Str(s.replace(from, to))))
+            // Refused before it is built: the result can be far larger than its
+            // parts.
+            let occurrences = s.matches(from.as_str()).count();
+            let kept = s.len() - occurrences * from.len();
+            let bytes = kept.saturating_add(occurrences.saturating_mul(to.len()));
+            check_limit("string size", bytes, rt.limits.max_string_bytes)?;
+            Ok(ExecFlow::Value(Value::from(s.replace(from.as_str(), to))))
         }
         "slice" => {
-            let start = match args.first() {
-                Some(Value::Int(start)) => *start,
-                _ => return Err("slice start must be an int".into()),
-            };
-            let len = match args.get(1) {
-                Some(Value::Int(len)) => *len,
-                _ => return Err("slice len must be an int".into()),
-            };
-            if start < 0 {
-                return Err("slice start must be >= 0".into());
-            }
-            if len < 0 {
-                return Err("slice len must be >= 0".into());
-            }
-            let start = start as usize;
-            let len = len as usize;
-            let out: String = s.chars().skip(start).take(len).collect();
-            Ok(ExecFlow::Value(Value::Str(out)))
+            let (start, len) = slice_bounds(&args)?;
+            Ok(ExecFlow::Value(Value::from(s.slice_chars(start, len))))
         }
         "split" => {
             let sep = match args.first() {
@@ -94,48 +62,24 @@ pub fn eval_string_method(
             // pieces first so a large receiver cannot materialize an
             // over-budget array before `check_value` sees it.
             let piece_count = if sep.is_empty() {
-                s.chars().count()
+                s.char_count()
             } else {
                 s.matches(sep.as_str()).count().saturating_add(1)
             };
-            if let Some(max) = rt.limits.max_value_nodes {
-                let total_nodes = piece_count.saturating_add(1);
-                if total_nodes > max {
-                    return Err(
-                        BudgetError::new(format!("value node limit exceeded (max {max})")).into(),
-                    );
-                }
-            }
-            let max_string = rt.limits.max_string_bytes;
+            check_limit(
+                "value node",
+                piece_count.saturating_add(1),
+                rt.limits.max_value_nodes,
+            )?;
             let mut parts = Vec::with_capacity(piece_count);
             if sep.is_empty() {
                 // Empty separator keeps the historical `chars()` behaviour:
                 // one piece per character, without leading/trailing empties.
-                for ch in s.chars() {
-                    if let Some(max) = max_string {
-                        if ch.len_utf8() > max {
-                            return Err(BudgetError::new(format!(
-                                "string size limit exceeded (max {max})"
-                            ))
-                            .into());
-                        }
-                    }
-                    parts.push(Value::Str(ch.to_string()));
-                }
+                parts.extend(s.chars().map(|c| Value::from(c.to_string())));
             } else {
-                for piece in s.split(sep.as_str()) {
-                    if let Some(max) = max_string {
-                        if piece.len() > max {
-                            return Err(BudgetError::new(format!(
-                                "string size limit exceeded (max {max})"
-                            ))
-                            .into());
-                        }
-                    }
-                    parts.push(Value::Str(piece.to_string()));
-                }
+                parts.extend(s.split(sep.as_str()).map(Value::from));
             }
-            Ok(ExecFlow::Value(Value::Array(parts)))
+            Ok(ExecFlow::Value(Value::from(parts)))
         }
         "starts_with" => {
             let prefix = match args.first() {
@@ -158,10 +102,6 @@ pub fn eval_string_method(
             };
             Ok(ExecFlow::Value(Value::Bool(s.contains(substr.as_str()))))
         }
-        _ => Err(RuntimeError::UnknownMethod {
-            receiver: "string".to_string(),
-            name: name.to_string(),
-        }
-        .into()),
+        _ => unreachable!("no contract for {name}"),
     }
 }

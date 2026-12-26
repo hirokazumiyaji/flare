@@ -2,26 +2,19 @@ use std::error::Error;
 use std::fmt;
 
 use crate::auth::AuthErrorKind;
-use crate::domain::accounting::LimitExceeded;
-use crate::storage::StorageErrorKind;
+use crate::storage::{StorageError, StorageErrorKind};
 
-/// Typed category for a backend-origin failure.
-///
-/// Carries the backend's own sub-category so callers can branch on
-/// `UserNotFound` / `NotFound` / `Backend` without parsing messages. Every
-/// `FlareError` whose `kind == Backend` sets this; evaluation-time errors
-/// leave it `None`.
+/// What went wrong in Auth or in Storage, or with an argument for them, so that
+/// a caller need not parse the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BackendCategory {
-    Firestore,
     Auth(AuthErrorKind),
     Storage(StorageErrorKind),
-    IO,
 }
 
 /// Source position (1-based line and column, in characters).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Span {
     pub line: usize,
     pub col: usize,
@@ -51,6 +44,8 @@ pub enum ErrorKind {
     /// limit). Kept distinct from `Runtime` so a host can tell "sandbox
     /// stopped the script" from "the script raised".
     Budget,
+    /// Nobody reads the output any more, as in `fl ... | head -1`.
+    OutputClosed,
 }
 
 impl fmt::Display for ErrorKind {
@@ -61,6 +56,7 @@ impl fmt::Display for ErrorKind {
             Self::Runtime => "runtime",
             Self::Backend => "backend",
             Self::Budget => "budget",
+            Self::OutputClosed => "output closed",
         };
         write!(f, "{s}")
     }
@@ -98,9 +94,6 @@ pub struct FlareError {
     pub kind: ErrorKind,
     pub message: String,
     pub span: Option<Span>,
-    /// Present when a backend error originated in a specific service. Keeps
-    /// the service-specific sub-category alongside the generic `Backend`
-    /// kind so library callers can branch on it without parsing messages.
     pub backend: Option<BackendCategory>,
     pub frames: Vec<CallFrame>,
 }
@@ -121,10 +114,6 @@ impl FlareError {
         self
     }
 
-    pub fn push_frame(&mut self, name: impl Into<String>, span: Span) {
-        self.frames.push(CallFrame::new(name, span));
-    }
-
     pub fn lex(message: impl Into<String>, line: usize, col: usize) -> Self {
         Self::new(ErrorKind::Lex, message).with_span(Span::new(line, col))
     }
@@ -137,10 +126,6 @@ impl FlareError {
 
     pub fn runtime(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Runtime, message)
-    }
-
-    pub fn runtime_with_span(message: impl Into<String>, span: Span) -> Self {
-        Self::new(ErrorKind::Runtime, message).with_span(span)
     }
 
     pub fn backend(message: impl Into<String>) -> Self {
@@ -161,23 +146,6 @@ impl FlareError {
         let mut error = Self::backend(message);
         error.backend = Some(BackendCategory::Storage(kind));
         error
-    }
-
-    /// Backwards-compatible accessor for the Auth sub-category. Returns
-    /// `Some` only when `backend` is `BackendCategory::Auth(..)`.
-    pub fn auth_kind(&self) -> Option<AuthErrorKind> {
-        match self.backend {
-            Some(BackendCategory::Auth(kind)) => Some(kind),
-            _ => None,
-        }
-    }
-
-    /// Returns the Storage sub-category when `backend` carries one.
-    pub fn storage_kind(&self) -> Option<StorageErrorKind> {
-        match self.backend {
-            Some(BackendCategory::Storage(kind)) => Some(kind),
-            _ => None,
-        }
     }
 }
 
@@ -233,19 +201,6 @@ impl CapabilityError {
             frames: Vec::new(),
         }
     }
-
-    pub fn with_span(mut self, span: Span) -> Self {
-        self.span = Some(span);
-        self
-    }
-
-    pub fn push_frame(&mut self, name: impl Into<String>, span: Span) {
-        self.frames.push(CallFrame::new(name, span));
-    }
-
-    pub fn kind(&self) -> ErrorKind {
-        ErrorKind::Runtime
-    }
 }
 
 impl fmt::Display for CapabilityError {
@@ -263,158 +218,115 @@ impl fmt::Display for CapabilityError {
 
 impl Error for CapabilityError {}
 
-/// An error explicitly raised by user code via `raise(msg)`.
+/// An exceeded limit, such as the number of steps, the time, or the size of a
+/// value. `rescue` does not catch it.
 ///
-/// Distinguishing user-raised errors from engine/budget limit errors ensures
-/// that `try / rescue` can always catch user errors, even if the message
-/// contains phrases like `"step limit exceeded"`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UserRaisedError {
-    pub message: String,
-    pub span: Option<Span>,
-}
-
-impl UserRaisedError {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            span: None,
-        }
-    }
-
-    pub fn with_span(mut self, span: Span) -> Self {
-        self.span = Some(span);
-        self
-    }
-}
-
-impl fmt::Display for UserRaisedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.span {
-            Some(span) => write!(f, "{span}: {}", self.message),
-            None => write!(f, "{}", self.message),
-        }
-    }
-}
-
-impl Error for UserRaisedError {}
-
-/// An engine-enforced budget or resource limit error.
-///
-/// Budget limit errors (e.g. step count, wall-clock time, call depth, memory/value nesting)
-/// bypass `try / rescue` blocks and propagate to terminate script execution.
+/// A host gets a [`FlareError`] of the kind [`ErrorKind::Budget`] for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetError {
     pub message: String,
-    pub span: Option<Span>,
-    pub frames: Vec<CallFrame>,
 }
 
 impl BudgetError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            span: None,
-            frames: Vec::new(),
         }
     }
 
-    pub fn with_span(mut self, span: Span) -> Self {
-        self.span = Some(span);
-        self
-    }
-
-    pub fn push_frame(&mut self, name: impl Into<String>, span: Span) {
-        self.frames.push(CallFrame {
-            name: name.into(),
-            span,
-        });
+    pub(crate) fn exceeded(what: &str, max: impl fmt::Display) -> Self {
+        Self::new(format!("{what} limit exceeded (max {max})"))
     }
 }
 
 impl fmt::Display for BudgetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.span {
-            Some(span) => write!(f, "{span}: {}", self.message)?,
-            None => write!(f, "{}", self.message)?,
-        }
-        for frame in &self.frames {
-            write!(f, "\n  {frame}")?;
-        }
-        Ok(())
+        f.write_str(&self.message)
     }
 }
 
 impl Error for BudgetError {}
 
-/// Signals that a backend write would push its aggregate memory footprint
-/// past the configured `max_in_memory_backend_bytes` budget.
-///
-/// A dedicated type lets the runtime tell a budget failure apart from a
-/// regular backend error and convert it to a positioned, uncatchable
-/// [`BudgetError`] with the configured ceiling in the message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BackendByteLimitExceeded {
-    pub max: usize,
-}
-
-impl fmt::Display for BackendByteLimitExceeded {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "in-memory backend byte limit exceeded (max {})",
-            self.max
-        )
+/// Refuse to use more than the limit, if there is one.
+pub(crate) fn check_limit<T: PartialOrd + fmt::Display>(
+    what: &str,
+    used: T,
+    max: Option<T>,
+) -> Result<(), BudgetError> {
+    match max {
+        Some(max) if used > max => Err(BudgetError::exceeded(what, max)),
+        _ => Ok(()),
     }
 }
 
-impl Error for BackendByteLimitExceeded {}
-
-impl From<BackendByteLimitExceeded> for BudgetError {
-    fn from(limit: BackendByteLimitExceeded) -> Self {
-        Self::new(limit.to_string())
+/// Whether an error says that nobody reads the output any more, as in
+/// `fl ... | head -1`. A command line tool then ends without a message.
+pub fn is_output_closed(error: &(dyn Error + 'static)) -> bool {
+    match error.downcast_ref::<FlareError>() {
+        Some(error) => error.kind == ErrorKind::OutputClosed,
+        None => error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe),
     }
 }
 
-impl From<LimitExceeded> for BackendByteLimitExceeded {
-    fn from(LimitExceeded { max }: LimitExceeded) -> Self {
-        Self { max }
-    }
+/// Give an error the position where it happened, unless it already has one.
+pub(crate) fn attach_span(error: Box<dyn Error>, span: Span) -> Box<dyn Error> {
+    locate(error, |at, _| {
+        at.get_or_insert(span);
+    })
 }
 
-/// Add a call frame to an error, preserving typed FlareError, CapabilityError, and BudgetError.
-pub fn add_call_frame(e: Box<dyn Error>, name: impl Into<String>, span: Span) -> Box<dyn Error> {
-    match e.downcast::<FlareError>() {
-        Ok(mut ferr) => {
-            ferr.push_frame(name, span);
-            ferr as Box<dyn Error>
+/// Add the call of a function to the stack trace of an error.
+pub(crate) fn add_call_frame(error: Box<dyn Error>, name: &str, span: Span) -> Box<dyn Error> {
+    locate(error, |_, frames| frames.push(CallFrame::new(name, span)))
+}
+
+/// Every error becomes a `FlareError` here, but for a `CapabilityError`.
+fn locate(
+    error: Box<dyn Error>,
+    change: impl FnOnce(&mut Option<Span>, &mut Vec<CallFrame>),
+) -> Box<dyn Error> {
+    let error = match error.downcast::<CapabilityError>() {
+        Ok(mut error) => {
+            change(&mut error.span, &mut error.frames);
+            return error;
         }
-        Err(e) => match e.downcast::<CapabilityError>() {
-            Ok(mut cap) => {
-                cap.push_frame(name, span);
-                cap as Box<dyn Error>
-            }
-            Err(e) => match e.downcast::<BudgetError>() {
-                Ok(mut berr) => {
-                    berr.push_frame(name, span);
-                    berr as Box<dyn Error>
-                }
-                Err(e) => match e.downcast::<UserRaisedError>() {
-                    Ok(uerr) => {
-                        let mut ferr = FlareError::runtime(uerr.message);
-                        if let Some(span) = uerr.span {
-                            ferr = ferr.with_span(span);
-                        }
-                        ferr.push_frame(name, span);
-                        ferr.into()
-                    }
-                    Err(e) => {
-                        let mut ferr = FlareError::runtime(e.to_string());
-                        ferr.push_frame(name, span);
-                        ferr.into()
-                    }
-                },
-            },
-        },
+        Err(error) => error,
+    };
+    let mut error = error.downcast::<FlareError>().unwrap_or_else(|error| {
+        let kind = if error.is::<BudgetError>() {
+            ErrorKind::Budget
+        } else if is_output_closed(&*error) {
+            ErrorKind::OutputClosed
+        } else {
+            ErrorKind::Runtime
+        };
+        let storage = error.downcast_ref::<StorageError>();
+        Box::new(FlareError {
+            backend: storage.map(|error| BackendCategory::Storage(error.kind)),
+            ..FlareError::new(kind, error.to_string())
+        })
+    });
+    change(&mut error.span, &mut error.frames);
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_keeps_its_first_position() {
+        for error in [
+            FlareError::runtime("wrong").into(),
+            BudgetError::new("wrong").into(),
+            CapabilityError::new(ServiceId::IO).into(),
+            "wrong".into(),
+        ] {
+            let error = attach_span(error, Span::new(2, 3));
+            let error = attach_span(error, Span::new(9, 1));
+            assert!(error.to_string().starts_with("2:3: "), "{error}");
+        }
     }
 }

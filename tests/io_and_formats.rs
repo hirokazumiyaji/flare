@@ -6,6 +6,7 @@ use flare::{
     run_script, run_script_with_services, run_script_with_services_and_limits, CapabilityError,
     InMemoryIo, ProjectConfig, RuntimeLimits, ServiceId, Services, Value,
 };
+use serde_json::json;
 
 struct TempDirGuard {
     path: PathBuf,
@@ -59,7 +60,7 @@ content3 = IO.read("{file3}")
     let res = run_script(&script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("hello from IO.File".into()),
             Value::Str("hello from File".into()),
             Value::Str("hello from IO".into()),
@@ -85,7 +86,7 @@ second = File.read("{file}")
     let res = run_script(&script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("first content".into()),
             Value::Str("overwritten content".into()),
         ])
@@ -107,7 +108,7 @@ written = File.write("{file}", "atomic content")
     let res = run_script(&script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int("atomic content".len() as i64),
             Value::Str("atomic content".into()),
         ])
@@ -336,7 +337,10 @@ read_bytes = File.read("{file}")
     let res = run_script(&script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![Value::Int(4), Value::Bytes(vec![0, 255, 128, 65]),])
+        Value::from(vec![
+            Value::Int(4),
+            Value::Bytes(vec![0, 255, 128, 65].into()),
+        ])
     );
 }
 
@@ -438,7 +442,9 @@ fn max_file_io_bytes_budget_enforced() {
         limits,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (10)"));
+    assert!(err
+        .to_string()
+        .contains("file size limit exceeded (max 10)"));
 
     let err = run_script_with_services_and_limits(
         &format!("File.write(\"{file}\", \"12345678901\")"),
@@ -446,7 +452,9 @@ fn max_file_io_bytes_budget_enforced() {
         limits,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (10)"));
+    assert!(err
+        .to_string()
+        .contains("file size limit exceeded (max 10)"));
     // The budget must be enforced before any filesystem mutation.
     assert_eq!(fs::read_to_string(&file).unwrap(), "123456789012345");
 
@@ -456,7 +464,9 @@ fn max_file_io_bytes_budget_enforced() {
     let err = std_io
         .write(std::path::Path::new(&file), b"12345678901", Some(10))
         .unwrap_err();
-    assert!(err.to_string().contains("max file io bytes (10)"));
+    assert!(err
+        .to_string()
+        .contains("file size limit exceeded (max 10)"));
     assert_eq!(fs::read_to_string(&file).unwrap(), "123456789012345");
 }
 
@@ -483,11 +493,11 @@ re_parsed = JSON.parse(generated)
     let res = run_script(script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("Alice".into()),
             Value::Int(30),
             Value::Bool(true),
-            Value::Array(vec![Value::Str("admin".into()), Value::Str("dev".into())]),
+            Value::from(vec![Value::Str("admin".into()), Value::Str("dev".into())]),
             Value::Nil,
             Value::Str("Alice".into()),
             Value::Int(30),
@@ -497,33 +507,23 @@ re_parsed = JSON.parse(generated)
 
 #[test]
 fn json_parse_rejects_float_and_out_of_range_numbers() {
-    let cases = [
-        (
-            r#"JSON.parse("1.5")"#,
-            "JSON.parse error: number 1.5 is not an integer (Float is unsupported)",
-        ),
-        (
-            r#"JSON.parse("1e3")"#,
-            // serde_json normalizes exponent spelling while keeping integer
-            // digits exact.
-            "JSON.parse error: number 1e+3 is not an integer (Float is unsupported)",
-        ),
-        (
-            r#"JSON.parse("9223372036854775808")"#,
-            "JSON.parse error: number 9223372036854775808 is out of range for Int",
-        ),
-        (
-            r#"JSON.parse("-9223372036854775809")"#,
-            "JSON.parse error: number -9223372036854775809 is out of range for Int",
-        ),
-        (
-            r#"JSON.parse("18446744073709551616")"#,
-            "JSON.parse error: number 18446744073709551616 is out of range for Int",
-        ),
-    ];
-    for (script, expected) in cases {
-        let err = run_script(script).unwrap_err().to_string();
-        assert_eq!(err, format!("1:1: {expected}"), "wrong error for {script}");
+    let float = "is not an integer (Float is unsupported)";
+    let range = "is out of range for Int";
+    for (number, reported, reason) in [
+        ("1.5", "1.5", float),
+        // serde_json normalizes exponent spelling while keeping integer
+        // digits exact.
+        ("1e3", "1e+3", float),
+        ("9223372036854775808", "9223372036854775808", range),
+        ("-9223372036854775809", "-9223372036854775809", range),
+        ("18446744073709551616", "18446744073709551616", range),
+    ] {
+        let err = run_script(&format!(r#"JSON.parse("{number}")"#));
+        let column = number.len();
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            format!("1:1: JSON.parse error: number {reported} {reason} at line 1 column {column}"),
+        );
     }
 
     // Numbers nested in collections fail at parse time, so `type_of` can no
@@ -554,17 +554,57 @@ fn json_parse_accepts_leading_utf8_bom() {
     );
 }
 
+/// The column counts characters, as it does in a script.
+#[test]
+fn parse_errors_name_the_place_in_the_document() {
+    let float = "number 1.5 is not an integer (Float is unsupported)";
+    for (format, text, error) in [
+        ("JSON", "", "EOF while parsing a value at line 1 column 0"),
+        ("JSON", "[\n1,\n]", "trailing comma at line 3 column 1"),
+        (
+            "JSON",
+            "[\n \"\u{65e5}\u{672c}\", 1.5]",
+            &format!("{float} at line 2 column 10"),
+        ),
+        (
+            "YAML",
+            "- \u{65e5}\u{672c}\n- [\u{65e5}, 1.5]",
+            &format!("{float} at line 2 column 7"),
+        ),
+        (
+            "YAML",
+            "a:\n  - b: *c",
+            "while parsing node, found unknown anchor at line 2 column 8",
+        ),
+    ] {
+        let io = InMemoryIo::new();
+        io.insert("text", text);
+        let script = format!("{format}.parse(File.read(\"text\"))");
+        let result = run_script_with_services(&script, Services::in_memory().with_io(io));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("1:1: {format}.parse error: {error}"),
+        );
+    }
+}
+
 #[test]
 fn json_parse_rejects_duplicate_map_keys_at_any_depth() {
     let flat = run_script(r#"JSON.parse("{\"a\":1,\"a\":2}")"#)
         .unwrap_err()
         .to_string();
-    assert_eq!(flat, "1:1: JSON.parse error: duplicate map key \"a\"");
+    assert_eq!(
+        flat,
+        "1:1: JSON.parse error: duplicate map key \"a\" at line 1 column 10"
+    );
 
     let nested = run_script(r#"JSON.parse("{\"outer\":{\"a\":1,\"a\":2}}")"#)
         .unwrap_err()
         .to_string();
-    assert_eq!(nested, "1:1: JSON.parse error: duplicate map key \"a\"");
+    assert_eq!(
+        nested,
+        "1:1: JSON.parse error: duplicate map key \"a\" at line 1 column 19"
+    );
 
     // A unique-keyed object is unaffected, including the arbitrary-precision
     // number fast path.
@@ -658,7 +698,7 @@ fn json_parse_treats_number_token_keys_as_user_data() {
     ] {
         let literal = serde_json::to_string(raw).unwrap();
         let out = run_script(&format!("JSON.generate(JSON.parse({literal}))")).unwrap();
-        assert_eq!(out, Value::Str(raw.to_string()));
+        assert_eq!(out, Value::from(raw));
     }
 
     // Numbers at the root and in arrays still decode to `Int`.
@@ -703,7 +743,7 @@ fn codec_parse_error_classification_does_not_depend_on_user_input() {
     for key in [
         "resource limit exceeded",
         "value byte limit exceeded",
-        "max value nodes (100)",
+        "value node limit exceeded (max 100)",
     ] {
         let doc = format!("{{\"{key}\":1,\"{key}\":2}}");
         let out = run_script(&script_for_json(&doc)).unwrap();
@@ -736,7 +776,7 @@ fn codec_parse_error_classification_does_not_depend_on_user_input() {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("resource limit exceeded: max value nodes"),
+        err.contains("value node limit exceeded (max 1)"),
         "actual budget breaches bypass rescue: {err}",
     );
 }
@@ -756,7 +796,7 @@ fn codec_generate_size_limits_are_uncatchable_budget_errors() {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("resource limit exceeded: string size limit exceeded"),
+        err.contains("string size limit exceeded (max 32)"),
         "JSON.generate overflow must bypass rescue: {err}",
     );
 
@@ -768,7 +808,7 @@ fn codec_generate_size_limits_are_uncatchable_budget_errors() {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("resource limit exceeded: string size limit exceeded"),
+        err.contains("string size limit exceeded (max 32)"),
         "YAML.generate overflow must bypass rescue: {err}",
     );
 
@@ -782,7 +822,7 @@ fn codec_generate_size_limits_are_uncatchable_budget_errors() {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("resource limit exceeded: string size limit exceeded"),
+        err.contains("string size limit exceeded (max 32)"),
         "CSV.generate overflow must bypass rescue: {err}",
     );
 }
@@ -831,6 +871,16 @@ fn json_and_yaml_generate_outputs_are_byte_identical_to_the_previous_dom() {
             "Bytes become an integer array (compat)",
         ),
         (
+            r#"JSON.generate([col("a"), col_group("b"), array_union([1]), array_remove([2])])"#,
+            r#"["a","b",[1],[2]]"#,
+            "references + array transforms",
+        ),
+        (
+            r#"JSON.generate(auth_sign_up("a@example.com", "password"))"#,
+            r#"{"disabled":false,"email":"a@example.com","emailVerified":false,"uid":"in-memory-user-1"}"#,
+            "AuthSession",
+        ),
+        (
             r#"JSON.generate({"nested": {"m": {"k": [1,2]}, "n": nil}})"#,
             r#"{"nested":{"m":{"k":[1,2]},"n":null}}"#,
             "nested containers + nil",
@@ -855,6 +905,11 @@ fn json_and_yaml_generate_outputs_are_byte_identical_to_the_previous_dom() {
             "nested:\n  m:\n    k:\n    - 1\n    - 2\n  n: null\n",
             "YAML nested containers + null",
         ),
+        (
+            r#"YAML.generate({"b": bytes([0, 255]), "e": bytes([]), "l": [], "m": {}})"#,
+            "b:\n- 0\n- 255\ne: []\nl: []\nm: {}\n",
+            "YAML Bytes and empty containers in a map",
+        ),
     ];
     for (script, expected, label) in cases {
         let res = run_script(script).unwrap();
@@ -863,6 +918,119 @@ fn json_and_yaml_generate_outputs_are_byte_identical_to_the_previous_dom() {
         };
         assert_eq!(&actual, expected, "{label}: output drifted");
     }
+}
+
+fn yaml_generate(value: serde_json::Value) -> String {
+    let io = InMemoryIo::new();
+    io.insert("value", value.to_string());
+    let script = "YAML.generate(JSON.parse(File.read(\"value\")))";
+    let text = run_script_with_services(script, Services::in_memory().with_io(io)).unwrap();
+    let Value::Str(text) = text else {
+        panic!("{text:?}");
+    };
+    text.to_string()
+}
+
+/// Exported files are compared between versions, so the style has to stay.
+#[test]
+fn yaml_generate_quotes_a_string_only_where_a_reader_needs_it() {
+    for (string, expected) in [
+        ("plain text", "plain text"),
+        ("it's \"é\" 😀", "it's \"é\" 😀"),
+        ("a:b#c,[d]", "a:b#c,[d]"),
+        ("-a", "-a"),
+        ("?a", "?a"),
+        ("yes", "yes"),
+        ("1_000", "1_000"),
+        ("0abc", "0abc"),
+        ("2026-12-25", "2026-12-25"),
+        ("", "''"),
+        (" a", "' a'"),
+        ("a ", "'a '"),
+        ("a:", "'a:'"),
+        ("a: b", "'a: b'"),
+        ("a #b", "'a #b'"),
+        ("-", "'-'"),
+        ("- a", "'- a'"),
+        ("? a", "'? a'"),
+        ("---a", "'---a'"),
+        ("'a", "'''a'"),
+        ("null", "'null'"),
+        ("true", "'true'"),
+        ("-1", "'-1'"),
+        ("0x1F", "'0x1F'"),
+        ("1.5", "'1.5'"),
+        ("1e999", "'1e999'"),
+        ("017", "'017'"),
+        ("<<", "'<<'"),
+        ("a\tb", r#""a\tb""#),
+        ("\u{1}\"\\\r", r#""\x01\"\\\r""#),
+        ("a\u{2028}b", r#""a\Lb""#),
+        ("\u{85}\u{2029}\u{feff}\u{ffff}", r#""\N\P\uFEFF\uFFFF""#),
+        ("a\nb", "|-\n  a\n  b"),
+        ("a\n\n b\n", "|\n  a\n\n   b"),
+        ("a\n\n", "|+\n  a\n"),
+        ("\n", "|2+\n"),
+        (" a\nb", "|2-\n   a\n  b"),
+        ("a \nb", r#""a \nb""#),
+        ("a\nb ", r#""a\nb ""#),
+    ] {
+        assert_eq!(yaml_generate(string.into()), format!("{expected}\n"));
+    }
+    for indicator in ",[]{}#&*!|>'\"%@`".chars() {
+        let text = yaml_generate(format!("{indicator}a").into());
+        assert!(text.starts_with('\''), "{text}");
+    }
+}
+
+#[test]
+fn yaml_generate_nests_in_block_style() {
+    let short = "k".repeat(128);
+    let long = "é".repeat(65);
+    let value = json!({
+        "empty": [[], {}],
+        "items": [1, [2, [3]], {"a": 4, "b": [5], "c": {"d": null}}],
+        "names": {(short.as_str()): 1, (long.as_str()): 2},
+        "nested": {"a": {"b": {"x\ny": 1}}},
+        "x\ny": [1, 2],
+        "x\rz": {"a": 1, "b": [true]},
+    });
+    let expected = format!(
+        r#"empty:
+- []
+- {{}}
+items:
+- 1
+- - 2
+  - - 3
+- a: 4
+  b:
+  - 5
+  c:
+    d: null
+names:
+  {short}: 1
+  ? {long}
+  : 2
+nested:
+  a:
+    b:
+      ? |-
+        x
+        y
+      : 1
+? |-
+  x
+  y
+: - 1
+  - 2
+? "x\rz"
+: a: 1
+  b:
+  - true
+"#
+    );
+    assert_eq!(yaml_generate(value), expected);
 }
 
 /// Over-budget `JSON.generate` / `YAML.generate` on a Bytes payload must
@@ -918,7 +1086,7 @@ without_headers = CSV.parse(csv_text)
     let res = run_script(script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Str("Alice".into()),
             Value::Str("Engineer".into()),
@@ -945,9 +1113,9 @@ fn csv_parse_headerless_keeps_duplicate_values() {
     let res = run_script(r#"CSV.parse("Ada,Ada\nBob,Bob")"#).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
-            Value::Array(vec![Value::Str("Ada".into()), Value::Str("Ada".into())]),
-            Value::Array(vec![Value::Str("Bob".into()), Value::Str("Bob".into())]),
+        Value::from(vec![
+            Value::from(vec![Value::Str("Ada".into()), Value::Str("Ada".into())]),
+            Value::from(vec![Value::Str("Bob".into()), Value::Str("Bob".into())]),
         ])
     );
 }
@@ -986,6 +1154,24 @@ csv_from_arrays = CSV.generate(arrays)
     assert_eq!(arrays_csv, "x,y\n10,20\n");
 }
 
+#[test]
+fn csv_generate_says_which_row_has_another_length() {
+    for (rows, expected) in [
+        (
+            "[[1, 2], [3, 4], [5]]",
+            "record 3: expected 2 fields, found 1",
+        ),
+        ("[[], [1]]", "record 2: expected 0 fields, found 1"),
+    ] {
+        let script = format!("try {{ CSV.generate({rows}) }} rescue |e| {{ e.message }}");
+        let message = run_script(&script).unwrap();
+        assert_eq!(
+            message,
+            Value::from(format!("CSV.generate error: {expected}"))
+        );
+    }
+}
+
 /// CSV cells must agree with JSON: Timestamp uses RFC 3339, DocRef uses its
 /// path, and composite / binary cells raise `cannot convert <Type> to CSV`
 /// instead of writing a Ruby-looking `inspect` representation.
@@ -994,10 +1180,7 @@ fn csv_generate_formats_scalar_cells_and_rejects_composite_cells() {
     // Array-row branch: Timestamp matches the JSON encoding.
     let script = r#"CSV.generate([[timestamp(1700000000), doc("users/a")]])"#;
     let res = run_script(script).unwrap();
-    assert_eq!(
-        res,
-        Value::Str("2023-11-14T22:13:20+00:00,users/a\n".to_string())
-    );
+    assert_eq!(res, Value::from("2023-11-14T22:13:20+00:00,users/a\n"));
 
     // Map-row branch: same rule for Timestamp / DocRef via the shared cell
     // converter, with Nil / missing keys emitting empty strings.
@@ -1112,7 +1295,7 @@ data = YAML.parse(src)
 again = YAML.parse(YAML.generate(data))
 [data, again]
 "#;
-    let expected = Value::Map(BTreeMap::from([
+    let expected = Value::from(BTreeMap::from([
         ("null".to_string(), Value::Str("one".into())),
         ("true".to_string(), Value::Str("two".into())),
         ("3".to_string(), Value::Str("three".into())),
@@ -1120,7 +1303,7 @@ again = YAML.parse(YAML.generate(data))
         ("plain".to_string(), Value::Str("five".into())),
     ]));
     let res = run_script(script).unwrap();
-    assert_eq!(res, Value::Array(vec![expected.clone(), expected]));
+    assert_eq!(res, Value::from(vec![expected.clone(), expected]));
 }
 
 #[test]
@@ -1134,7 +1317,7 @@ data = YAML.parse("base: &b {a: 1, b: 2}\nchild:\n  <<: *b\n  z: 9\ninline:\n  <
     let Value::Array(items) = res else { panic!() };
     assert_eq!(
         items[0],
-        Value::Map(BTreeMap::from([
+        Value::from(BTreeMap::from([
             ("a".to_string(), Value::Int(1)),
             ("b".to_string(), Value::Int(2)),
             ("z".to_string(), Value::Int(9)),
@@ -1143,7 +1326,7 @@ data = YAML.parse("base: &b {a: 1, b: 2}\nchild:\n  <<: *b\n  z: 9\ninline:\n  <
     );
     assert_eq!(
         items[1],
-        Value::Map(BTreeMap::from([
+        Value::from(BTreeMap::from([
             ("a".to_string(), Value::Int(10)),
             ("b".to_string(), Value::Int(20)),
             ("c".to_string(), Value::Int(3)),
@@ -1159,7 +1342,7 @@ data["merged"]
     let seq = run_script(seq_script).unwrap();
     assert_eq!(
         seq,
-        Value::Map(BTreeMap::from([
+        Value::from(BTreeMap::from([
             ("a".to_string(), Value::Int(1)),
             ("b".to_string(), Value::Int(2)),
             ("c".to_string(), Value::Int(3)),
@@ -1169,10 +1352,85 @@ data["merged"]
 }
 
 #[test]
+fn yaml_parse_follows_yaml_1_2() {
+    let parse = |text: &str| {
+        let io = InMemoryIo::new();
+        io.insert("text", text);
+        let script = r#"
+yaml = File.read("text")
+try { JSON.generate(YAML.parse(yaml)) } rescue |e| { e.message }"#;
+        run_script_with_services(script, Services::in_memory().with_io(io)).unwrap()
+    };
+    for (text, expected) in [
+        ("", "null"),
+        ("[0x1F, 0o17, 0b11, +1, -0x10]", "[31,15,3,1,-16]"),
+        (
+            "[017, 1_000, 12:30, yes, inf]",
+            r#"["017","1_000","12:30","yes","inf"]"#,
+        ),
+        ("[!!str 1, !!int '1', !mine 1]", r#"["1",1,1]"#),
+        // A name is text, as it is written.
+        (
+            "{1.10: a, 0x10: b, ~: c, 99999999999999999999: d}",
+            r#"{"1.10":"a","16":"b","99999999999999999999":"d","null":"c"}"#,
+        ),
+        // Only a plain `<<` merges, and what stands in the mapping itself wins.
+        (
+            "{<<: {a: 1, b: 2}, b: 3, <<: [{a: 4, c: 5}]}",
+            r#"{"a":1,"b":3,"c":5}"#,
+        ),
+        (r#"{"<<": {a: 1}}"#, r#"{"<<":{"a":1}}"#),
+        ("{!!str <<: {a: 1}}", r#"{"<<":{"a":1}}"#),
+        (
+            "{<<: 1}",
+            "YAML.parse error: merge key << value must be a mapping or sequence of mappings, got Int at line 1 column 6",
+        ),
+        // An alias means the last anchor before it, also in a name.
+        ("[&x 1, *x, &x 2, *x]", "[1,1,2,2]"),
+        (
+            "{&x a: &y [1], *x : *y}",
+            r#"YAML.parse error: duplicate map key "a" at line 1 column 16"#,
+        ),
+        ("[{&x <<: {a: 1}}, *x]", r#"[{"a":1},"<<"]"#),
+        (
+            "&x [*x]",
+            "YAML.parse error: a value cannot contain an alias to itself at line 1 column 5",
+        ),
+        // A block has the line breaks that the text has.
+        ("|\n  a", r#""a""#),
+        ("|\n  a\n", r#""a\n""#),
+        ("|+\n  a\n\n", r#""a\n\n""#),
+        (
+            "a: 1\n---\nb: 2",
+            "YAML.parse error: a second document is not allowed at line 2 column 1",
+        ),
+        (
+            "!!int x",
+            r#"YAML.parse error: "x" is not a valid !!int at line 1 column 7"#,
+        ),
+        (
+            "!!float 1",
+            "YAML.parse error: number 1 is not an integer (Float is unsupported) at line 1 column 9",
+        ),
+        (
+            "a: b: c",
+            "YAML.parse error: mapping values are not allowed in this context at line 1 column 5",
+        ),
+    ] {
+        assert_eq!(parse(text), Value::from(expected), "{text}");
+    }
+}
+
+#[test]
 fn yaml_parse_rejects_complex_mapping_keys_without_debug_output() {
     let cases = [
         (r#"YAML.parse("? [a, b]\n: 1\n")"#, "Sequence", "Sequence ["),
         (r#"YAML.parse("? {a: b}\n: 1\n")"#, "Mapping", "Mapping {"),
+        (
+            r#"YAML.parse("[&x [a], {*x : 1}]")"#,
+            "Sequence",
+            "Sequence [",
+        ),
         (
             r#"YAML.parse("? !x [a, b]\n: 1\n")"#,
             "Sequence",
@@ -1221,10 +1479,10 @@ re_parsed = YAML.parse(generated)
     let res = run_script(script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("Alice".into()),
             Value::Int(30),
-            Value::Array(vec![Value::Str("rust".into()), Value::Str("flare".into())]),
+            Value::from(vec![Value::Str("rust".into()), Value::Str("flare".into())]),
             Value::Bool(true),
             Value::Str("Alice".into()),
         ])
@@ -1233,31 +1491,23 @@ re_parsed = YAML.parse(generated)
 
 #[test]
 fn yaml_parse_rejects_float_and_out_of_range_numbers() {
-    let cases = [
-        (
-            r#"YAML.parse("a: 1.5")"#,
-            "YAML.parse error: number 1.5 is not an integer (Float is unsupported)",
-        ),
-        (
-            r#"YAML.parse("a: 1e3")"#,
-            "YAML.parse error: number 1000.0 is not an integer (Float is unsupported)",
-        ),
-        (
-            r#"YAML.parse("a: 9223372036854775808")"#,
-            "YAML.parse error: number 9223372036854775808 is out of range for Int",
-        ),
-        (
-            r#"YAML.parse("a: -9223372036854775809")"#,
-            "YAML.parse error: number -9223372036854775809 is out of range for Int",
-        ),
-        (
-            r#"YAML.parse("a: 18446744073709551616")"#,
-            "YAML.parse error: number 18446744073709551616 is out of range for Int",
-        ),
-    ];
-    for (script, expected) in cases {
-        let err = run_script(script).unwrap_err().to_string();
-        assert_eq!(err, format!("1:1: {expected}"), "wrong error for {script}");
+    let float = "is not an integer (Float is unsupported)";
+    let range = "is out of range for Int";
+    for (number, reason) in [
+        ("1.5", float),
+        ("1e3", float),
+        ("9223372036854775808", range),
+        (".5", float),
+        (".nan", float),
+        ("-.inf", float),
+        ("-9223372036854775809", range),
+        ("18446744073709551616", range),
+    ] {
+        let err = run_script(&format!(r#"YAML.parse("a: {number}")"#));
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            format!("1:1: YAML.parse error: number {number} {reason} at line 1 column 4"),
+        );
     }
 
     // YAML uses the same rule as JSON, so `type_of` cannot observe an Opaque
@@ -1274,11 +1524,11 @@ fn yaml_parse_rejects_float_and_out_of_range_numbers() {
 
 #[test]
 fn codec_parse_keeps_integers_as_int() {
-    let ints = Value::Array(vec![Value::Int(0), Value::Int(-1), Value::Int(i64::MAX)]);
+    let ints = Value::from(vec![Value::Int(0), Value::Int(-1), Value::Int(i64::MAX)]);
     assert_eq!(
         run_script(r#"[JSON.parse("[0, -1, 9223372036854775807]"), YAML.parse("[0, -1, 9223372036854775807]")]"#)
             .unwrap(),
-        Value::Array(vec![ints.clone(), ints])
+        Value::from(vec![ints.clone(), ints])
     );
 
     // `-0` is an integer (not a float), and the i64 boundaries are accepted.
@@ -1287,7 +1537,7 @@ fn codec_parse_keeps_integers_as_int() {
             r#"[JSON.parse("-0"), YAML.parse("-0"), JSON.parse("-9223372036854775808"), YAML.parse("-9223372036854775808")]"#
         )
         .unwrap(),
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(0),
             Value::Int(0),
             Value::Int(i64::MIN),
@@ -1300,12 +1550,10 @@ fn codec_parse_keeps_integers_as_int() {
             r#"[JSON.parse("42").type_of(), JSON.parse("{\"n\": 42}")["n"].type_of(), YAML.parse("42").type_of(), YAML.parse("n: 42\n")["n"].type_of()]"#
         )
         .unwrap(),
-        Value::Array(vec![Value::Str("Int".into()); 4])
+        Value::from(vec![Value::Str("Int".into()); 4])
     );
 }
 
-/// Contract for a serde_yaml replacement that drops unsafe-libyaml.
-/// Keep these observables when swapping the YAML crate.
 #[test]
 fn yaml_edge_roundtrip_contract() {
     let script = r#"
@@ -1340,15 +1588,15 @@ ts_text = YAML.generate(timestamp(0))
     let res = run_script(script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
-            Value::Map(Default::default()),
-            Value::Array(vec![]),
+        Value::from(vec![
+            Value::from(BTreeMap::new()),
+            Value::from(vec![]),
             Value::Nil,
             Value::Bool(true),
             Value::Int(0),
             Value::Str("hi".into()),
-            Value::Map(Default::default()),
-            Value::Array(vec![]),
+            Value::from(BTreeMap::new()),
+            Value::from(vec![]),
             Value::Nil,
             Value::Str("hi".into()),
             Value::Str("1970-01-01T00:00:00+00:00\n".into()),
@@ -1417,7 +1665,7 @@ backup_rows = JSON.parse(backup_content)
     let res = run_script(&script).unwrap();
     assert_eq!(
         res,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("Alice".into()),
             Value::Str("Book".into()),
             Value::Int(2),
@@ -1517,19 +1765,21 @@ YAML.generate(data)
     let err =
         run_script_with_services_and_limits(&script_csv_parse, Services::in_memory(), node_limits)
             .unwrap_err();
-    assert!(err.to_string().contains("max value nodes (5)"));
+    assert!(err
+        .to_string()
+        .contains("value node limit exceeded (max 5)"));
 
-    // CSV parse with only headers exceeding max_value_nodes (no data rows)
+    // Without data rows the result is `[]`, however long the header is.
     let header_node_limits = RuntimeLimits::default().with_max_value_nodes(3);
     let csv_headers_only = "col1,col2,col3,col4,col5\n";
     let script_headers = format!("CSV.parse(\"{csv_headers_only}\", headers: true)");
-    let err = run_script_with_services_and_limits(
+    let out = run_script_with_services_and_limits(
         &script_headers,
         Services::in_memory(),
         header_node_limits,
     )
-    .unwrap_err();
-    assert!(err.to_string().contains("max value nodes (3)"));
+    .unwrap();
+    assert_eq!(out, Value::from(Vec::new()));
 
     // JSON parse exceeding max_value_depth during decoding
     let depth_limits = RuntimeLimits::default().with_max_value_depth(2);
@@ -1541,7 +1791,9 @@ YAML.generate(data)
         depth_limits,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("max value depth (2)"));
+    assert!(err
+        .to_string()
+        .contains("value nesting limit exceeded (max 2)"));
 
     // YAML parse exceeding max_value_depth during decoding
     let yaml_nested = "a:\\n  b:\\n    c: 1";
@@ -1552,14 +1804,16 @@ YAML.generate(data)
         depth_limits,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("max value depth (2)"));
+    assert!(err
+        .to_string()
+        .contains("value nesting limit exceeded (max 2)"));
 
     // CSV generate with empty array returns empty string under limits
     let script_empty_csv = "CSV.generate([])";
     let empty_res =
         run_script_with_services_and_limits(script_empty_csv, Services::in_memory(), limits)
             .unwrap();
-    assert_eq!(empty_res, Value::Str(String::new()));
+    assert_eq!(empty_res, Value::from(String::new()));
 }
 
 /// Streaming visitors charge depth / nodes / bytes while parsing, so a huge
@@ -1580,30 +1834,29 @@ fn json_parse_rejects_huge_flat_array_before_building_dom() {
     let script = format!("JSON.parse({})", serde_json::to_string(&body).unwrap());
     let err = run_script(&script).unwrap_err().to_string();
     assert!(
-        err.contains("max value nodes"),
+        err.contains("value node limit exceeded"),
         "expected streaming node-budget failure, got: {err}"
     );
 }
 
-/// serde_yaml replays alias events, so a budget that charges per emitted
-/// scalar stops anchor/alias amplification before the DOM exists.
+/// An alias costs what the value costs that it stands for, also as a name.
 #[test]
 fn yaml_parse_rejects_alias_amplification_before_building_dom() {
     let anchored = "a".repeat(4096);
-    let mut body = format!("- &x \"{anchored}\"\n");
-    for _ in 0..400 {
-        body.push_str("- *x\n");
+    for alias in ["- *x\n", "- *x : 1\n"] {
+        // The error at the end is not reached.
+        let body = format!("- &x \"{anchored}\"\n{}- 1.5\n", alias.repeat(400));
+        let limits = RuntimeLimits::default().with_max_value_bytes(1024 * 1024);
+        let yaml_literal = serde_json::to_string(&body).unwrap();
+        let script = format!("YAML.parse({yaml_literal})");
+        let err = run_script_with_services_and_limits(&script, Services::in_memory(), limits)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("value byte limit exceeded"),
+            "expected streaming byte-budget failure, got: {err}"
+        );
     }
-    let limits = RuntimeLimits::default().with_max_value_bytes(1024 * 1024);
-    let yaml_literal = serde_json::to_string(&body).unwrap();
-    let script = format!("YAML.parse({yaml_literal})");
-    let err = run_script_with_services_and_limits(&script, Services::in_memory(), limits)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("value byte limit exceeded"),
-        "expected streaming byte-budget failure, got: {err}"
-    );
 }
 
 /// #523: CSV.parse charges cloned header keys and cell strings incrementally.
@@ -1715,6 +1968,97 @@ fn file_read_refuses_a_fifo_without_blocking() {
     );
 }
 
+fn csv_parse_with(limits: RuntimeLimits, text: &str, headers: bool) -> Result<Value, String> {
+    let text = serde_json::to_string(text).unwrap();
+    let script = format!("CSV.parse({text}, headers: {headers})");
+    run_script_with_services_and_limits(&script, Services::in_memory(), limits)
+        .map_err(|error| error.to_string())
+}
+
+/// #552: the limit has to stop the parser inside the record. If it read the
+/// record to its end first, it would complain about the number of fields.
+#[test]
+fn csv_parse_stops_in_the_middle_of_a_record() {
+    let text = format!("a\n{}", ",".repeat(1000));
+    for headers in [false, true] {
+        let limits = RuntimeLimits::default().with_max_value_nodes(16);
+        let error = csv_parse_with(limits, &text, headers).unwrap_err();
+        assert!(
+            error.contains("value node limit exceeded (max 16)"),
+            "{error}"
+        );
+        let limits = RuntimeLimits::default().with_max_value_bytes(4_000);
+        let wide = format!("a\n{}", "bcdefghi,".repeat(1000));
+        let error = csv_parse_with(limits.with_max_string_bytes(20_000), &wide, headers);
+        let error = error.unwrap_err();
+        assert!(error.contains("value byte limit exceeded"), "{error}");
+    }
+}
+
+#[test]
+fn csv_parse_reports_where_a_record_has_the_wrong_width() {
+    for (text, message) in [
+        (
+            "a,b\n1,2,3\n",
+            "record 2 (line 2): expected 2 fields, found 3",
+        ),
+        (
+            "a,b,c\n1,2\n",
+            "record 2 (line 2): expected 3 fields, found 2",
+        ),
+        (
+            "a,b\r\n1,2\r\n3\r\n",
+            "record 3 (line 3): expected 2 fields, found 1",
+        ),
+        (
+            "a,b\n\n\n1\n",
+            "record 2 (line 4): expected 2 fields, found 1",
+        ),
+        (
+            "a,\"x\ny\"\n1",
+            "record 2 (line 3): expected 2 fields, found 1",
+        ),
+    ] {
+        for headers in [false, true] {
+            let error = csv_parse_with(RuntimeLimits::default(), text, headers).unwrap_err();
+            assert!(error.contains(message), "{text:?}: {error}");
+        }
+    }
+    let out = run_script(r#"try { CSV.parse("a,b\n1") } rescue |e| { e.kind }"#).unwrap();
+    assert_eq!(out, Value::from("Runtime"));
+}
+
+proptest::proptest! {
+    /// The `csv` crate is the reference for everything but the limits.
+    #[test]
+    fn csv_parse_agrees_with_the_csv_crate(
+        text in r#"[a\u3042,"\n\r]{0,16}"#,
+        headers in proptest::bool::ANY,
+    ) {
+        let records: Result<Vec<Vec<String>>, _> = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .from_reader(text.as_bytes())
+            .into_deserialize()
+            .collect();
+        let strings = |record: Vec<String>| record.into_iter().map(Value::from);
+        let expected = records.ok().and_then(|records| {
+            let mut records = records.into_iter();
+            if !headers {
+                return Some(records.map(|r| Value::Array(strings(r).collect())).collect());
+            }
+            let names = records.next().unwrap_or_default();
+            let distinct: std::collections::BTreeSet<_> = names.iter().collect();
+            (distinct.len() == names.len()).then(|| {
+                records
+                    .map(|r| Value::Map(names.iter().cloned().zip(strings(r)).collect()))
+                    .collect()
+            })
+        });
+        let actual = csv_parse_with(RuntimeLimits::default(), &text, headers).ok();
+        proptest::prop_assert_eq!(actual, expected.map(Value::Array));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn file_write_refuses_a_fifo_without_blocking() {
@@ -1739,4 +2083,45 @@ fn file_write_refuses_a_fifo_without_blocking() {
         msg.contains(&fifo) && msg.contains("FIFO"),
         "error must be positioned and name the FIFO: {msg}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_read_accepts_regular_files_only() {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    let temp = TempDirGuard::new("special_files");
+    let _listener = UnixListener::bind(temp.file_path("listener")).unwrap();
+    let pipe = std::ffi::CString::new(temp.path_str("pipe")).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+    symlink("pipe", temp.file_path("link")).unwrap();
+    for (path, kind) in [
+        ("/dev/null".to_string(), "device"),
+        ("/dev/zero".to_string(), "device"),
+        (temp.path_str(""), "directory"),
+        (temp.path_str("listener"), "socket"),
+        (temp.path_str("link"), "FIFO"),
+    ] {
+        let err = run_script(&format!("File.read({path:?})")).unwrap_err();
+        let expected = format!("{path}: refusing to operate on a {kind}");
+        assert!(err.to_string().contains(&expected), "{err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn file_write_replaces_a_file_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDirGuard::new("write_only");
+    let path = temp.file_path("file.txt");
+    fs::write(&path, "old").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o200)).unwrap();
+    run_script(&format!("File.write({path:?}, \"new\")")).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o200
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new");
 }

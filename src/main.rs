@@ -3,6 +3,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
+use std::num::ParseIntError;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,37 +18,26 @@ use flare::{
     ProjectConfig, RuntimeLimits, Services, Storage, StorageEmulator,
 };
 
-type LimitOverride = Box<dyn FnOnce(&mut RuntimeLimits)>;
-
 #[cfg(not(feature = "emulator"))]
 const EMULATOR_FEATURE_ERROR: &str =
     "emulator backend requires the `emulator` Cargo feature; rebuild with --features emulator";
 
 fn main() {
-    match run() {
-        Ok(()) => {}
-        Err(e) => {
-            if let Some(io) = e.downcast_ref::<std::io::Error>() {
-                if io.kind() == std::io::ErrorKind::BrokenPipe {
-                    std::process::exit(0);
-                }
-            }
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
+    let Err(error) = run() else {
+        return;
+    };
+    if !flare::error::is_output_closed(&*error) {
+        eprintln!("error: {error}");
+        std::process::exit(1);
     }
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
-
-    let mut backend = "in-memory";
-    let mut storage_backend = "auto";
+    let mut backend = "in-memory".to_string();
+    let mut storage_backend = "auto".to_string();
     let mut auth_backend = "in-memory".to_string();
     #[cfg(feature = "emulator")]
-    let mut emulator_timeout: Option<Duration> = None;
-    #[cfg(feature = "emulator")]
-    let mut emulator_timeout_flag: Option<String> = None;
+    let mut emulator_timeout: Option<(String, Duration)> = None;
     let mut paths: Vec<PathBuf> = vec![];
     let mut inline: Vec<String> = vec![];
     let mut use_stdin = false;
@@ -55,262 +45,74 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut quiet = false;
     let mut no_history = false;
     let mut history_file: Option<PathBuf> = None;
-    // Every budget is finite by default: `fl` accepts arbitrary scripts, so an
-    // unbounded recursion, loop, or nested value must be a reported error
-    // rather than a hang or a stack overflow. `--unlimited` is recorded as a
-    // flag and the base limits are chosen after the full argv is parsed, so an
-    // explicit `--max-*` always wins regardless of where it appears.
+    // `--unlimited` may follow an explicit `--max-*`, which has to win.
     let mut unlimited = false;
-    let mut explicit_limits: Vec<LimitOverride> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].to_str() {
-            Some("--help" | "-h") => {
-                print_usage()?;
-                return Ok(());
-            }
-            Some("--version" | "-V") => {
-                print_version()?;
-                return Ok(());
-            }
-            Some("--repl" | "-i") => {
-                repl = true;
-                i += 1;
-            }
-            Some("--quiet" | "-q") => {
-                quiet = true;
-                i += 1;
-            }
-            Some("--no-history") => {
-                no_history = true;
-                i += 1;
-            }
-            Some("--history-file") => {
-                let b = args.get(i + 1).ok_or("--history-file requires a path")?;
-                let path = b
-                    .to_str()
-                    .ok_or("--history-file value must be valid UTF-8")?;
-                history_file = Some(PathBuf::from(path));
-                i += 2;
-            }
-            Some("--backend") => {
-                let b = args
-                    .get(i + 1)
-                    .ok_or("--backend requires in-memory or emulator")?;
-                backend = b.to_str().ok_or("--backend value must be valid UTF-8")?;
-                i += 2;
-            }
+    let mut default_limits = RuntimeLimits::default();
+    let mut no_limits = RuntimeLimits::unlimited();
 
-            Some("--storage-backend") => {
-                let b = args
-                    .get(i + 1)
-                    .ok_or("--storage-backend requires auto, in-memory, or emulator")?;
-                storage_backend = b
-                    .to_str()
-                    .ok_or("--storage-backend value must be valid UTF-8")?;
-                i += 2;
-            }
+    let mut args = env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = |what: &str| {
+            let option = arg.display();
+            let value = args.next();
+            let value = value.ok_or_else(|| format!("{option} requires {what}"))?;
+            let value = value.into_string();
+            value.map_err(|_| format!("{option} value must be valid UTF-8"))
+        };
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(print_usage()?),
+            Some("--version" | "-V") => return Ok(print_version()?),
+            Some("--repl" | "-i") => repl = true,
+            Some("--quiet" | "-q") => quiet = true,
+            Some("--no-history") => no_history = true,
+            Some("--history-file") => history_file = Some(value("a path")?.into()),
+            Some("--backend") => backend = value("in-memory or emulator")?,
+            Some("--storage-backend") => storage_backend = value("auto, in-memory, or emulator")?,
+            Some("--auth-backend") => auth_backend = value("in-memory or emulator")?,
             #[cfg(feature = "emulator")]
-            Some("--emulator-timeout-ms") | Some("--timeout-ms") => {
-                let flag = args[i]
-                    .to_str()
-                    .unwrap_or("--emulator-timeout-ms")
-                    .to_string();
-                let value = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("{flag} requires a value in milliseconds"))?;
-                let value = value
-                    .to_str()
-                    .ok_or_else(|| format!("{flag} value must be valid UTF-8"))?;
-                emulator_timeout = Some(parse_timeout_ms(value)?);
-                emulator_timeout_flag = Some(flag);
-                i += 2;
+            Some(option @ ("--emulator-timeout-ms" | "--timeout-ms")) => {
+                let timeout = parse_timeout_ms(&value("a value in milliseconds")?)?;
+                emulator_timeout = Some((option.to_string(), timeout));
             }
-            Some("--auth-backend") => {
-                let b = args
-                    .get(i + 1)
-                    .ok_or("--auth-backend requires in-memory or emulator")?;
-                let value = b
-                    .to_str()
-                    .ok_or("--auth-backend value must be valid UTF-8")?;
-                if value != "in-memory" && value != "emulator" {
-                    return Err(format!(
-                        "unknown auth backend: {value} (use in-memory or emulator)"
-                    )
-                    .into());
-                }
-                auth_backend = value.to_string();
-                i += 2;
-            }
-            Some("--max-call-depth") => {
-                let v = parse_u64(&args, i, "--max-call-depth")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_call_depth = Some(v)));
-                i += 2;
-            }
-            Some("--max-eval-depth") => {
-                let v = parse_u64(&args, i, "--max-eval-depth")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_eval_depth = Some(v)));
-                i += 2;
-            }
-            Some("--max-steps") => {
-                let v = parse_u64(&args, i, "--max-steps")?;
-                explicit_limits.push(Box::new(move |l| l.max_steps = Some(v)));
-                i += 2;
-            }
-            Some("--max-loop-iterations") => {
-                let v = parse_u64(&args, i, "--max-loop-iterations")?;
-                explicit_limits.push(Box::new(move |l| l.max_loop_iterations = Some(v)));
-                i += 2;
-            }
-            Some("--max-wall-clock-ms") => {
-                let ms = parse_u64(&args, i, "--max-wall-clock-ms")?;
-                explicit_limits.push(Box::new(move |l| {
-                    l.max_wall_clock = Some(Duration::from_millis(ms))
-                }));
-                i += 2;
-            }
-            Some("--max-parser-depth") => {
-                let v = parse_u64(&args, i, "--max-parser-depth")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_parser_depth = Some(v)));
-                i += 2;
-            }
-            Some("--max-source-bytes") => {
-                let v = parse_u64(&args, i, "--max-source-bytes")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_source_bytes = Some(v)));
-                i += 2;
-            }
-            Some("--max-tokens") => {
-                let v = parse_u64(&args, i, "--max-tokens")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_tokens = Some(v)));
-                i += 2;
-            }
-            Some("--max-value-nodes") => {
-                let v = parse_u64(&args, i, "--max-value-nodes")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_value_nodes = Some(v)));
-                i += 2;
-            }
-            Some("--max-interpolation-depth") => {
-                let v = parse_u64(&args, i, "--max-interpolation-depth")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_interpolation_depth = Some(v)));
-                i += 2;
-            }
-            Some("--max-value-depth") => {
-                let v = parse_u64(&args, i, "--max-value-depth")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_value_depth = Some(v)));
-                i += 2;
-            }
-            Some("--max-query-results") => {
-                let v = parse_u64(&args, i, "--max-query-results")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_query_results = Some(v)));
-                i += 2;
-            }
-            Some("--max-value-bytes") => {
-                let v = parse_u64(&args, i, "--max-value-bytes")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_value_bytes = Some(v)));
-                i += 2;
-            }
-            Some("--max-string-bytes") => {
-                let v = parse_u64(&args, i, "--max-string-bytes")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_string_bytes = Some(v)));
-                i += 2;
-            }
-            Some("--max-bytes-size") => {
-                let v = parse_u64(&args, i, "--max-bytes-size")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_bytes_size = Some(v)));
-                i += 2;
-            }
-            Some("--max-live-binding-bytes") => {
-                let v = parse_u64(&args, i, "--max-live-binding-bytes")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_live_binding_bytes = Some(v)));
-                i += 2;
-            }
-            Some("--max-live-binding-nodes") => {
-                let v = parse_u64(&args, i, "--max-live-binding-nodes")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_live_binding_nodes = Some(v)));
-                i += 2;
-            }
-            Some("--max-file-io-bytes") => {
-                let v = parse_u64(&args, i, "--max-file-io-bytes")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_file_io_bytes = Some(v)));
-                i += 2;
-            }
-            Some("--max-in-memory-backend-bytes") => {
-                let v = parse_u64(&args, i, "--max-in-memory-backend-bytes")? as usize;
-                explicit_limits.push(Box::new(move |l| l.max_in_memory_backend_bytes = Some(v)));
-                i += 2;
-            }
-            Some("--unlimited") => {
-                unlimited = true;
-                i += 1;
-            }
+            Some("--unlimited") => unlimited = true,
+            Some("-e") => inline.push(value("a script argument")?),
+            // Every remaining word is a script, so that a file name may start
+            // with a dash. `-` still means stdin.
             Some("--") => {
-                // End option parsing: every remaining word is a script
-                // operand, so dash-prefixed file names no longer need a
-                // `./` prefix. `-` keeps its stdin meaning even after `--`,
-                // matching the convention that `--` terminates options but
-                // does not reinterpret operands.
-                for arg in &args[i + 1..] {
-                    if arg.to_str() == Some("-") {
-                        if use_stdin {
-                            return Err("stdin script given more than once".into());
-                        }
-                        use_stdin = true;
-                    } else {
-                        paths.push(PathBuf::from(arg));
-                    }
+                for arg in args.by_ref() {
+                    add_script(arg, &mut use_stdin, &mut paths)?;
                 }
-                break;
             }
-
-            Some("-e") => {
-                let script = args.get(i + 1).ok_or("-e requires a script argument")?;
-                inline.push(
-                    script
-                        .to_str()
-                        .ok_or("-e value must be valid UTF-8")?
-                        .to_string(),
-                );
-                i += 2;
-            }
-            Some("-") => {
-                if use_stdin {
-                    return Err("stdin script given more than once".into());
+            Some(option) if option.starts_with('-') && option != "-" => {
+                let set = limit(option).ok_or_else(|| format!("unknown option: {option}"))?;
+                let number = value("a number")?;
+                for limits in [&mut default_limits, &mut no_limits] {
+                    set(limits, &number)
+                        .map_err(|_| format!("{option} requires a non-negative integer"))?;
                 }
-                use_stdin = true;
-                i += 1;
             }
-            Some(s) if s.starts_with('-') => {
-                return Err(format!("unknown option: {s}").into());
-            }
-            // Anything that is not a recognised option is a script path. This
-            // deliberately includes a non-UTF-8 argument (`to_str()` is
-            // `None`), because such an argument is exactly the path this CLI
-            // must accept rather than reject.
-            Some(_) | None => {
-                paths.push(PathBuf::from(&args[i]));
-                i += 1;
-            }
+            // Also a path that is not valid UTF-8.
+            _ => add_script(arg, &mut use_stdin, &mut paths)?,
         }
     }
 
-    let mut limits = if unlimited {
-        RuntimeLimits::unlimited()
-    } else {
-        RuntimeLimits::default()
-    };
-    for apply in explicit_limits {
-        apply(&mut limits);
-    }
+    let source = script_source(repl, &inline, use_stdin, &paths).unwrap_or_else(|message| {
+        eprintln!("error: {message}");
+        print_usage_to_stderr();
+        std::process::exit(1);
+    });
+
+    let limits = if unlimited { no_limits } else { default_limits };
 
     let project = resolve_project_config(|key| env::var(key).ok())?;
 
     #[cfg(feature = "emulator")]
-    if emulator_timeout.is_some() && backend != "emulator" {
-        let flag = emulator_timeout_flag
-            .as_deref()
-            .unwrap_or("--emulator-timeout-ms");
-        return Err(format!("{flag} requires --backend emulator").into());
-    }
+    let emulator_timeout = match emulator_timeout {
+        Some((option, _)) if backend != "emulator" => {
+            return Err(format!("{option} requires --backend emulator").into());
+        }
+        timeout => timeout.map(|(_, timeout)| timeout),
+    };
 
     // Validate the backend configuration before reading the script, so a
     // misconfiguration fails immediately. Only parsing and validation happen
@@ -319,20 +121,18 @@ fn run() -> Result<(), Box<dyn Error>> {
     // read. Without the `emulator` feature there is nothing to configure, so
     // that arm reports how to enable it instead.
     #[cfg(feature = "emulator")]
-    let backend_config: Option<EmulatorConfig> = match backend {
+    let backend_config: Option<EmulatorConfig> = match backend.as_str() {
         "in-memory" => None,
         "emulator" => {
             let host = env::var("FIRESTORE_EMULATOR_HOST")
                 .map_err(|_| "FIRESTORE_EMULATOR_HOST must be set when using --backend emulator")?;
             validate_emulator_host(&host)?;
-            Some(EmulatorConfig {
-                host,
-                project_id: project.project_id.clone().unwrap(),
-                operation_timeout: match emulator_timeout {
-                    Some(timeout) => timeout,
-                    None => timeout_from_env()?,
-                },
-            })
+            let mut config = EmulatorConfig::new(host, project.project_id.clone().unwrap());
+            config.operation_timeout = Some(match emulator_timeout {
+                Some(timeout) => timeout,
+                None => timeout_from_env()?,
+            });
+            Some(config)
         }
 
         other => {
@@ -340,7 +140,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     };
     #[cfg(not(feature = "emulator"))]
-    let _backend_config: Option<()> = match backend {
+    let _backend_config: Option<()> = match backend.as_str() {
         "in-memory" => None,
         "emulator" => return Err(EMULATOR_FEATURE_ERROR.into()),
         other => {
@@ -349,7 +149,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
 
     // `Runtime::from_services_with_limits` applies the runtime budgets after
-    // `FirestoreEmulator::new_with_timeout` has already been given a deadline.
+    // `FirestoreEmulator::connect` has already been given a deadline.
     // Mirror the resolved flag > env > default value into the Firestore-only
     // timeout so the requested deadline is the one the emulator client
     // enforces: changing the shared `backend_timeout` here would also retime
@@ -359,13 +159,14 @@ fn run() -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "emulator")]
     let emulator_operation_timeout = backend_config
         .as_ref()
-        .map(|config| config.operation_timeout);
+        .and_then(|config| config.operation_timeout);
     #[cfg(feature = "emulator")]
-    if let Some(timeout) = emulator_operation_timeout {
-        if emulator_timeout.is_some() || limits.backend_timeout.is_some() {
-            limits.firestore_timeout = Some(timeout);
+    let limits = match emulator_operation_timeout {
+        Some(timeout) if emulator_timeout.is_some() || limits.backend_timeout.is_some() => {
+            limits.with_firestore_timeout(timeout)
         }
-    }
+        _ => limits,
+    };
 
     // `auto` keeps the existing Firestore-only emulator workflow backward
     // compatible: when Firebase CLI also starts Storage, its host is picked
@@ -377,7 +178,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // The TCP probe is deferred until after the script is read, so a
     // syntactically valid but unreachable emulator cannot hold stdin open. A
     // misconfiguration still fails before any input is consumed.
-    let pending_storage = match storage_backend {
+    let pending_storage = match storage_backend.as_str() {
         // Auto mode is deliberately best-effort. A stale host variable (or
         // a non-UTF-8 value) must not make Firestore-only scripts fail before
         // they ever use Storage. It must not be silent either: silently
@@ -447,47 +248,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     // required-host check from waiting on input.
     let selected_auth = select_auth(&auth_backend, project.project_id.as_deref().unwrap())?;
 
-    let is_repl = if repl {
-        if !inline.is_empty() || !paths.is_empty() || use_stdin {
-            eprintln!("error: --repl cannot be combined with a script file, stdin, or -e");
-            print_usage_to_stderr();
-            std::process::exit(1);
-        }
-        true
-    } else {
-        paths.is_empty() && inline.is_empty() && !use_stdin && std::io::stdin().is_terminal()
-    };
-
-    let src = if is_repl {
-        None
-    } else if !inline.is_empty() {
-        if !paths.is_empty() || use_stdin {
-            eprintln!("error: -e cannot be combined with a script file or stdin");
-            print_usage_to_stderr();
-            std::process::exit(1);
-        }
-        // 複数の -e は改行で連結する(Ruby 互換)。
-        Some(inline.join("\n"))
-    } else if use_stdin {
-        if !paths.is_empty() {
-            eprintln!("error: cannot read from both a script file and stdin");
-            print_usage_to_stderr();
-            std::process::exit(1);
-        }
-        Some(read_stdin(limits.max_source_bytes)?)
-    } else if paths.len() == 1 {
-        Some(read_script_file(&paths[0], limits.max_source_bytes)?)
-    } else if paths.is_empty() && !std::io::stdin().is_terminal() {
-        // 引数なし + パイプ時は stdin から読む。
-        Some(read_stdin(limits.max_source_bytes)?)
-    } else {
-        if paths.is_empty() {
-            print_usage_to_stderr();
-        } else {
-            eprintln!("error: expected exactly one script file");
-            print_usage_to_stderr();
-        }
-        std::process::exit(1);
+    let src = match source {
+        ScriptSource::Repl => None,
+        ScriptSource::Inline(script) => Some(script),
+        ScriptSource::Stdin => Some(read_stdin(limits.max_source_bytes)?),
+        ScriptSource::File(path) => Some(read_script_file(&path, limits.max_source_bytes)?),
     };
 
     // The script has been read, so the Storage emulator may now be probed.
@@ -514,11 +279,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let firestore: Box<dyn Firestore> = Box::new(InMemoryFirestore::default());
     #[cfg(feature = "emulator")]
     if let Some(config) = backend_config {
-        firestore = Box::new(FirestoreEmulator::new_with_timeout(
-            config.host,
-            config.project_id,
-            emulator_operation_timeout,
-        )?);
+        firestore = Box::new(FirestoreEmulator::connect(config)?);
     }
     let services = Services::in_memory()
         .with_firestore(firestore)
@@ -528,7 +289,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let mut rt = flare::Runtime::from_services_with_limits(services, limits);
 
-    if is_repl {
+    let Some(src) = src else {
         let mut repl_options = flare::repl::ReplOptions::resolve().with_quiet(quiet);
         if no_history {
             repl_options = repl_options.with_no_history(true);
@@ -545,18 +306,15 @@ fn run() -> Result<(), Box<dyn Error>> {
             flare::repl::run_stream(&mut rt, stdin.lock(), stdout.lock(), stderr.lock(), quiet)?;
         }
         return Ok(());
-    }
+    };
 
-    let src = src.expect("source script is present when not in repl mode");
     let out = rt.run(&src)?;
 
     if !quiet {
-        let max_bytes = rt.limits().max_string_bytes.unwrap_or(usize::MAX);
         let rendered = out
-            .inspect_bounded(usize::MAX, max_bytes)
-            .map_err(|limit| {
-                flare::BudgetError::new(format!("string size limit exceeded (max {limit})"))
-                    .with_span(flare::Span::new(1, 1))
+            .inspect_within(rt.limits().max_string_bytes)
+            .map_err(|error| {
+                flare::FlareError::budget(error.message).with_span(flare::Span::new(1, 1))
             })?;
         let stdout = std::io::stdout();
         writeln!(stdout.lock(), "=> {rendered}")?;
@@ -564,20 +322,87 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Parse a non-negative budget value for `--<name> <n>`.
-fn parse_u64(args: &[OsString], i: usize, name: &str) -> Result<u64, Box<dyn Error>> {
-    let raw = args
-        .get(i + 1)
-        .ok_or_else(|| format!("{name} requires a number"))?;
-    raw.to_str()
-        .ok_or_else(|| format!("{name} value must be valid UTF-8"))?
-        .parse::<u64>()
-        .map_err(|_| format!("{name} requires a non-negative integer").into())
+enum ScriptSource {
+    Repl,
+    Inline(String),
+    Stdin,
+    File(PathBuf),
+}
+
+/// Decide what to run, or explain why the arguments contradict each other.
+fn script_source(
+    repl: bool,
+    inline: &[String],
+    use_stdin: bool,
+    paths: &[PathBuf],
+) -> Result<ScriptSource, &'static str> {
+    match (repl, inline, use_stdin, paths) {
+        (true, [], false, []) => Ok(ScriptSource::Repl),
+        (true, ..) => Err("--repl cannot be combined with a script file, stdin, or -e"),
+        (false, [], false, []) if std::io::stdin().is_terminal() => Ok(ScriptSource::Repl),
+        (false, [], _, []) => Ok(ScriptSource::Stdin),
+        (false, [], true, _) => Err("cannot read from both a script file and stdin"),
+        (false, [], false, [path]) => Ok(ScriptSource::File(path.clone())),
+        (false, [], false, _) => Err("expected exactly one script file"),
+        // Several -e are joined by newlines, as in Ruby.
+        (false, _, false, []) => Ok(ScriptSource::Inline(inline.join("\n"))),
+        (false, ..) => Err("-e cannot be combined with a script file or stdin"),
+    }
+}
+
+/// Add an operand: `-` for stdin, or the path of a script.
+fn add_script(
+    arg: OsString,
+    use_stdin: &mut bool,
+    paths: &mut Vec<PathBuf>,
+) -> Result<(), &'static str> {
+    if arg != "-" {
+        paths.push(PathBuf::from(arg));
+    } else if std::mem::replace(use_stdin, true) {
+        return Err("stdin script given more than once");
+    }
+    Ok(())
+}
+
+type SetLimit = fn(&mut RuntimeLimits, &str) -> Result<(), ParseIntError>;
+
+/// How to set the limit that `option` stands for.
+fn limit(option: &str) -> Option<SetLimit> {
+    Some(match option {
+        "--max-call-depth" => |l, n| n.parse().map(|n| l.max_call_depth = Some(n)),
+        "--max-eval-depth" => |l, n| n.parse().map(|n| l.max_eval_depth = Some(n)),
+        "--max-steps" => |l, n| n.parse().map(|n| l.max_steps = Some(n)),
+        "--max-loop-iterations" => |l, n| n.parse().map(|n| l.max_loop_iterations = Some(n)),
+        "--max-wall-clock-ms" => |l, n| {
+            let limit = n.parse().map(Duration::from_millis)?;
+            l.max_wall_clock = Some(limit);
+            Ok(())
+        },
+        "--max-parser-depth" => |l, n| n.parse().map(|n| l.max_parser_depth = Some(n)),
+        "--max-source-bytes" => |l, n| n.parse().map(|n| l.max_source_bytes = Some(n)),
+        "--max-tokens" => |l, n| n.parse().map(|n| l.max_tokens = Some(n)),
+        "--max-interpolation-depth" => {
+            |l, n| n.parse().map(|n| l.max_interpolation_depth = Some(n))
+        }
+        "--max-value-nodes" => |l, n| n.parse().map(|n| l.max_value_nodes = Some(n)),
+        "--max-value-depth" => |l, n| n.parse().map(|n| l.max_value_depth = Some(n)),
+        "--max-value-bytes" => |l, n| n.parse().map(|n| l.max_value_bytes = Some(n)),
+        "--max-query-results" => |l, n| n.parse().map(|n| l.max_query_results = Some(n)),
+        "--max-string-bytes" => |l, n| n.parse().map(|n| l.max_string_bytes = Some(n)),
+        "--max-bytes-size" => |l, n| n.parse().map(|n| l.max_bytes_size = Some(n)),
+        "--max-live-binding-bytes" => |l, n| n.parse().map(|n| l.max_live_binding_bytes = Some(n)),
+        "--max-live-binding-nodes" => |l, n| n.parse().map(|n| l.max_live_binding_nodes = Some(n)),
+        "--max-file-io-bytes" => |l, n| n.parse().map(|n| l.max_file_io_bytes = Some(n)),
+        "--max-in-memory-backend-bytes" => {
+            |l, n| n.parse().map(|n| l.max_in_memory_backend_bytes = Some(n))
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(feature = "emulator")]
 fn parse_timeout_ms(value: &str) -> Result<Duration, Box<dyn Error>> {
-    // Reuse the library parser so the CLI and FirestoreEmulator::from_env
+    // Reuse the library parser so the CLI and EmulatorConfig::from_env
     // cannot disagree about what a valid timeout is.
     parse_library_timeout_ms(value)
 }
@@ -943,6 +768,29 @@ fn read_script_file(
 
 fn script_read_error(path: &Path, source: impl std::fmt::Display) -> Box<dyn Error> {
     format!("cannot read script {}: {source}", path.display()).into()
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn every_limit_has_an_option_that_the_help_describes() {
+        let fields = format!("{:?}", RuntimeLimits::unlimited());
+        let fields = fields.split(' ').filter_map(|word| word.strip_suffix(':'));
+        let fields: Vec<_> = fields.filter(|name| name.starts_with("max_")).collect();
+        assert!(fields.len() > 15, "{fields:?}");
+        for field in fields {
+            let unit = if field == "max_wall_clock" { "-ms" } else { "" };
+            let option = format!("--{}{unit}", field.replace('_', "-"));
+            assert!(usage_text().contains(&format!("{option} <n>")), "{option}");
+            let set = limit(&option).expect(&option);
+            let mut limits = RuntimeLimits::unlimited();
+            set(&mut limits, "7").unwrap();
+            let limits = format!("{limits:?}");
+            assert!(limits.contains(&format!("{field}: Some(7")), "{limits}");
+        }
+    }
 }
 
 #[cfg(test)]

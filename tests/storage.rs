@@ -33,9 +33,9 @@ meta = storage_metadata("avatars/alice.bin")
     let out = run_script(script).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Bytes(vec![0, 255, 128, 10]),
-            Value::Str("application/octet-stream".to_string()),
+        Value::from(vec![
+            Value::Bytes(vec![0, 255, 128, 10].into()),
+            Value::from("application/octet-stream"),
             Value::Int(4),
             Value::Int(4),
         ])
@@ -74,7 +74,7 @@ fn firestore_accepts_bytes_fields() {
     // accept it on both backends.
     let out =
         run_script("set(\"users/a\", {data: bytes([1])})\nget(\"users/a\")[\"data\"]").unwrap();
-    assert_eq!(out, Value::Bytes(vec![1]));
+    assert_eq!(out, Value::Bytes(vec![1].into()));
     let out = run_script(
         "set(\"users/a\", {data: bytes([1])})\ncol(\"users\").where(\"data\", \"==\", bytes([1])).get().len()",
     )
@@ -90,8 +90,8 @@ fn storage_can_be_selected_without_changing_firestore() {
         &mut storage,
     )
     .unwrap();
-    assert_eq!(out, Value::Bytes(vec![1, 2]));
-    assert_eq!(storage.download("x").unwrap(), vec![1, 2]);
+    assert_eq!(out, Value::Bytes(vec![1, 2].into()));
+    assert_eq!(storage.download(&"x".parse().unwrap()).unwrap(), vec![1, 2]);
 }
 
 struct RecordingTransport {
@@ -126,7 +126,7 @@ fn fake_transport_can_drive_the_emulator_contract() {
     let out = runtime
         .run("storage_upload(\"x\", bytes([1, 2]))\nstorage_download(\"x\")")
         .unwrap();
-    assert_eq!(out, Value::Bytes(vec![1, 2]));
+    assert_eq!(out, Value::Bytes(vec![1, 2].into()));
     // The transport is owned by the runtime, so the fake's request log is
     // checked through a fresh direct client below rather than reaching into a
     // private Runtime field.
@@ -135,7 +135,7 @@ fn fake_transport_can_drive_the_emulator_contract() {
     };
     let mut direct = StorageEmulator::with_transport("p", transport).unwrap();
     direct
-        .upload("x", &[1, 2], "application/octet-stream")
+        .upload(&"x".parse().unwrap(), &[1, 2], "application/octet-stream")
         .unwrap();
     // This assertion mainly documents the public transport seam; the runtime
     // path above is the script-level vertical slice.
@@ -143,7 +143,7 @@ fn fake_transport_can_drive_the_emulator_contract() {
 }
 
 #[test]
-fn storage_emulator_rejects_response_exceeding_max_bytes_budget() {
+fn an_object_over_the_limit_cannot_be_rescued_on_the_emulator_either() {
     struct HugeTransport;
     impl StorageTransport for HugeTransport {
         fn send(
@@ -161,10 +161,10 @@ fn storage_emulator_rejects_response_exceeding_max_bytes_budget() {
         limits,
     );
     let err = runtime
-        .run("storage_download(\"file.bin\")")
+        .run(r#"try { storage_download("file.bin") } rescue |e| { "rescued" }"#)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("response body size exceeds limit"), "{err}");
+    assert!(err.contains("bytes size limit exceeded (max 100)"), "{err}");
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn runtime_set_limits_updates_storage_emulator_limits() {
         .run("storage_download(\"file.bin\")")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("response body size exceeds limit"), "{err}");
+    assert!(err.contains("bytes size limit exceeded (max 100)"), "{err}");
 
     // Disabling limits via set_limits allows downloads of any size.
     runtime.set_limits(flare::limits::RuntimeLimits::unlimited());

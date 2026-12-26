@@ -7,32 +7,145 @@
 #[macro_use]
 mod common;
 
+use common::parity::PARITY_CASES;
+use common::query_model;
 use common::{
     assert_parity_ok, assert_parity_ok_with_limits, assert_parity_result,
     assert_runtime_write_error, document_path_with_pairs, nested_map_literal, nested_map_value,
-    parity, test_collection, test_namespace, unique,
+    test_collection, test_namespace, unique,
 };
 use firestore::{FirestoreDb, FirestoreDbOptions};
+use flare::firestore::WriteOp;
 use flare::run_script_with_firestore;
 use flare::run_script_with_firestore_and_limits;
 use flare::run_script_with_limits;
 use flare::runtime::Runtime;
 use flare::value::{QueryFilter, QueryOp, QueryRef, QuerySource};
-use flare::{EmulatorAuth, Firestore, FirestoreEmulator, InMemoryFirestore, RuntimeLimits, Value};
+use flare::{
+    DocumentPath, EmulatorAuth, EmulatorConfig, ErrorKind, Firestore, FirestoreEmulator,
+    FlareError, InMemoryFirestore, RuntimeLimits, Value,
+};
 use gcloud_sdk::google::firestore::v1::{
     value, write, ArrayValue, CommitRequest, Document, MapValue, Value as SdkValue, Write,
 };
 use gcloud_sdk::tonic::Request;
+use proptest::collection::{btree_map, vec};
+use proptest::prelude::*;
+use proptest::sample::select;
+use proptest::test_runner::{Config, TestRunner};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::error::Error;
 
 fn emulator() -> Option<FirestoreEmulator> {
-    match FirestoreEmulator::try_from_env() {
+    match FirestoreEmulator::from_env() {
         Ok(Some(emulator)) => Some(emulator),
         Ok(None) => None,
         Err(error) => {
             panic!("FIRESTORE_EMULATOR_HOST is configured, but emulator setup failed: {error}")
         }
     }
+}
+
+#[test]
+fn emulator_parity_cases_match_in_memory() {
+    for case in PARITY_CASES {
+        let Some(fs) = emulator() else {
+            eprintln!("skip: no emulator");
+            return;
+        };
+        let (script, expected) = case();
+        assert_parity_ok(&script, fs, expected);
+    }
+}
+
+/// `tests/property.rs` compares the in-memory backend with the same model.
+#[test]
+fn emulator_queries_agree_with_the_model() {
+    let Some(emulator) = emulator() else {
+        return;
+    };
+    let emulator = RefCell::new(emulator);
+    let root = test_namespace("query_model");
+    let case = query_model::arb_case(&root, &unique("items"));
+    TestRunner::new(Config::with_cases(100))
+        .run(&case, |case| case.check(&mut *emulator.borrow_mut()))
+        .unwrap_or_else(|failure| panic!("{failure}"));
+}
+
+/// Writes with fields of only a few names, so that they meet each other.
+fn arb_write(paths: Vec<DocumentPath>) -> impl Strategy<Value = WriteOp> {
+    let number = select(vec![i64::MIN, 1, i64::MAX]);
+    let scalar = prop_oneof![
+        2 => query_model::arb_scalar(),
+        1 => number.clone().prop_map(Value::Int),
+    ];
+    let plain = scalar.prop_recursive(3, 12, 3, |value| {
+        let map = btree_map("[xy]", value, 0..3).prop_map(Value::from);
+        let item = prop_oneof![query_model::arb_scalar(), map.clone()];
+        prop_oneof![2 => map, 1 => vec(item, 0..4).prop_map(Value::from)]
+    });
+    let items = vec(plain.clone(), 0..3);
+    let field = prop_oneof![
+        6 => plain,
+        1 => items.clone().prop_map(|items| Value::ArrayUnion(items.into())),
+        1 => items.prop_map(|items| Value::ArrayRemove(items.into())),
+        2 => number.prop_map(Value::Increment),
+        3 => Just(Value::DeleteField),
+    ];
+    let data = |name: &'static str| btree_map(name, field.clone(), 0..4);
+    let write = |make: fn(_, _) -> Result<WriteOp, Box<dyn Error>>, data| {
+        (select(paths.clone()), data)
+            .prop_filter_map("a valid write", move |(path, data)| make(path, data).ok())
+    };
+    prop_oneof![
+        1 => select(paths.clone()).prop_map(WriteOp::delete),
+        3 => write(WriteOp::set, data("[xy]|x\\.y|é`")),
+        3 => write(WriteOp::merge, data("[xy](\\.[xy]){0,2}")),
+        3 => write(WriteOp::update, data("[xy](\\.[xy]){0,2}")),
+    ]
+}
+
+/// The properties of the in-memory backend compare it with a model of writes.
+#[test]
+fn emulator_writes_agree_with_in_memory() {
+    let Some(emulator) = emulator() else {
+        return;
+    };
+    let emulator = RefCell::new(emulator);
+    let root = test_collection("writes");
+    let paths = ["a", "b"].map(|id| format!("{root}/{id}").parse::<DocumentPath>().unwrap());
+    let commits = vec((any::<bool>(), vec(arb_write(paths.to_vec()), 1..4)), 1..8);
+    let outcome = TestRunner::new(Config::with_cases(300)).run(&commits, |commits| {
+        let mut memory = InMemoryFirestore::default();
+        let emulator = &mut *emulator.borrow_mut();
+        let clean = paths.iter().cloned().map(WriteOp::delete);
+        emulator.apply(clean.collect()).unwrap();
+        for (in_transaction, writes) in commits {
+            let run = |backend: &mut dyn Firestore| {
+                let writes = writes.clone();
+                let committed = if in_transaction {
+                    backend.begin_transaction().unwrap();
+                    let committed = backend.commit_transaction(writes);
+                    backend.abort_transaction().unwrap();
+                    committed
+                } else {
+                    backend.apply(writes)
+                };
+                let refused = committed.err().map(|error| error.to_string());
+                // The server does not say which document it did not find.
+                let refused = refused.map(|text| match text.starts_with("cannot update") {
+                    true => text,
+                    false => "not found".to_string(),
+                });
+                let documents = paths.each_ref().map(|path| backend.get(path).unwrap());
+                (refused, documents)
+            };
+            prop_assert_eq!(run(&mut memory), run(emulator));
+        }
+        Ok(())
+    });
+    outcome.unwrap_or_else(|failure| panic!("{failure}"));
 }
 
 fn reference_value(project: &str, database: &str, path: &str) -> SdkValue {
@@ -154,8 +267,11 @@ fn production_config_denies_firestore_writes() {
     // バイパスするため、deny .rules の検証には admin でない資格が要る。
     // (owner のままだと書き込みが成功し、この検査は Always-green に
     // なってしまう。実測で `Ok` になって確認済み。)
-    let fs = FirestoreEmulator::from_env_with_auth(EmulatorAuth::EnforceRules)
+    let mut config = EmulatorConfig::from_env()
+        .unwrap()
         .expect("the deny-rules check must run with an emulator");
+    config.auth = EmulatorAuth::EnforceRules;
+    let fs = FirestoreEmulator::connect(config).unwrap();
     let doc_path = format!("production_guard/{}", unique("write"));
     let script = format!("set(doc(\"{doc_path}\"), {{value: \"blocked\"}})");
     let err = run_script_with_firestore(&script, fs).unwrap_err();
@@ -181,7 +297,7 @@ fn firestore_global_functions_with_emulator() {
     let doc_path = format!("{}/smoke", test_collection("global_functions"));
     let script = format!("set(doc(\"{doc_path}\"), {{value: \"ok\"}})\nget(\"{doc_path}\")");
     let out = run_script_with_firestore(&script, fs).unwrap();
-    assert_eq!(out, map! {"value" => Value::Str("ok".to_string())});
+    assert_eq!(out, map! {"value" => Value::from("ok")});
 }
 
 #[test]
@@ -211,15 +327,15 @@ set("{b}", {{n: 2}})
         panic!("expected array");
     };
     assert_eq!(rows.len(), 5);
-    assert_eq!(rows[0], Value::Array(vec![Value::Str(a.clone())]));
-    assert_eq!(rows[1], Value::Array(vec![Value::Str(b.clone())]));
+    assert_eq!(rows[0], Value::from(vec![Value::from(a.clone())]));
+    assert_eq!(rows[1], Value::from(vec![Value::from(b.clone())]));
     assert_eq!(
         rows[2],
-        Value::Array(vec![Value::Str(a.clone()), Value::Str(b.clone())])
+        Value::from(vec![Value::from(a.clone()), Value::from(b.clone())])
     );
     // `>` / `<=` on `__name__` compare relative paths lexicographically (#406).
-    assert_eq!(rows[3], Value::Array(vec![Value::Str(b)]));
-    assert_eq!(rows[4], Value::Array(vec![Value::Str(a)]));
+    assert_eq!(rows[3], Value::from(vec![Value::from(b)]));
+    assert_eq!(rows[4], Value::from(vec![Value::from(a)]));
 }
 
 #[test]
@@ -279,48 +395,9 @@ col("{collection}").where("age", ">=", 20).limit(2).get()"#
         };
         assert_eq!(
             m.get("__name__"),
-            Some(&Value::Str(format!("{collection}/{suffix}")))
+            Some(&Value::from(format!("{collection}/{suffix}")))
         );
     }
-}
-
-#[test]
-fn emulator_query_field_paths_match_in_memory() {
-    // Simple, implicitly quoted, explicitly quoted, nested, and __name__ paths
-    // use the same field-path contract in both backends.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: no emulator");
-        return;
-    };
-    let run = unique("qfp");
-    let one = format!("users/{run}/rows/one");
-    let two = format!("users/{run}/rows/two");
-    let script = format!(
-        r#"set("{one}", {{"a-b": 1, "a.b": 2, profile: {{age: 3}}}})
-set("{two}", {{"a-b": 9, "a.b": 8, profile: {{age: 1}}}})
-[
-  col("users/{run}/rows").where("a-b", "==", 1).get()[0]["__name__"],
-  col("users/{run}/rows").where("`a.b`", "==", 2).get()[0]["__name__"],
-  col("users/{run}/rows").where("profile.age", ">=", 3).get()[0]["__name__"],
-  col("users/{run}/rows").where("__name__", "==", "{one}").get().len(),
-  col("users/{run}/rows").where("__name__", "==", doc("{two}")).get().len(),
-  col("users/{run}/rows").order_by("a-b", "asc").get()[0]["__name__"]
-]"#,
-    );
-    // `order_by("a-b", "asc")` は `one`(a-b: 1)が `two`(a-b: 9)より前。
-    // in-memory の parity テストと同じ並びを期待する。
-    assert_parity_ok(
-        &script,
-        fs,
-        Value::Array(vec![
-            Value::Str(one.clone()),
-            Value::Str(one.clone()),
-            Value::Str(one.clone()),
-            Value::Int(1),
-            Value::Int(1),
-            Value::Str(one),
-        ]),
-    );
 }
 
 #[test]
@@ -492,7 +569,7 @@ fn emulator_order_by_existence_filter_and_max_query_results_boundary_table() {
             RuntimeLimits::default().with_max_query_results(budget),
         )
         .unwrap();
-        assert_eq!(out, Value::Array(vec![]), "limit(0) budget={budget}");
+        assert_eq!(out, Value::from(vec![]), "limit(0) budget={budget}");
     }
 
     for budget in [5_usize, 6] {
@@ -502,7 +579,7 @@ fn emulator_order_by_existence_filter_and_max_query_results_boundary_table() {
             RuntimeLimits::default().with_max_query_results(budget),
         )
         .unwrap();
-        assert_eq!(out, Value::Array(vec![]), "get budget={budget}");
+        assert_eq!(out, Value::from(vec![]), "get budget={budget}");
         let out = run_script_with_firestore_and_limits(
             &count_script,
             emulator().unwrap(),
@@ -510,78 +587,6 @@ fn emulator_order_by_existence_filter_and_max_query_results_boundary_table() {
         )
         .unwrap();
         assert_eq!(out, Value::Int(0), "count budget={budget}");
-    }
-}
-
-#[test]
-fn emulator_limit_zero_validates_filter_and_order_by_paths() {
-    // #559 parity: both backends reject malformed filter/order_by paths even
-    // when `limit(0)` short-circuits the scan.  The in-memory half lives in
-    // `src/firestore/memory.rs::limit_zero_validates_*`; here the same
-    // `QueryRef` goes directly to the emulator trait implementation so the
-    // check does not depend on the runtime script surface.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: no emulator");
-        return;
-    };
-    let bad_filter = QueryRef {
-        source: QuerySource::Collection(test_collection("limit_zero_bad_filter")),
-        filters: vec![QueryFilter {
-            field: "bad`path".into(),
-            op: QueryOp::Eq,
-            value: Value::Int(1),
-        }],
-        order_by: vec![],
-        offset: None,
-        limit: Some(0),
-    };
-    for method in [
-        "run_query",
-        "run_query_page",
-        "run_query_bounded",
-        "count_query",
-        "count_query_bounded",
-    ] {
-        let err: Box<dyn std::error::Error> = match method {
-            "run_query" => fs.run_query(&bad_filter).err().unwrap(),
-            "run_query_page" => fs.run_query_page(&bad_filter).err().unwrap(),
-            "run_query_bounded" => fs.run_query_bounded(&bad_filter, 10).err().unwrap(),
-            "count_query" => fs.count_query(&bad_filter).err().unwrap(),
-            "count_query_bounded" => fs.count_query_bounded(&bad_filter, 10).err().unwrap(),
-            _ => unreachable!(),
-        };
-        assert!(
-            err.to_string().contains("invalid field path"),
-            "bad filter, {method}: {err}",
-        );
-    }
-
-    let bad_order = QueryRef {
-        source: QuerySource::Collection(test_collection("limit_zero_bad_order")),
-        filters: vec![],
-        order_by: vec![("bad`path".into(), flare::value::Direction::Asc)],
-        offset: None,
-        limit: Some(0),
-    };
-    for method in [
-        "run_query",
-        "run_query_page",
-        "run_query_bounded",
-        "count_query",
-        "count_query_bounded",
-    ] {
-        let err: Box<dyn std::error::Error> = match method {
-            "run_query" => fs.run_query(&bad_order).err().unwrap(),
-            "run_query_page" => fs.run_query_page(&bad_order).err().unwrap(),
-            "run_query_bounded" => fs.run_query_bounded(&bad_order, 10).err().unwrap(),
-            "count_query" => fs.count_query(&bad_order).err().unwrap(),
-            "count_query_bounded" => fs.count_query_bounded(&bad_order, 10).err().unwrap(),
-            _ => unreachable!(),
-        };
-        assert!(
-            err.to_string().contains("invalid field path"),
-            "bad order_by, {method}: {err}",
-        );
     }
 }
 
@@ -606,7 +611,7 @@ col("{collection}").order_by("n", "desc").offset(1).limit(0).get()"#
             &script,
             || emulator().unwrap(),
             RuntimeLimits::default().with_max_query_results(max),
-            Value::Array(vec![]),
+            Value::from(vec![]),
         );
     }
 
@@ -648,19 +653,20 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
 
     let expected_name = format!("{collection}/z");
     let local_only = QueryRef {
-        source: QuerySource::Collection(collection.clone()),
-        filters: vec![QueryFilter {
-            field: "tags".to_string(),
-            op: QueryOp::ArrayContains,
-            value: Value::Str("z".to_string()),
-        }],
+        source: QuerySource::Collection(collection.parse().unwrap()),
+        filters: vec![QueryFilter::new(
+            "tags".parse().unwrap(),
+            QueryOp::ArrayContains,
+            Value::from("z"),
+        )
+        .unwrap()],
         order_by: vec![],
         offset: None,
         limit: Some(1),
     };
     let page = emulator().unwrap().run_query_page(&local_only).unwrap();
     assert_eq!(page.len(), 1);
-    assert_eq!(page[0].0, expected_name);
+    assert_eq!(page[0].0.as_str(), expected_name);
 
     let local_script = format!(
         r#"col("{collection}").where("tags", "array_contains", "z").limit(1).get().map {{ |r| r["__name__"] }}"#
@@ -677,17 +683,15 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
         RuntimeLimits::unlimited(),
     )
     .unwrap();
-    let expected = Value::Array(vec![Value::Str(expected_name.clone())]);
+    let expected = Value::from(vec![Value::from(expected_name.clone())]);
     assert_eq!(bounded, expected);
     assert_eq!(unlimited, expected);
 
     let server_filterable = QueryRef {
-        source: QuerySource::Collection(collection.clone()),
-        filters: vec![QueryFilter {
-            field: "kind".to_string(),
-            op: QueryOp::Eq,
-            value: Value::Str("match".to_string()),
-        }],
+        source: QuerySource::Collection(collection.parse().unwrap()),
+        filters: vec![
+            QueryFilter::new("kind".parse().unwrap(), QueryOp::Eq, Value::from("match")).unwrap(),
+        ],
         order_by: vec![],
         offset: None,
         limit: Some(1),
@@ -697,7 +701,7 @@ set("{collection}/z", {{tags: ["z"], kind: "match"}})"#
         .run_query_page(&server_filterable)
         .unwrap();
     assert_eq!(server_page.len(), 1);
-    assert_eq!(server_page[0].0, expected_name);
+    assert_eq!(server_page[0].0.as_str(), expected_name);
 
     let server_script = format!(
         r#"col("{collection}").where("kind", "==", "match").limit(1).get().map {{ |r| r["__name__"] }}"#
@@ -747,7 +751,7 @@ col_group("{group}").where("active", "==", true).get()"#
             let Some(Value::Str(name)) = row.get("__name__") else {
                 panic!("expected document name");
             };
-            name.clone()
+            name.to_string()
         })
         .collect();
     names.sort();
@@ -794,11 +798,19 @@ fn emulator_size_depth_path_and_timestamp_limits_match_in_memory() {
     let deep = nested_map_literal(21);
     let long_field = "x".repeat(1501);
 
+    let half_entity_a = "x".repeat(600_000);
+    let half_entity_b = "y".repeat(500_000);
+
     let cases = [
         // 1,048,500 バイトの Str
         format!(r#"set("users/{run}/value", {{payload: "{over_value}"}})"#),
         // entity 合計 > 1 MiB
         format!(r#"set("users/{run}/entity", {{a: "{over_entity_a}", b: "{over_entity_b}"}})"#),
+        // 既存の 600 KB に 500 KB を足して 1 MiB を超える
+        format!(
+            r#"set("users/{run}/grow", {{m: {{a: "{half_entity_a}"}}}})
+update("users/{run}/grow", {{"m.b": "{half_entity_b}"}})"#,
+        ),
         // 21 段の Map
         format!(r#"set("users/{run}/depth", {{v: {deep}}})"#),
         // dotted update key + 20 段の Map は document の 21 段目になる
@@ -972,25 +984,6 @@ fn emulator_value_validation_matches_in_memory() {
         let err = result.expect_err("expected the preflight validator to reject this write");
         assert!(err.contains(expected), "{source}: {err}");
     }
-
-    let Some(fs) = emulator() else {
-        return;
-    };
-    let path = format!("users/{run}/docs/valid");
-    let source = format!(
-        r#"set("{path}", {{rows: [{{values: [1, 2]}}, {{values: [3]}}]}})
-get("{path}")"#
-    );
-    assert_parity_ok(
-        &source,
-        fs,
-        map! {
-            "rows" => Value::Array(vec![
-                map! {"values" => Value::Array(vec![Value::Int(1), Value::Int(2)])},
-                map! {"values" => Value::Array(vec![Value::Int(3)])},
-            ])
-        },
-    );
 }
 
 #[test]
@@ -1018,18 +1011,18 @@ rows = col("files/{run}/docs").where("payload", "==", bytes([0, 255])).get()
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Bytes(vec![0, 255]),
-            Value::Array(vec![
-                Value::Bytes(vec![]),
-                Value::Bytes(vec![0, 127, 128, 255]),
+        Value::from(vec![
+            Value::Bytes(vec![0, 255].into()),
+            Value::from(vec![
+                Value::Bytes(vec![].into()),
+                Value::Bytes(vec![0, 127, 128, 255].into()),
             ]),
-            map! {"checksum" => Value::Bytes(vec![1, 2])},
+            map! {"checksum" => Value::Bytes(vec![1, 2].into())},
             Value::Int(1),
-            Value::Array(vec![
-                Value::Str(format!("files/{run}/docs/a")),
-                Value::Str(format!("files/{run}/docs/c")),
-                Value::Str(format!("files/{run}/docs/b")),
+            Value::from(vec![
+                Value::from(format!("files/{run}/docs/a")),
+                Value::from(format!("files/{run}/docs/c")),
+                Value::from(format!("files/{run}/docs/b")),
             ]),
         ])
     );
@@ -1057,10 +1050,10 @@ get("{doc}")"#
         &script,
         fs,
         map! {
-            "owner" => Value::DocRef(flare::value::DocRef { path: owner.clone() }),
-            "tags" => Value::Array(vec![Value::DocRef(flare::value::DocRef { path: tag })]),
+            "owner" => Value::DocRef(flare::value::DocRef { path: owner.parse().unwrap() }),
+            "tags" => Value::from(vec![Value::DocRef(flare::value::DocRef { path: tag.parse().unwrap() })]),
             "meta" => map! {
-                "owner" => Value::DocRef(flare::value::DocRef { path: owner }),
+                "owner" => Value::DocRef(flare::value::DocRef { path: owner.parse().unwrap() }),
             },
             "n" => Value::Int(1),
         },
@@ -1148,7 +1141,7 @@ fn emulator_timestamp_equality_keeps_same_second_nanos() {
     let mut names: Vec<String> = eq_paths
         .iter()
         .map(|value| match value {
-            Value::Str(path) => path.clone(),
+            Value::Str(path) => path.to_string(),
             other => panic!("expected path string, got {other:?}"),
         })
         .collect();
@@ -1179,6 +1172,30 @@ col("{collection}").where("ts", "==", t).get().len()"#
     );
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(out, Value::Int(1));
+}
+
+#[test]
+fn emulator_server_timestamp_count_matches_after_round_trip() {
+    let Some(fs) = emulator() else {
+        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+        return;
+    };
+    let collection = test_collection("ts_count_rt");
+    let path = format!("{collection}/one");
+    let script = format!(
+        r#"set("{path}", {{ts: server_timestamp()}})
+t = get("{path}")["ts"]
+[
+  col("{collection}").where("ts", "==", t).count(),
+  col("{collection}").where("ts", "<=", t).count(),
+  col("{collection}").where("ts", "==", t).get().len(),
+]"#
+    );
+    let out = run_script_with_firestore(&script, fs).unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![Value::Int(1), Value::Int(1), Value::Int(1)])
+    );
 }
 
 #[test]
@@ -1329,32 +1346,6 @@ update("{missing_path}", {{n: 1}})
 }
 
 #[test]
-fn emulator_where_compare_matches_in_memory_semantics() {
-    // Same case as in-memory `where_comparison_supports_str_timestamp_and_bool`.
-    // Fixtures live in a per-run subcollection so the collection-scoped
-    // queries stay repeatable against a long-lived local emulator.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let collection = test_collection("where_compare");
-    let script = format!(
-        r#"set("{collection}/1", {{name: "alice", created: timestamp(100), active: true}})
-set("{collection}/2", {{name: "bob", created: timestamp(200), active: false}})
-[
-  col("{collection}").where("name", ">", "a").get().len(),
-  col("{collection}").where("created", ">", timestamp(150)).get().len(),
-  col("{collection}").where("active", ">", false).get().len(),
-]"#
-    );
-    assert_parity_ok(
-        &script,
-        fs,
-        Value::Array(vec![Value::Int(2), Value::Int(1), Value::Int(1)]),
-    );
-}
-
-#[test]
 fn emulator_where_cross_type_comparison_contract_is_shared() {
     // Same contract as in-memory
     // `where_cross_type_comparison_contract_is_shared`. The local matcher is
@@ -1414,9 +1405,9 @@ set("{collection}/missing", {{other: 1}})"#,
         let rows = if suffix.is_empty() {
             Vec::new()
         } else {
-            vec![Value::Str(format!("{collection}/{suffix}"))]
+            vec![Value::from(format!("{collection}/{suffix}"))]
         };
-        expected.push(Value::Array(rows));
+        expected.push(Value::from(rows));
     }
     queries.push(format!(
         "col(\"{collection}\").where(\"v\", \"==\", nil).get().len()"
@@ -1433,350 +1424,7 @@ set("{collection}/missing", {{other: 1}})"#,
 
     let script = format!("{setup}\n[\n{}\n]", queries.join(",\n"));
     let out = run_script_with_firestore(&script, fs).unwrap();
-    assert_eq!(out, Value::Array(expected));
-}
-
-#[test]
-fn emulator_merge_set_expands_nested_map_to_leaf_paths() {
-    // #405: pinned by the shared parity case
-    // `merge_set_expands_nested_map_to_leaf_paths`.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let (script, expected) = parity::merge_set_expands_nested_map_to_leaf_paths();
-    assert_parity_ok(&script, fs, expected);
-}
-
-#[test]
-fn emulator_dotted_field_path_update_matches_in_memory() {
-    // Same case as in-memory `update_supports_dotted_field_path_like_firestore`.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let path = format!("{}/dotted", test_collection("dotted_field_path_update"));
-    let script = format!(
-        r#"set("{path}", {{profile: {{name: "a", age: 1}}, n: 5}})
-update("{path}", {{"profile.name": "b"}})
-set("{path}", {{"profile.age": 2}}, merge: true)
-get("{path}")"#
-    );
-    assert_parity_ok(
-        &script,
-        fs,
-        map! {
-            "profile" => map! {
-                "name" => Value::Str("b".to_string()),
-                "age" => Value::Int(2)
-            },
-            "n" => Value::Int(5)
-        },
-    );
-}
-
-#[test]
-fn emulator_non_map_intermediate_matches_in_memory() {
-    // Issue #331: `update` / merge `set` / `delete_field()` の中間フィールドが
-    // Map でない場合、in-memory は `cannot update field path: ...` で拒否する。
-    // emulator も同じ positioned error を返し、スカラーの親を Map で置き換えない
-    // (spec §6)。in-memory と emulator は同じ script を別 runtime で実行し、
-    // エラー文字列と書き込み後の document が一致することを確認する。
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let run = unique("non_map");
-    let mut memory = Runtime::new(InMemoryFirestore::default());
-    let mut emulated = Runtime::new(fs);
-    let cases = [
-        ("update", "update(\"{doc}\", {\"a.b\": 2})"),
-        ("merge_set", "set(\"{doc}\", {\"a.b\": 2}, true)"),
-        (
-            "delete_field_update",
-            "update(\"{doc}\", {\"a.b\": delete_field()})",
-        ),
-        (
-            "delete_field_merge_set",
-            "set(\"{doc}\", {\"a.b\": delete_field()}, true)",
-        ),
-    ];
-    for (name, op) in cases {
-        let path = format!("users/{run}/docs/{name}");
-        let setup = format!("set(\"{path}\", {{a: 1}})");
-        let op = op.replace("{doc}", &path);
-        let get = format!("get(\"{path}\")");
-
-        memory.run(&setup).unwrap();
-        let memory_error = format!("{}", memory.run(&op).unwrap_err());
-        let memory_document = memory.run(&get).unwrap();
-
-        emulated.run(&setup).unwrap();
-        let emulator_error = format!("{}", emulated.run(&op).unwrap_err());
-        let emulator_document = emulated.run(&get).unwrap();
-
-        assert_eq!(
-            emulator_error, memory_error,
-            "{name}: both backends must report the same positioned error"
-        );
-        assert_eq!(
-            emulator_error, "1:1: cannot update field path: field \"a\" is not a map",
-            "{name}"
-        );
-        assert_eq!(
-            emulator_document, memory_document,
-            "{name}: document differ after the rejected write"
-        );
-        assert_eq!(
-            emulator_document,
-            map! {"a" => Value::Int(1)},
-            "{name}: the scalar parent must not be replaced by a Map"
-        );
-    }
-}
-
-#[test]
-fn emulator_non_map_intermediate_batch_and_transaction_match_in_memory() {
-    // 同じ commit 内の先行 write は in-memory と同じ順序で適用される。先行 write
-    // が Map を作れば後続の dotted write は成功し、スカラーを置けば同じエラーに
-    // なる。transaction 内の検証は snapshot read で行う。
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let run = unique("non_map_commit");
-    let mut memory = Runtime::new(InMemoryFirestore::default());
-    let mut emulated = Runtime::new(fs);
-    let cases: [(&str, bool, &str, &str); 5] = [
-        (
-            "batch_scalar",
-            false,
-            "{a: 1}",
-            "batch {\nset(\"{path}\", {a: 1})\nupdate(\"{path}\", {\"a.b\": 2})\n}",
-        ),
-        (
-            "batch_map",
-            true,
-            "",
-            "batch {\nset(\"{path}\", {a: {}})\nupdate(\"{path}\", {\"a.b\": 2})\n}",
-        ),
-        (
-            "transaction_scalar",
-            false,
-            "{a: 1}",
-            "transaction {\nset(\"{path}\", {a: 1})\nupdate(\"{path}\", {\"a.b\": 2})\n}",
-        ),
-        (
-            "transaction_merge_scalar",
-            false,
-            "{a: 1}",
-            "transaction {\nset(\"{path}\", {a: 1}, merge: true)\nupdate(\"{path}\", {\"a.b\": 2})\n}",
-        ),
-        (
-            "transaction_merge_map",
-            true,
-            "{a: 1}",
-            "transaction {\nset(\"{path}\", {a: {}}, merge: true)\nupdate(\"{path}\", {\"a.b\": 2})\n}",
-        ),
-    ];
-    for (name, succeeds, initial, template) in cases {
-        let path = format!("users/{run}/docs/{name}");
-        let script = template.replace("{path}", &path);
-        if !initial.is_empty() {
-            let setup = format!("set(\"{path}\", {initial})");
-            memory.run(&setup).unwrap();
-            emulated.run(&setup).unwrap();
-        }
-
-        let memory_result = memory.run(&script);
-        let emulator_result = emulated.run(&script);
-
-        match (memory_result, emulator_result) {
-            (Err(memory_error), Err(emulator_error)) => {
-                assert!(!succeeds, "{name}: expected success, got {emulator_error}");
-                assert_eq!(
-                    format!("{emulator_error}"),
-                    format!("{memory_error}"),
-                    "{name}: both backends must report the same positioned error"
-                );
-                assert!(
-                    format!("{emulator_error}")
-                        .contains("cannot update field path: field \"a\" is not a map"),
-                    "{name}: {emulator_error}"
-                );
-            }
-            (Ok(memory_value), Ok(emulator_value)) => {
-                assert!(
-                    succeeds,
-                    "{name}: expected a failure, got {emulator_value:?}"
-                );
-                assert_eq!(emulator_value, memory_value, "{name}");
-            }
-            (memory_result, emulator_result) => panic!(
-                "{name}: backend mismatch: in-memory={memory_result:?} emulator={emulator_result:?}"
-            ),
-        }
-
-        let get = format!("get(\"{path}\")");
-        let memory_document = memory.run(&get).unwrap();
-        let emulator_document = emulated.run(&get).unwrap();
-        assert_eq!(emulator_document, memory_document, "{name}");
-        if succeeds {
-            assert_eq!(
-                emulator_document,
-                map! {"a" => map! {"b" => Value::Int(2)}},
-                "{name}"
-            );
-        } else {
-            assert_eq!(
-                emulator_document,
-                map! {"a" => Value::Int(1)},
-                "{name}: rejected commit must not modify the document"
-            );
-        }
-    }
-}
-
-#[test]
-fn emulator_merge_set_nested_map_scalar_intermediates_match_in_memory() {
-    // #526: nested Maps in merge set expand to dotted leaf paths (#405).
-    // The emulator's pre-write validation must inspect those expanded paths,
-    // otherwise Firestore replaces a scalar parent while in-memory rejects it.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let run = unique("nested_merge_scalar");
-    let mut memory = Runtime::new(InMemoryFirestore::default());
-    let mut emulated = Runtime::new(fs);
-    let cases: &[(&str, &str, &str, &str, Value)] = &[
-        (
-            "top_scalar",
-            "set(\"{path}\", {p: 5})",
-            "set(\"{path}\", {p: {x: 1}}, merge: true)",
-            "p",
-            map! {"p" => Value::Int(5)},
-        ),
-        (
-            "nested_scalar_child",
-            "set(\"{path}\", {p: {q: 5}})",
-            "set(\"{path}\", {p: {q: {x: 1}}}, merge: true)",
-            "q",
-            map! {"p" => map! {"q" => Value::Int(5)}},
-        ),
-        (
-            "scalar_with_sibling_dotted_key",
-            "set(\"{path}\", {p: 5})",
-            "set(\"{path}\", {p: {x: 1}, \"z.w\": 2}, merge: true)",
-            "p",
-            map! {"p" => Value::Int(5)},
-        ),
-        (
-            "batch_scalar",
-            "",
-            "batch {\nset(\"{path}\", {p: 5})\nset(\"{path}\", {p: {x: 1}}, merge: true)\n}",
-            "p",
-            Value::Nil,
-        ),
-        (
-            "transaction_scalar",
-            "",
-            "transaction {\nset(\"{path}\", {p: 5})\nset(\"{path}\", {p: {x: 1}}, merge: true)\n}",
-            "p",
-            Value::Nil,
-        ),
-    ];
-    for (name, setup, op, field, expected_initial) in cases {
-        let path = format!("users/{run}/docs/{name}");
-        if !setup.is_empty() {
-            let setup = setup.replace("{path}", &path);
-            memory.run(&setup).unwrap();
-            emulated.run(&setup).unwrap();
-        }
-        let op = op.replace("{path}", &path);
-        let memory_error = format!("{}", memory.run(&op).unwrap_err());
-        let emulator_error = format!("{}", emulated.run(&op).unwrap_err());
-        assert_eq!(
-            emulator_error, memory_error,
-            "{name}: both backends must report the same positioned error"
-        );
-        let needle = format!("cannot update field path: field \"{field}\" is not a map");
-        assert!(memory_error.contains(&needle), "{name}: {memory_error}");
-        let get = format!("get(\"{path}\")");
-        let memory_document = memory.run(&get).unwrap();
-        let emulator_document = emulated.run(&get).unwrap();
-        assert_eq!(emulator_document, memory_document, "{name}");
-        assert_eq!(
-            emulator_document, *expected_initial,
-            "{name}: rejected merge must not modify the stored document"
-        );
-    }
-}
-
-#[test]
-fn emulator_overlapping_update_and_merge_set_paths_match_in_memory() {
-    let run = unique("ov");
-    for script in [
-        format!(
-            r#"set("users/{run}/docs/update", {{}})
-update("users/{run}/docs/update", {{a: delete_field(), "a.b": 1}})"#
-        ),
-        format!(
-            r#"set("users/{run}/docs/merge", {{}})
-set("users/{run}/docs/merge", {{a: 1, "a.b": 2}}, merge: true)"#
-        ),
-    ] {
-        let Some(fs) = emulator() else {
-            eprintln!("skip: no emulator");
-            return;
-        };
-        let result = assert_parity_result(&script, fs);
-        let err = result.expect_err("expected overlapping field paths to be rejected");
-        assert!(
-            err.contains("overlapping field paths: a and a.b"),
-            "{script}: {err}"
-        );
-    }
-}
-
-#[test]
-fn emulator_replacement_set_non_simple_transform_keys_match_in_memory() {
-    // A replacement `set` treats every map key as one literal field name.
-    // Every non-simple transform target therefore needs a quoted API path,
-    // including dotted, hyphenated, digit-leading, and backtick-containing keys.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let collection = test_collection("replacement_set_dotted_sentinel");
-    let script = format!(
-        r#"set("{collection}/names", {{"a-b": 1, "1start_digit": 2, "a`b": 3, "a\\b": 4}})
-set("{collection}/names", {{"a-b": increment(1), "1start_digit": increment(2), "a`b": increment(3), "a\\b": increment(4)}})
-set("{collection}/dotted", {{"a.b": [1]}})
-set("{collection}/dotted", {{"a.b": array_union([2])}})
-set("{collection}/remove", {{"x.y": ["a"]}})
-set("{collection}/remove", {{"x.y": array_remove(["a"])}})
-[
-  get("{collection}/names")["a-b"],
-  get("{collection}/names")["1start_digit"],
-  get("{collection}/names")["a`b"],
-  get("{collection}/names")["a\\b"],
-  get("{collection}/dotted")["a.b"],
-  get("{collection}/remove")["x.y"],
-]"#
-    );
-    assert_parity_ok(
-        &script,
-        fs,
-        Value::Array(vec![
-            Value::Int(1),
-            Value::Int(2),
-            Value::Int(3),
-            Value::Int(4),
-            Value::Array(vec![Value::Int(2)]),
-            Value::Array(vec![]),
-        ]),
-    );
+    assert_eq!(out, Value::from(expected));
 }
 
 #[test]
@@ -1835,7 +1483,7 @@ fn emulator_where_validates_nested_filter_string_sizes() {
             return;
         };
         let out = run_script_with_firestore(&script, fs).unwrap();
-        assert_eq!(out, Value::Array(vec![]));
+        assert_eq!(out, Value::from(vec![]));
     }
 
     let invalid_cases = [
@@ -1939,73 +1587,6 @@ fn emulator_field_path_depth_matches_in_memory() {
 }
 
 #[test]
-fn emulator_delete_field_and_increment_match_in_memory() {
-    // Same cases as in-memory `delete_field_removes_fields_via_update_and_merge_set`
-    // and `increment_adds_to_numeric_fields`.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let path = format!("{}/sentinel", test_collection("field_sentinels"));
-    let script = format!(
-        "set(\"{path}\", {{name: \"a\", age: 1, visits: 10}})\nupdate(\"{path}\", {{age: delete_field(), visits: increment(5)}})\nget(\"{path}\")"
-    );
-    // `age` だけが削除されるため `name` は残る(in-memory と同じ結果)。期待値に
-    // `name` が無かった版は、このテストが実際に emulator を通ったことが
-    // なかったためだけ緑に見えていた。
-    assert_parity_ok(
-        &script,
-        fs,
-        map! {
-            "name" => Value::Str("a".to_string()),
-            "visits" => Value::Int(15)
-        },
-    );
-}
-
-#[test]
-fn emulator_extended_query_matches_in_memory() {
-    // Same cases as the in-memory order_by/where-offset-count tests.
-    // Fixtures live in a per-run subcollection so the collection-scoped
-    // queries stay repeatable against a long-lived local emulator.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
-        return;
-    };
-    let collection = test_collection("extended_query");
-    let script = format!(
-        r#"set("{collection}/r1", {{ord: 1, age: 20, tags: ["a", "b"]}})
-set("{collection}/r2", {{ord: 2, age: 30, tags: ["b", "c"]}})
-set("{collection}/r3", {{ord: 3, age: 20, tags: ["c"]}})
-set("{collection}/r4", {{ord: 4, age: 40}})
-set("{collection}/r5", {{ord: 5, age: 50, tags: []}})
-set("{collection}/r6", {{other: 1}})
-[
-  col("{collection}").order_by("ord", "desc").limit(2).get().map {{ |r| r["ord"] }},
-  col("{collection}").where("age", "!=", 20).get().len(),
-  col("{collection}").where("age", "in", [20, 30]).get().len(),
-  col("{collection}").where("tags", "array_contains", "b").get().len(),
-  col("{collection}").where("tags", "array_contains_any", ["a", "c"]).get().len(),
-  col("{collection}").order_by("ord", "asc").offset(3).get().len(),
-  col("{collection}").where("age", ">=", 20).count(),
-]"#
-    );
-    assert_parity_ok(
-        &script,
-        fs,
-        Value::Array(vec![
-            Value::Array(vec![Value::Int(5), Value::Int(4)]),
-            Value::Int(3),
-            Value::Int(3),
-            Value::Int(2),
-            Value::Int(3),
-            Value::Int(2),
-            Value::Int(5),
-        ]),
-    );
-}
-
-#[test]
 fn emulator_int_filter_does_not_count_doubles_in_count_or_limit_page() {
     // #404: Firestore compares `Int` and `Double` as numbers, but the shared
     // local matcher treats `Double` as `Opaque`. The emulator must evaluate
@@ -2036,12 +1617,12 @@ set("{collection}/d3", {{n: 1}})
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Int(2),
-            Value::Array(vec![
-                Value::Str(format!("{collection}/d2")),
-                Value::Str(format!("{collection}/d3")),
+            Value::from(vec![
+                Value::from(format!("{collection}/d2")),
+                Value::from(format!("{collection}/d3")),
             ]),
         ])
     );
@@ -2081,15 +1662,15 @@ r = col("{collection}").where("kind", "==", "match").where("active", ">", false)
   r.count(),
 ]"#
     );
-    let expected = Value::Array(vec![
+    let expected = Value::from(vec![
         Value::Int(2),
         Value::Int(2),
-        Value::Array(vec![Value::Str(format!("{collection}/b"))]),
-        Value::Array(vec![Value::Str(format!("{collection}/d"))]),
+        Value::from(vec![Value::from(format!("{collection}/b"))]),
+        Value::from(vec![Value::from(format!("{collection}/d"))]),
         Value::Int(2),
         Value::Int(2),
-        Value::Array(vec![Value::Str(format!("{collection}/a"))]),
-        Value::Array(vec![Value::Str(format!("{collection}/b"))]),
+        Value::from(vec![Value::from(format!("{collection}/a"))]),
+        Value::from(vec![Value::from(format!("{collection}/b"))]),
         Value::Int(2),
         Value::Int(2),
     ]);
@@ -2123,7 +1704,7 @@ set("{collection}/m", {{v: 2, tags: ["x"], active: true}})
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Int(2),
             Value::Int(1),
@@ -2152,7 +1733,7 @@ q = col("{collection}").order_by("n")
 [q.get().len(), q.count()]"#
     );
     let out = run_script_with_firestore(&script, fs).unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(1)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1), Value::Int(1)]));
 }
 
 #[test]
@@ -2177,66 +1758,13 @@ set("users/{run}/rows/other", {{kind: "skip", payload: "{payload}"}})
     // `map` は行ごとにブロックの値を 1 つ返すため、2 番目の要素は行の配列。
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(3),
-            Value::Array(vec![Value::Array(vec![
-                Value::Str(format!("users/{run}/rows/m")),
+            Value::from(vec![Value::from(vec![
+                Value::from(format!("users/{run}/rows/m")),
                 Value::Int((32 * 1024) as i64),
             ])]),
         ])
-    );
-}
-
-#[test]
-fn emulator_membership_null_and_empty_array_queries_match_in_memory() {
-    // This is the parity matrix for the filters that must not be delegated
-    // wholesale to Firestore.  In particular, null is a value in flare and
-    // an array may contain null elements.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: no emulator");
-        return;
-    };
-    let run = unique("qparity");
-    let script = format!(
-        r#"set("users/{run}/rows/n1", {{v: 1, tags: [1, nil]}})
-set("users/{run}/rows/n2", {{v: nil, tags: [nil]}})
-set("users/{run}/rows/n3", {{v: "1", tags: []}})
-set("users/{run}/rows/n4", {{tags: [2]}})
-set("users/{run}/rows/n5", {{v: 2, tags: [1, 2]}})
-[
-  col("users/{run}/rows").where("v", "!=", nil).get().len(),
-  col("users/{run}/rows").where("v", "!=", 1).get().len(),
-  col("users/{run}/rows").where("v", "not-in", [1]).get().len(),
-  col("users/{run}/rows").where("v", "in", [nil]).get().len(),
-  col("users/{run}/rows").where("v", "not-in", []).get().len(),
-  col("users/{run}/rows").where("v", "not-in", [1, nil]).get().len(),
-  col("users/{run}/rows").where("tags", "array_contains", nil).get().len(),
-  col("users/{run}/rows").where("tags", "array_contains_any", [nil]).get().len(),
-  col("users/{run}/rows").where("tags", "array_contains_any", []).get().len(),
-  col("users/{run}/rows").where("v", "in", []).get().len(),
-  col("users/{run}/rows").where("v", "!=", 1).where("v", "!=", 2).get().len(),
-  col("users/{run}/rows").where("v", "in", [1, 2]).where("v", "not-in", [2]).get().len(),
-  col("users/{run}/rows").where("tags", "array_contains_any", [1]).where("tags", "array_contains_any", [2]).get().len(),
-]"#
-    );
-    assert_parity_ok(
-        &script,
-        fs,
-        Value::Array(vec![
-            Value::Int(3),
-            Value::Int(3),
-            Value::Int(3),
-            Value::Int(1),
-            Value::Int(4),
-            Value::Int(0),
-            Value::Int(2),
-            Value::Int(2),
-            Value::Int(0),
-            Value::Int(0),
-            Value::Int(2),
-            Value::Int(1),
-            Value::Int(1),
-        ]),
     );
 }
 
@@ -2286,7 +1814,7 @@ fn emulator_query_encodes_doc_refs_and_ignores_external_references() {
     let out = run_script_with_firestore(&script, fs).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(1),
             Value::Int(1),
             Value::Int(1),
@@ -2371,7 +1899,7 @@ fn emulator_set_rejects_unsupported_values_recursively() {
         rt.run(&format!("get(\"users/{run}/docs/doc\")[\"value\"]"))
             .unwrap(),
         Value::DocRef(flare::value::DocRef {
-            path: "users/ref".to_string(),
+            path: "users/ref".parse().unwrap(),
         }),
     );
 }
@@ -2432,18 +1960,15 @@ fn emulator_documented_values_and_direct_transforms_remain_writable() {
         panic!("expected document map");
     };
     assert_eq!(fields.get("int"), Some(&Value::Int(1)));
-    assert_eq!(fields.get("str"), Some(&Value::Str("s".to_string())));
+    assert_eq!(fields.get("str"), Some(&Value::from("s")));
     assert_eq!(fields.get("bool"), Some(&Value::Bool(true)));
     assert_eq!(fields.get("nil"), Some(&Value::Nil));
     assert!(matches!(fields.get("ts"), Some(Value::Timestamp(_))));
     assert_eq!(
         fields.get("tags"),
-        Some(&Value::Array(vec![
-            Value::Str("a".to_string()),
-            Value::Str("b".to_string())
-        ]))
+        Some(&Value::from(vec![Value::from("a"), Value::from("b")]))
     );
-    assert_eq!(fields.get("items"), Some(&Value::Array(vec![])));
+    assert_eq!(fields.get("items"), Some(&Value::from(vec![])));
     assert!(!fields.contains_key("remove_me"));
     assert_eq!(fields.get("count"), Some(&Value::Int(12)));
     assert!(matches!(
@@ -2453,46 +1978,79 @@ fn emulator_documented_values_and_direct_transforms_remain_writable() {
 }
 
 #[test]
-fn firestore_emulator_rejects_remote_host() {
-    let err = match FirestoreEmulator::new("192.168.1.1:8080".into(), "project".into()) {
-        Ok(_) => panic!("expected remote emulator host to fail"),
-        Err(err) => err,
-    };
-    assert!(
-        err.to_string()
-            .contains("emulator host must be a loopback address"),
-        "{err}"
-    );
+fn emulator_document_that_nests_too_deeply_cannot_be_rescued() {
+    if emulator().is_none() {
+        eprintln!("skip: no emulator");
+        return;
+    }
+    let project = std::env::var("FIRESTORE_PROJECT_ID").unwrap_or_else(|_| "demo-flare".into());
+    let collection = test_collection("deep_document");
+    let deep = (0..3).fold(int_value(0), |inner, _| map_value([("n", inner)]));
+    let document = ("document", HashMap::from([("deep".to_string(), deep)]));
+    seed_reference_documents(&project, &collection, [document]);
+
+    for read in [
+        format!(r#"get("{collection}/document")"#),
+        format!(r#"col("{collection}").get()"#),
+        format!(r#"transaction {{ get("{collection}/document") }}"#),
+    ] {
+        let error = run_script_with_firestore_and_limits(
+            &format!(r#"try {{ {read} }} rescue {{ "rescued" }}"#),
+            emulator().unwrap(),
+            RuntimeLimits::default().with_max_value_depth(2),
+        )
+        .unwrap_err();
+        let error = error.downcast_ref::<FlareError>().unwrap();
+        assert_eq!(error.kind, ErrorKind::Budget, "{read}");
+        assert_eq!(error.message, "value nesting limit exceeded (max 2)");
+    }
 }
 
 #[test]
-fn emulator_replacement_set_transform_on_existing_doc_matches_in_memory() {
-    // Spec §6: a replacement `set` with transforms (`increment` /
-    // `array_union` / `array_remove`) resolves against an EMPTY base on both
-    // backends, even when a prior document exists. The emulator takes a
-    // transform out of the Update payload and applies it to the replaced
-    // document, which Firestore has already cleared for every field named in
-    // the write. A quick probe against the emulator confirmed this: after
-    // `set("d", {n: 5, tags: ["a"]}); set("d", {n: increment(5), tags: array_union(["b"])})`,
-    // the server returns `{n: 5, tags: ["b"]}`.
-    let Some(fs) = emulator() else {
-        eprintln!("skip: FIRESTORE_EMULATOR_HOST is not set");
+fn emulator_stops_receiving_a_result_that_is_too_large() {
+    if emulator().is_none() {
+        eprintln!("skip: no emulator");
         return;
+    }
+    let project = std::env::var("FIRESTORE_PROJECT_ID").unwrap_or_else(|_| "demo-flare".into());
+    let collection = test_collection("value_budget");
+    let blob = || ("blob".to_string(), string_value("x".repeat(40_000)));
+    // Whoever receives `c` fails, because it is nested too deeply.
+    let deep = (0..3).fold(int_value(0), |inner, _| map_value([("n", inner)]));
+    seed_reference_documents(
+        &project,
+        &collection,
+        [
+            ("a", HashMap::from([("n".into(), int_value(1)), blob()])),
+            ("b", HashMap::from([("n".into(), int_value(2)), blob()])),
+            (
+                "c",
+                HashMap::from([("n".into(), int_value(3)), ("deep".into(), deep)]),
+            ),
+        ],
+    );
+    let run = |query: &str| {
+        let limits = RuntimeLimits::default()
+            .with_max_value_bytes(60_000)
+            .with_max_value_depth(3);
+        let script = format!(r#"col("{collection}"){query}"#);
+        run_script_with_firestore_and_limits(&script, emulator().unwrap(), limits)
     };
-    let run = unique("replace_transform");
-    let path = format!("users/{run}/docs/x");
-    let script = format!(
-        r#"set("{path}", {{n: 5, tags: ["a"], removable: ["x"]}})
-set("{path}", {{n: increment(5), tags: array_union(["b"]), removable: array_remove(["x"])}})
-get("{path}")"#
-    );
-    assert_parity_ok(
-        &script,
-        fs,
-        map! {
-            "n" => Value::Int(5),
-            "tags" => Value::Array(vec![Value::Str("b".to_string())]),
-            "removable" => Value::Array(vec![]),
-        },
-    );
+
+    let error = run(".get()").unwrap_err();
+    let error = error.downcast_ref::<FlareError>().unwrap();
+    assert_eq!(error.kind, ErrorKind::Budget);
+    assert_eq!(error.message, "value byte limit exceeded (max 60000)");
+
+    // `a` and `b` are too much together, but none of these returns both.
+    let without_c = r#".where("n", "<", 3)"#;
+    for (query, documents) in [
+        (".limit(1).get().len()", 1),
+        (".offset(1).get().len()", 1),
+        (r#".order_by("missing").get().len()"#, 0),
+        (".count()", 2),
+    ] {
+        let result = run(&format!("{without_c}{query}")).unwrap();
+        assert_eq!(result, Value::Int(documents), "{query}");
+    }
 }

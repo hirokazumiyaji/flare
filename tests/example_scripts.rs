@@ -8,21 +8,18 @@ fn runs_example_scripts_successfully() {
         ("examples/scripts/02_keywords_and_blocks.fl", Value::Int(30)),
         (
             "examples/scripts/03_interpolation.fl",
-            Value::Str("hello flare 3".to_string()),
+            Value::from("hello flare 3"),
         ),
         (
             "examples/scripts/04_timestamp.fl",
-            Value::Array(vec![Value::Int(1769871600), Value::Int(1769871660)]),
+            Value::from(vec![Value::Int(1769871600), Value::Int(1769871660)]),
         ),
         (
             "examples/scripts/06_array_ops.fl",
             Value::Map(
                 [(
                     "tags".to_string(),
-                    Value::Array(vec![
-                        Value::Str("b".to_string()),
-                        Value::Str("c".to_string()),
-                    ]),
+                    Value::from(vec![Value::from("b"), Value::from("c")]),
                 )]
                 .into_iter()
                 .collect(),
@@ -31,29 +28,29 @@ fn runs_example_scripts_successfully() {
         (
             "examples/scripts/07_transaction_batch.fl",
             Value::Map(
-                [("kind".to_string(), Value::Str("done".to_string()))]
+                [("kind".to_string(), Value::from("done"))]
                     .into_iter()
                     .collect(),
             ),
         ),
         (
             "examples/scripts/10_iteration.fl",
-            Value::Array(vec![Value::Int(2), Value::Int(4), Value::Int(6)]),
+            Value::from(vec![Value::Int(2), Value::Int(4), Value::Int(6)]),
         ),
         (
             "examples/scripts/11_storage_crud.fl",
-            Value::Array(vec![
-                Value::Bytes(vec![0, 255, 128, 10]),
-                Value::Str("application/octet-stream".to_string()),
+            Value::from(vec![
+                Value::Bytes(vec![0, 255, 128, 10].into()),
+                Value::from("application/octet-stream"),
                 Value::Int(4),
             ]),
         ),
         (
             "examples/scripts/12_all_services.fl",
-            Value::Array(vec![
+            Value::from(vec![
                 Value::Bool(true),
-                Value::Str("all-services@example.com".to_string()),
-                Value::Bytes(b"flare".to_vec()),
+                Value::from("all-services@example.com"),
+                Value::Bytes(b"flare".to_vec().into()),
             ]),
         ),
     ];
@@ -103,10 +100,7 @@ fn runs_query_example_with_expected_shape() {
     let Value::Map(row) = &rows[0] else {
         panic!("expected map row");
     };
-    assert_eq!(
-        row.get("__name__"),
-        Some(&Value::Str("users/2".to_string()))
-    );
+    assert_eq!(row.get("__name__"), Some(&Value::from("users/2")));
     assert_eq!(row.get("age"), Some(&Value::Int(30)));
 }
 

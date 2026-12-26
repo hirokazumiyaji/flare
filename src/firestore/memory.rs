@@ -3,9 +3,11 @@ use std::error::Error;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::{prepare_query_filters, validate_write_op, Firestore, WriteOp};
+use super::{Firestore, QueryCandidates, WriteOp};
 use crate::domain::memory::{document_bytes, MemoryShare, SharedByteBudget};
-use crate::value::{QueryRef, QuerySource, Timestamp, Value};
+use crate::domain::paths::DocumentPath;
+use crate::limits::WallClock;
+use crate::value::{QueryRef, Timestamp, Value};
 
 /// in-memory backend が `server_timestamp()` の request time を取得する時計。
 ///
@@ -20,31 +22,20 @@ use crate::value::{QueryRef, QuerySource, Timestamp, Value};
 /// 共有し、commit ごとに値が同じでも次の commit でまた呼ばれる。
 pub type RequestClock = Arc<dyn Fn() -> Result<Timestamp, Box<dyn Error>> + Send + Sync + 'static>;
 
-struct RequestTime<'a> {
-    clock: &'a RequestClock,
-    value: Option<Timestamp>,
-}
-
-impl RequestTime<'_> {
-    fn get(&mut self) -> Result<&Timestamp, Box<dyn Error>> {
-        if self.value.is_none() {
-            self.value = Some((self.clock)()?);
-        }
-        self.value
-            .as_ref()
-            .ok_or_else(|| "request time was not initialized".into())
-    }
-}
-
 type DocMap = BTreeMap<String, Value>;
-type DocStore = HashMap<String, Rc<DocMap>>;
+type DocStore = HashMap<DocumentPath, Rc<DocMap>>;
+/// Documents as they were before a write, `None` where there was none.
+type Replaced = Vec<(DocumentPath, Option<Rc<DocMap>>)>;
 
 pub struct InMemoryFirestore {
     docs: DocStore,
-    in_tx: bool,
+    /// The documents that were replaced since the open transaction began, as
+    /// it still has to see them.
+    transaction: Option<HashMap<DocumentPath, Option<Rc<DocMap>>>>,
     request_clock: RequestClock,
     /// The aggregate `document_bytes` of `docs`.
     memory: MemoryShare,
+    wall_clock: Option<WallClock>,
 }
 
 impl Default for InMemoryFirestore {
@@ -67,9 +58,10 @@ impl InMemoryFirestore {
     {
         Self {
             docs: HashMap::new(),
-            in_tx: false,
+            transaction: None,
             request_clock: Arc::new(clock),
             memory: MemoryShare::default(),
+            wall_clock: None,
         }
     }
 
@@ -84,563 +76,181 @@ impl Firestore for InMemoryFirestore {
         self.memory.move_to(budget);
     }
 
-    fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
+    fn set_wall_clock(&mut self, clock: Option<WallClock>) {
+        self.wall_clock = clock;
+    }
+
+    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
         Ok(self
             .docs
             .get(path)
-            .map(|doc| Value::Map(doc.as_ref().clone())))
+            .map(|doc| Value::from(doc.as_ref().clone())))
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
-        // Sample REQUEST_TIME lazily: ordinary writes must not depend on a
-        // fallible clock callback, and all sentinels in one commit share it.
-        let mut request_time = RequestTime {
-            clock: &self.request_clock,
-            value: None,
-        };
-        // Mutate `self.docs` in place and keep a per-path undo log of the
-        // prior `Rc<DocMap>` entries so a failed batch rolls back without
-        // ever cloning the whole store. Shared payloads stay shared until a
-        // write `make_mut`s that entry, as before.
-        apply_writes_in_place(&mut self.docs, writes, &mut request_time, &mut self.memory)
+        let replaced = self.commit(writes)?;
+        if let Some(snapshot) = &mut self.transaction {
+            for (path, document) in replaced {
+                snapshot.entry(path).or_insert(document);
+            }
+        }
+        Ok(())
     }
 
-    fn run_query(&self, query: &QueryRef) -> Result<super::QueryCandidates, Box<dyn Error>> {
-        let prepared = validate_query(query)?;
+    fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
         Ok(self
-            .candidates(&query.source)
-            .filter(|(path, doc)| {
-                super::matches_filters(
-                    path,
-                    doc,
-                    &query.filters,
-                    &prepared.field_paths,
-                    &prepared.normalized_values,
-                )
-            })
+            .matches(query)
             .map(|(path, doc)| (path.clone(), doc.clone()))
             .collect())
     }
 
-    fn run_query_page(&self, query: &QueryRef) -> Result<super::QueryCandidates, Box<dyn Error>> {
-        // Validate filter values, filter paths and order_by paths before the
-        // `limit(0)` short-circuit so every query method rejects the same
-        // malformed queries (#559).
-        let prepared = validate_query(query)?;
-        // `limit(0)` is an empty page on both backends: it returns before any
-        // candidate is scanned and is therefore exempt from the query-result
-        // budget (spec §7 / §13).
+    /// Only the documents of the page are copied.
+    fn run_query_bounded(
+        &self,
+        query: &QueryRef,
+        max_results: usize,
+    ) -> Result<QueryCandidates, Box<dyn Error>> {
         if query.limit == Some(0) {
-            return Ok(vec![]);
+            return Ok(Vec::new());
         }
-        let rows = super::page_borrowed_candidates(
-            self.candidates(&query.source).filter(|(path, doc)| {
-                super::matches_filters(
-                    path,
-                    doc,
-                    &query.filters,
-                    &prepared.field_paths,
-                    &prepared.normalized_values,
-                )
-            }),
-            query,
-            &prepared.order_by,
-        );
-        Ok(rows
+        let page = query.page_of(self.matches(query), max_results)?;
+        Ok(page
             .into_iter()
             .map(|(path, doc)| (path.clone(), doc.clone()))
             .collect())
     }
 
-    fn count_query(&self, query: &QueryRef) -> Result<i64, Box<dyn Error>> {
-        let prepared = validate_query(query)?;
-        Ok(self
-            .candidates(&query.source)
-            .filter(|(path, doc)| {
-                super::matches_filters(
-                    path,
-                    doc,
-                    &query.filters,
-                    &prepared.field_paths,
-                    &prepared.normalized_values,
-                ) && super::candidate_has_order_fields(doc, &prepared.order_by)
-            })
-            .count() as i64)
-    }
-
-    /// Count with the query-result budget applied to the scan. The count is
-    /// computed from borrowed candidates, so the first match beyond
-    /// `max_results` is neither cloned nor retained.
-    ///
-    /// The budget is consumed by every filter-matching candidate, before the
-    /// implicit existence filter of `order_by`; the returned count is the
-    /// subset that also has every `order_by` field, so unpaged
-    /// `get().len() == count()` holds whenever both finish within budget
-    /// (spec §7 / §13).
     fn count_query_bounded(
         &self,
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        let prepared = validate_query(query)?;
-        count_candidates_bounded(
-            self.candidates(&query.source).filter(|(path, doc)| {
-                super::matches_filters(
-                    path,
-                    doc,
-                    &query.filters,
-                    &prepared.field_paths,
-                    &prepared.normalized_values,
-                )
-            }),
-            &prepared.order_by,
-            max_results,
-        )
-    }
-
-    /// The budget bounds the **matching candidates** the backend walks, not the
-    /// page the script receives: `limit` / `offset` shape the page afterwards,
-    /// so a `limit(3)` query over 20 matches still succeeds while the scan
-    /// stays bounded.  One store pass collects borrowed matches (and rejects as
-    /// soon as the budget is exceeded) so payloads are cloned only for the
-    /// page that survives ordering and offset/limit.
-    fn run_query_bounded(
-        &self,
-        query: &QueryRef,
-        max_results: usize,
-    ) -> Result<super::QueryCandidates, Box<dyn Error>> {
-        let prepared = validate_query(query)?;
-        // Same short-circuit as `run_query_page` (and the emulator): a zero
-        // limit is an empty page, not a scan that happens to return nothing.
-        if query.limit == Some(0) {
-            return Ok(vec![]);
-        }
-        let mut matched = Vec::new();
-        for (path, doc) in self.candidates(&query.source).filter(|(path, doc)| {
-            super::matches_filters(
-                path,
-                doc,
-                &query.filters,
-                &prepared.field_paths,
-                &prepared.normalized_values,
-            )
-        }) {
-            matched.push((path, doc));
-            if matched.len() > max_results {
-                return Err(super::query_result_limit_error(max_results));
-            }
-        }
-        Ok(
-            super::page_borrowed_candidates(matched.into_iter(), query, &prepared.order_by)
-                .into_iter()
-                .map(|(path, doc)| (path.clone(), doc.clone()))
-                .collect(),
-        )
+        query.count_in(self.matches(query).map(|(_, doc)| doc), max_results)
     }
 
     fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.in_tx {
+        if self.transaction.is_some() {
             return Err("already in transaction".into());
         }
-        self.in_tx = true;
+        self.transaction = Some(HashMap::new());
         Ok(())
     }
 
-    fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn Error>> {
-        if !self.in_tx {
+    fn transaction_get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
+        let Some(replaced) = &self.transaction else {
             return Err("not in transaction".into());
-        }
-        // The runtime stages writes inside a `transaction {}` block instead
-        // of applying them, so the live store is the pre-transaction view
-        // that `transaction_get` must return.
-        Ok(self
-            .docs
-            .get(path)
-            .map(|doc| Value::Map(doc.as_ref().clone())))
+        };
+        let document = match replaced.get(path) {
+            Some(before) => before.as_ref(),
+            None => self.docs.get(path),
+        };
+        Ok(document.map(|doc| Value::from(doc.as_ref().clone())))
     }
 
     fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
         // A failed commit must not consume the transaction: the runtime
         // needs to abort it and a direct caller may retry after correcting
         // the writes.
-        if !self.in_tx {
+        if self.transaction.is_none() {
             return Err("not in transaction".into());
         }
-        if writes.is_empty() {
-            self.in_tx = false;
-            return Ok(());
-        }
-        // transaction も同じ commit request の clock を全 write で共有する。
-        let mut request_time = RequestTime {
-            clock: &self.request_clock,
-            value: None,
-        };
-        apply_writes_in_place(&mut self.docs, writes, &mut request_time, &mut self.memory)?;
-        self.in_tx = false;
+        self.commit(writes)?;
+        self.transaction = None;
         Ok(())
     }
 
     fn abort_transaction(&mut self) -> Result<(), Box<dyn Error>> {
-        self.in_tx = false;
+        self.transaction = None;
         Ok(())
     }
 }
 
 impl InMemoryFirestore {
-    /// ソースに属するドキュメント候補を列挙する。フィルタはバックエンド
-    /// 共通の matcher、順序・offset/limit・`__name__` は runtime が適用する。
-    fn candidates<'a>(
+    fn matches<'a>(
         &'a self,
-        source: &'a QuerySource,
-    ) -> impl Iterator<Item = (&'a String, &'a DocMap)> + 'a {
+        query: &'a QueryRef,
+    ) -> impl Iterator<Item = (&'a DocumentPath, &'a DocMap)> {
         self.docs
             .iter()
-            .filter(move |(path, _)| match source {
-                QuerySource::Collection(collection) => is_direct_child(collection, path),
-                QuerySource::CollectionGroup(id) => path_in_group(id, path),
-            })
             .map(|(path, doc)| (path, doc.as_ref()))
+            .filter(|(path, doc)| query.covers(path) && query.selects(path, doc))
     }
-}
 
-/// Prepared predicates for one `QueryRef`: parsed filter paths, normalized
-/// filter values, and parsed `order_by` clauses.  All three are produced by
-/// the shared validator so every query method shares one up-front pass and
-/// rejects the same malformed inputs even when it short-circuits (for
-/// example `limit(0)`; #559).
-struct PreparedQuery {
-    field_paths: Vec<super::QueryFieldPath>,
-    normalized_values: Vec<Option<Value>>,
-    order_by: Vec<(super::QueryFieldPath, super::Direction)>,
-}
-
-/// Validate a query's filter values, filter paths, and `order_by` paths.
-fn validate_query(query: &QueryRef) -> Result<PreparedQuery, Box<dyn Error>> {
-    super::validate_query_filters(&query.filters)?;
-    let (field_paths, normalized_values) = prepare_query_filters(&query.filters)?;
-    let order_by = super::parse_order_by(query)?;
-    Ok(PreparedQuery {
-        field_paths,
-        normalized_values,
-        order_by,
-    })
-}
-
-/// Count matching candidates while enforcing the query-result budget.
-///
-/// The scan stops at the first filter-matching candidate beyond `max_results`;
-/// candidates are only borrowed, so a counting query never clones a payload
-/// and never walks the rest of the store after the excess is proven.
-///
-/// The budget is consumed by every filter-matching candidate (before the
-/// `order_by` existence filter), and the returned count is the subset that
-/// also has every `order_by` field — so unpaged `get().len() == count()`
-/// holds whenever both finish within budget (#560).
-fn count_candidates_bounded<'a>(
-    candidates: impl Iterator<Item = (&'a String, &'a DocMap)>,
-    order_by: &[(super::QueryFieldPath, super::Direction)],
-    max_results: usize,
-) -> Result<i64, Box<dyn Error>> {
-    let mut scanned = 0usize;
-    let mut counted = 0usize;
-    for (_, doc) in candidates {
-        scanned += 1;
-        if scanned > max_results {
-            return Err(super::query_result_limit_error(max_results));
-        }
-        if super::candidate_has_order_fields(doc, order_by) {
-            counted += 1;
-        }
-    }
-    i64::try_from(counted).map_err(|_| "query count overflow".into())
-}
-
-fn is_direct_child(collection: &str, doc_path: &str) -> bool {
-    let prefix = format!("{collection}/");
-    doc_path.starts_with(&prefix) && !doc_path[prefix.len()..].contains('/')
-}
-
-fn path_in_group(id: &str, doc_path: &str) -> bool {
-    doc_path.rsplit('/').nth(1) == Some(id)
-}
-
-/// Apply a batch of writes to `docs` in place with a per-path undo log.
-///
-/// Snapshotting the whole `HashMap` before every write turned sequential
-/// `set` loops into O(N^2) (#400); instead each write saves the previous
-/// `Rc<DocMap>` entry for its path and, on the first failure, rollback
-/// restores those entries in reverse order. Unrelated documents are never
-/// touched, and failed batches leave the store unchanged.
-///
-/// `memory` follows every write, and a write it refuses is rolled back like
-/// any other failure, so the store never exposes the rejected state (#416).
-fn apply_writes_in_place(
-    docs: &mut DocStore,
-    writes: Vec<WriteOp>,
-    request_time: &mut RequestTime<'_>,
-    memory: &mut MemoryShare,
-) -> Result<(), Box<dyn Error>> {
-    let mut undo: Vec<(String, Option<Rc<DocMap>>)> = Vec::with_capacity(writes.len());
-    let held_before = memory.held();
-    for op in writes {
-        let path = write_op_path(&op).to_string();
-        let prev = docs.get(&path).cloned();
-        let prev_bytes = prev.as_deref().map_or(0, |doc| document_bytes(&path, doc));
-        undo.push((path.clone(), prev));
-        let applied = apply_write_to_docs(docs, op, request_time).and_then(|()| {
-            let new_bytes = docs.get(&path).map_or(0, |doc| document_bytes(&path, doc));
-            Ok(memory.resize(prev_bytes, new_bytes)?)
+    /// Apply all of `writes` or none, and return the documents they replaced.
+    ///
+    /// A copy of all documents before every commit made a loop of writes take
+    /// quadratic time (#400). So the documents change one by one, and an error
+    /// puts back those that were replaced, also one of the memory limit (#416)
+    /// or of the time.
+    fn commit(&mut self, writes: Vec<WriteOp>) -> Result<Replaced, Box<dyn Error>> {
+        // Ordinary writes must not depend on a clock that can fail, and all
+        // `server_timestamp()` of a commit share one time.
+        let mut time = None;
+        let mut request_time = || match &time {
+            Some(time) => Ok(Timestamp::clone(time)),
+            None => (self.request_clock)().map(|now| time.insert(now).clone()),
+        };
+        let mut replaced = Vec::with_capacity(writes.len());
+        let held = self.memory.held();
+        let applied = writes.into_iter().try_for_each(|write| {
+            if let Some(clock) = self.wall_clock {
+                clock.check()?;
+            }
+            let bytes =
+                |doc: Option<&DocMap>| doc.map_or(0, |doc| document_bytes(&write.path, doc));
+            let old = self.docs.get(&write.path).map(Rc::as_ref);
+            let new = write.apply(old, &mut request_time)?;
+            self.memory.resize(bytes(old), bytes(new.as_ref()))?;
+            let old = put(&mut self.docs, &write.path, new.map(Rc::new));
+            replaced.push((write.path, old));
+            Ok(())
         });
         if let Err(error) = applied {
-            rollback_writes(docs, undo);
-            memory.hold_unchecked(held_before);
+            for (path, old) in replaced.into_iter().rev() {
+                put(&mut self.docs, &path, old);
+            }
+            self.memory.hold_unchecked(held);
             return Err(error);
         }
-    }
-    Ok(())
-}
-
-fn rollback_writes(docs: &mut DocStore, undo: Vec<(String, Option<Rc<DocMap>>)>) {
-    for (path, prev) in undo.into_iter().rev() {
-        match prev {
-            Some(doc) => {
-                docs.insert(path, doc);
-            }
-            None => {
-                docs.remove(&path);
-            }
-        }
+        Ok(replaced)
     }
 }
 
-fn write_op_path(op: &WriteOp) -> &str {
-    match op {
-        WriteOp::Set { path, .. } | WriteOp::Update { path, .. } | WriteOp::Delete { path } => path,
+/// Store a document, or remove it, and return the one before.
+fn put(docs: &mut DocStore, path: &DocumentPath, doc: Option<Rc<DocMap>>) -> Option<Rc<DocMap>> {
+    match doc {
+        Some(doc) => docs.insert(path.clone(), doc),
+        None => docs.remove(path),
     }
 }
 
-fn apply_write_to_docs(
-    docs: &mut DocStore,
-    op: WriteOp,
-    request_time: &mut RequestTime<'_>,
-) -> Result<(), Box<dyn Error>> {
-    validate_write_op(&op)?;
-    match op {
-        WriteOp::Set {
-            path,
-            mut data,
-            merge,
-        } => {
-            if merge {
-                // Firebase SDK 互換の merge: 入れ子の Map を葉のフィールドパスへ
-                // 展開してから update と同じ経路に流す(#405)。
-                let mut data = super::expand_merge_set_leaves(data)?;
-                let current = Rc::make_mut(docs.entry(path).or_default());
-                apply_update_map(current, &mut data, request_time)?;
-                // merge 後の entity 全体を検査する。payload 単体が小さくても
-                // 既存 document と合わせて 1 MiB を超える write は emulator の
-                // server が拒否するため、in-memory も同じ境界で失敗させる。
-                super::validate_firestore_entity_size(current)?;
-                // payload の検証を迂回した既存 document が混ざっていても、
-                // 確定した document の Map 深さを再検査する (defense in depth)。
-                super::validate_firestore_document_depth(current)?;
-            } else {
-                resolve_sentinel_map(&mut data, None, request_time)?;
-                docs.insert(path, Rc::new(data));
-            }
-            Ok(())
-        }
-        WriteOp::Update { path, mut data } => {
-            let current = docs
-                .get_mut(&path)
-                .ok_or_else(|| format!("document not found: {path}"))?;
-            apply_update_map(Rc::make_mut(current), &mut data, request_time)?;
-            super::validate_firestore_entity_size(current)?;
-            super::validate_firestore_document_depth(current)?;
-            Ok(())
-        }
-        WriteOp::Delete { path } => {
-            docs.remove(&path);
-            Ok(())
-        }
-    }
-}
-
-fn apply_update_map(
-    current: &mut DocMap,
-    updates: &mut BTreeMap<String, Value>,
-    request_time: &mut RequestTime<'_>,
-) -> Result<(), Box<dyn Error>> {
-    let super::WriteValues {
-        plain,
-        transforms,
-        deletes,
-    } = super::plan_update_writes(updates)?;
-
-    // Firestore の挙動に合わせ、1) 削除 2) 通常フィールド更新 3) フィールド変換(increment等)
-    // の順序で適用する。
-    for k in &deletes {
-        let segments: Vec<&str> = k.split('.').collect();
-        super::remove_at_field_path(current, &segments)?;
-    }
-    for (k, v) in plain {
-        let segments: Vec<&str> = k.split('.').collect();
-        super::insert_at_field_path(current, &segments, v)?;
-    }
-    for (k, v) in transforms {
-        let segments: Vec<&str> = k.split('.').collect();
-        let base = lookup_field_path(Some(current), &segments);
-        let resolved = match v {
-            Value::ArrayUnion(values) => {
-                let mut arr = match base {
-                    Some(Value::Array(a)) => a.clone(),
-                    _ => vec![],
-                };
-                for item in values {
-                    if !arr.contains(&item) {
-                        arr.push(item);
-                    }
-                }
-                Value::Array(arr)
-            }
-            Value::ArrayRemove(values) => {
-                let arr = match base {
-                    Some(Value::Array(a)) => a.clone(),
-                    _ => vec![],
-                };
-                Value::Array(arr.into_iter().filter(|v| !values.contains(v)).collect())
-            }
-            Value::ServerTimestamp => Value::Timestamp(request_time.get()?.clone()),
-            Value::Increment(n) => match base {
-                Some(Value::Int(cur)) => Value::Int(cur.checked_add(n).unwrap_or_else(|| {
-                    if n.is_negative() {
-                        i64::MIN
-                    } else {
-                        i64::MAX
-                    }
-                })),
-                _ => Value::Int(n),
-            },
-            Value::DeleteField => unreachable!(),
-            other => other,
-        };
-        super::insert_at_field_path(current, &segments, resolved)?;
-    }
-    Ok(())
-}
-
-fn resolve_sentinel_map(
-    map: &mut DocMap,
-    current: Option<&DocMap>,
-    request_time: &mut RequestTime<'_>,
-) -> Result<(), Box<dyn Error>> {
-    for (k, v) in map.clone() {
-        super::reject_nested_sentinels(&v, false)?;
-        let segments: Vec<&str> = k.split('.').collect();
-        let base = || lookup_field_path(current, &segments);
-        let resolved = match v {
-            Value::ArrayUnion(values) => {
-                let mut arr = match base() {
-                    Some(Value::Array(a)) => a.clone(),
-                    _ => vec![],
-                };
-                for item in values {
-                    if !arr.contains(&item) {
-                        arr.push(item);
-                    }
-                }
-                Value::Array(arr)
-            }
-            Value::ArrayRemove(values) => {
-                let arr = match base() {
-                    Some(Value::Array(a)) => a.clone(),
-                    _ => vec![],
-                };
-                Value::Array(arr.into_iter().filter(|v| !values.contains(v)).collect())
-            }
-            Value::ServerTimestamp => Value::Timestamp(request_time.get()?.clone()),
-            Value::Increment(n) => match base() {
-                Some(Value::Int(cur)) => Value::Int(cur.checked_add(n).unwrap_or_else(|| {
-                    if n.is_negative() {
-                        i64::MIN
-                    } else {
-                        i64::MAX
-                    }
-                })),
-                _ => Value::Int(n),
-            },
-            // 置換 set(merge なし)でフィールド削除は意味を持たない。
-            // Firestore と同様にエラーにし、emulator と挙動を揃える。
-            Value::DeleteField => {
-                return Err("delete_field() cannot be used with set() without merge".into());
-            }
-            other => other,
-        };
-        map.insert(k, resolved);
-    }
-    Ok(())
-}
-
-/// フィールドパスでネストした値を参照する(中間が Map でなければ見つからない)。
-fn lookup_field_path<'a>(map: Option<&'a DocMap>, segments: &[&str]) -> Option<&'a Value> {
-    let mut cur = map?;
-    for (i, seg) in segments.iter().enumerate() {
-        let v = cur.get(*seg)?;
-        if i == segments.len() - 1 {
-            return Some(v);
-        }
-        match v {
-            Value::Map(m) => cur = m,
-            _ => return None,
-        }
-    }
-    None
-}
+#[cfg(test)]
+mod properties;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::{Direction, QueryFilter, QueryOp};
+    use crate::value::{Direction, QueryFilter, QueryOp, QuerySource};
+
+    fn doc(path: &str) -> DocumentPath {
+        path.parse().unwrap()
+    }
 
     fn seed_ordered_users() -> InMemoryFirestore {
         let mut fs = InMemoryFirestore::default();
+        let user = |name: &str, age, ord| {
+            let data = BTreeMap::from([
+                ("age".into(), Value::Int(age)),
+                ("ord".into(), Value::Int(ord)),
+                ("payload".into(), Value::from(name.repeat(64))),
+            ]);
+            WriteOp::set(doc(&format!("users/{name}")), data).unwrap()
+        };
         fs.apply(vec![
-            WriteOp::Set {
-                path: "users/c".into(),
-                data: BTreeMap::from([
-                    ("age".into(), Value::Int(30)),
-                    ("ord".into(), Value::Int(3)),
-                    ("payload".into(), Value::Str("c".repeat(64))),
-                ]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: "users/a".into(),
-                data: BTreeMap::from([
-                    ("age".into(), Value::Int(20)),
-                    ("ord".into(), Value::Int(1)),
-                    ("payload".into(), Value::Str("a".repeat(64))),
-                ]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: "users/b".into(),
-                data: BTreeMap::from([
-                    ("age".into(), Value::Int(25)),
-                    ("ord".into(), Value::Int(2)),
-                    ("payload".into(), Value::Str("b".repeat(64))),
-                ]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: "users/skip".into(),
-                data: BTreeMap::from([
-                    ("age".into(), Value::Int(10)),
-                    ("ord".into(), Value::Int(0)),
-                    ("payload".into(), Value::Str("s".repeat(64))),
-                ]),
-                merge: false,
-            },
+            user("c", 30, 3),
+            user("a", 20, 1),
+            user("b", 25, 2),
+            user("skip", 10, 0),
         ])
         .unwrap();
         fs
@@ -648,28 +258,31 @@ mod tests {
 
     fn adult_query() -> QueryRef {
         QueryRef {
-            source: QuerySource::Collection("users".to_string()),
-            filters: vec![QueryFilter {
-                field: "age".to_string(),
-                op: QueryOp::Ge,
-                value: Value::Int(20),
-            }],
-            order_by: vec![("ord".to_string(), Direction::Asc)],
+            source: QuerySource::Collection("users".parse().unwrap()),
+            filters: vec![
+                QueryFilter::new("age".parse().unwrap(), QueryOp::Ge, Value::Int(20)).unwrap(),
+            ],
+            order_by: vec![("ord".parse().unwrap(), Direction::Asc)],
             offset: Some(1),
             limit: Some(1),
         }
     }
 
+    fn set(path: &str, name: &str, value: Value) -> WriteOp {
+        WriteOp::set(doc(path), BTreeMap::from([(name.into(), value)])).unwrap()
+    }
+
     fn set_doc(path: &str, n: i64) -> WriteOp {
-        WriteOp::Set {
-            path: path.into(),
-            data: BTreeMap::from([("n".into(), Value::Int(n))]),
-            merge: false,
-        }
+        set(path, "n", Value::Int(n))
+    }
+
+    fn update_doc(path: &str, n: i64) -> WriteOp {
+        let data = BTreeMap::from([("n".into(), Value::Int(n))]);
+        WriteOp::update(doc(path), data).unwrap()
     }
 
     fn get_n(fs: &InMemoryFirestore, path: &str) -> Option<i64> {
-        match fs.get(path).unwrap() {
+        match fs.get(&doc(path)).unwrap() {
             Some(Value::Map(m)) => match m.get("n") {
                 Some(Value::Int(n)) => Some(*n),
                 _ => None,
@@ -688,27 +301,40 @@ mod tests {
 
         let err = fs
             .commit_transaction(vec![
-                WriteOp::Set {
-                    path: "users/existing".into(),
-                    data: BTreeMap::from([("n".into(), Value::Int(99))]),
-                    merge: false,
-                },
-                WriteOp::Set {
-                    path: "users/new".into(),
-                    data: BTreeMap::from([("n".into(), Value::Int(100))]),
-                    merge: false,
-                },
-                WriteOp::Update {
-                    path: "users/missing".into(),
-                    data: BTreeMap::from([("n".into(), Value::Int(2))]),
-                },
+                set_doc("users/existing", 99),
+                set_doc("users/new", 100),
+                update_doc("users/missing", 2),
             ])
             .unwrap_err();
         assert!(err.to_string().contains("document not found"));
         assert_eq!(get_n(&fs, "users/existing"), Some(1));
-        assert!(fs.get("users/new").unwrap().is_none());
+        assert!(fs.get(&doc("users/new")).unwrap().is_none());
 
         fs.abort_transaction().unwrap();
+    }
+
+    #[test]
+    fn a_transaction_reads_the_documents_from_its_beginning() {
+        let mut fs = InMemoryFirestore::default();
+        fs.apply(vec![set_doc("c/kept", 1), set_doc("c/changed", 1)])
+            .unwrap();
+        fs.begin_transaction().unwrap();
+        fs.apply(vec![set_doc("c/changed", 2), set_doc("c/new", 2)])
+            .unwrap();
+        fs.apply(vec![set_doc("c/changed", 3)]).unwrap();
+
+        let before = |n| Some(Value::from(BTreeMap::from([("n".into(), Value::Int(n))])));
+        for (path, expected) in [
+            ("c/kept", before(1)),
+            ("c/changed", before(1)),
+            ("c/new", None),
+        ] {
+            assert_eq!(fs.transaction_get(&doc(path)).unwrap(), expected, "{path}");
+        }
+
+        fs.commit_transaction(Vec::new()).unwrap();
+        fs.begin_transaction().unwrap();
+        assert_eq!(fs.transaction_get(&doc("c/changed")).unwrap(), before(3));
     }
 
     #[test]
@@ -718,15 +344,15 @@ mod tests {
         fs.begin_transaction().unwrap();
 
         let err = fs
-            .commit_transaction(vec![WriteOp::Update {
-                path: "users/missing".into(),
-                data: BTreeMap::from([("n".into(), Value::Int(2))]),
-            }])
+            .commit_transaction(vec![update_doc("users/missing", 2)])
             .unwrap_err();
         assert!(err.to_string().contains("document not found"));
         // The failed commit did not consume the snapshot, so cleanup can
         // still be performed and a new transaction can be started afterward.
-        assert!(fs.transaction_get("users/existing").unwrap().is_some());
+        assert!(fs
+            .transaction_get(&doc("users/existing"))
+            .unwrap()
+            .is_some());
 
         fs.abort_transaction().unwrap();
         fs.begin_transaction().unwrap();
@@ -782,9 +408,9 @@ mod tests {
         // order by ord asc, offset 1, limit 1 → middle adult (users/b).
         let page = fs.run_query_page(&query).unwrap();
         assert_eq!(page.len(), 1);
-        assert_eq!(page[0].0, "users/b");
+        assert_eq!(page[0].0, doc("users/b"));
         assert_eq!(page[0].1.get("ord"), Some(&Value::Int(2)));
-        assert_eq!(page[0].1.get("payload"), Some(&Value::Str("b".repeat(64))));
+        assert_eq!(page[0].1.get("payload"), Some(&Value::from("b".repeat(64))));
 
         let bounded = fs.run_query_bounded(&query, 3).unwrap();
         assert_eq!(bounded, page);
@@ -827,9 +453,15 @@ mod tests {
         fs.apply(writes).unwrap();
 
         let mut polls = 0usize;
-        let source = QuerySource::Collection("users".to_string());
-        let candidates = fs.candidates(&source).inspect(|_| polls += 1);
-        let err = count_candidates_bounded(candidates, &[], 2).unwrap_err();
+        let query = QueryRef {
+            source: QuerySource::Collection("users".parse().unwrap()),
+            filters: vec![],
+            order_by: vec![],
+            offset: None,
+            limit: None,
+        };
+        let matches = fs.matches(&query).inspect(|_| polls += 1);
+        let err = query.count_in(matches.map(|(_, doc)| doc), 2).unwrap_err();
         assert!(
             err.to_string()
                 .contains("query result limit exceeded (max 2)"),
@@ -844,64 +476,38 @@ mod tests {
     #[test]
     fn failed_batch_apply_leaves_prior_docs_unchanged() {
         let mut fs = InMemoryFirestore::default();
-        fs.apply(vec![WriteOp::Set {
-            path: "users/a".into(),
-            data: BTreeMap::from([("n".into(), Value::Int(1))]),
-            merge: false,
-        }])
-        .unwrap();
+        fs.apply(vec![set_doc("users/a", 1)]).unwrap();
 
         let err = fs
             .apply(vec![
-                WriteOp::Update {
-                    path: "users/a".into(),
-                    data: BTreeMap::from([("n".into(), Value::Int(99))]),
-                },
-                WriteOp::Update {
-                    path: "users/missing".into(),
-                    data: BTreeMap::from([("n".into(), Value::Int(2))]),
-                },
+                update_doc("users/a", 99),
+                update_doc("users/missing", 2),
             ])
             .unwrap_err();
         assert!(err.to_string().contains("document not found"));
-        assert_eq!(
-            fs.get("users/a").unwrap(),
-            Some(Value::Map(BTreeMap::from([("n".into(), Value::Int(1))])))
-        );
+        assert_eq!(get_n(&fs, "users/a"), Some(1));
     }
 
     #[test]
     fn apply_keeps_shared_payload_for_untouched_docs() {
         let mut fs = InMemoryFirestore::default();
-        let payload = "x".repeat(8 * 1024);
+        let payload = Value::from("x".repeat(8 * 1024));
         fs.apply(vec![
-            WriteOp::Set {
-                path: "users/a".into(),
-                data: BTreeMap::from([("payload".into(), Value::Str(payload.clone()))]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: "users/b".into(),
-                data: BTreeMap::from([("payload".into(), Value::Str(payload))]),
-                merge: false,
-            },
+            set("users/a", "payload", payload.clone()),
+            set("users/b", "payload", payload),
         ])
         .unwrap();
 
-        let untouched = Rc::as_ptr(fs.docs.get("users/a").unwrap());
-        let updated_before = Rc::as_ptr(fs.docs.get("users/b").unwrap());
-        fs.apply(vec![WriteOp::Update {
-            path: "users/b".into(),
-            data: BTreeMap::from([("n".into(), Value::Int(1))]),
-        }])
-        .unwrap();
+        let untouched = Rc::as_ptr(fs.docs.get(&doc("users/a")).unwrap());
+        let updated_before = Rc::as_ptr(fs.docs.get(&doc("users/b")).unwrap());
+        fs.apply(vec![update_doc("users/b", 1)]).unwrap();
         assert_eq!(
-            Rc::as_ptr(fs.docs.get("users/a").unwrap()),
+            Rc::as_ptr(fs.docs.get(&doc("users/a")).unwrap()),
             untouched,
             "untouched document payload must stay shared across apply"
         );
         assert_ne!(
-            Rc::as_ptr(fs.docs.get("users/b").unwrap()),
+            Rc::as_ptr(fs.docs.get(&doc("users/b")).unwrap()),
             updated_before,
             "updated document must take a private payload"
         );
@@ -918,26 +524,16 @@ mod tests {
         // never gets replaced by a new allocation, so `Rc::as_ptr` stays
         // stable).
         let mut fs = InMemoryFirestore::default();
-        fs.apply(vec![WriteOp::Set {
-            path: "witness/a".into(),
-            data: BTreeMap::from([("n".into(), Value::Int(0))]),
-            merge: false,
-        }])
-        .unwrap();
-        let witness_ptr = Rc::as_ptr(fs.docs.get("witness/a").unwrap());
-        let witness_handle = Rc::clone(fs.docs.get("witness/a").unwrap());
+        fs.apply(vec![set_doc("witness/a", 0)]).unwrap();
+        let witness_ptr = Rc::as_ptr(fs.docs.get(&doc("witness/a")).unwrap());
+        let witness_handle = Rc::clone(fs.docs.get(&doc("witness/a")).unwrap());
 
         for i in 0..2_000 {
-            fs.apply(vec![WriteOp::Set {
-                path: format!("items/{i}"),
-                data: BTreeMap::from([("n".into(), Value::Int(i))]),
-                merge: false,
-            }])
-            .unwrap();
+            fs.apply(vec![set_doc(&format!("items/{i}"), i)]).unwrap();
         }
 
         assert_eq!(
-            Rc::as_ptr(fs.docs.get("witness/a").unwrap()),
+            Rc::as_ptr(fs.docs.get(&doc("witness/a")).unwrap()),
             witness_ptr,
             "unrelated document must not be rewritten during disjoint writes"
         );
@@ -962,169 +558,24 @@ mod tests {
         });
 
         fs.apply(vec![
-            WriteOp::Set {
-                path: "users/a".into(),
-                data: BTreeMap::from([("t".into(), Value::ServerTimestamp)]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: "users/b".into(),
-                data: BTreeMap::from([("t".into(), Value::ServerTimestamp)]),
-                merge: false,
-            },
+            set("users/a", "t", Value::ServerTimestamp),
+            set("users/b", "t", Value::ServerTimestamp),
         ])
         .unwrap();
 
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         let expected = Value::Timestamp(Timestamp { seconds: 42 });
         assert_eq!(
-            fs.get("users/a").unwrap(),
-            Some(Value::Map(BTreeMap::from([("t".into(), expected.clone())])))
+            fs.get(&doc("users/a")).unwrap(),
+            Some(Value::from(BTreeMap::from([(
+                "t".into(),
+                expected.clone()
+            )])))
         );
         assert_eq!(
-            fs.get("users/b").unwrap(),
-            Some(Value::Map(BTreeMap::from([("t".into(), expected)])))
+            fs.get(&doc("users/b")).unwrap(),
+            Some(Value::from(BTreeMap::from([("t".into(), expected)])))
         );
-    }
-
-    fn nested_map(levels: usize) -> Value {
-        let mut value = Value::Int(1);
-        for _ in 0..levels {
-            value = Value::Map(BTreeMap::from([("a".to_string(), value)]));
-        }
-        value
-    }
-
-    #[test]
-    fn update_rechecks_the_merged_document_depth() {
-        use crate::firestore::limits::MAX_MAP_NESTING_LEVELS;
-
-        let mut fs = InMemoryFirestore::default();
-        // payload 検証を迂回して store に入った深すぎる document を模す。
-        // (通常の write では payload 検証が先に拒否する。)
-        let mut store = |path: &str, depth| {
-            let doc = BTreeMap::from([("p".to_string(), nested_map(depth))]);
-            fs.memory.resize(0, document_bytes(path, &doc)).unwrap();
-            fs.docs.insert(path.to_string(), Rc::new(doc));
-        };
-        store("users/deep", MAX_MAP_NESTING_LEVELS + 1);
-        store("users/ok", MAX_MAP_NESTING_LEVELS);
-        let err = fs
-            .apply(vec![WriteOp::Update {
-                path: "users/deep".to_string(),
-                data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
-            }])
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Property p contains an invalid nested entity."
-        );
-        // 失敗した write は document を変更しない。
-        let Value::Map(fields) = fs.get("users/deep").unwrap().unwrap() else {
-            panic!("document must be a map");
-        };
-        assert!(!fields.contains_key("x"), "{fields:?}");
-
-        // 上限ちょうどの document は更新できる。
-        fs.apply(vec![WriteOp::Update {
-            path: "users/ok".to_string(),
-            data: BTreeMap::from([("x".to_string(), Value::Int(1))]),
-        }])
-        .unwrap();
-    }
-
-    fn bad_filter_path_query() -> QueryRef {
-        QueryRef {
-            source: QuerySource::Collection("c".into()),
-            filters: vec![QueryFilter {
-                field: "bad`path".into(),
-                op: QueryOp::Eq,
-                value: Value::Int(1),
-            }],
-            order_by: vec![],
-            offset: None,
-            limit: Some(0),
-        }
-    }
-
-    fn bad_order_by_path_query() -> QueryRef {
-        QueryRef {
-            source: QuerySource::Collection("c".into()),
-            filters: vec![],
-            order_by: vec![("bad`path".into(), Direction::Asc)],
-            offset: None,
-            limit: Some(0),
-        }
-    }
-
-    #[test]
-    fn limit_zero_validates_filter_paths_on_every_query_method() {
-        // #559: `limit(0)` short-circuits scanning, but the backend must still
-        // reject a malformed filter field path like `run_query` /
-        // `count_query` already did.  Parity with the emulator (checked in
-        // tests/firestore_emulator.rs) keeps the contract identical.
-        let fs = InMemoryFirestore::default();
-        let q = bad_filter_path_query();
-        assert!(fs
-            .run_query(&q)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .run_query_page(&q)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .run_query_bounded(&q, 10)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .count_query(&q)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .count_query_bounded(&q, 10)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-    }
-
-    #[test]
-    fn limit_zero_validates_order_by_paths_on_every_query_method() {
-        // #559: an `order_by` path with the same malformed shape must also be
-        // rejected before `limit(0)` short-circuits.  The in-memory and
-        // emulator backends used to let these through; now they both run the
-        // path parse up front.
-        let fs = InMemoryFirestore::default();
-        let q = bad_order_by_path_query();
-        assert!(fs
-            .run_query(&q)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .run_query_page(&q)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .run_query_bounded(&q, 10)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .count_query(&q)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
-        assert!(fs
-            .count_query_bounded(&q, 10)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid field path"));
     }
 
     #[test]
@@ -1147,9 +598,9 @@ mod tests {
         fs.apply((0..5i64).map(|i| set_doc(&format!("c/{i}"), i)).collect())
             .unwrap();
         let q = QueryRef {
-            source: QuerySource::Collection("c".into()),
+            source: QuerySource::Collection("c".parse().unwrap()),
             filters: vec![],
-            order_by: vec![("x".into(), Direction::Asc)],
+            order_by: vec![("x".parse().unwrap(), Direction::Asc)],
             offset: None,
             limit: None,
         };
@@ -1198,27 +649,15 @@ mod tests {
             set_doc("c/a", 1),
             set_doc("c/b", 2),
             set_doc("c/c", 3),
-            WriteOp::Set {
-                path: "c/d".into(),
-                data: BTreeMap::from([("n".into(), Value::Int(4)), ("ord".into(), Value::Int(0))]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: "c/e".into(),
-                data: BTreeMap::from([("n".into(), Value::Int(5)), ("ord".into(), Value::Int(1))]),
-                merge: false,
-            },
-            WriteOp::Set {
-                path: "c/f".into(),
-                data: BTreeMap::from([("n".into(), Value::Int(6)), ("ord".into(), Value::Int(2))]),
-                merge: false,
-            },
+            set("c/d", "ord", Value::Int(0)),
+            set("c/e", "ord", Value::Int(1)),
+            set("c/f", "ord", Value::Int(2)),
         ])
         .unwrap();
         let q = QueryRef {
-            source: QuerySource::Collection("c".into()),
+            source: QuerySource::Collection("c".parse().unwrap()),
             filters: vec![],
-            order_by: vec![("ord".into(), Direction::Asc)],
+            order_by: vec![("ord".parse().unwrap(), Direction::Asc)],
             offset: None,
             limit: None,
         };

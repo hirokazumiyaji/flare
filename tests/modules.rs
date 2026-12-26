@@ -25,11 +25,11 @@ Storage.upload("avatars/alice", bytes([1, 2]), content_type: "application/octet-
 
     assert_eq!(
         result,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("alice@example.com".into()),
             Value::Str("alice@example.com".into()),
             Value::Int(1),
-            Value::Bytes(vec![1, 2]),
+            Value::Bytes(vec![1, 2].into()),
             Value::Str("application/octet-stream".into()),
             Value::Nil,
         ])
@@ -82,7 +82,7 @@ fn module_global_names_share_handlers_and_call_contracts() {
         (
             "Storage.upload(\"x\", bytes([1]), content_type: \"application/octet-stream\")\nStorage.download(\"x\")",
             "storage_upload(\"x\", bytes([1]), content_type: \"application/octet-stream\")\nstorage_download(\"x\")",
-            Value::Bytes(vec![1]),
+            Value::Bytes(vec![1].into()),
         ),
         (
             "Firestore.batch { Firestore.set(\"users/a\", {n: 1}) }\nFirestore.get(\"users/a\")[\"n\"]",
@@ -183,6 +183,27 @@ fn modules_report_unknown_methods_and_reject_modules_in_stored_values() {
 }
 
 #[test]
+fn a_module_function_without_parentheses_is_called_without_arguments() {
+    let run = |source: &str| {
+        run_script_with_services(source, Services::in_memory()).map_err(|error| error.to_string())
+    };
+    for function in [
+        "Auth.current_user",
+        "Firestore.server_timestamp",
+        "IO.File",
+        "JSON.type_of",
+        "Firestore.batch",
+        "Auth.nope",
+    ] {
+        assert_eq!(run(function), run(&format!("{function}()")));
+    }
+    assert_eq!(
+        run("Firestore.doc").unwrap_err(),
+        "1:1: Firestore.doc is missing positional arguments: expected 1, got 0"
+    );
+}
+
+#[test]
 fn unavailable_module_service_is_typed_and_checked_before_arguments() {
     let err = run_script_with_services(
         "Auth.sign_up(Firestore.set(\"users/a\", {n: 1}), \"secret1\")",
@@ -268,25 +289,55 @@ receiver().len(x: argument(), x: argument())
 }
 
 #[test]
-fn execution_context_errors_precede_argument_side_effects() {
+fn a_block_that_does_not_fit_is_refused_before_the_arguments_are_evaluated() {
     let mut runtime = Runtime::from_services(Services::in_memory());
-    let err = runtime
-        .run(
-            r#"
-fn path() {
-  Auth.sign_up("context@example.com", "secret1")
-  "object"
+    for (call, expected) in [
+        ("[1, 2].reduce(argument()) { |sum| sum }", "got 2"),
+        ("[1, 2].reduce(argument())", "requires { ... } block"),
+        (
+            "[1, 2].slice(argument(), 1) { |n| n }",
+            "does not take a block",
+        ),
+        (
+            "batch { |b| argument() }",
+            "batch block does not take parameters",
+        ),
+        (
+            "Firestore.transaction { |tx| argument() }",
+            "does not take parameters",
+        ),
+    ] {
+        let script =
+            format!("fn argument() {{ set(\"effects/argument\", {{ran: true}})\n0 }}\n{call}");
+        let err = runtime.run(&script).unwrap_err().to_string();
+        assert!(err.contains(expected), "{call}: {err}");
+        let ran = runtime.run("get(\"effects/argument\")").unwrap();
+        assert_eq!(ran, Value::Nil, "{call}");
+    }
 }
-Firestore.transaction { Storage.download(path()) }
-"#,
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("storage APIs are not allowed inside transaction"),
-        "{err}"
-    );
-    assert_eq!(runtime.run("Auth.current_user()").unwrap(), Value::Nil);
+
+#[test]
+fn execution_context_errors_precede_argument_side_effects() {
+    for (block, refusal) in [
+        (
+            "Firestore.transaction { Storage.download(path()) }",
+            "storage APIs are not allowed inside transaction",
+        ),
+        (
+            "Firestore.batch { Firestore.get(path()) }",
+            "get is not allowed inside batch",
+        ),
+        (
+            "transaction { set(\"a/b\", {})\n get(path()) }",
+            "get is not allowed after the first write in a transaction",
+        ),
+    ] {
+        let mut runtime = Runtime::from_services(Services::in_memory());
+        let path = "fn path() { Auth.sign_up(\"context@example.com\", \"secret1\")\n \"a/b\" }";
+        let err = runtime.run(&format!("{path}\n{block}")).unwrap_err();
+        assert!(err.to_string().contains(refusal), "{err}");
+        assert_eq!(runtime.run("Auth.current_user()").unwrap(), Value::Nil);
+    }
 }
 
 #[test]

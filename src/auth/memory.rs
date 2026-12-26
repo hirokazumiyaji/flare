@@ -96,7 +96,7 @@ impl InMemoryAuth {
     /// expiry while keeping the normal script API focused on email/password
     /// auth.
     pub fn seed_user(&mut self, user: AuthUser, password: impl Into<String>) {
-        let email = user.email.to_ascii_lowercase();
+        let email = user.email.to_lowercase();
         let stored = StoredUser {
             user,
             password: password.into(),

@@ -6,14 +6,14 @@ use std::time::Duration;
 #[macro_use]
 mod common;
 
-use common::parity::PARITY_OK_CASES;
+use common::parity::PARITY_CASES;
 use common::{assert_runtime_write_error, document_path, nested_map_literal, nested_map_value};
 use flare::run_script;
 use flare::run_script_with_firestore;
 use flare::run_script_with_limits;
 use flare::runtime::Runtime;
 use flare::value::Timestamp;
-use flare::{InMemoryFirestore, RuntimeLimits, Value};
+use flare::{DocumentPath, InMemoryFirestore, RuntimeLimits, Value};
 
 /// 同じ `Runtime` で複数スクリプトを続けて評価する(状態保持のテスト用)。
 fn run_in(
@@ -28,11 +28,11 @@ fn firestore_parity_scripts_run_against_in_memory() {
     // Each shared parity script's in-memory side runs here so regressions in
     // the in-memory backend surface in the default-feature test job, not only
     // when the emulator parity tests run under `--features emulator`.
-    for case in PARITY_OK_CASES {
-        let (script, expected) = (case.build)();
+    for case in PARITY_CASES {
+        let (script, expected) = case();
         let actual = run_script_with_firestore(&script, InMemoryFirestore::default())
-            .unwrap_or_else(|e| panic!("{}: {e}", case.name));
-        assert_eq!(actual, expected, "{}", case.name);
+            .unwrap_or_else(|e| panic!("{e}: {script}"));
+        assert_eq!(actual, expected, "{script}");
     }
 }
 
@@ -85,21 +85,18 @@ fn leading_utf8_bom_is_stripped_once_by_lexer_and_runtime() {
     }
 
     // Raw source bytes, including the BOM, are checked before stripping.
+    let up_to = |bytes| ParserLimits {
+        max_source_bytes: Some(bytes),
+        ..ParserLimits::default()
+    };
     let raw_limit = source.len() - 1;
-    let err = lex_spanned_with_limits(
-        source,
-        ParserLimits::default().with_max_source_bytes(raw_limit),
-    )
-    .unwrap_err();
+    let err = lex_spanned_with_limits(source, up_to(raw_limit)).unwrap_err();
     assert_eq!(
         err.to_string(),
         format!("1:1: source exceeds maximum size of {raw_limit} bytes")
     );
-    let limits = ParserLimits::default().with_max_source_bytes(source.len());
-    assert_eq!(
-        lex_spanned_with_limits(source, limits).unwrap()[0].token,
-        Token::Int(1)
-    );
+    let tokens = lex_spanned_with_limits(source, up_to(source.len())).unwrap();
+    assert_eq!(tokens[0].token, Token::Int(1));
     let err = run_script_with_limits(
         source,
         RuntimeLimits::default().with_max_source_bytes(raw_limit),
@@ -120,7 +117,7 @@ fn evals_def_and_call() {
 #[test]
 fn set_requires_map_and_get_returns_map() {
     let out = run_script("set(doc(\"users/u1\"), {name: \"alice\"})\nget(\"users/u1\")").unwrap();
-    assert_eq!(out, map! {"name" => Value::Str("alice".to_string())});
+    assert_eq!(out, map! {"name" => Value::from("alice")});
 }
 
 #[test]
@@ -155,11 +152,11 @@ set("a/3", {n: 3})"#;
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Array(vec![Value::Str("a/2".into()), Value::Str("a/3".into())]),
+        Value::from(vec![
+            Value::from(vec![Value::Str("a/2".into()), Value::Str("a/3".into())]),
             Value::Int(2),
-            Value::Array(vec![Value::Str("a/1".into()), Value::Str("a/2".into())]),
-            Value::Array(vec![Value::Str("a/1".into()), Value::Str("a/2".into())]),
+            Value::from(vec![Value::Str("a/1".into()), Value::Str("a/2".into())]),
+            Value::from(vec![Value::Str("a/1".into()), Value::Str("a/2".into())]),
         ])
     );
 }
@@ -201,7 +198,7 @@ set("users/ref_other", {owner: doc("users/other"), members: [doc("users/other")]
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Int(2),
             Value::Int(2),
@@ -218,11 +215,26 @@ fn supports_array_union_remove_and_update() {
     .unwrap();
     assert_eq!(
         out,
-        map! {"tags" => Value::Array(vec![
-            Value::Str("b".to_string()),
-            Value::Str("c".to_string()),
+        map! {"tags" => Value::from(vec![
+            Value::from("b"),
+            Value::from("c"),
         ])}
     );
+}
+
+#[test]
+fn a_write_to_a_large_array_takes_less_time_than_a_script_may() {
+    // Nothing can stop a write, so it must not compare all items with each other.
+    let out = run_script(
+        r#"
+        set("a/b", {x: range(0, 40000)})
+        update("a/b", {x: array_union(range(20000, 60000))})
+        update("a/b", {x: array_remove(range(0, 30000))})
+        x = get("a/b").x
+        x == range(30000, 60000)
+        "#,
+    );
+    assert_eq!(out.unwrap(), Value::Bool(true));
 }
 
 #[test]
@@ -230,11 +242,7 @@ fn supports_array_literal() {
     let out = run_script("[1, 2, \"\"]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Int(1),
-            Value::Int(2),
-            Value::Str("".to_string())
-        ])
+        Value::from(vec![Value::Int(1), Value::Int(2), Value::from("")])
     );
 }
 
@@ -312,24 +320,21 @@ b = bytes([102, 105, 114, 101])
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Bool(true),
             Value::Bool(true),
             Value::Bool(true),
             Value::Bool(true),
             Value::Bool(true),
-            Value::Str("payload=Bytes(00ff)".to_string()),
+            Value::from("payload=Bytes(00ff)"),
         ])
     );
 
-    let values = (0u8..40)
-        .map(|n| n.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let out = run_script(&format!("bytes([{values}])")).unwrap();
-    let prefix = (0u8..32).map(|n| format!("{n:02x}")).collect::<String>();
-    assert_eq!(out.inspect(), format!("Bytes({prefix}, 8 more bytes)"));
-    assert!(out.inspect().len() < 128);
+    let shown = (0..32).map(|n| format!("{n:02x}")).collect::<String>();
+    for (count, rest) in [(32, ""), (40, ", 8 more bytes")] {
+        let out = run_script(&format!("bytes(range(0, {count}))")).unwrap();
+        assert_eq!(out.inspect(), format!("Bytes({shown}{rest})"));
+    }
 
     for source in [
         "bytes()",
@@ -351,7 +356,7 @@ fn bytes_to_str_and_to_array_round_trip_and_reject_bad_utf8() {
     let out = run_script(r#"bytes([102, 105, 114, 101]).to_array()"#).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(102),
             Value::Int(105),
             Value::Int(114),
@@ -361,11 +366,11 @@ fn bytes_to_str_and_to_array_round_trip_and_reject_bad_utf8() {
     // 空 Bytes も往復する。
     assert_eq!(
         run_script(r#"bytes([]).to_str()"#).unwrap(),
-        Value::Str(String::new())
+        Value::from(String::new())
     );
     assert_eq!(
         run_script(r#"bytes("").to_array()"#).unwrap(),
-        Value::Array(vec![])
+        Value::from(vec![])
     );
     // マルチバイト UTF-8。
     assert_eq!(
@@ -409,30 +414,18 @@ set("files/c", {data: bytes([0, 255, 1])})
 "#,
     )
     .unwrap();
-    let expected = Value::Array(vec![
-        Value::Map(
-            [
-                ("data".to_string(), Value::Bytes(vec![0, 255])),
-                (
-                    "parts".to_string(),
-                    Value::Array(vec![Value::Bytes(b"hi".to_vec()), Value::Bytes(vec![128])]),
-                ),
-                (
-                    "meta".to_string(),
-                    Value::Map([("checksum".to_string(), Value::Bytes(vec![1, 2]))].into()),
-                ),
-            ]
-            .into(),
-        ),
-        Value::Array(vec![Value::Str("files/a".to_string())]),
-        Value::Array(vec![
-            Value::Str("files/b".to_string()),
-            Value::Str("files/c".to_string()),
-        ]),
-        Value::Array(vec![
-            Value::Str("files/a".to_string()),
-            Value::Str("files/c".to_string()),
-            Value::Str("files/b".to_string()),
+    let expected = Value::from(vec![
+        map! {
+            "data" => Value::Bytes(vec![0, 255].into()),
+            "parts" => Value::from(vec![Value::Bytes(b"hi".to_vec().into()), Value::Bytes(vec![128].into())]),
+            "meta" => map! {"checksum" => Value::Bytes(vec![1, 2].into())},
+        },
+        Value::from(vec![Value::from("files/a")]),
+        Value::from(vec![Value::from("files/b"), Value::from("files/c")]),
+        Value::from(vec![
+            Value::from("files/a"),
+            Value::from("files/c"),
+            Value::from("files/b"),
         ]),
     ]);
     assert_eq!(out, expected);
@@ -585,7 +578,7 @@ result = base()[index()]
     let out = run_in(&mut runtime, source).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(20), Value::Str("base,index".to_string())])
+        Value::from(vec![Value::Int(20), Value::from("base,index")])
     );
 }
 
@@ -648,7 +641,7 @@ transaction {
 [get("users/scope_batch")["n"], get("users/scope_tx")["n"]]"#,
     )
     .unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(8), Value::Int(15)]));
+    assert_eq!(out, Value::from(vec![Value::Int(8), Value::Int(15)]));
 
     let err = run_in(&mut runtime, "local").unwrap_err();
     assert!(
@@ -881,7 +874,7 @@ fn order_by_existence_filter_and_max_query_results_boundary_table() {
             RuntimeLimits::default().with_max_query_results(budget),
         )
         .unwrap();
-        assert_eq!(out, Value::Array(vec![]), "limit(0) budget={budget}");
+        assert_eq!(out, Value::from(vec![]), "limit(0) budget={budget}");
     }
 
     for budget in [5_usize, 6] {
@@ -890,7 +883,7 @@ fn order_by_existence_filter_and_max_query_results_boundary_table() {
             RuntimeLimits::default().with_max_query_results(budget),
         )
         .unwrap();
-        assert_eq!(out, Value::Array(vec![]), "get budget={budget}");
+        assert_eq!(out, Value::from(vec![]), "get budget={budget}");
         let out = run_script_with_limits(
             &count_script,
             RuntimeLimits::default().with_max_query_results(budget),
@@ -905,7 +898,7 @@ fn order_by_existence_filter_and_max_query_results_boundary_table() {
             RuntimeLimits::default().with_max_query_results(budget),
         )
         .unwrap();
-        assert_eq!(out, Value::Array(vec![]), "offset budget={budget}");
+        assert_eq!(out, Value::from(vec![]), "offset budget={budget}");
     }
 }
 
@@ -921,7 +914,7 @@ fn limit_zero_is_an_empty_page_and_is_not_a_budget_violation() {
         let out =
             run_script_with_limits(script, RuntimeLimits::default().with_max_query_results(max))
                 .unwrap();
-        assert_eq!(out, Value::Array(vec![]), "max_query_results = {max}");
+        assert_eq!(out, Value::from(vec![]), "max_query_results = {max}");
     }
 
     // `count()` ignores `limit`, so a zero limit does not exempt the count
@@ -996,16 +989,15 @@ fn query_limit_is_deterministic_by_path() {
     let Value::Map(row) = &rows[0] else {
         panic!("expected map row");
     };
-    assert_eq!(
-        row.get("__name__"),
-        Some(&Value::Str("users/qa".to_string()))
-    );
+    assert_eq!(row.get("__name__"), Some(&Value::from("users/qa")));
 }
 
 #[test]
 fn supports_ruby_style_string_interpolation() {
     let out = run_script("name = \"fire\"\n\"hello #{name} #{1 + 2}\"").unwrap();
-    assert_eq!(out, Value::Str("hello fire 3".to_string()));
+    assert_eq!(out, Value::from("hello fire 3"));
+    let out = run_script(r##""a#{1}b#{2}#{3}c""##).unwrap();
+    assert_eq!(out, Value::from("a1b23c"));
 }
 
 #[test]
@@ -1019,7 +1011,7 @@ fn methods_return_immutable_copies() {
     let out =
         run_script("t1 = timestamp(100)\nt2 = t1.add_seconds(10)\n[t1.to_unix(), t2.to_unix()]")
             .unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(100), Value::Int(110)]));
+    assert_eq!(out, Value::from(vec![Value::Int(100), Value::Int(110)]));
 }
 
 #[test]
@@ -1043,43 +1035,20 @@ fn batch_with_failing_update_persists_nothing() {
 }
 
 #[test]
-fn nested_batch_is_rejected() {
-    let err = run_script("batch { batch { set(\"users/n\", {x: 1}) } }").unwrap_err();
-    assert_eq!(
-        format!("{err}"),
-        "1:9: nested batch is not allowed",
-        "{err}"
-    );
-}
-
-#[test]
-fn nested_transaction_is_rejected() {
-    let err = run_script("transaction { transaction { set(\"users/n\", {x: 1}) } }").unwrap_err();
-    assert_eq!(
-        format!("{err}"),
-        "1:15: nested transaction is not allowed",
-        "{err}"
-    );
-}
-
-#[test]
-fn batch_inside_transaction_is_rejected() {
-    let err = run_script("transaction { batch { set(\"users/n\", {x: 1}) } }").unwrap_err();
-    assert_eq!(
-        format!("{err}"),
-        "1:15: nested batch is not allowed",
-        "{err}"
-    );
-}
-
-#[test]
-fn transaction_inside_batch_is_rejected() {
-    let err = run_script("batch { transaction { set(\"users/n\", {x: 1}) } }").unwrap_err();
-    assert_eq!(
-        format!("{err}"),
-        "1:9: nested transaction is not allowed",
-        "{err}"
-    );
+fn a_block_cannot_open_another_one() {
+    for outer in ["batch", "transaction"] {
+        for inner in ["batch", "transaction"] {
+            let mut runtime = Runtime::new(InMemoryFirestore::default());
+            let script = format!("{outer} {{ {inner} {{ set(\"users/n\", {{x: 1}}) }} }}");
+            let column = outer.len() + 4;
+            assert_eq!(
+                run_in(&mut runtime, &script).unwrap_err().to_string(),
+                format!("1:{column}: nested {inner} is not allowed")
+            );
+            // The backend is ready for the next one.
+            run_in(&mut runtime, "transaction { }").unwrap();
+        }
+    }
 }
 
 #[test]
@@ -1154,6 +1123,68 @@ fn query_get_is_rejected_inside_batch_and_transaction() {
 }
 
 #[test]
+fn a_block_refuses_every_storage_call_and_query() {
+    for block in ["batch", "transaction"] {
+        for call in [
+            "storage_upload(\"a\", bytes(\"b\"))",
+            "storage_download(\"a\")",
+            "storage_metadata(\"a\")",
+            "storage_delete(\"a\")",
+            "Storage.upload(\"a\", bytes(\"b\"))",
+            "Storage.download(\"a\")",
+            "Storage.metadata(\"a\")",
+            "Storage.delete(\"a\")",
+        ] {
+            let err = run_script(&format!("{block} {{ {call} }}")).unwrap_err();
+            let refusal = format!("storage APIs are not allowed inside {block}");
+            assert!(err.to_string().ends_with(&refusal), "{call}: {err}");
+        }
+        for query in [
+            "col(\"c\")",
+            "col_group(\"c\")",
+            "Firestore.col(\"c\")",
+            "col(\"c\").where(\"n\", \"==\", 1)",
+        ] {
+            for run in ["get", "count"] {
+                let err = run_script(&format!("{block} {{ {query}.{run}() }}")).unwrap_err();
+                let refusal = format!("queries are not allowed inside {block}");
+                assert!(
+                    err.to_string().ends_with(&refusal),
+                    "{query}.{run}(): {err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_transaction_reads_only_while_no_write_is_staged() {
+    for (body, allowed) in [
+        ("get(\"c/d\")\nget(\"c/d\")\nset(\"c/d\", {})", true),
+        ("set(\"c/d\", {})\nget(\"c/d\")", false),
+        ("set(\"c/d\", {})\nFirestore.get(\"c/d\")", false),
+        ("get(write())", false),
+        ("Firestore.get(write())", false),
+        (
+            "try { write()\n raise(\"x\") } rescue |e| { nil }\nget(\"c/d\")",
+            true,
+        ),
+    ] {
+        let result = run_script(&format!(
+            "fn write() {{ set(\"c/d\", {{}})\n\"c/d\" }}\ntransaction {{ {body} }}"
+        ));
+        match result {
+            Ok(_) => assert!(allowed, "{body}"),
+            Err(err) => {
+                assert!(!allowed, "{body}: {err}");
+                let refusal = "get is not allowed after the first write in a transaction";
+                assert!(err.to_string().ends_with(refusal), "{body}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
 fn update_missing_document_fails_in_memory() {
     let err = run_script("update(\"users/nope\", {x: 1})").unwrap_err();
     assert!(format!("{err}").contains("document not found"));
@@ -1177,7 +1208,7 @@ fn where_rejects_unsupported_operator() {
 #[test]
 fn escaped_interpolation_stays_literal() {
     let out = run_script("\"a \\#{1} b\"").unwrap();
-    assert_eq!(out, Value::Str("a #{1} b".to_string()));
+    assert_eq!(out, Value::from("a #{1} b"));
 }
 
 #[test]
@@ -1191,8 +1222,14 @@ fn interpolation_in_map_key_is_rejected() {
 
 #[test]
 fn unterminated_interpolation_fails_at_lex_time() {
-    let err = flare::lexer::lex("\"#{1 + 2\"").unwrap_err();
-    assert!(format!("{err}").contains("unterminated"), "{err}");
+    for (source, error) in [
+        ("\"ab#{1 + 2", "1:4: unterminated string interpolation"),
+        // The quote starts another string.
+        ("\"ab#{1 + 2\"", "1:11: unterminated string literal"),
+    ] {
+        let err = flare::lexer::lex(source).unwrap_err();
+        assert_eq!(err.to_string(), error);
+    }
 }
 
 #[test]
@@ -1201,16 +1238,13 @@ fn supports_map_and_array_index_access() {
         "m = {name: \"alice\", nested: {a: [1, 2]}}\n[m[\"name\"], m[\"nested\"][\"a\"][1]]",
     )
     .unwrap();
-    assert_eq!(
-        out,
-        Value::Array(vec![Value::Str("alice".to_string()), Value::Int(2)])
-    );
+    assert_eq!(out, Value::from(vec![Value::from("alice"), Value::Int(2)]));
 }
 
 #[test]
 fn map_dot_access_returns_key_value() {
     let out = run_script("m = {name: \"alice\"}\nm.name").unwrap();
-    assert_eq!(out, Value::Str("alice".to_string()));
+    assert_eq!(out, Value::from("alice"));
 }
 
 #[test]
@@ -1220,7 +1254,40 @@ fn missing_keys_and_out_of_range_indices_return_nil() {
             .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Nil, Value::Nil, Value::Nil, Value::Nil])
+        Value::from(vec![Value::Nil, Value::Nil, Value::Nil, Value::Nil])
+    );
+}
+
+#[test]
+fn strings_are_indexed_by_character() {
+    // The second text is not ASCII, and its accent is a character of its own.
+    for (text, chars) in [
+        ("abcd", ["a", "b", "c", "d"]),
+        ("日e\u{301}🎉", ["日", "e", "\u{301}", "🎉"]),
+    ] {
+        let script = format!(
+            r#"s = "{text}"
+[range(0, 4).map {{ |i| s[i] }}, s[4], s[0 - 1], s.len(), len(s), s.slice(1, 2), s.slice(3, 9), s.slice(4, 1)]"#
+        );
+        assert_eq!(
+            run_script(&script).unwrap(),
+            Value::from(vec![
+                Value::from(chars.map(Value::from).to_vec()),
+                Value::Nil,
+                Value::Nil,
+                Value::Int(4),
+                Value::Int(4),
+                Value::from(chars[1..3].concat()),
+                Value::from(chars[3]),
+                Value::from(""),
+            ]),
+            "{text}"
+        );
+    }
+    let out = run_script(r#"["".len(), ""[0], "".slice(0, 1)]"#).unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![Value::Int(0), Value::Nil, Value::from("")])
     );
 }
 
@@ -1231,7 +1298,7 @@ fn array_index_conversion_is_checked_at_integer_boundaries() {
         "a = [\"zero\", \"one\"]\n[a[{max_i64}], a[4294967297]]"
     ))
     .unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Nil, Value::Nil]));
+    assert_eq!(out, Value::from(vec![Value::Nil, Value::Nil]));
 
     // `usize::MAX + 1` only fits in an i64 on targets narrower than 64 bits,
     // so this case is compiled out on the 64-bit CI runner rather than
@@ -1242,6 +1309,51 @@ fn array_index_conversion_is_checked_at_integer_boundaries() {
         let index = i64::try_from(first_unrepresentable).expect("fits in i64 below 64 bits");
         let out = run_script(&format!("[\"zero\", \"one\"][{index}]")).unwrap();
         assert_eq!(out, Value::Nil);
+    }
+}
+
+/// #568: every read of a variable used to copy the whole value, so a loop over
+/// a large one took quadratic time.
+#[test]
+fn a_value_is_never_copied_on_its_way_through_a_script() {
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    rt.set_repl_mode(true);
+    rt.run(
+        r#"
+fn same(x) { x }
+fn first_of(x, y = nil) { x }
+array = [1, 2, 3]
+map = {k: 1}
+text = "text"
+data = bytes("data")
+"#,
+    )
+    .unwrap();
+    let mut address = |script: &str| match rt.run(script).unwrap() {
+        Value::Array(items) => items.as_ptr() as usize,
+        Value::Map(map) => &map["k"] as *const Value as usize,
+        Value::Str(text) => text.as_ptr() as usize,
+        Value::Bytes(data) => data.as_ptr() as usize,
+        other => panic!("{script}: {other:?}"),
+    };
+    for name in ["array", "map", "text", "data"] {
+        let original = address(name);
+        for script in [
+            format!("copy_of_{name} = {name}"),
+            format!("copy_of_{name}"),
+            format!("same({name})"),
+            format!("first_of({name})"),
+            format!("first_of(y: 1, x: {name})"),
+            format!("[{name}][0]"),
+            format!("[{name}].last()"),
+            format!("{{a: {name}}}.a"),
+            format!("[{name}].map {{ |x| x }}[0]"),
+            format!("[{name}].filter {{ |x| x == {name} }}[0]"),
+            format!("nil || {name}"),
+            format!("if true {{ {name} }}"),
+        ] {
+            assert_eq!(address(&script), original, "{script}");
+        }
     }
 }
 
@@ -1272,7 +1384,7 @@ fn query_rows_support_index_access_including_dunder_name() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Str("users/ix1".to_string()), Value::Int(2),])
+        Value::from(vec![Value::from("users/ix1"), Value::Int(2),])
     );
 }
 
@@ -1290,7 +1402,7 @@ set("users/name2", {n: 2})
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(1), Value::Int(1), Value::Int(2)])
+        Value::from(vec![Value::Int(1), Value::Int(1), Value::Int(2)])
     );
 }
 
@@ -1322,6 +1434,10 @@ fn method_calls_in_conditions_do_not_consume_control_flow_braces() {
 fn block_calls_still_work_outside_conditions() {
     let out = run_script("batch { set(\"users/bb\", {n: 1}) }\nget(\"users/bb\")[\"n\"]").unwrap();
     assert_eq!(out, Value::Int(1));
+    for before in ["if true { 1 }", "while false { 1 }"] {
+        let out = run_script(&format!("{before}\n[1].each {{ |x| x }}")).unwrap();
+        assert_eq!(out, Value::Nil, "{before}");
+    }
 }
 
 #[test]
@@ -1330,10 +1446,7 @@ fn each_iterates_query_rows_and_updates_each_document() {
         "set(\"users/it1\", {n: 1, seen: false})\nset(\"users/it2\", {n: 2, seen: false})\nrows = col(\"users\").get()\nrows.each { |row| update(row[\"__name__\"], {seen: true}) }\n[get(\"users/it1\")[\"seen\"], get(\"users/it2\")[\"seen\"]]",
     )
     .unwrap();
-    assert_eq!(
-        out,
-        Value::Array(vec![Value::Bool(true), Value::Bool(true)])
-    );
+    assert_eq!(out, Value::from(vec![Value::Bool(true), Value::Bool(true)]));
 }
 
 #[test]
@@ -1341,7 +1454,7 @@ fn each_returns_nil_and_map_returns_transformed_array() {
     let out = run_script("[1, 2, 3].map { |x| x * 2 }").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(2), Value::Int(4), Value::Int(6)])
+        Value::from(vec![Value::Int(2), Value::Int(4), Value::Int(6)])
     );
     let out = run_script("a = [1]\na.each { |x| x }").unwrap();
     assert_eq!(out, Value::Nil);
@@ -1374,7 +1487,7 @@ fn return_inside_a_block_stops_later_statements() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![map! {"n" => Value::Int(1)}, Value::Nil])
+        Value::from(vec![map! {"n" => Value::Int(1)}, Value::Nil])
     );
 }
 
@@ -1390,7 +1503,7 @@ fn staged_blocks_commit_writes_and_then_propagate_return() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(5), map! {"n" => Value::Int(1)}])
+        Value::from(vec![Value::Int(5), map! {"n" => Value::Int(1)}])
     );
 
     let out = run_script(
@@ -1400,7 +1513,7 @@ fn staged_blocks_commit_writes_and_then_propagate_return() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(5), map! {"n" => Value::Int(1)}])
+        Value::from(vec![Value::Int(5), map! {"n" => Value::Int(1)}])
     );
 }
 
@@ -1425,7 +1538,7 @@ fn map_extracts_fields_from_query_rows() {
         "set(\"users/mp1\", {n: 1})\nset(\"users/mp2\", {n: 2})\ncol(\"users\").get().map { |row| row[\"n\"] }",
     )
     .unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(2)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1), Value::Int(2)]));
 }
 
 #[test]
@@ -1433,7 +1546,7 @@ fn len_supports_array_map_and_string() {
     let out = run_script("[len([1, 2, 3]), len({a: 1, b: 2}), len(\"hello\"), [1].len()]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(3),
             Value::Int(2),
             Value::Int(5),
@@ -1485,7 +1598,7 @@ fn each_and_map_require_block() {
 #[test]
 fn block_params_shadow_outer_variables_like_function_params() {
     let out = run_script("x = 1\n[2].map { |x| x * 10 }").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(20)]));
+    assert_eq!(out, Value::from(vec![Value::Int(20)]));
     let out = run_script("[1, 2].each { || 0 }").unwrap_err();
     assert!(
         format!("{out}").contains("block expects 0 argument(s), got 1"),
@@ -1498,7 +1611,7 @@ fn block_params_may_start_on_the_next_line() {
     let out = run_script("[1, 2, 3].map {\n|x| x * 2\n}").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(2), Value::Int(4), Value::Int(6)])
+        Value::from(vec![Value::Int(2), Value::Int(4), Value::Int(6)])
     );
     let out = run_script("[1].each {\n  |n|\n  n\n}").unwrap();
     assert_eq!(out, Value::Nil);
@@ -1553,7 +1666,7 @@ fn builtin_call_contracts_reject_excess_arguments_and_keywords() {
         ("timestamp(1).add_seconds()", "missing positional arguments"),
         (
             "set(\"users/1\")",
-            "expects at least 2 positional arguments",
+            "missing positional arguments: expected at least 2, got 1",
         ),
         ("get(\"users/1\", 99)", "too many positional arguments"),
         ("now(1)", "too many positional arguments"),
@@ -1662,6 +1775,10 @@ fn user_and_unknown_call_contracts_validate_before_evaluation() {
             "fn f(x) { x }\nf(replacement(), 2)",
             "too many positional args",
         ),
+        (
+            "fn f(name) { name }\nf(nmae: replacement())",
+            "unknown keyword arguments: nmae",
+        ),
         ("missing(replacement())", "undefined function: missing"),
         (
             "fn f(x) { x }\nf(1) { set(\"users/user-block-effect\", {written: true}) }",
@@ -1717,16 +1834,26 @@ fn unknown_method_is_reported_before_block_or_kwarg_error() {
         ("col(\"a\").each { |x| x }", "unknown query method: each"),
         ("[1].nope { |x| x }", "unknown array method: nope"),
         ("{a: 1}.each(foo: 1)", "unknown map method: each"),
+        ("timestamp(1).nope()", "unknown timestamp method: nope"),
+        ("bytes([1]).nope()", "unknown bytes method: nope"),
+        (
+            "auth_sign_up(\"a@example.com\", \"secret1\").nope()",
+            "unknown auth session method: nope",
+        ),
+        // 既知のメソッドは、受け手の種類とメソッドの名前で示す。
+        ("[1].len() { }", "array method len does not take a block"),
+        (
+            "col(\"a\").where()",
+            "query method where is missing positional arguments",
+        ),
+        (
+            "col(\"a\").doc()",
+            "collection method doc is missing positional arguments",
+        ),
     ] {
         let err = run_script(source).unwrap_err();
         assert!(format!("{err}").contains(expected), "{source}: {err}");
     }
-    // 既知のメソッドがブロックを拒否する場合は、従来のメッセージを保つ。
-    let err = run_script("[1].len() { }").unwrap_err();
-    assert!(
-        format!("{err}").contains("array method len does not take a block"),
-        "{err}"
-    );
 }
 
 #[test]
@@ -1734,10 +1861,10 @@ fn array_builtin_keeps_variable_arity() {
     let out = run_script("[array(), array(1, 2, 3), array(4)]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Array(vec![]),
-            Value::Array(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
-            Value::Array(vec![Value::Int(4)]),
+        Value::from(vec![
+            Value::from(vec![]),
+            Value::from(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
+            Value::from(vec![Value::Int(4)]),
         ])
     );
 }
@@ -1756,13 +1883,13 @@ fn multiline_array_literal_and_args_parse() {
     let out =
         run_script("fn add(a, b) {\n  return a + b\n}\n[\n  1,\n  add(\n    2,\n    3,\n  ),\n]")
             .unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(5)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1), Value::Int(5)]));
 }
 
 #[test]
 fn trailing_commas_are_allowed_in_literals_and_args() {
     let out = run_script("m = {a: 1,}\na = [1, 2,]\n[m[\"a\"], a[1]]").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(2)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1), Value::Int(2)]));
     let out = run_script("fn f(a, b,) { a + b }\nf(1, 2,)").unwrap();
     assert_eq!(out, Value::Int(3));
 }
@@ -1773,20 +1900,22 @@ fn multiline_nested_literals_parse() {
         "rows = [\n  {\n    name: \"a\",\n    tags: [\"x\", \"y\"],\n  },\n]\nrows[0][\"tags\"][1]",
     )
     .unwrap();
-    assert_eq!(out, Value::Str("y".to_string()));
+    assert_eq!(out, Value::from("y"));
 }
 
 #[test]
 fn newlines_still_separate_statements_outside_brackets() {
     let out = run_script("a = 1\nb = a + 1\nb").unwrap();
     assert_eq!(out, Value::Int(2));
+    let err = run_script("a =\n1").unwrap_err();
+    assert_eq!(err.to_string(), "1:4: unexpected token: newline");
 }
 
 #[test]
 fn newlines_inside_contained_expressions_are_ignored() {
     // delimiter の内側なら式の途中の改行も無視される。
     let out = run_script("[\n1 +\n2\n]").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(3)]));
+    assert_eq!(out, Value::from(vec![Value::Int(3)]));
     let out = run_script("{a: 1 +\n2}[\"a\"]").unwrap();
     assert_eq!(out, Value::Int(3));
     let out = run_script("fn add(a, b) { a + b }\nadd(1 +\n0, 2)").unwrap();
@@ -1797,10 +1926,12 @@ fn newlines_inside_contained_expressions_are_ignored() {
     assert_eq!(out, Value::Int(2));
     let out = run_script("(1 +\n -2)").unwrap();
     assert_eq!(out, Value::Int(-1));
+    let out = run_script("(-\n2)").unwrap();
+    assert_eq!(out, Value::Int(-2));
     let out = run_script("[1 +\n -0]").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1)]));
     let out = run_script("[\n !false]").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Bool(true)]));
+    assert_eq!(out, Value::from(vec![Value::Bool(true)]));
 }
 
 #[test]
@@ -1818,7 +1949,7 @@ fn nested_call_does_not_leak_callee_locals() {
 #[test]
 fn function_local_may_collide_with_caller_local() {
     let out = run_script("fn f() { x = 9\n  x }\nfn g() { x = 1\n  [f(), x] }\ng()").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(9), Value::Int(1)]));
+    assert_eq!(out, Value::from(vec![Value::Int(9), Value::Int(1)]));
 }
 
 #[test]
@@ -1849,21 +1980,21 @@ fn newlines_before_operators_and_postfix_inside_delimiters_parse() {
     let out = run_script("[1\n+ 2, 1\n< 2, true\n&& false]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(3), Value::Bool(true), Value::Bool(false)])
+        Value::from(vec![Value::Int(3), Value::Bool(true), Value::Bool(false)])
     );
 
     let out = run_script("fn add(a, b) { a + b }\nadd(1\n+ 2, 4)").unwrap();
     assert_eq!(out, Value::Int(7));
 
     let out = run_script("m = {value: {items: [10, 20]}}\n[m\n.value\n.items\n[1]]").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(20)]));
+    assert_eq!(out, Value::from(vec![Value::Int(20)]));
 
     let out = run_script("m = {value: 1}\n[m.\nvalue]").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1)]));
 
     // ネストしたメソッドチェーンも同じ式として読む。
     let out = run_script("[\n  timestamp(100)\n  .add_seconds(1)\n  .to_unix()\n]").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(101)]));
+    assert_eq!(out, Value::from(vec![Value::Int(101)]));
 
     // An outer delimiter must not change the statement semantics inside a
     // brace block: the newline before `[` starts a new statement instead of
@@ -1872,9 +2003,9 @@ fn newlines_before_operators_and_postfix_inside_delimiters_parse() {
     let out = run_script("[[10, 20].map { |x| x\n[0] }]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Array(vec![
-            Value::Array(vec![Value::Int(0)]),
-            Value::Array(vec![Value::Int(0)]),
+        Value::from(vec![Value::from(vec![
+            Value::from(vec![Value::Int(0)]),
+            Value::from(vec![Value::Int(0)]),
         ])])
     );
 
@@ -1882,7 +2013,7 @@ fn newlines_before_operators_and_postfix_inside_delimiters_parse() {
     let out = run_script("[[1].map { |x| [\n  x,\n  x + 1\n] }]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Array(vec![Value::Array(vec![
+        Value::from(vec![Value::from(vec![Value::from(vec![
             Value::Int(1),
             Value::Int(2)
         ])])])
@@ -1933,17 +2064,17 @@ fn newlines_before_else_and_after_try_inside_delimiters_are_ignored() {
     // ones that sit between an if-expression's then-block and `else`, and
     // between `try` and its body `{`.
     let out = run_script("x = [if true { 1 }\nelse { 2 }]\nx").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1)]));
 
     let out = run_script("x = [try\n{ 1 } rescue { 2 }]\nx").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1)]));
 
     // A newline after `else` (and before an `else if` body) is equally
     // transparent inside delimiters.
     let out = run_script("x = [if false { 1 } else\n{ 2 }]\nx").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(2)]));
+    assert_eq!(out, Value::from(vec![Value::Int(2)]));
     let out = run_script("x = [if false { 1 } else\nif true { 3 }]\nx").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(3)]));
+    assert_eq!(out, Value::from(vec![Value::Int(3)]));
 
     // Outside delimiters, a newline between `try` and its body `{` is still
     // a statement separator — only the explicit `}` / `else` / `rescue` and
@@ -1976,10 +2107,10 @@ fn else_and_rescue_may_follow_a_newline_outside_delimiters() {
 fn newlines_before_postfix_outside_delimiters_keep_statement_boundaries() {
     // `a` と配列リテラルは別の文。delimiter 外では `a[1]` に連結しない。
     let out = run_script("a = [10, 20]\na\n[1]").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1)]));
 
     let out = run_script("a = [10, 20]\na[1]\n[0]").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(0)]));
+    assert_eq!(out, Value::from(vec![Value::Int(0)]));
 }
 
 #[test]
@@ -2092,7 +2223,7 @@ fn trailing_binary_op_or_dot_continues_expression_across_newlines() {
     assert_eq!(run_script("x = 5\n(1)").unwrap(), Value::Int(1));
     assert_eq!(
         run_script("a = [10, 20]\na\n[0]").unwrap(),
-        Value::Array(vec![Value::Int(0)])
+        Value::from(vec![Value::Int(0)])
     );
     assert_eq!(run_script("a = 1\n- 2").unwrap(), Value::Int(-2));
 }
@@ -2225,7 +2356,7 @@ fn adjacent_statements_require_newline_or_semicolon() {
     // Continued expressions inside delimiters stay one expression.
     assert_eq!(
         run_script("[1\n+ 2]").unwrap(),
-        Value::Array(vec![Value::Int(3)])
+        Value::from(vec![Value::Int(3)])
     );
 
     // Parentheses-omitted call args remain one statement, not adjacent stmts.
@@ -2398,7 +2529,7 @@ fn ordinary_collection_ids_still_work() {
 [col("_meta").get().len(), col_group("_meta").get().len()]"#,
     )
     .unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(1)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1), Value::Int(1)]));
 }
 
 #[test]
@@ -2412,10 +2543,10 @@ fn legacy_datastore_numeric_ids_are_accepted() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(1),
             Value::DocRef(flare::value::DocRef {
-                path: "users/__id123__".to_string()
+                path: "users/__id123__".parse().unwrap()
             }),
         ])
     );
@@ -2458,7 +2589,7 @@ fn valid_subcollection_paths_still_work() {
         "set(\"teams/t1/members/m1\", {n: 1})\ncol(\"teams/t1/members\").get()[0][\"__name__\"]",
     )
     .unwrap();
-    assert_eq!(out, Value::Str("teams/t1/members/m1".to_string()));
+    assert_eq!(out, Value::from("teams/t1/members/m1"));
     let out = run_script("col(\"users\").doc(\"1\")").unwrap();
     assert!(matches!(out, Value::DocRef(_)));
 }
@@ -2473,7 +2604,7 @@ fn where_comparison_supports_str_timestamp_and_bool() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Int(1),
             Value::Int(1),
@@ -2533,7 +2664,7 @@ set("users/where_missing", {other: 1})"#;
         let expected = Value::Array(
             expected_names
                 .iter()
-                .map(|name| Value::Str((*name).to_string()))
+                .map(|name| Value::from(*name))
                 .collect(),
         );
         assert_eq!(out, expected, "op={op}, filter={filter}");
@@ -2545,7 +2676,7 @@ set("users/where_missing", {other: 1})"#;
         "{setup}\n[col(\"users\").where(\"v\", \"==\", nil).get().len(), col(\"users\").where(\"v\", \"!=\", nil).get().len()]"
     ))
     .unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(6)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1), Value::Int(6)]));
 
     let out = run_script(&format!(
         "{setup}\ncol(\"users\").where(\"v\", \">\", \"a\").count()"
@@ -2566,7 +2697,7 @@ fn update_supports_dotted_field_paths_like_firestore() {
         out,
         map! {
             "profile" => map! {
-                "name" => Value::Str("b".to_string()),
+                "name" => Value::from("b"),
                 "age" => Value::Int(2)
             },
             "n" => Value::Int(5)
@@ -2637,13 +2768,7 @@ fn dotted_update_supports_nested_array_union() {
         "set(\"users/fp5\", {profile: {tags: [\"a\"]}})\nupdate(\"users/fp5\", {\"profile.tags\": array_union([\"b\"])})\nget(\"users/fp5\")[\"profile\"][\"tags\"]",
     )
     .unwrap();
-    assert_eq!(
-        out,
-        Value::Array(vec![
-            Value::Str("a".to_string()),
-            Value::Str("b".to_string())
-        ])
-    );
+    assert_eq!(out, Value::from(vec![Value::from("a"), Value::from("b")]));
 }
 
 #[test]
@@ -2675,6 +2800,55 @@ fn update_field_paths_require_simple_field_grammar() {
 }
 
 #[test]
+fn a_wrong_key_is_an_error_of_the_write_that_has_it() {
+    use flare::{ErrorKind, FlareError, Span};
+
+    let no_name = "must match [A-Za-z_][A-Za-z0-9_]*)";
+    for (write, message) in [
+        (
+            r#"update("a/1", {"a-b": 1})"#,
+            format!("invalid field path: a-b (segment \"a-b\" {no_name}"),
+        ),
+        (
+            r#"set("a/1", {a: {"b-c": 1}}, merge: true)"#,
+            format!("invalid field path: a.b-c (segment \"b-c\" {no_name}"),
+        ),
+        (
+            r#"set("a/1", {"": 1})"#,
+            "The property.name is the empty string.".into(),
+        ),
+        (
+            r#"set("a/1", {a: delete_field()})"#,
+            "delete_field() cannot be used with set() without merge".into(),
+        ),
+        (
+            r#"update("a/1", {a: 1, "a.b": 2})"#,
+            "overlapping field paths: a and a.b".into(),
+        ),
+        (
+            r#"set("a/1", {a: {b: 1}, "a.b": 2}, merge: true)"#,
+            "merge set produced duplicate field path \"a.b\"".into(),
+        ),
+    ] {
+        for (script, span) in [
+            (write.to_string(), Span::new(1, 1)),
+            (format!("batch {{\n  {write}\n}}"), Span::new(2, 3)),
+            (format!("transaction {{\n  {write}\n}}"), Span::new(2, 3)),
+        ] {
+            let error = run_script(&script).unwrap_err();
+            let error = error.downcast_ref::<FlareError>().unwrap();
+            assert_eq!(error.message, message);
+            assert_eq!((error.kind, error.span), (ErrorKind::Runtime, Some(span)));
+        }
+        let rescued = format!(
+            r#"batch {{ set("a/2", {{n: 1}}); try {{ {write} }} rescue |e| {{ nil }} }}
+get("a/2")["n"]"#
+        );
+        assert_eq!(run_script(&rescued).unwrap(), Value::Int(1), "{write}");
+    }
+}
+
+#[test]
 fn dotted_update_and_merge_set_accept_twenty_segments() {
     // Firestore's field-path limit is 20 segments; the boundary itself must
     // keep working on both backends (#315).
@@ -2684,7 +2858,7 @@ fn dotted_update_and_merge_set_accept_twenty_segments() {
         "set(\"users/fp20a\", {{z: 0}})\nupdate(\"users/fp20a\", {{\"{path}\": 2}})\nset(\"users/fp20b\", {{z: 0}})\nset(\"users/fp20b\", {{\"{path}\": 3}}, merge: true)\n[get(\"users/fp20a\"){access}, get(\"users/fp20b\"){access}]"
     );
     let out = run_script(&script).unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(2), Value::Int(3)]));
+    assert_eq!(out, Value::from(vec![Value::Int(2), Value::Int(3)]));
 }
 
 #[test]
@@ -2754,12 +2928,12 @@ fn replacement_set_resolves_sentinels_against_literal_dotted_keys() {
     let out =
         run_script("set(\"users/gv2\", {\"a.b\": array_union([1])})\nget(\"users/gv2\")[\"a.b\"]")
             .unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1)]));
     let out = run_script(
         "set(\"users/gv3\", {\"x.y\": [\"a\"]})\nset(\"users/gv3\", {\"x.y\": array_remove([\"a\"])})\nget(\"users/gv3\")[\"x.y\"]",
     )
     .unwrap();
-    assert_eq!(out, Value::Array(vec![]));
+    assert_eq!(out, Value::from(vec![]));
 }
 
 #[test]
@@ -2805,13 +2979,13 @@ set("users/qfp2", {"a-b": 9, "a.b": 8, profile: {age: 1}})
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Str("users/qfp1".to_string()),
-            Value::Str("users/qfp1".to_string()),
-            Value::Str("users/qfp1".to_string()),
+        Value::from(vec![
+            Value::from("users/qfp1"),
+            Value::from("users/qfp1"),
+            Value::from("users/qfp1"),
             Value::Int(1),
             Value::Int(1),
-            Value::Str("users/qfp1".to_string()),
+            Value::from("users/qfp1"),
         ])
     );
 }
@@ -2843,7 +3017,7 @@ fn where_validates_nested_filter_string_sizes() {
         make_script("array_contains", &format!(r#"["{valid}"]"#)),
     ];
     for script in valid_cases {
-        assert_eq!(run_script(&script).unwrap(), Value::Array(vec![]));
+        assert_eq!(run_script(&script).unwrap(), Value::from(vec![]));
     }
 
     let invalid_cases = [
@@ -2907,7 +3081,7 @@ fn logical_operators_return_operand_with_short_circuit() {
     let out = run_script("[!true, !false, !nil, !0, !\"\", !!\"x\"]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Bool(false),
             Value::Bool(true),
             Value::Bool(true),
@@ -2920,7 +3094,7 @@ fn logical_operators_return_operand_with_short_circuit() {
         run_script("[1 && 2, nil && 2, false && 99, 1 || 2, nil || 2, false || nil]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Nil,
             Value::Bool(false),
@@ -2951,7 +3125,7 @@ fn unary_minus_negates_ints_with_highest_precedence() {
     let out = run_script("[-5, -(1 + 2), --5, - -5, 0 - 5]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(-5),
             Value::Int(-3),
             Value::Int(5),
@@ -2963,7 +3137,7 @@ fn unary_minus_negates_ints_with_highest_precedence() {
     let out = run_script("[-1 * 2, -(2 * 3), -2 * -3]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(-2), Value::Int(-6), Value::Int(6)])
+        Value::from(vec![Value::Int(-2), Value::Int(-6), Value::Int(6)])
     );
     let out = run_script("timestamp(-86400).to_unix()").unwrap();
     assert_eq!(out, Value::Int(-86400));
@@ -3094,14 +3268,14 @@ fn interpolation_handles_braces_inside_nested_strings() {
     // トークン単位で `#{...}` を切り出すため、中の文字列リテラル内の
     // `{` `}` に惑わされない(旧実装の文字単位カウントでは壊れたケース)。
     let out = run_script("\"#{\"}\" + \"}\"}\"").unwrap();
-    assert_eq!(out, Value::Str("}}".to_string()));
+    assert_eq!(out, Value::from("}}"));
     let out = run_script("\"#{{a: 1}[\"a\"]}\"").unwrap();
-    assert_eq!(out, Value::Str("1".to_string()));
+    assert_eq!(out, Value::from("1"));
     let out = run_script("\"#{\"a{b}c\"}\"").unwrap();
-    assert_eq!(out, Value::Str("a{b}c".to_string()));
+    assert_eq!(out, Value::from("a{b}c"));
     // 複数補間・式の組み合わせも従来どおり。
     let out = run_script("m = {k: \"v\"}\n\"#{m[\"k\"]}-#{1 + 2}\"").unwrap();
-    assert_eq!(out, Value::Str("v-3".to_string()));
+    assert_eq!(out, Value::from("v-3"));
 }
 
 #[test]
@@ -3127,7 +3301,7 @@ fn inspect_and_to_s_follow_ruby_style() {
     assert_eq!(out.inspect(), "\"\\#{1}\"");
     // 補間は to_s 形式。
     let out = run_script("\"v=#{[1, 2]}\"").unwrap();
-    assert_eq!(out, Value::Str("v=[1, 2]".to_string()));
+    assert_eq!(out, Value::from("v=[1, 2]"));
     // 参照型は path / id をエスケープ・クォートする。
     let out = run_script("doc(\"users/1\")").unwrap();
     assert_eq!(out.inspect(), "#<DocRef path=\"users/1\">");
@@ -3135,6 +3309,39 @@ fn inspect_and_to_s_follow_ruby_style() {
     assert_eq!(out.inspect(), "#<CollectionRef path=\"users\">");
     let out = run_script("col_group(\"items\")").unwrap();
     assert_eq!(out.inspect(), "#<CollectionGroupRef id=\"items\">");
+}
+
+#[test]
+fn inspect_shows_every_kind_of_value() {
+    for (source, shown) in [
+        ("nil", "nil"),
+        ("false", "false"),
+        ("[-7]", "[-7]"),
+        ("[]", "[]"),
+        ("{}", "{}"),
+        ("[[], {}, [1, nil]]", "[[], {}, [1, nil]]"),
+        (
+            r##"{"a\"\#{b}": "\\\r\t#"}"##,
+            r##"{"a\"\#{b}" => "\\\r\t#"}"##,
+        ),
+        ("bytes([0, 35]).to_str()", r##""\u{0000}#""##),
+        ("timestamp(5)", "Timestamp(5)"),
+        (r#"bytes("ab")"#, "Bytes(6162)"),
+        ("server_timestamp()", "ServerTimestamp"),
+        ("delete_field()", "DeleteField"),
+        ("increment(-1)", "Increment(-1)"),
+        ("array_union([])", "ArrayUnion([])"),
+        ("array_union([1, [2]])", "ArrayUnion([1, [2]])"),
+        ("array_remove([])", "ArrayRemove([])"),
+        (r#"array_remove(["x", {}])"#, r#"ArrayRemove(["x", {}])"#),
+        ("JSON", "JSON"),
+        (r#"col("users").limit(1)"#, "#<QueryRef>"),
+        ("fn f() { 1 }\nf", "<func>"),
+    ] {
+        assert_eq!(run_script(source).unwrap().inspect(), shown, "{source}");
+        let text = run_script(&format!("{source}.inspect()")).unwrap();
+        assert_eq!(text, Value::from(shown), "{source}");
+    }
 }
 
 #[test]
@@ -3182,7 +3389,7 @@ fn increment_adds_to_numeric_fields() {
     assert_eq!(out.inspect(), "{\"stats\" => {\"m\" => 4, \"n\" => 3}}");
     // 引数なしはエラー。非 Int やオーバーフローは Firestore と同様に上書き・飽和する。
     let err = run_script("increment()").unwrap_err();
-    assert!(format!("{err}").contains("expected int argument"), "{err}");
+    assert!(format!("{err}").contains("expected 1, got 0"), "{err}");
     let out = run_script(
         "set(\"users/ic3\", {name: \"a\"})\nupdate(\"users/ic3\", {name: increment(1)})\nget(\"users/ic3\")",
     )
@@ -3333,7 +3540,7 @@ get("users/depth_ok")"#
     .unwrap();
     assert_eq!(
         out,
-        Value::Map(BTreeMap::from([("v".to_string(), nested_map_value(20))]))
+        Value::from(BTreeMap::from([("v".to_string(), nested_map_value(20))]))
     );
 
     // issue #330 の再現ケース: 25 段。
@@ -3365,9 +3572,9 @@ fn firestore_dotted_update_keys_cannot_bypass_the_map_depth_limit() {
     // field paths (#405), so its boundary is lower under a dotted top-level
     // key: `p.q + 18 levels` reaches 20 segments total and is accepted.
     let at_limit = nested_map_literal(19);
-    let expected = Value::Map(BTreeMap::from([(
+    let expected = Value::from(BTreeMap::from([(
         "p".to_string(),
-        Value::Map(BTreeMap::from([("q".to_string(), nested_map_value(19))])),
+        Value::from(BTreeMap::from([("q".to_string(), nested_map_value(19))])),
     )]));
 
     let out = run_script(&format!(
@@ -3379,9 +3586,9 @@ get("users/dotted_update_ok")"#
     assert_eq!(out, expected);
 
     let merge_at_limit = nested_map_literal(18);
-    let merge_expected = Value::Map(BTreeMap::from([(
+    let merge_expected = Value::from(BTreeMap::from([(
         "p".to_string(),
-        Value::Map(BTreeMap::from([("q".to_string(), nested_map_value(18))])),
+        Value::from(BTreeMap::from([("q".to_string(), nested_map_value(18))])),
     )]));
     let out = run_script(&format!(
         r#"set("users/dotted_merge_ok", {{"p.q": {merge_at_limit}}}, merge: true)
@@ -3466,7 +3673,7 @@ fn firestore_rejects_query_field_paths_from_1500_bytes() {
         r#"col("users").where("{at_limit}", "==", 1).get()"#
     ))
     .unwrap();
-    assert_eq!(out, Value::Array(vec![]));
+    assert_eq!(out, Value::from(vec![]));
 
     // issue #330 の再現ケース: 1,501 バイト。1,500 バイトも同じ境界で拒否する。
     for over in ["x".repeat(1500), "x".repeat(1501)] {
@@ -3576,7 +3783,7 @@ set("users/lit_names", {"a-b": increment(1), "1start_digit": increment(2), "a`b"
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(1),
             Value::Int(2),
             Value::Int(3),
@@ -3603,7 +3810,7 @@ fn timestamp_comparison_diff_and_rfc3339() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Bool(true),
             Value::Bool(false),
             Value::Bool(true),
@@ -3615,7 +3822,7 @@ fn timestamp_comparison_diff_and_rfc3339() {
     // 差分: t2 - t1 は秒差の Int。
     let out =
         run_script("[timestamp(200) - timestamp(100), timestamp(100) - timestamp(200)]").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(100), Value::Int(-100)]));
+    assert_eq!(out, Value::from(vec![Value::Int(100), Value::Int(-100)]));
     // 異型との比較・減算は従来どおりエラー。
     let err = run_script("timestamp(1) > 2").unwrap_err();
     assert!(
@@ -3629,9 +3836,9 @@ fn timestamp_comparison_diff_and_rfc3339() {
     );
     // RFC3339 出力(UTC)。
     let out = run_script("timestamp(0).to_rfc3339()").unwrap();
-    assert_eq!(out, Value::Str("1970-01-01T00:00:00+00:00".to_string()));
+    assert_eq!(out, Value::from("1970-01-01T00:00:00+00:00"));
     let out = run_script("timestamp(\"2026-02-01T00:00:00+09:00\").to_rfc3339()").unwrap();
-    assert_eq!(out, Value::Str("2026-01-31T15:00:00+00:00".to_string()));
+    assert_eq!(out, Value::from("2026-01-31T15:00:00+00:00"));
     // RFC3339 の 4 桁年(0000..=9999)の範囲外はエラー。
     let err = run_script("timestamp(253402300800).to_rfc3339()").unwrap_err();
     assert!(format!("{err}").contains("timestamp out of range"), "{err}");
@@ -3710,7 +3917,7 @@ fn rfc3339_year_bounds_contract() {
         r#"[timestamp("1970-01-01T09:00:00+09:00").to_unix(), timestamp("1970-01-01T00:00:00Z").to_unix()]"#,
     )
     .unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(0), Value::Int(0)]));
+    assert_eq!(out, Value::from(vec![Value::Int(0), Value::Int(0)]));
 }
 
 #[test]
@@ -3718,7 +3925,7 @@ fn string_comparison_operators_support_utf8_lexicographical_order() {
     let out = run_script("[\"a\" < \"b\", \"b\" > \"a\", \"a\" <= \"a\", \"a\" >= \"a\", \"abc\" < \"abd\", \"abc\" < \"abcd\"]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Bool(true),
             Value::Bool(true),
             Value::Bool(true),
@@ -3730,7 +3937,7 @@ fn string_comparison_operators_support_utf8_lexicographical_order() {
     let out = run_script("[\"b\" < \"a\", \"a\" > \"b\", \"b\" <= \"a\", \"a\" >= \"b\"]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Bool(false),
             Value::Bool(false),
             Value::Bool(false),
@@ -3741,6 +3948,11 @@ fn string_comparison_operators_support_utf8_lexicographical_order() {
     let out = run_script("\"あ\" < \"い\"").unwrap();
     assert_eq!(out, Value::Bool(true));
     // Cross-type errors
+    let err = run_script("true < false").unwrap_err();
+    assert!(
+        format!("{err}").contains("unsupported operands for <: Bool and Bool"),
+        "{err}"
+    );
     let err = run_script("\"a\" < 1").unwrap_err();
     assert!(
         format!("{err}").contains("unsupported operands for <: Str and Int"),
@@ -3794,10 +4006,10 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Str("users/ob2".to_string()),
-            Value::Str("users/ob3".to_string()),
-            Value::Str("users/ob1".to_string()),
+        Value::from(vec![
+            Value::from("users/ob2"),
+            Value::from("users/ob3"),
+            Value::from("users/ob1"),
         ])
     );
     let out = run_script(&format!(
@@ -3806,10 +4018,10 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Str("users/ob1".to_string()),
-            Value::Str("users/ob2".to_string()),
-            Value::Str("users/ob3".to_string()),
+        Value::from(vec![
+            Value::from("users/ob1"),
+            Value::from("users/ob2"),
+            Value::from("users/ob3"),
         ])
     );
     // 複数 order_by は順に適用される(name の降順で ob3 が先)。
@@ -3819,10 +4031,10 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Str("users/ob3".to_string()),
-            Value::Str("users/ob2".to_string()),
-            Value::Str("users/ob1".to_string()),
+        Value::from(vec![
+            Value::from("users/ob3"),
+            Value::from("users/ob2"),
+            Value::from("users/ob1"),
         ])
     );
     // __name__ によるソートは全ドキュメントを対象にし、パス順で並ぶ。
@@ -3832,11 +4044,11 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Str("users/ob4".to_string()),
-            Value::Str("users/ob3".to_string()),
-            Value::Str("users/ob2".to_string()),
-            Value::Str("users/ob1".to_string()),
+        Value::from(vec![
+            Value::from("users/ob4"),
+            Value::from("users/ob3"),
+            Value::from("users/ob2"),
+            Value::from("users/ob1"),
         ])
     );
     // ドット区切りのネストしたフィールドパスでのソートと where
@@ -3847,16 +4059,13 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Str("nested/n2".to_string()),
-            Value::Str("nested/n1".to_string()),
-        ])
+        Value::from(vec![Value::from("nested/n2"), Value::from("nested/n1"),])
     );
     let out = run_script(&format!(
         "{setup_nested}\ncol(\"nested\").where(\"profile.age\", \">=\", 20).get().map {{ |r| r[\"__name__\"] }}"
     ))
     .unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Str("nested/n1".to_string())]));
+    assert_eq!(out, Value::from(vec![Value::from("nested/n1")]));
     // dir を省略するとデフォルトで "asc" になる。
     let out_default = run_script(&format!(
         "{setup}\ncol(\"users\").order_by(\"age\").get().map {{ |r| r[\"__name__\"] }}"
@@ -3864,10 +4073,10 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     .unwrap();
     assert_eq!(
         out_default,
-        Value::Array(vec![
-            Value::Str("users/ob2".to_string()),
-            Value::Str("users/ob3".to_string()),
-            Value::Str("users/ob1".to_string()),
+        Value::from(vec![
+            Value::from("users/ob2"),
+            Value::from("users/ob3"),
+            Value::from("users/ob1"),
         ])
     );
     // 不正な向きは呼び出し時にエラー。
@@ -3879,7 +4088,7 @@ fn order_by_sorts_and_excludes_docs_missing_the_field() {
     // 引数 0 個はエラー
     let err = run_script("col(\"users\").order_by()").unwrap_err();
     assert!(
-        format!("{err}").contains("expects at least 1 positional arguments, got 0"),
+        format!("{err}").contains("missing positional arguments: expected at least 1, got 0"),
         "{err}"
     );
 }
@@ -3900,7 +4109,7 @@ col("refs").order_by("r", "asc").get().map {{ |row| row["__name__"] }}"#
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("refs/r2".into()),
             Value::Str("refs/r3".into()),
             Value::Str("refs/r1".into()),
@@ -3913,7 +4122,7 @@ col("maps").order_by("m", "asc").get().map {{ |row| row["__name__"] }}"#
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("maps/m3".into()),
             Value::Str("maps/m2".into()),
             Value::Str("maps/m1".into()),
@@ -3932,7 +4141,7 @@ fn where_supports_not_equal_and_membership_operators() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(1), Value::Int(1), Value::Int(0)])
+        Value::from(vec![Value::Int(1), Value::Int(1), Value::Int(0)])
     );
     // `in` / `not-in`。not-in に nil を含む場合は常に 0 件。
     let out = run_script(&format!(
@@ -3941,7 +4150,7 @@ fn where_supports_not_equal_and_membership_operators() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Int(1),
             Value::Int(0),
@@ -3950,7 +4159,6 @@ fn where_supports_not_equal_and_membership_operators() {
             Value::Int(0),
         ])
     );
-    // 配列でなければ実行時エラー、11 要素以上もエラー。
     let setup_nil = "set(\"items/1\", {val: nil})\nset(\"items/2\", {val: 10})";
     let out = run_script(&format!(
         "{setup_nil}\n[col(\"items\").where(\"val\", \"not-in\", []).get().len(), col(\"items\").where(\"val\", \"!=\", nil).get().len(), col(\"items\").where(\"val\", \"not-in\", [nil]).get().len()]"
@@ -3958,7 +4166,7 @@ fn where_supports_not_equal_and_membership_operators() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(2), Value::Int(1), Value::Int(0)])
+        Value::from(vec![Value::Int(1), Value::Int(1), Value::Int(0)])
     );
     let err = run_script("col(\"users\").where(\"age\", \"in\", 5).get()").unwrap_err();
     assert!(
@@ -3970,15 +4178,24 @@ fn where_supports_not_equal_and_membership_operators() {
         format!("{err}").contains("not-in filter requires an array value"),
         "{err}"
     );
-    let many = (0..11)
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let err = run_script(&format!(
-        "col(\"users\").where(\"age\", \"in\", [{many}]).get()"
-    ))
-    .unwrap_err();
-    assert!(format!("{err}").contains("at most 10 elements"), "{err}");
+}
+
+#[test]
+fn membership_filters_limit_the_number_of_values() {
+    for (op, max) in [("in", 30), ("array_contains_any", 30), ("not-in", 10)] {
+        let query = |count: usize| {
+            let values = vec!["1"; count].join(", ");
+            run_script(&format!(
+                r#"col("a").where("n", "{op}", [{values}]).count()"#
+            ))
+        };
+        query(max).unwrap();
+        let error = query(max + 1).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("{op} filters support at most {max} elements")),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -3992,7 +4209,7 @@ fn where_supports_array_contains_operators() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Int(0),
             Value::Int(2),
@@ -4020,7 +4237,7 @@ q = col("a").order_by("n")
 [q.get().len(), q.count()]"#,
     ))
     .unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(1)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1), Value::Int(1)]));
 }
 
 #[test]
@@ -4046,57 +4263,12 @@ set("users/m", {v: 2, tags: ["x"], active: true})"#;
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(2),
             Value::Int(2),
             Value::Int(1),
             Value::Int(1),
             Value::Int(2),
-        ])
-    );
-}
-
-#[test]
-fn membership_null_and_empty_array_queries_match_emulator_matrix() {
-    // Keep this matrix in lockstep with
-    // `emulator_membership_null_and_empty_array_queries_match_in_memory`.
-    let script = r#"set("items/n1", {v: 1, tags: [1, nil]})
-set("items/n2", {v: nil, tags: [nil]})
-set("items/n3", {v: "1", tags: []})
-set("items/n4", {tags: [2]})
-set("items/n5", {v: 2, tags: [1, 2]})
-[
-  col("items").where("v", "!=", nil).get().len(),
-  col("items").where("v", "!=", 1).get().len(),
-  col("items").where("v", "not-in", [1]).get().len(),
-  col("items").where("v", "in", [nil]).get().len(),
-  col("items").where("v", "not-in", []).get().len(),
-  col("items").where("v", "not-in", [1, nil]).get().len(),
-  col("items").where("tags", "array_contains", nil).get().len(),
-  col("items").where("tags", "array_contains_any", [nil]).get().len(),
-  col("items").where("tags", "array_contains_any", []).get().len(),
-  col("items").where("v", "in", []).get().len(),
-  col("items").where("v", "!=", 1).where("v", "!=", 2).get().len(),
-  col("items").where("v", "in", [1, 2]).where("v", "not-in", [2]).get().len(),
-  col("items").where("tags", "array_contains_any", [1]).where("tags", "array_contains_any", [2]).get().len(),
-]"#;
-    let out = run_script(script).unwrap();
-    assert_eq!(
-        out,
-        Value::Array(vec![
-            Value::Int(3),
-            Value::Int(3),
-            Value::Int(3),
-            Value::Int(1),
-            Value::Int(4),
-            Value::Int(0),
-            Value::Int(2),
-            Value::Int(2),
-            Value::Int(0),
-            Value::Int(0),
-            Value::Int(2),
-            Value::Int(1),
-            Value::Int(1),
         ])
     );
 }
@@ -4112,20 +4284,20 @@ fn offset_skips_after_sort_and_count_ignores_paging() {
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(3), Value::Int(4), Value::Int(5)])
+        Value::from(vec![Value::Int(3), Value::Int(4), Value::Int(5)])
     );
     let out = run_script(&format!(
         "{setup}\ncol(\"users\").order_by(\"ord\", \"asc\").offset(1).limit(2).get().map {{ |r| r[\"ord\"] }}"
     ))
     .unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(2), Value::Int(3)]));
+    assert_eq!(out, Value::from(vec![Value::Int(2), Value::Int(3)]));
     let out = run_script(&format!(
         "{setup}\n[col(\"users\").order_by(\"ord\", \"asc\").offset(99).get().len(), col(\"users\").where(\"ord\", \">=\", 2).limit(1).count(), col(\"users\").order_by(\"ord\", \"desc\").offset(1).count()]"
     ))
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(0), Value::Int(4), Value::Int(5)])
+        Value::from(vec![Value::Int(0), Value::Int(4), Value::Int(5)])
     );
     // count は batch/transaction 内で実行できない(get と同じ)。
     let err = run_script("batch { col(\"users\").count() }").unwrap_err();
@@ -4357,18 +4529,15 @@ fn documented_values_and_direct_transforms_remain_writable() {
         panic!("expected document map");
     };
     assert_eq!(fields.get("int"), Some(&Value::Int(1)));
-    assert_eq!(fields.get("str"), Some(&Value::Str("s".to_string())));
+    assert_eq!(fields.get("str"), Some(&Value::from("s")));
     assert_eq!(fields.get("bool"), Some(&Value::Bool(true)));
     assert_eq!(fields.get("nil"), Some(&Value::Nil));
     assert!(matches!(fields.get("ts"), Some(Value::Timestamp(_))));
     assert_eq!(
         fields.get("tags"),
-        Some(&Value::Array(vec![
-            Value::Str("a".to_string()),
-            Value::Str("b".to_string())
-        ]))
+        Some(&Value::from(vec![Value::from("a"), Value::from("b")]))
     );
-    assert_eq!(fields.get("items"), Some(&Value::Array(vec![])));
+    assert_eq!(fields.get("items"), Some(&Value::from(vec![])));
     assert!(!fields.contains_key("remove_me"));
     assert_eq!(fields.get("count"), Some(&Value::Int(12)));
     assert!(matches!(
@@ -4417,7 +4586,7 @@ fn array_extended_methods_work() {
     let out = run_script("[1, 2, 3, 4, 5].filter { |x| x > 2 }").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(3), Value::Int(4), Value::Int(5)])
+        Value::from(vec![Value::Int(3), Value::Int(4), Value::Int(5)])
     );
 
     // find
@@ -4430,18 +4599,18 @@ fn array_extended_methods_work() {
     let out = run_script("[[1, 2, 3].contains(2), [1, 2, 3].contains(99)]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Bool(true), Value::Bool(false)])
+        Value::from(vec![Value::Bool(true), Value::Bool(false)])
     );
 
     // join
     let out = run_script("[\"a\", \"b\", \"c\"].join(\",\")").unwrap();
-    assert_eq!(out, Value::Str("a,b,c".to_string()));
+    assert_eq!(out, Value::from("a,b,c"));
     let out = run_script("[\"a\", \"b\"].join()").unwrap();
-    assert_eq!(out, Value::Str("ab".to_string()));
+    assert_eq!(out, Value::from("ab"));
     let out = run_script("[1, 2, 3].join(\"-\")").unwrap();
-    assert_eq!(out, Value::Str("1-2-3".to_string()));
+    assert_eq!(out, Value::from("1-2-3"));
     let out = run_script("[].join(\",\")").unwrap();
-    assert_eq!(out, Value::Str("".to_string()));
+    assert_eq!(out, Value::from(""));
 
     // Early return from block in filter / find
     let out = run_script(
@@ -4498,37 +4667,30 @@ test_find_return()
 #[test]
 fn string_extended_methods_and_indexing_work() {
     // split
-    let out = run_script("\"a,b,c\".split(\",\")").unwrap();
-    assert_eq!(
-        out,
-        Value::Array(vec![
-            Value::Str("a".to_string()),
-            Value::Str("b".to_string()),
-            Value::Str("c".to_string()),
-        ])
-    );
-    let out = run_script("\"hello\".split(\"\")").unwrap();
-    assert_eq!(
-        out,
-        Value::Array(vec![
-            Value::Str("h".to_string()),
-            Value::Str("e".to_string()),
-            Value::Str("l".to_string()),
-            Value::Str("l".to_string()),
-            Value::Str("o".to_string()),
-        ])
-    );
+    for (script, expected) in [
+        (r#""a,b,c".split(",")"#, &["a", "b", "c"][..]),
+        (r#""a,,b,".split(",")"#, &["a", "", "b", ""]),
+        (r#""".split(",")"#, &[""]),
+        (
+            "\"\u{65e5}\u{672c}\".split(\"\")",
+            &["\u{65e5}", "\u{672c}"],
+        ),
+        (r#""".split("")"#, &[]),
+    ] {
+        let expected: Vec<Value> = expected.iter().copied().map(Value::from).collect();
+        assert_eq!(run_script(script).unwrap(), Value::from(expected));
+    }
 
     // starts_with & ends_with
     let out = run_script("[\"hello\".starts_with(\"he\"), \"hello\".starts_with(\"wo\")]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Bool(true), Value::Bool(false)])
+        Value::from(vec![Value::Bool(true), Value::Bool(false)])
     );
     let out = run_script("[\"hello\".ends_with(\"lo\"), \"hello\".ends_with(\"he\")]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Bool(true), Value::Bool(false)])
+        Value::from(vec![Value::Bool(true), Value::Bool(false)])
     );
 
     // contains
@@ -4536,12 +4698,12 @@ fn string_extended_methods_and_indexing_work() {
         run_script("[\"hello world\".contains(\"world\"), \"hello\".contains(\"abc\")]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Bool(true), Value::Bool(false)])
+        Value::from(vec![Value::Bool(true), Value::Bool(false)])
     );
 
     // trim
     let out = run_script("\"  hello world  \\n\".trim()").unwrap();
-    assert_eq!(out, Value::Str("hello world".to_string()));
+    assert_eq!(out, Value::from("hello world"));
 
     // len
     let out = run_script("\"hello\".len()").unwrap();
@@ -4553,16 +4715,16 @@ fn string_extended_methods_and_indexing_work() {
     let out = run_script("s = \"hello\"\n[s[0], s[1], s[4], s[5], s[-1]]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Str("h".to_string()),
-            Value::Str("e".to_string()),
-            Value::Str("o".to_string()),
+        Value::from(vec![
+            Value::from("h"),
+            Value::from("e"),
+            Value::from("o"),
             Value::Nil,
             Value::Nil,
         ])
     );
     let out = run_script("\"こんにちは\"[1]").unwrap();
-    assert_eq!(out, Value::Str("ん".to_string()));
+    assert_eq!(out, Value::from("ん"));
 
     // invalid index type
     let err = run_script("\"hello\"[\"foo\"]").unwrap_err();
@@ -4615,12 +4777,9 @@ m = {name: "alice", age: 30}
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Array(vec![
-                Value::Str("age".to_string()),
-                Value::Str("name".to_string())
-            ]),
-            Value::Array(vec![Value::Int(30), Value::Str("alice".to_string())]),
+        Value::from(vec![
+            Value::from(vec![Value::from("age"), Value::from("name")]),
+            Value::from(vec![Value::Int(30), Value::from("alice")]),
             Value::Bool(true),
             Value::Bool(false),
             Value::Int(2),
@@ -4637,9 +4796,9 @@ m = {}
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Array(vec![]),
-            Value::Array(vec![]),
+        Value::from(vec![
+            Value::from(vec![]),
+            Value::from(vec![]),
             Value::Bool(false),
             Value::Int(0),
         ])
@@ -4647,7 +4806,7 @@ m = {}
 
     // property access still works
     let out = run_script("m = {name: \"bob\"}\nm.name").unwrap();
-    assert_eq!(out, Value::Str("bob".to_string()));
+    assert_eq!(out, Value::from("bob"));
 
     // argument errors
     let err = run_script("{a: 1}.keys(1)").unwrap_err();
@@ -4677,25 +4836,25 @@ fn range_builtin_generates_bounded_int_arrays() {
     let out = run_script("range(3)").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(0), Value::Int(1), Value::Int(2)])
+        Value::from(vec![Value::Int(0), Value::Int(1), Value::Int(2)])
     );
 
     let out = run_script("range(1, 4)").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(1), Value::Int(2), Value::Int(3)])
+        Value::from(vec![Value::Int(1), Value::Int(2), Value::Int(3)])
     );
 
     let out = run_script("range(0, 6, 2)").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(0), Value::Int(2), Value::Int(4)])
+        Value::from(vec![Value::Int(0), Value::Int(2), Value::Int(4)])
     );
 
     let out = run_script("range(5, 0, -1)").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(5),
             Value::Int(4),
             Value::Int(3),
@@ -4704,20 +4863,35 @@ fn range_builtin_generates_bounded_int_arrays() {
         ])
     );
 
+    // The end is never part of it. What would come after it may not even be an Int.
+    for (range, expected) in [
+        ("range(0, 10, 5)", "[0, 5]"),
+        ("range(0, 11, 5)", "[0, 5, 10]"),
+        ("range(10, 0, -5)", "[10, 5]"),
+        ("range(10, -1, -5)", "[10, 5, 0]"),
+        (
+            "range(9223372036854775804, 9223372036854775807, 2)",
+            "[9223372036854775804, 9223372036854775806]",
+        ),
+    ] {
+        let numbers = run_script(range).unwrap();
+        assert_eq!(numbers, run_script(expected).unwrap(), "{range}");
+    }
+
     let out = run_script("range(3, 3)").unwrap();
-    assert_eq!(out, Value::Array(vec![]));
+    assert_eq!(out, Value::from(vec![]));
 
     let out = run_script("range(5, 2)").unwrap();
-    assert_eq!(out, Value::Array(vec![]));
+    assert_eq!(out, Value::from(vec![]));
 
     let out = run_script("range(2, 5, -1)").unwrap();
-    assert_eq!(out, Value::Array(vec![]));
+    assert_eq!(out, Value::from(vec![]));
 
     // Range near boundary
     let out = run_script("range(9223372036854775805, 9223372036854775807)").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(9223372036854775805),
             Value::Int(9223372036854775806),
         ])
@@ -4746,7 +4920,7 @@ fn range_builtin_generates_bounded_int_arrays() {
     let out = run_script("range(1, 4).map { |x| x * 10 }").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(10), Value::Int(20), Value::Int(30)])
+        Value::from(vec![Value::Int(10), Value::Int(20), Value::Int(30)])
     );
 }
 
@@ -4763,7 +4937,7 @@ test_times_collect()
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(1), Value::Int(2), Value::Int(3)])
+        Value::from(vec![Value::Int(1), Value::Int(2), Value::Int(3)])
     );
 
     // times returns the integer receiver
@@ -4797,12 +4971,12 @@ test_times_collect()
     // block arity check (> 1 params rejected)
     let err = run_script("3.times { |a, b| a }").unwrap_err();
     assert!(
-        format!("{err}").contains("block expects 0 or 1 argument(s), got 2"),
+        format!("{err}").contains("block expects 2 argument(s), got 1"),
         "{err}"
     );
     let err = run_script("0.times { |a, b| a }").unwrap_err();
     assert!(
-        format!("{err}").contains("block expects 0 or 1 argument(s), got 2"),
+        format!("{err}").contains("block expects 2 argument(s), got 1"),
         "{err}"
     );
 
@@ -4908,10 +5082,10 @@ fn array_each_with_index_and_map_with_index_work() {
     let out = run_script("[10, 20, 30].map_with_index { |x, i| [x, i] }").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Array(vec![Value::Int(10), Value::Int(0)]),
-            Value::Array(vec![Value::Int(20), Value::Int(1)]),
-            Value::Array(vec![Value::Int(30), Value::Int(2)]),
+        Value::from(vec![
+            Value::from(vec![Value::Int(10), Value::Int(0)]),
+            Value::from(vec![Value::Int(20), Value::Int(1)]),
+            Value::from(vec![Value::Int(30), Value::Int(2)]),
         ])
     );
 
@@ -4961,11 +5135,11 @@ fn array_select_and_reject_methods_work() {
     let out = run_script("[1, 2, 3, 4, 5].select { |x| x > 2 }").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(3), Value::Int(4), Value::Int(5)])
+        Value::from(vec![Value::Int(3), Value::Int(4), Value::Int(5)])
     );
 
     let out = run_script("[1, 2, 3, 4, 5].reject { |x| x > 2 }").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(2)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1), Value::Int(2)]));
 
     // Block arity check (expects 1)
     let err = run_script("[1].select { |a, b| a }").unwrap_err();
@@ -5016,10 +5190,10 @@ fn if_and_while_expressions_work() {
     assert_eq!(out, Value::Int(6));
 
     let out = run_script("[if true { 1 } else { 2 }, if false { 3 } else { 4 }]").unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(4)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1), Value::Int(4)]));
 
     let out = run_script("m = {val: if true { \"yes\" } else { \"no\" }}\nm[\"val\"]").unwrap();
-    assert_eq!(out, Value::Str("yes".to_string()));
+    assert_eq!(out, Value::from("yes"));
 
     // while as expression returns nil when not executed
     let out = run_script("x = while false { 1 }\nx").unwrap();
@@ -5126,20 +5300,16 @@ fn modulo_operator_and_array_concatenation_work() {
     let out = run_script("[1, 2] + [3]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(1), Value::Int(2), Value::Int(3)])
+        Value::from(vec![Value::Int(1), Value::Int(2), Value::Int(3)])
     );
 
     let out = run_script("[] + []").unwrap();
-    assert_eq!(out, Value::Array(vec![]));
+    assert_eq!(out, Value::from(vec![]));
 
     let out = run_script("[1] + [\"a\", true]").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Int(1),
-            Value::Str("a".to_string()),
-            Value::Bool(true)
-        ])
+        Value::from(vec![Value::Int(1), Value::from("a"), Value::Bool(true)])
     );
 
     let err = run_script("[1] + 2").unwrap_err();
@@ -5646,7 +5816,7 @@ fn try_rescue_catches_backend_errors_with_budget_phrases() {
         inner: InMemoryFirestore,
     }
     impl flare::firestore::Firestore for ErroringFirestore {
-        fn get(&self, _path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        fn get(&self, _path: &DocumentPath) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             Err("resource limit exceeded: firestore quota exhausted".into())
         }
         fn apply(
@@ -5664,7 +5834,10 @@ fn try_rescue_catches_backend_errors_with_budget_phrases() {
         fn begin_transaction(&mut self) -> Result<(), Box<dyn std::error::Error>> {
             self.inner.begin_transaction()
         }
-        fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+        fn transaction_get(
+            &self,
+            path: &DocumentPath,
+        ) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             self.inner.transaction_get(path)
         }
         fn commit_transaction(
@@ -5701,7 +5874,7 @@ fn array_extended_methods_issue_182() {
     let out = run_script("[3, 1, 4, 1, 5, 9, 2, 6].sort()").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(1),
             Value::Int(1),
             Value::Int(2),
@@ -5713,42 +5886,40 @@ fn array_extended_methods_issue_182() {
         ])
     );
 
-    // sort() with mixed types follows cmp_for_order (Nil < Bool < Int < Str < Array)
-    let out = run_script(r#"[ [1], "b", 2, nil, true, 1, "a", false ].sort()"#).unwrap();
+    // Values of different types have an order too (§7).
+    let out = run_script(
+        r#"[
+          Auth, {a: 1}, [1], doc("a/b"), bytes([1]), "b", "a", timestamp(1), 2, 1, true, false, nil
+        ].sort().map { |value| value.inspect() }.join(" ")"#,
+    )
+    .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Nil,
-            Value::Bool(false),
-            Value::Bool(true),
-            Value::Int(1),
-            Value::Int(2),
-            Value::Str("a".to_string()),
-            Value::Str("b".to_string()),
-            Value::Array(vec![Value::Int(1)]),
-        ])
+        Value::from(
+            r#"nil false true 1 2 Timestamp(1) "a" "b" Bytes(01) #<DocRef path="a/b"> [1] {"a" => 1} Auth"#
+        )
     );
 
     // sort() on nested arrays orders elements lexicographically
     let out = run_script("[ [2, 1], [1, 2], [1, 1], [2] ].sort()").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Array(vec![Value::Int(1), Value::Int(1)]),
-            Value::Array(vec![Value::Int(1), Value::Int(2)]),
-            Value::Array(vec![Value::Int(2)]),
-            Value::Array(vec![Value::Int(2), Value::Int(1)]),
+        Value::from(vec![
+            Value::from(vec![Value::Int(1), Value::Int(1)]),
+            Value::from(vec![Value::Int(1), Value::Int(2)]),
+            Value::from(vec![Value::Int(2)]),
+            Value::from(vec![Value::Int(2), Value::Int(1)]),
         ])
     );
 
     // issue #425: Map と DocRef の同型比較。
     let out = run_script(r#"[{a: 2}, {a: 1}].sort().map { |m| m.a }"#).unwrap();
-    assert_eq!(out, Value::Array(vec![Value::Int(1), Value::Int(2)]));
+    assert_eq!(out, Value::from(vec![Value::Int(1), Value::Int(2)]));
     let out =
         run_script(r#"[{a: 2}, {a: 1, b: 9}, {a: 1}].sort().map { |m| m.inspect() }"#).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("{\"a\" => 1}".into()),
             Value::Str("{\"a\" => 1, \"b\" => 9}".into()),
             Value::Str("{\"a\" => 2}".into()),
@@ -5757,7 +5928,7 @@ fn array_extended_methods_issue_182() {
     let out = run_script(r#"[doc("a/z"), doc("a/b")].sort().map { |d| d.inspect() }"#).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Str("#<DocRef path=\"a/b\">".into()),
             Value::Str("#<DocRef path=\"a/z\">".into()),
         ])
@@ -5773,10 +5944,10 @@ items.sort_by { |item| item.score }.map { |item| item.name }
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Str("cherry".to_string()),
-            Value::Str("banana".to_string()),
-            Value::Str("apple".to_string()),
+        Value::from(vec![
+            Value::from("cherry"),
+            Value::from("banana"),
+            Value::from("apple"),
         ])
     );
 
@@ -5796,15 +5967,15 @@ test_sort_by_return()
 "#,
     )
     .unwrap();
-    assert_eq!(out, Value::Str("early".to_string()));
+    assert_eq!(out, Value::from("early"));
 
     // reverse()
     let out = run_script("[1, 2, 3].reverse()").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(3), Value::Int(2), Value::Int(1)])
+        Value::from(vec![Value::Int(3), Value::Int(2), Value::Int(1)])
     );
-    assert_eq!(run_script("[].reverse()").unwrap(), Value::Array(vec![]));
+    assert_eq!(run_script("[].reverse()").unwrap(), Value::from(vec![]));
 
     // first() and last()
     assert_eq!(run_script("[10, 20, 30].first()").unwrap(), Value::Int(10));
@@ -5815,19 +5986,19 @@ test_sort_by_return()
     // slice(start, len)
     assert_eq!(
         run_script("[10, 20, 30, 40, 50].slice(1, 3)").unwrap(),
-        Value::Array(vec![Value::Int(20), Value::Int(30), Value::Int(40)])
+        Value::from(vec![Value::Int(20), Value::Int(30), Value::Int(40)])
     );
     assert_eq!(
         run_script("[10, 20, 30].slice(0, 10)").unwrap(),
-        Value::Array(vec![Value::Int(10), Value::Int(20), Value::Int(30)])
+        Value::from(vec![Value::Int(10), Value::Int(20), Value::Int(30)])
     );
     assert_eq!(
         run_script("[10, 20, 30].slice(5, 2)").unwrap(),
-        Value::Array(vec![])
+        Value::from(vec![])
     );
     assert_eq!(
         run_script("[10, 20, 30].slice(1, 0)").unwrap(),
-        Value::Array(vec![])
+        Value::from(vec![])
     );
 
     // slice validations
@@ -5853,28 +6024,46 @@ test_sort_by_return()
     let out = run_script("[1, 2, 2, 3, 1, 4, 3].uniq()").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(1),
             Value::Int(2),
             Value::Int(3),
             Value::Int(4)
         ])
     );
-    assert_eq!(run_script("[].uniq()").unwrap(), Value::Array(vec![]));
+    assert_eq!(run_script("[].uniq()").unwrap(), Value::from(vec![]));
 
     // flatten()
     let out = run_script("[[1, 2], [3], 4, [[5]]].flatten()").unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(1),
             Value::Int(2),
             Value::Int(3),
             Value::Int(4),
-            Value::Array(vec![Value::Int(5)]),
+            Value::from(vec![Value::Int(5)]),
         ])
     );
-    assert_eq!(run_script("[].flatten()").unwrap(), Value::Array(vec![]));
+    assert_eq!(run_script("[].flatten()").unwrap(), Value::from(vec![]));
+
+    // 2^32 is past the end, also where `usize` has 32 bits (#567).
+    assert_eq!(
+        run_script("[1, 2, 3].slice(4294967296, 2)").unwrap(),
+        Value::from(vec![])
+    );
+    assert_eq!(
+        run_script("\"abcdef\".slice(4294967296, 2)").unwrap(),
+        Value::from(String::new())
+    );
+    assert_eq!(
+        run_script("[1, 2, 3].slice(1, 4294967296)").unwrap(),
+        Value::from(vec![Value::Int(2), Value::Int(3)])
+    );
+    assert_eq!(
+        run_script("\"abcdef\".slice(1, 4294967296)").unwrap(),
+        Value::from("bcdef")
+    );
 
     // any { |x| ... } and all { |x| ... }
     assert_eq!(
@@ -5957,39 +6146,43 @@ fn str_extended_methods_issue_182() {
     // upcase and downcase
     assert_eq!(
         run_script(r#""hello World!".upcase()"#).unwrap(),
-        Value::Str("HELLO WORLD!".to_string())
+        Value::from("HELLO WORLD!")
     );
     assert_eq!(
         run_script(r#""HELLO World!".downcase()"#).unwrap(),
-        Value::Str("hello world!".to_string())
+        Value::from("hello world!")
     );
 
     // replace
     assert_eq!(
         run_script(r#""banana".replace("a", "o")"#).unwrap(),
-        Value::Str("bonono".to_string())
+        Value::from("bonono")
     );
     assert_eq!(
         run_script(r#""hello".replace("xyz", "abc")"#).unwrap(),
-        Value::Str("hello".to_string())
+        Value::from("hello")
+    );
+    assert_eq!(
+        run_script(r#""ab".replace("", "-")"#).unwrap(),
+        Value::from("-a-b-")
     );
 
     // slice
     assert_eq!(
         run_script(r#""hello world".slice(6, 5)"#).unwrap(),
-        Value::Str("world".to_string())
+        Value::from("world")
     );
     assert_eq!(
         run_script(r#""hello world".slice(0, 5)"#).unwrap(),
-        Value::Str("hello".to_string())
+        Value::from("hello")
     );
     assert_eq!(
         run_script(r#""hello".slice(10, 2)"#).unwrap(),
-        Value::Str("".to_string())
+        Value::from("")
     );
     assert_eq!(
         run_script(r#""こんにちは".slice(1, 3)"#).unwrap(),
-        Value::Str("んにち".to_string())
+        Value::from("んにち")
     );
 
     // slice validations
@@ -6051,10 +6244,10 @@ merged = m1.merge(m2)
 
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Map(expected_m1),
-            Value::Map(expected_m2),
-            Value::Map(expected_merged),
+        Value::from(vec![
+            Value::from(expected_m1),
+            Value::from(expected_m2),
+            Value::from(expected_merged),
         ])
     );
 
@@ -6079,10 +6272,10 @@ no_op = orig.delete("non_existent")
 
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Map(expected_orig.clone()),
-            Value::Map(expected_deleted),
-            Value::Map(expected_orig),
+        Value::from(vec![
+            Value::from(expected_orig.clone()),
+            Value::from(expected_deleted),
+            Value::from(expected_orig),
         ])
     );
 
@@ -6096,12 +6289,12 @@ m.entries()
     .unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
-            Value::Array(vec![Value::Str("a".to_string()), Value::Int(1)]),
-            Value::Array(vec![Value::Str("b".to_string()), Value::Int(2)]),
+        Value::from(vec![
+            Value::from(vec![Value::from("a"), Value::Int(1)]),
+            Value::from(vec![Value::from("b"), Value::Int(2)]),
         ])
     );
-    assert_eq!(run_script("{}.entries()").unwrap(), Value::Array(vec![]));
+    assert_eq!(run_script("{}.entries()").unwrap(), Value::from(vec![]));
 
     // type & contract errors
     let err = run_script("{a: 1}.merge(123)").unwrap_err();
@@ -6232,7 +6425,7 @@ fn f(a, b = 2) { a + b }
     let out = run_script(script).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(3),
             Value::Int(11),
             Value::Int(7),
@@ -6248,7 +6441,7 @@ f = fn(a, b = 10) { a * b }
     let out = run_script(script).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![Value::Int(30), Value::Int(12), Value::Int(42),])
+        Value::from(vec![Value::Int(30), Value::Int(12), Value::Int(42),])
     );
 
     let script = r#"
@@ -6258,7 +6451,7 @@ fn multi(a, b = 2, c = 3) { a + b + c }
     let out = run_script(script).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(6),
             Value::Int(9),
             Value::Int(16),
@@ -6281,7 +6474,7 @@ fn f(x = tick()) { x }
     let out = run_script(script).unwrap();
     assert_eq!(
         out,
-        Value::Array(vec![
+        Value::from(vec![
             Value::Int(1),
             Value::Int(2),
             Value::Int(100),
@@ -6406,11 +6599,11 @@ fn issue_184_map_dot_access_does_not_shadow_methods_and_distinguishes_syntax() {
     // 2. Parenthesized access calls the method
     assert_eq!(
         run_script("{keys: 1}.keys()").unwrap(),
-        Value::Array(vec![Value::Str("keys".to_string())])
+        Value::from(vec![Value::from("keys")])
     );
     assert_eq!(
         run_script("{values: 1}.values()").unwrap(),
-        Value::Array(vec![Value::Int(1)])
+        Value::from(vec![Value::Int(1)])
     );
     assert_eq!(
         run_script("{has_key: 1}.has_key(\"has_key\")").unwrap(),
@@ -6461,10 +6654,7 @@ fn issue_184_map_dot_access_does_not_shadow_methods_and_distinguishes_syntax() {
     // 7. Chained field access and method calls
     assert_eq!(
         run_script("m = {a: {keys: 42}}\n[m.a.keys, m.a.keys()]").unwrap(),
-        Value::Array(vec![
-            Value::Int(42),
-            Value::Array(vec![Value::Str("keys".to_string())])
-        ])
+        Value::from(vec![Value::Int(42), Value::from(vec![Value::from("keys")])])
     );
 }
 

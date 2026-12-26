@@ -83,7 +83,7 @@ firebase emulators:exec --config firebase.emulators.json --only firestore --proj
   'set -eu
     env | grep -q "^FIRESTORE_EMULATOR_HOST="
     for run in 1 2; do
-      FIRESTORE_PROJECT_ID=demo-flare cargo test --features emulator --test firestore_emulator --test cli --locked -- --nocapture
+      FIRESTORE_PROJECT_ID=demo-flare cargo test --features emulator --test firestore_emulator --test cli --test mbt --locked -- --nocapture
     done'
 ```
 
@@ -159,9 +159,9 @@ The defaults apply both to library embedding and the `fl` CLI.
 | Value bytes | 64 MiB | Total bytes of every string and byte sequence in one value tree: `Str` / `Bytes` content, `Map` keys, reference paths, query field names, and auth session fields (`value byte limit exceeded`) |
 | Live binding bytes | 256 MiB | Aggregate bytes, counted like value bytes, across every live variable binding; charged when a name is bound and released when its scope ends (`live binding byte limit exceeded`) |
 | Live binding nodes | 1,000,000 | Aggregate `Value` nodes across every live variable and parameter binding (the root counts as one, like `max_value_nodes`); charged and released like live binding bytes (`live binding node limit exceeded`) |
-| File I/O | 10 MiB | Maximum byte size of one `IO.read` / `IO.write` payload |
+| File I/O | 10 MiB | Maximum byte size of one `File.read` / `File.write` payload |
 | Query results | 10,000 | Matching candidates scanned by one query (`limit` / `offset` apply afterward) |
-| In-memory backend bytes | 256 MiB | Estimated memory of the in-memory Firestore documents, Storage objects, and Auth users together, plus the staged writes of an open `batch` / `transaction`: content, plus 64 bytes per value, name, or string and 512 bytes per document, Map, object, or user. Rejected writes report `in-memory backend byte limit exceeded (max N)` and roll back. For emulator backends only staged writes count. |
+| In-memory backend bytes | 256 MiB | Estimated memory of the in-memory Firestore documents, Storage objects, and Auth users together, plus the staged writes of an open `batch` / `transaction`: content, plus 64 bytes per value, name, or string, 128 bytes per array or Map, and 512 bytes per document, Map, object, or user. Rejected writes report `in-memory backend byte limit exceeded (max N)` and roll back. For emulator backends only staged writes count. |
 | Source length | 1 MiB | Number of UTF-8 bytes |
 | Tokens | 100,000 | Number of tokens, including those inside interpolation |
 | Backend timeout | 5,000 ms | Per backend operation (`RuntimeLimits::backend_timeout`); Auth covers its HTTP request, Firestore covers emulator RPCs, Storage applies socket timeouts but reports full-operation support as unavailable because synchronous DNS is not bounded. The `fl` CLI defaults to 30,000 ms **for the Firestore emulator only**; `--emulator-timeout-ms` / `FIRESTORE_EMULATOR_TIMEOUT_MS` change it. Auth and Storage keep 5,000 ms on the CLI too. |
@@ -169,21 +169,24 @@ The defaults apply both to library embedding and the `fl` CLI.
 Set budgets through the embedding API:
 
 ```rust
-use std::time::Duration;
 use flare::{InMemoryFirestore, Runtime, RuntimeLimits};
+use std::time::Duration;
 
-let limits = RuntimeLimits::default()
-    .with_max_call_depth(32)
-    .with_max_eval_depth(160)
-    .with_max_wall_clock(Duration::from_millis(500));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let limits = RuntimeLimits::default()
+        .with_max_call_depth(32)
+        .with_max_eval_depth(160)
+        .with_max_wall_clock(Duration::from_millis(500));
 
-let mut rt = Runtime::with_limits(InMemoryFirestore::default(), limits);
-let out = rt.run("col(\"users\").limit(10).get()")?;
+    let mut rt = Runtime::with_limits(InMemoryFirestore::default(), limits);
+    let users = rt.run(r#"col("users").limit(10).get()"#)?;
+    println!("{users}");
 
-// Usage metrics can be inspected in tests.
-let usage = rt.usage();
-println!("steps={} loops={} max_depth={} max_eval_depth={}",
-    usage.steps, usage.loop_iterations, usage.max_call_depth, usage.max_eval_depth);
+    // Usage metrics can be inspected in tests.
+    let usage = rt.usage();
+    println!("steps={} loops={}", usage.steps, usage.loop_iterations);
+    Ok(())
+}
 ```
 
 `Runtime::new_unlimited` / `RuntimeLimits::unlimited()` and the CLI's `fl --unlimited` flag are **explicit opt-ins for trusted scripts**. Do not use them for user input or uploaded files. `fl --unlimited` composes order-independently with explicit `--max-*` flags: a `--max-*` value always wins over the `--unlimited` default regardless of flag order (`fl --unlimited --max-steps 1000` and `fl --max-steps 1000 --unlimited` both keep `max_steps = 1000`).
@@ -231,10 +234,11 @@ cargo check --locked --features emulator --all-targets
 cargo test --locked --features emulator --all-targets
 ```
 
-The emulator integration tests (`firestore_emulator`, `storage_emulator`, and `auth_emulator`) return early and skip when their corresponding emulator host variable is not set. To run them, enable the `emulator` feature and use `firebase emulators:exec` as above, or set the environment variables after starting the emulators:
+The emulator integration tests (`firestore_emulator`, `storage_emulator`, `auth_emulator`, and one test of `mbt`) return early and skip when their corresponding emulator host variable is not set. To run them, enable the `emulator` feature and use `firebase emulators:exec` as above, or set the environment variables after starting the emulators:
 
 ```bash
 cargo test --locked --features emulator --test firestore_emulator -- --nocapture
+cargo test --locked --features emulator --test mbt -- --nocapture
 cargo test --locked --features emulator --test storage_emulator -- --nocapture   # skipped if FIREBASE_STORAGE_EMULATOR_HOST is unset
 cargo test --locked --features emulator --test auth_emulator -- --nocapture      # skipped if FIREBASE_AUTH_EMULATOR_HOST is unset
 ```

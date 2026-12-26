@@ -61,6 +61,37 @@ fn fl_unknown_backend_fails() {
     assert!(!status.success(), "invalid --backend should fail");
 }
 
+#[test]
+fn contradictory_arguments_are_reported_before_the_backends_are_configured() {
+    let repl = "--repl cannot be combined with a script file, stdin, or -e";
+    let inline = "-e cannot be combined with a script file or stdin";
+    for (args, message) in [
+        (&["a.fl", "b.fl"][..], "expected exactly one script file"),
+        (
+            &["a.fl", "-"],
+            "cannot read from both a script file and stdin",
+        ),
+        (&["-e", "1", "a.fl"], inline),
+        (&["-e", "1", "-"], inline),
+        (&["--repl", "a.fl"], repl),
+        (&["--repl", "-"], repl),
+        (&["--repl", "-e", "1"], repl),
+    ] {
+        // fl prints a warning about this host as soon as it looks at it.
+        let out = Command::new(FL_EXE)
+            .env("FIREBASE_STORAGE_EMULATOR_HOST", "not a valid host")
+            .args(args)
+            .output()
+            .expect("spawn fl");
+        assert!(!out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with(&format!("error: {message}\nusage: fl ")),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 /// Create a temp script exclusively. The name is derived from the pid plus a
 /// nanosecond stamp so concurrent runs do not collide, and `create_new` means a
 /// pre-existing entry (notably a symlink) fails the test loudly instead of
@@ -450,7 +481,8 @@ fn fl_option_terminator_runs_ordinary_script_path() {
 
 #[test]
 fn fl_no_args_with_piped_stdin_reads_stdin() {
-    let out = run_fl_with_piped_stdin(&[], "[1, 2].len()");
+    // The REPL would show both values.
+    let out = run_fl_with_piped_stdin(&[], "[1, 2]\n[1, 2].len()");
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -1140,6 +1172,21 @@ fn fl_explicit_emulator_timeout_wins_over_unlimited() {
 
 #[cfg(feature = "emulator")]
 #[test]
+fn fl_timeout_needs_the_emulator_backend() {
+    for option in ["--timeout-ms", "--emulator-timeout-ms"] {
+        let out = Command::new(FL_EXE)
+            .args([option, "5", "-e", "1"])
+            .output()
+            .expect("spawn fl");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let expected = format!("error: {option} requires --backend emulator\n");
+        assert_eq!(stderr, expected);
+    }
+}
+
+#[cfg(feature = "emulator")]
+#[test]
 fn fl_timeout_alias_reports_the_alias_and_help_uses_the_default_constant() {
     let out = Command::new(FL_EXE)
         .args(["--backend", "emulator", "--timeout-ms"])
@@ -1816,6 +1863,33 @@ fn fl_auto_storage_warns_when_emulator_host_is_invalid() {
     }
 }
 
+#[test]
+fn a_remote_emulator_needs_an_explicit_yes() {
+    let refused = "warning: storage emulator host is invalid (emulator host must be a loopback";
+    let tried = "warning: storage emulator unavailable (";
+    for (answer, expected) in [
+        (None, refused),
+        (Some(""), refused),
+        (Some("0"), refused),
+        (Some("no"), refused),
+        (Some("1"), tried),
+        (Some("TRUE"), tried),
+        (Some("yes"), tried),
+        (Some("on"), tried),
+    ] {
+        let mut fl = Command::new(FL_EXE);
+        fl.args(["-e", "1"])
+            .env("FIREBASE_STORAGE_EMULATOR_HOST", "0.0.0.0:1")
+            .env_remove("FLARE_ALLOW_REMOTE_EMULATOR");
+        if let Some(answer) = answer {
+            fl.env("FLARE_ALLOW_REMOTE_EMULATOR", answer);
+        }
+        let out = fl.output().expect("spawn fl");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.starts_with(expected), "{answer:?}: {stderr}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn fl_auto_storage_warns_when_emulator_host_is_not_utf8() {
@@ -2013,25 +2087,7 @@ fn fl_help_usage_gates_emulator_timeout_by_feature() {
 }
 
 #[test]
-fn fl_help_lists_every_budget_flag() {
-    let out = Command::new(FL_EXE)
-        .arg("--help")
-        .output()
-        .expect("spawn fl");
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for flag in [
-        "--max-source-bytes",
-        "--max-tokens",
-        "--max-value-nodes",
-        "--max-interpolation-depth",
-    ] {
-        assert!(stdout.contains(flag), "missing {flag} in:\n{stdout}");
-    }
-}
-
-#[test]
-fn fl_new_budget_flags_enforce_their_limits() {
+fn fl_limit_options_are_enforced() {
     for (flag, value, script, needle) in [
         (
             "--max-source-bytes",
@@ -2067,31 +2123,6 @@ fn fl_new_budget_flags_enforce_their_limits() {
 }
 
 #[test]
-fn fl_new_budget_flags_are_accepted() {
-    let out = Command::new(FL_EXE)
-        .args([
-            "--max-source-bytes",
-            "1048576",
-            "--max-tokens",
-            "100000",
-            "--max-value-nodes",
-            "100000",
-            "--max-interpolation-depth",
-            "32",
-            "-e",
-            "1",
-        ])
-        .output()
-        .expect("spawn fl");
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 1\n");
-}
-
-#[test]
 fn fl_max_file_io_bytes_limits_execution() {
     let temp_file = std::env::temp_dir().join(format!("fl_cli_test_{}.txt", std::process::id()));
     let out = Command::new(FL_EXE)
@@ -2105,7 +2136,7 @@ fn fl_max_file_io_bytes_limits_execution() {
         .expect("spawn fl");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("max file io bytes (5)"));
+    assert!(stderr.contains("file size limit exceeded (max 5)"));
     let _ = std::fs::remove_file(temp_file);
 }
 
@@ -2278,418 +2309,196 @@ fn fl_history_file_flag_is_accepted() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("=> 200"));
 }
 
-/// Spawn the interactive `fl` REPL on a fresh pseudo-terminal.
-///
-/// Piped stdin takes `run_stream` (which never touches the history file), so
-/// only an interactive stdin exercises history setup/teardown. Allocating the
-/// pty ourselves avoids depending on the host `script` utility, whose stdin and
-/// command handling differs across macOS releases and hung in CI.
+/// `fl` in a terminal of its own. With a pipe as its input, it has neither a
+/// prompt nor a history.
 #[cfg(unix)]
-struct PtyRepl {
-    child: std::process::Child,
-    master: std::fs::File,
+struct InteractiveRepl {
+    fl: std::process::Child,
+    terminal: std::fs::File,
     chunks: std::sync::mpsc::Receiver<Vec<u8>>,
-    reader: std::thread::JoinHandle<Vec<u8>>,
-    seen: Vec<u8>,
+    output: Vec<u8>,
+    /// The end of the text that a test has waited for.
+    position: usize,
 }
 
 #[cfg(unix)]
-impl PtyRepl {
-    fn write(&mut self, input: &str) -> bool {
-        use std::io::Write;
-        self.master.write_all(input.as_bytes()).is_ok() && self.master.flush().is_ok()
-    }
+impl InteractiveRepl {
+    fn start(history: &std::path::Path, options: &[&str]) -> Self {
+        use std::fs::File;
+        use std::io::Read as _;
+        use std::os::unix::io::FromRawFd;
+        use std::ptr::null_mut;
 
-    fn wait_for(&mut self, needle: &str, timeout: std::time::Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if String::from_utf8_lossy(&self.seen).contains(needle) {
-                return true;
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let wait = (deadline - now).min(std::time::Duration::from_millis(50));
-            match self.chunks.recv_timeout(wait) {
-                Ok(chunk) => self.seen.extend_from_slice(&chunk),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        String::from_utf8_lossy(&self.seen).contains(needle)
-    }
-
-    /// Wait for the REPL to exit, killing it (and failing) if it wedges.
-    fn wait_for_exit(mut self, timeout: std::time::Duration) -> std::process::Output {
-        let deadline = std::time::Instant::now() + timeout;
-        let status = loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Ok(None) => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    panic!("interactive REPL under a pty did not exit within {timeout:?}");
-                }
-                Err(err) => panic!("waiting for interactive REPL failed: {err}"),
-            }
-        };
-        let output = self.reader.join().unwrap_or_default();
-        std::process::Output {
-            status,
-            stdout: output,
-            stderr: Vec::new(),
-        }
-    }
-}
-
-#[cfg(unix)]
-fn spawn_fl_repl_in_pty(args: &[&str]) -> Option<PtyRepl> {
-    use std::io::Read;
-    use std::os::unix::io::FromRawFd;
-    use std::os::unix::process::CommandExt;
-
-    // A pty-backed interactive REPL is useful locally but depends on runner
-    // terminal behaviour that differs between headless CI images (the same
-    // tests that pass here hung on both macOS-26 and ubuntu-24.04 runners).
-    // The rejection/warning logic is covered by the non-pty tests in
-    // tests/repl.rs; keep the end-to-end pty checks opt-in.
-    std::env::var_os("FL_PTY_TESTS")?;
-
-    // SAFETY: every fd is created and checked here, handed to `Stdio` exactly
-    // once, and closed on each failure path.
-    unsafe {
-        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
-        if master < 0 {
-            return None;
-        }
-        if libc::grantpt(master) != 0 || libc::unlockpt(master) != 0 {
-            libc::close(master);
-            return None;
-        }
-        let name = libc::ptsname(master);
-        if name.is_null() {
-            libc::close(master);
-            return None;
-        }
-        let mut path = std::ffi::CStr::from_ptr(name).to_bytes().to_vec();
-        path.push(0);
-        let slave = libc::open(path.as_ptr().cast(), libc::O_RDWR | libc::O_NOCTTY);
-        if slave < 0 {
-            libc::close(master);
-            return None;
-        }
-        let stdin_fd = libc::dup(slave);
-        let stdout_fd = libc::dup(slave);
-        let stderr_fd = libc::dup(slave);
-        libc::close(slave);
-        if stdin_fd < 0 || stdout_fd < 0 || stderr_fd < 0 {
-            libc::close(master);
-            return None;
-        }
-        let mut command = std::process::Command::new(FL_EXE);
-        command
-            .args(args)
-            .stdin(std::process::Stdio::from_raw_fd(stdin_fd))
-            .stdout(std::process::Stdio::from_raw_fd(stdout_fd))
-            .stderr(std::process::Stdio::from_raw_fd(stderr_fd));
-        // Give the child its own session and make the pty the controlling
-        // terminal, like `script` does. Linux rustyline needs this to drive the
-        // terminal; without it the REPL never consumes the queued input.
-        // SAFETY: pre_exec runs in the forked child before exec and only calls
-        // async-signal-safe libc functions.
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
+        let (mut master, mut slave) = (0, 0);
+        let opened =
+            unsafe { libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()) };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        // Unlike the original, a clone is not passed on to other processes. One
+        // that holds the terminal would keep it open.
+        let [terminal, stdin] = [master, slave].map(|descriptor| {
+            unsafe { File::from_raw_fd(descriptor) }
+                .try_clone()
+                .unwrap()
         });
-        let child = match command.spawn() {
-            Ok(child) => child,
-            Err(_) => {
-                libc::close(master);
-                return None;
-            }
-        };
-        let master = std::fs::File::from_raw_fd(master);
-        let mut reader_file = match master.try_clone() {
-            Ok(reader) => reader,
-            Err(_) => return None,
-        };
-        let (tx, chunks) = std::sync::mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            let mut output = Vec::new();
-            let mut chunk = [0_u8; 4096];
-            loop {
-                match reader_file.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        output.extend_from_slice(&chunk[..n]);
-                        let _ = tx.send(chunk[..n].to_vec());
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+        let fl = Command::new(FL_EXE)
+            .args(options)
+            .arg("--history-file")
+            .arg(history)
+            .env("TERM", "xterm")
+            .stdout(stdin.try_clone().unwrap())
+            .stderr(stdin.try_clone().unwrap())
+            .stdin(stdin)
+            .spawn()
+            .expect("spawn fl");
+        let mut reader = terminal.try_clone().unwrap();
+        let (sender, chunks) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            // Linux reports the end as an error.
+            while let Ok(count @ 1..) = reader.read(&mut chunk) {
+                if sender.send(chunk[..count].to_vec()).is_err() {
+                    break;
                 }
             }
-            output
         });
-        Some(PtyRepl {
-            child,
-            master,
+        Self {
+            fl,
+            terminal,
             chunks,
-            reader,
-            seen: Vec::new(),
+            output: Vec::new(),
+            position: 0,
+        }
+    }
+
+    /// Read what `fl` shows next. Returns `false` when it has ended.
+    fn read_more(&mut self) -> bool {
+        use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+
+        match self.chunks.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(chunk) => self.output.extend(chunk),
+            Err(Disconnected) => return false,
+            Err(Timeout) => panic!("fl is stuck: {}", self.shown()),
+        }
+        true
+    }
+
+    fn shown(&self) -> String {
+        String::from_utf8_lossy(&self.output).into_owned()
+    }
+
+    fn wait_for(&mut self, text: &str) {
+        loop {
+            let mut windows = self.output[self.position..].windows(text.len());
+            if let Some(index) = windows.position(|window| window == text.as_bytes()) {
+                self.position += index + text.len();
+                return;
+            }
+            assert!(self.read_more(), "no {text:?} in {}", self.shown());
+        }
+    }
+
+    /// Type a line as soon as `fl` reads the next one. What comes before that is
+    /// lost.
+    fn type_line(&mut self, line: &str) {
+        use std::io::Write as _;
+
+        // rustyline asks the terminal to mark what is pasted.
+        self.wait_for("\x1b[?2004h");
+        self.terminal
+            .write_all(format!("{line}\r").as_bytes())
+            .unwrap();
+    }
+
+    /// Leave the REPL. Returns everything that it has shown.
+    fn leave(mut self) -> String {
+        self.type_line("exit");
+        while self.read_more() {}
+        assert!(self.fl.wait().unwrap().success(), "{}", self.shown());
+        self.shown()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_interactive_repl_saves_its_history_in_a_private_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let history = dir.path().join("history");
+    let mut repl = InteractiveRepl::start(&history, &[]);
+    repl.type_line("price = 10 * 20");
+    repl.wait_for("=> 200");
+    // The tab completes the name of the variable.
+    repl.type_line("pri\t + 1");
+    repl.wait_for("=> 201");
+    let output = repl.leave();
+    let welcome = "Flare interactive console (type exit or quit to leave)";
+    assert!(output.starts_with(welcome), "{output}");
+    assert!(!output.contains("warning:"), "{output}");
+
+    let saved = std::fs::read_to_string(&history).unwrap();
+    assert!(saved.ends_with("\nprice = 10 * 20\nprice + 1\n"), "{saved}");
+    let mode = std::fs::metadata(&history).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_interactive_repl_works_without_a_history_and_leaves_the_file_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["directory", "target", "link", "not-utf-8"].map(|name| dir.path().join(name));
+    let [directory, target, link, not_utf_8] = &paths;
+    std::fs::create_dir(directory).unwrap();
+    std::fs::write(target, "not a history\n").unwrap();
+    std::fs::write(not_utf_8, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+    for (path, mode) in [(directory, 0o755), (target, 0o644), (not_utf_8, 0o600)] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    std::os::unix::fs::symlink(target, link).unwrap();
+    let state = || {
+        paths.each_ref().map(|path| {
+            let metadata = std::fs::symlink_metadata(path).unwrap();
+            (
+                metadata.file_type(),
+                metadata.permissions(),
+                std::fs::read(path).ok(),
+            )
         })
+    };
+
+    let before = state();
+    for (history, reason) in [
+        (directory, "is a directory"),
+        (link, "is a symbolic link"),
+        (not_utf_8, "cannot load command history"),
+    ] {
+        let mut repl = InteractiveRepl::start(history, &[]);
+        repl.wait_for("warning: ");
+        repl.wait_for(reason);
+        repl.type_line("1 + 1");
+        repl.wait_for("=> 2");
+        repl.leave();
     }
+    assert_eq!(state(), before);
 }
 
-#[cfg(unix)]
-fn run_fl_repl_in_pty(args: &[&str], input: &str) -> Option<std::process::Output> {
-    let mut pty = spawn_fl_repl_in_pty(args)?;
-    if !pty.write(input) {
-        let _ = pty.child.kill();
-        let _ = pty.child.wait();
-        return None;
-    }
-    Some(pty.wait_for_exit(std::time::Duration::from_secs(30)))
-}
-
+/// `fl` looks at the file again before it saves the history.
 #[cfg(unix)]
 #[test]
-fn fl_repl_rejects_directory_history_file_in_pty_without_chmodding_it() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let history_dir = temp_dir.path().join("history-dir");
-    let nested = history_dir.join("sub");
-    std::fs::create_dir_all(&nested).unwrap();
-    std::fs::write(nested.join("secret.txt"), "secret").unwrap();
-    std::fs::set_permissions(&history_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let Some(out) = run_fl_repl_in_pty(
-        &["--repl", "--history-file", history_dir.to_str().unwrap()],
-        "1 + 1\nexit\n",
-    ) else {
-        eprintln!("skip: pty test disabled (set FL_PTY_TESTS=1 to run)");
-        return;
-    };
-
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        combined.contains("Flare interactive console"),
-        "REPL did not start: {combined}"
-    );
-    assert!(combined.contains("warning:"), "missing warning: {combined}");
-    assert!(combined.contains("directory"), "missing reason: {combined}");
-    assert!(
-        combined.contains("=> 2"),
-        "REPL must keep working without history: {combined}"
-    );
-
-    let mode = std::fs::metadata(&history_dir)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(
-        mode, 0o755,
-        "directory passed as --history-file must not be chmodded"
-    );
-    assert_eq!(
-        std::fs::read_to_string(nested.join("secret.txt")).unwrap(),
-        "secret",
-        "directory contents must remain readable"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn fl_repl_rejects_symlink_history_file_in_pty_without_touching_target() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let target = temp_dir.path().join("target.txt");
-    std::fs::write(&target, "ORIGINAL FILE CONTENT\n").unwrap();
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let link = temp_dir.path().join("history-link");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
-
-    let Some(out) = run_fl_repl_in_pty(
-        &["--repl", "--history-file", link.to_str().unwrap()],
-        "1 + 2\nexit\n",
-    ) else {
-        eprintln!("skip: pty test disabled (set FL_PTY_TESTS=1 to run)");
-        return;
-    };
-
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        combined.contains("Flare interactive console"),
-        "REPL did not start: {combined}"
-    );
-    assert!(combined.contains("warning:"), "missing warning: {combined}");
-    assert!(
-        combined.contains("symbolic link"),
-        "missing reason: {combined}"
-    );
-    assert!(
-        combined.contains("=> 3"),
-        "REPL must keep working without history: {combined}"
-    );
-
-    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-    assert_eq!(
-        mode, 0o644,
-        "symlink target permissions must not be changed"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&target).unwrap(),
-        "ORIGINAL FILE CONTENT\n",
-        "history must not be appended through the symlink"
-    );
-    assert!(std::fs::symlink_metadata(&link)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-}
-
-#[cfg(unix)]
-#[test]
-fn fl_repl_regular_history_file_is_saved_in_pty_with_0600() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let history = temp_dir.path().join("history-file");
-
-    let Some(out) = run_fl_repl_in_pty(
-        &["--repl", "--history-file", history.to_str().unwrap()],
-        "10 * 20\nexit\n",
-    ) else {
-        eprintln!("skip: pty test disabled (set FL_PTY_TESTS=1 to run)");
-        return;
-    };
-
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        combined.contains("Flare interactive console"),
-        "REPL did not start: {combined}"
-    );
-    assert!(!combined.contains("warning:"), "{combined}");
-    assert!(combined.contains("=> 200"), "{combined}");
-
-    let contents = std::fs::read_to_string(&history).unwrap();
-    assert!(contents.contains("10 * 20"), "history was: {contents}");
-    let mode = std::fs::metadata(&history).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "history file mode must be 0600");
-}
-
-#[cfg(unix)]
-#[test]
-fn fl_repl_warns_when_history_file_cannot_be_loaded() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let history = temp_dir.path().join("history-file");
-    // Invalid UTF-8 makes rustyline's loader fail without changing the file.
-    let original = [0xff_u8, 0xfe, 0x00, 0x01];
-    std::fs::write(&history, original).unwrap();
-
-    let Some(out) = run_fl_repl_in_pty(
-        &["--repl", "--history-file", history.to_str().unwrap()],
-        "1 + 1\nexit\n",
-    ) else {
-        eprintln!("skip: pty test disabled (set FL_PTY_TESTS=1 to run)");
-        return;
-    };
-
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        combined.contains("Flare interactive console"),
-        "REPL did not start: {combined}"
-    );
-    assert!(
-        combined.contains("cannot load command history"),
-        "missing load warning: {combined}"
-    );
-    assert_eq!(
-        std::fs::read(&history).unwrap(),
-        original,
-        "an unreadable history file must not be overwritten after load fails"
-    );
-}
-
-/// A save-time failure must warn instead of being swallowed. The history file
-/// is replaced by a directory after the REPL has started, so the re-validation
-/// performed right before saving rejects it.
-#[cfg(unix)]
-#[test]
-fn fl_repl_warns_when_history_file_is_replaced_by_directory() {
-    use std::time::Duration;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let history = temp_dir.path().join("history-file");
-    let Some(mut pty) =
-        spawn_fl_repl_in_pty(&["--repl", "--history-file", history.to_str().unwrap()])
-    else {
-        eprintln!("skip: pty test disabled (set FL_PTY_TESTS=1 to run)");
-        return;
-    };
-    assert!(
-        pty.wait_for("Flare interactive console", Duration::from_secs(10)),
-        "REPL did not start under the pty"
-    );
-
-    // Setup succeeded and created the regular history file. Replace it with a
-    // directory so the re-validation before saving has to reject it.
-    assert!(
-        history.is_file(),
-        "history file should exist after setup: {}",
-        history.display()
-    );
+fn the_interactive_repl_does_not_save_its_history_in_what_replaced_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = dir.path().join("history");
+    let mut repl = InteractiveRepl::start(&history, &["--quiet"]);
+    repl.type_line("puts(6 * 7)");
+    repl.wait_for("42");
     std::fs::remove_file(&history).unwrap();
     std::fs::create_dir(&history).unwrap();
-
-    assert!(pty.write("1 + 1\nexit\n"), "writing to the pty failed");
-    let out = pty.wait_for_exit(Duration::from_secs(30));
-    let combined = String::from_utf8_lossy(&out.stdout).into_owned();
-
-    assert!(
-        out.status.success(),
-        "REPL exit status: {}; output: {combined}",
-        out.status
-    );
-    assert!(
-        combined.contains("=> 2"),
-        "REPL must keep running: {combined}"
-    );
-    assert!(
-        combined.contains("command history not saved"),
-        "missing save-time warning: {combined}"
-    );
-    assert!(
-        history.is_dir(),
-        "the replaced directory must be left untouched"
-    );
+    let output = repl.leave();
+    assert!(output.contains("command history not saved"), "{output}");
+    assert!(!output.contains("=> "), "{output}");
+    assert!(history.is_dir());
 }
 
 #[test]
@@ -2941,40 +2750,42 @@ fn fl_final_result_respects_max_string_bytes_and_quiet_skips_formatting() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
 }
 
+/// Like the first command in `fl ... | head -1`.
 #[test]
-fn fl_broken_stdout_pipe_exits_cleanly() {
-    use std::io::{Read as _, Write as _};
-    // Child writes many lines of output; we close stdin on our side after
-    // reading the first line, simulating `| head -1`.
-    for args in [
-        &["--help"][..],
-        &["-e", "1"][..],
-        &["-e", "range(20000).each { |i| puts i }"][..],
+fn fl_ends_quietly_when_nobody_reads_its_output() {
+    use std::io::Write as _;
+
+    for (args, input) in [
+        (&["--help"][..], ""),
+        (&["--version"], ""),
+        (&["-e", "1"], ""),
+        (&["-e", "puts(1)"], ""),
+        (&["-e", r#"File.write("/dev/stdout", "1")"#], ""),
+        (&["--repl"], "1"),
+        (&["--repl"], "puts(1)\nputs(2)"),
     ] {
-        let mut child = Command::new(FL_EXE)
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut fl = Command::new(FL_EXE)
             .args(args)
-            .stdout(Stdio::piped())
+            .stdin(Stdio::piped())
+            .stdout(writer)
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn fl");
-        let mut stdout = child.stdout.take().expect("stdout");
-        let mut buf = [0u8; 1];
-        let _ = stdout.read(&mut buf);
-        drop(stdout);
-        let out = child.wait_with_output().expect("wait fl");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !stderr.contains("panicked"),
-            "{args:?}: stderr should not contain a Rust panic: {stderr:?}"
+        fl.stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = fl.wait_with_output().expect("wait fl");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "",
+            "{args:?} {input:?}"
         );
-        assert_ne!(
-            out.status.code(),
-            Some(101),
-            "{args:?}: must not exit with Rust's panic code 101"
-        );
+        assert!(out.status.success(), "{args:?} {input:?}: {}", out.status);
     }
-    // Keep the clippy import happy on platforms where neither branch above is reached.
-    let _ = std::io::stdout().flush();
 }
 
 #[test]
@@ -3045,4 +2856,135 @@ fn fl_max_live_binding_nodes_flag_is_documented_and_enforced() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 99999\n");
+}
+
+/// The output of a command that must not wait for ever. On a busy machine it
+/// can take many seconds before the command even starts.
+#[cfg(unix)]
+fn output_within_a_minute(command: &mut std::process::Command) -> std::process::Output {
+    use std::time::{Duration, Instant};
+
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(60) {
+            child.kill().unwrap();
+            panic!("still running: {:?}", child.wait_with_output());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn file_read_does_not_wait_for_the_terminal() {
+    use std::os::unix::{io::FromRawFd, process::CommandExt};
+    use std::process::Stdio;
+    use std::ptr::null_mut;
+
+    let (mut master, mut slave) = (0, 0);
+    let opened =
+        unsafe { libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()) };
+    assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+    let _master = unsafe { std::fs::File::from_raw_fd(master) };
+    let mut command = std::process::Command::new(FL_EXE);
+    command
+        .args(["-e", r#"File.read("/dev/tty")"#])
+        .stdin(unsafe { Stdio::from_raw_fd(slave) });
+    // SAFETY: both functions are async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = output_within_a_minute(&mut command);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("/dev/tty: refusing to operate on a device"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_read_accepts_a_file_redirected_to_standard_input() {
+    let mut file = tempfile::tempfile().unwrap();
+    std::io::Write::write_all(&mut file, b"redirected").unwrap();
+    std::io::Seek::rewind(&mut file).unwrap();
+    let out = std::process::Command::new(FL_EXE)
+        .args(["-e", r#"File.read("/dev/stdin")"#])
+        .stdin(file)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("redirected"), "{out:?}");
+}
+
+#[test]
+fn file_write_reaches_the_standard_streams_wherever_they_go() {
+    let script = r#"puts("a")
+File.write("/dev/stdout", "b\n")
+puts("c")
+File.write("/dev/stderr", "d\n")"#;
+    let mut command = Command::new(FL_EXE);
+    command.args(["--quiet", "-e", script]);
+    let piped = command.output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&piped.stdout), "a\nb\nc\n");
+    assert_eq!(String::from_utf8_lossy(&piped.stderr), "d\n");
+
+    let dir = tempfile::tempdir().unwrap();
+    let [out, err] = ["out", "err"].map(|name| dir.path().join(name));
+    let create = |path| std::fs::File::create(path).unwrap();
+    command.stdout(create(&out)).stderr(create(&err));
+    assert!(command.status().unwrap().success());
+    assert_eq!(std::fs::read_to_string(out).unwrap(), "a\nb\nc\n");
+    assert_eq!(std::fs::read_to_string(err).unwrap(), "d\n");
+}
+
+/// The path names a file or a FIFO, and changes while it is being opened.
+#[cfg(unix)]
+#[test]
+fn file_read_checks_the_file_it_has_opened() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    std::fs::write(path("file"), "content").unwrap();
+    let pipe = std::ffi::CString::new(path("pipe").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+    symlink("file", path("link")).unwrap();
+
+    let script = format!(
+        r#"attempts = "{}".split(",")
+read = attempts.map {{ |_| try {{ {{text: File.read({:?})}} }} rescue |e| {{ {{error: e.message}} }} }}
+puts(JSON.generate([read.map {{ |r| r.text }}.uniq(), read.map {{ |r| r.error }}.uniq()]))"#,
+        ",".repeat(3_000),
+        path("link"),
+    );
+    let reader = std::thread::spawn(move || {
+        output_within_a_minute(std::process::Command::new(FL_EXE).args(["--quiet", "-e", &script]))
+    });
+    for target in ["pipe", "file"].into_iter().cycle() {
+        if reader.is_finished() {
+            break;
+        }
+        symlink(target, path("next")).unwrap();
+        std::fs::rename(path("next"), path("link")).unwrap();
+    }
+    let out = reader.join().unwrap();
+    let [texts, errors]: [Vec<Option<String>>; 2] = serde_json::from_slice(&out.stdout).unwrap();
+    let texts: Vec<String> = texts.into_iter().flatten().collect();
+    assert_eq!(texts, ["content"], "{out:?}");
+    // Other errors are up to the kernel. While the link is being replaced, macOS
+    // 26 may fail to follow it, and Linux may find the directory that it is in.
+    let refusal = format!("{}: refusing to operate on a FIFO", path("link").display());
+    assert!(errors.contains(&Some(refusal)), "{out:?}");
 }

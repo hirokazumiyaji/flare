@@ -2,14 +2,12 @@ use std::time::Instant;
 
 use crate::domain::bindings::Bindings;
 use crate::domain::memory::SharedByteBudget;
+use crate::domain::staging::{Backend, Staging};
 use crate::limits::{RuntimeLimits, RuntimeUsage};
-
-use super::ExecCtx;
 
 pub(crate) struct RuntimeState {
     pub(super) bindings: Bindings,
-    pub(super) exec: ExecCtx,
-    pub(super) pending_rollback: bool,
+    pub(super) staging: Staging,
     pub(super) limits: RuntimeLimits,
     /// Shared by the in-memory backends and the writes of an open block.
     pub(super) backend_memory: SharedByteBudget,
@@ -17,6 +15,8 @@ pub(crate) struct RuntimeState {
     pub(super) call_depth: usize,
     pub(super) eval_depth: usize,
     pub(super) started_at: Option<Instant>,
+    /// How often something asked for a look at the clock.
+    pub(super) polls: u32,
     pub(super) execution_active: bool,
     pub(super) repl_mode: bool,
     /// Set to `true` whenever a sensitive auth builtin (`auth_sign_in`,
@@ -30,14 +30,14 @@ impl RuntimeState {
     pub(crate) fn new(limits: RuntimeLimits) -> Self {
         Self {
             bindings: Bindings::new(),
-            exec: ExecCtx::Normal,
-            pending_rollback: false,
+            staging: Staging::Normal(Backend::Idle),
             limits,
             backend_memory: SharedByteBudget::new(limits.max_in_memory_backend_bytes),
             usage: RuntimeUsage::default(),
             call_depth: 0,
             eval_depth: 0,
             started_at: None,
+            polls: 0,
             execution_active: false,
             repl_mode: false,
             sensitive_auth_called: false,

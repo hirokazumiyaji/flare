@@ -38,12 +38,10 @@ pub enum RuntimeError {
     },
     PositionalArityMismatch {
         name: String,
-        expected: usize,
+        min: usize,
+        max: usize,
         actual: usize,
-        exact: bool,
-        hint: Option<&'static str>,
     },
-    UnsupportedMethodReceiver,
     UnknownMethod {
         receiver: String,
         name: String,
@@ -53,13 +51,6 @@ pub enum RuntimeError {
         name: String,
     },
     UnsupportedFieldAccess,
-    NestedStaging(String),
-    QueryInBatch,
-    QueryInTransaction,
-    GetInBatch,
-    GetAfterWriteInTransaction,
-    StorageInBatch,
-    StorageInTransaction,
     IntegerOverflow,
 }
 
@@ -106,31 +97,29 @@ impl fmt::Display for RuntimeError {
             }
             Self::PositionalArityMismatch {
                 name,
-                expected,
+                min,
+                max,
                 actual,
-                exact,
-                hint,
-            } => {
-                if *expected == 0 {
+            } => match (min, max) {
+                (_, 0) => write!(
+                    f,
+                    "{name} does not take arguments: too many positional arguments (expected 0, got {actual})"
+                ),
+                _ if actual > max => {
+                    let expectation = if min == max { "exactly" } else { "at most" };
                     write!(
                         f,
-                        "{name} does not take arguments: too many positional arguments (expected 0, got {actual})"
-                    )
-                } else if *actual < *expected {
-                    let h = hint.map(|h| format!(" ({h})")).unwrap_or_default();
-                    write!(
-                        f,
-                        "{name} is missing positional arguments: expected {expected}, got {actual}{h}"
-                    )
-                } else {
-                    let expectation = if *exact { "exactly" } else { "at most" };
-                    write!(
-                        f,
-                        "too many positional arguments for {name} (expected {expectation} {expected}, got {actual})"
+                        "too many positional arguments for {name} (expected {expectation} {max}, got {actual})"
                     )
                 }
-            }
-            Self::UnsupportedMethodReceiver => write!(f, "unsupported method receiver"),
+                _ => {
+                    let expectation = if min == max { "" } else { "at least " };
+                    write!(
+                        f,
+                        "{name} is missing positional arguments: expected {expectation}{min}, got {actual}"
+                    )
+                }
+            },
             Self::UnknownMethod { receiver, name } => {
                 write!(f, "unknown {receiver} method: {name}")
             }
@@ -138,22 +127,6 @@ impl fmt::Display for RuntimeError {
                 write!(f, "unknown module method: {module}.{name}")
             }
             Self::UnsupportedFieldAccess => write!(f, "field access is only supported on map"),
-            Self::NestedStaging(name) => write!(f, "nested {name} is not allowed"),
-            Self::QueryInBatch => write!(f, "queries are not allowed inside batch"),
-            Self::QueryInTransaction => {
-                write!(f, "queries are not allowed inside transaction")
-            }
-            Self::GetInBatch => write!(f, "get is not allowed inside batch"),
-            Self::GetAfterWriteInTransaction => {
-                write!(
-                    f,
-                    "get is not allowed after the first write in a transaction"
-                )
-            }
-            Self::StorageInBatch => write!(f, "storage APIs are not allowed inside batch"),
-            Self::StorageInTransaction => {
-                write!(f, "storage APIs are not allowed inside transaction")
-            }
             Self::IntegerOverflow => write!(f, "integer overflow"),
         }
     }
