@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::runtime::contract::CallContract;
-use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::ExecFlow;
 use crate::value::Value;
 
@@ -63,10 +62,6 @@ pub fn eval_map_method(
             new_map.extend(other.iter().map(|(k, v)| (k.clone(), v.clone())));
             Ok(ExecFlow::Value(Value::from(new_map)))
         }
-        _ => Err(RuntimeError::UnknownMethod {
-            receiver: "map".to_string(),
-            name: name.to_string(),
-        }
-        .into()),
+        _ => unreachable!("no contract for {name}"),
     }
 }

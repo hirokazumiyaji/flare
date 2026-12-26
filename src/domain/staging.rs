@@ -1,13 +1,12 @@
 //! The `batch` or `transaction` block a script is in, and the writes that wait
 //! for its end.
 
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use super::memory::{document_bytes, MemoryShare, SharedByteBudget};
-use crate::error::BackendByteLimitExceeded;
-use crate::firestore::WriteOp;
+use super::memory::{MemoryShare, SharedByteBudget};
+use crate::domain::writes::WriteOp;
+use crate::error::BudgetError;
 
 /// The block a script is in.
 pub(crate) enum Staging {
@@ -159,31 +158,21 @@ impl StagedWrites {
         self.writes.is_empty()
     }
 
-    pub(crate) fn push(&mut self, write: WriteOp) -> Result<(), BackendByteLimitExceeded> {
-        self.memory.resize(0, write_bytes(&write))?;
+    pub(crate) fn push(&mut self, write: WriteOp) -> Result<(), BudgetError> {
+        self.memory.resize(0, write.bytes())?;
         self.writes.push(write);
         Ok(())
     }
 
     /// Forget every write after the first `len`.
     pub(crate) fn truncate(&mut self, len: usize) {
-        let forgotten: usize = self.writes.drain(len..).map(|w| write_bytes(&w)).sum();
+        let forgotten: usize = self.writes.drain(len..).map(|w| w.bytes()).sum();
         self.memory.hold_unchecked(self.memory.held() - forgotten);
     }
 
     /// Hand the writes over, which no longer count from here on.
     pub(crate) fn into_writes(self) -> Vec<WriteOp> {
         self.writes
-    }
-}
-
-/// A write takes as much memory as the document it carries.
-fn write_bytes(write: &WriteOp) -> usize {
-    match write {
-        WriteOp::Set { path, data, .. } | WriteOp::Update { path, data } => {
-            document_bytes(path, data)
-        }
-        WriteOp::Delete { path } => document_bytes(path, &BTreeMap::new()),
     }
 }
 
@@ -194,6 +183,8 @@ mod tests {
     use super::Backend::{Idle, TransactionOpen};
     use super::BlockKind::{Batch, Transaction};
     use super::*;
+    use crate::domain::memory::record_bytes;
+    use crate::domain::paths::DocumentPath;
 
     /// The open block, how many writes it has staged, and the backend.
     type State = (Option<BlockKind>, usize, Backend);
@@ -215,8 +206,8 @@ mod tests {
 
     fn stage(staging: &mut Staging) {
         if let Some(writes) = staging.writes_mut() {
-            let path = "c/d".to_string();
-            writes.push(WriteOp::Delete { path }).unwrap();
+            let path = "c/d".parse().unwrap();
+            writes.push(WriteOp::delete(path)).unwrap();
         }
     }
 
@@ -234,29 +225,27 @@ mod tests {
         #[test]
         fn exactly_the_waiting_writes_count_in_the_ledger(
             // Stage a write to this path, or forget half of the writes.
-            steps in prop::collection::vec(prop::option::weighted(0.8, "[a-z]{1,200}"), 0..20),
+            steps in prop::collection::vec(prop::option::weighted(0.8, "c/[a-z]{1,200}"), 0..20),
             max in 0..10_000usize,
         ) {
             let mut writes = StagedWrites::new(SharedByteBudget::new(Some(max)));
             let mut paths = Vec::new();
             for step in steps {
                 if let Some(path) = step {
-                    let bytes = document_bytes(&path, &BTreeMap::new());
+                    let path: DocumentPath = path.parse().unwrap();
+                    let bytes = record_bytes([path.len()]);
                     let fits = writes.memory.held() + bytes <= max;
-                    let staged = writes.push(WriteOp::Delete { path: path.clone() });
+                    let staged = writes.push(WriteOp::delete(path.clone()));
                     prop_assert_eq!(staged.is_ok(), fits);
                     paths.extend(fits.then_some(path));
                 } else {
                     paths.truncate(paths.len() / 2);
                     writes.truncate(paths.len());
                 }
-                let bytes = paths.iter().map(|path| document_bytes(path, &BTreeMap::new()));
+                let bytes = paths.iter().map(|path| record_bytes([path.len()]));
                 prop_assert_eq!(writes.memory.held(), bytes.sum::<usize>());
             }
-            let left = writes.into_writes().into_iter().map(|write| match write {
-                WriteOp::Delete { path } => path,
-                other => unreachable!("{other:?}"),
-            });
+            let left = writes.into_writes().into_iter().map(|write| write.path);
             prop_assert_eq!(left.collect::<Vec<_>>(), paths);
         }
     }

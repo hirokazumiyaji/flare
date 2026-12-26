@@ -4,7 +4,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use super::{file_io_budget_error, Io};
+use super::{check_file_size, Io};
 
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryIo {
@@ -40,11 +40,7 @@ impl Io for InMemoryIo {
                 format!("{}: No such file or directory", path.display()),
             )
         })?;
-        if let Some(limit) = max_bytes {
-            if content.len() > limit {
-                return Err(file_io_budget_error(limit).into());
-            }
-        }
+        check_file_size(content.len(), max_bytes)?;
         Ok(content.clone())
     }
 
@@ -54,11 +50,7 @@ impl Io for InMemoryIo {
         content: &[u8],
         max_bytes: Option<usize>,
     ) -> Result<(), Box<dyn Error>> {
-        if let Some(limit) = max_bytes {
-            if content.len() > limit {
-                return Err(file_io_budget_error(limit).into());
-            }
-        }
+        check_file_size(content.len(), max_bytes)?;
         self.files
             .borrow_mut()
             .insert(path.to_path_buf(), content.to_vec());

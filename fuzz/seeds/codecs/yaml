@@ -1,0 +1,22 @@
+%YAML 1.2
+---
+base: &base {a: 1, 'b': [~, true, -0x1F, 0o17, 0b11], "c\n\x41": !!str 5}
+child: # a comment
+  <<: *base
+  "<<": it's
+  ? |-
+    a key
+    of two lines
+  : - 'don''t'
+    - - nested
+      - *base
+  kept: |2+
+     indented
+
+  folded: >-
+    one
+    line
+
+    another
+  empty:
+...

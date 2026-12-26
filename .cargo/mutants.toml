@@ -1,0 +1,28 @@
+# What `cargo mutants` changes, see docs/quality/mutation-baseline.md. This is
+# the code that decides what a script gets and what a budget refuses. With the
+# lexer, the parser, the formats and the CLI, a run would take more than twice
+# as long. The clients of the emulators need a server for their tests.
+examine_globs = [
+    "src/domain/**/*.rs",
+    "src/value.rs",
+    "src/value/**/*.rs",
+    "src/limits.rs",
+    "src/firestore/mod.rs",
+    "src/firestore/memory.rs",
+    "src/runtime/contract.rs",
+    "src/runtime/evaluator.rs",
+    "src/runtime/builtins/firestore.rs",
+    "src/runtime/methods/**/*.rs",
+]
+
+# A mutant can make a loop endless. Several of them run at the same time, so
+# slow tests need more room than on their own.
+timeout_multiplier = 3.0
+minimum_test_timeout = 30.0
+
+# Every copy of the source needs its own target directory to be built at the
+# same time as the others, and nobody debugs them.
+additional_cargo_args = [
+    "--config=build.target-dir='target'",
+    "--config=profile.test.debug=false",
+]

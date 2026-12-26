@@ -2,71 +2,27 @@ use std::ops::{ControlFlow, Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::ast::{CallArg, ExprKind, FuncParam, StrPiece, UnOp};
-use crate::error::{
-    add_call_frame, BackendCategory, BudgetError, CapabilityError, ErrorKind, FlareError,
-    ServiceId, Span, UserRaisedError,
-};
-
-/// Attach the statement's span to an error that has no span yet.
-///
-/// `eval_block` calls this between statements so that reassignment,
-/// builtin-redefinition and step-limit errors report the failing line
-/// instead of being reported with the enclosing call site later on
-/// (issue #420). Typed errors that already carry a span (`FlareError`,
-/// `BudgetError`, `CapabilityError`) keep it; plain
-/// `RuntimeError`/`UserRaisedError`/others are wrapped into `FlareError`
-/// so the next `add_call_frame` sees a `FlareError` with the stmt span.
-fn attach_stmt_span(err: Box<dyn Error>, span: Span) -> Box<dyn Error> {
-    match err.downcast::<FlareError>() {
-        Ok(mut fe) => {
-            if fe.span.is_none() {
-                fe.span = Some(span);
-            }
-            fe
-        }
-        Err(err) => match err.downcast::<BudgetError>() {
-            Ok(mut berr) => {
-                if berr.span.is_none() {
-                    berr.span = Some(span);
-                }
-                berr
-            }
-            Err(err) => match err.downcast::<CapabilityError>() {
-                Ok(cerr) => cerr,
-                Err(err) => match err.downcast::<UserRaisedError>() {
-                    Ok(uerr) => {
-                        let user_span = uerr.span;
-                        let mut fe = FlareError::runtime(uerr.message);
-                        fe.span = user_span.or(Some(span));
-                        Box::new(fe)
-                    }
-                    Err(err) => Box::new(
-                        FlareError::new(ErrorKind::Runtime, err.to_string()).with_span(span),
-                    ),
-                },
-            },
-        },
-    }
-}
+use crate::auth::mentions_sign_in;
 use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::domain::bindings::{Bindings, ScopeMark};
 use crate::domain::staging::{Backend, BlockKind, Operation, StagedWrites, Staging};
-use crate::firestore::QueryResultLimitExceeded;
-use crate::runtime::builtins::auth::auth_session_field;
+use crate::error::{
+    add_call_frame, attach_span, BackendCategory, BudgetError, CapabilityError, ErrorKind,
+    FlareError, ServiceId, Span,
+};
+use crate::lexer::lex_spanned_with_limits;
+use crate::limits::{native_stack_left, WallClock};
 use crate::runtime::builtins::{
     is_builtin_name, lookup_global_builtin, lookup_module_builtin, BuiltinSpec,
 };
 use crate::runtime::contract::{
-    check_block_arity, keyword_names, positional_arg_count, validate_call_contract,
-    validate_func_params, validate_unique_keywords, validate_unique_params,
-    validate_user_call_contract, BlockPolicy, PositionalArity,
+    validate_call_contract, validate_func_params, validate_unique_keywords,
+    validate_user_call_contract,
 };
 use crate::runtime::error::RuntimeError;
-use crate::runtime::methods::{
-    check_method_receiver, eval_method_call, required_service_for_method, validate_method_call,
-};
+use crate::runtime::methods::{eval_method_call, method_call_label, method_contract};
 use crate::services::ServiceAccess;
-use crate::value::{self, BuiltinModule, UserFunc};
+use crate::value::{BuiltinModule, LimitedText, UserFunc};
 
 use super::state::RuntimeState;
 use super::*;
@@ -144,102 +100,51 @@ impl Drop for StagedBlockGuard<'_, '_> {
 }
 
 impl Evaluator<'_> {
+    /// Run a program that a host has built. The parser has not seen it, so this
+    /// checks how deeply it nests.
     pub(super) fn eval_program(&mut self, stmts: &[Stmt]) -> Result<Value, Box<dyn Error>> {
         self.with_execution(|rt| {
-            rt.validate_external_ast_depth(stmts)?;
-            rt.check_wall_clock_at_source()
-                .and_then(|_| rt.eval_block(stmts).map(ExecFlow::into_value))
-        })
-        .map_err(wrap_as_runtime)
-    }
-
-    /// トップレベル文の開始位置付きで評価し、失敗した文の位置を
-    /// runtime/backend エラーに付与する。既に span を持つ lex/parse エラーは
-    /// そのまま通す。
-    pub(super) fn eval_program_with_spans(
-        &mut self,
-        stmts: &[Stmt],
-        spans: &[Span],
-    ) -> Result<Value, Box<dyn Error>> {
-        self.with_execution(|rt| {
-            rt.check_wall_clock_at_source()
-                .and_then(|_| rt.eval_program_with_spans_active(stmts, spans))
-        })
-    }
-
-    /// Externally supplied ASTs (an embedder calling the public API) may nest
-    /// far deeper than the parser would produce, so the parser-depth budget is
-    /// enforced here too. Without it, a hand-built deeply nested `Call` or
-    /// `Binary` chain would recurse into `eval_expr` without ever reaching the
-    /// parser guard.
-    pub(super) fn validate_external_ast_depth(&self, stmts: &[Stmt]) -> Result<(), Box<dyn Error>> {
-        let Some(max) = self.limits.max_parser_depth else {
-            return Ok(());
-        };
-        Parser::validate_stmt_depth(stmts, max)
-            .map_err(|error| attach_span(error, Some(Span::new(1, 1))))
-    }
-
-    pub(super) fn eval_program_with_spans_active(
-        &mut self,
-        stmts: &[Stmt],
-        spans: &[Span],
-    ) -> Result<Value, Box<dyn Error>> {
-        self.validate_external_ast_depth(stmts)?;
-        let mut last = Value::Nil;
-        for (i, stmt) in stmts.iter().enumerate() {
-            let span = spans.get(i).copied();
-            match self.eval_stmt(stmt) {
-                Ok(ExecFlow::Value(v)) => last = v,
-                Ok(ExecFlow::Return(v)) => return Ok(v),
-                Err(e) => return Err(attach_span(e, span)),
+            if let Some(max) = rt.limits.max_parser_depth {
+                Parser::validate_stmt_depth(stmts, max)?;
             }
-        }
-        Ok(last)
+            rt.check_wall_clock_at_source()?;
+            rt.eval_block(stmts).map(ExecFlow::into_value)
+        })
     }
 
-    /// ソースを字句解析・構文解析・評価する一連の処理。`lib.rs` の
-    /// エントリポイントとテストの共有ヘルパー。
     pub(super) fn run(&mut self, source: &str) -> Result<Value, Box<dyn Error>> {
-        self.with_execution(|rt| rt.run_active(source))
+        self.with_execution(|rt| {
+            let limits = rt.limits.parser_limits();
+            // The lexer and the parser do not look at the clock.
+            rt.check_wall_clock_at_source()?;
+            let tokens = lex_spanned_with_limits(source, limits)?;
+            rt.check_wall_clock_at_source()?;
+            let program = Parser::from_spanned_with_limits(tokens, limits).parse_program()?;
+            rt.check_wall_clock_at_source()?;
+            rt.eval_block(&program).map(ExecFlow::into_value)
+        })
     }
 
-    pub(super) fn run_active(&mut self, source: &str) -> Result<Value, Box<dyn Error>> {
-        // Check before lexing as well as after parsing.  This matters for a
-        // zero/very-small wall-clock budget: source-size/token limits are
-        // separate guards and may be intentionally disabled by an embedder.
-        //
-        // A budget failure raised before evaluation has no statement to point
-        // at, so attach the start of the program.  The CLI contract is that
-        // runtime failures always carry a position.
-        self.check_wall_clock_at_source()?;
-        let spanned = crate::lexer::lex_spanned_with_limits(source, self.limits.parser_limits())?;
-        self.check_wall_clock_at_source()?;
-        let mut parser = Parser::from_spanned_with_limits(spanned, self.limits.parser_limits());
-        let (program, spans) = parser.parse_program_with_spans()?;
-        self.check_wall_clock_at_source()?;
-        self.eval_program_with_spans_active(&program, &spans)
-    }
-
-    /// Wall-clock check for the pre-evaluation phase, reported at the start of
-    /// the program because no statement has begun yet.
     pub(super) fn finish_execution(&mut self) {
         if let Some(started_at) = self.started_at.take() {
             self.usage.elapsed = started_at.elapsed();
         }
+        self.services.firestore.set_wall_clock(None);
         self.call_depth = 0;
         self.eval_depth = 0;
         self.execution_active = false;
     }
 
+    /// Wall-clock check for the pre-evaluation phase, reported at the start of
+    /// the program because no statement has begun yet.
     pub(super) fn check_wall_clock_at_source(&self) -> Result<(), Box<dyn Error>> {
         self.check_wall_clock()
-            .map_err(|e| attach_span(e, Some(Span::new(1, 1))))
+            .map_err(|e| attach_span(e, Span::new(1, 1)))
     }
 
     /// 実行を開始し、budget の起点を記録する。
     ///
-    /// 公開エントリポイント (`run` / `eval_program*`) は再入を許さない。
+    /// 公開エントリポイント (`run` / `eval_program`) は再入を許さない。
     /// 許すと `start_execution` が実行中の `usage` / `started_at` を静かに
     /// リセットし、step / value / wall-clock の budget が実質無効になる。
     pub(super) fn start_execution(&mut self) -> Result<(), Box<dyn Error>> {
@@ -253,6 +158,8 @@ impl Evaluator<'_> {
         self.call_depth = 0;
         self.eval_depth = 0;
         self.started_at = Some(Instant::now());
+        let clock = self.wall_clock();
+        self.services.firestore.set_wall_clock(clock);
         self.execution_active = true;
         self.sensitive_auth_called = false;
         if !self.repl_mode {
@@ -283,31 +190,36 @@ impl Evaluator<'_> {
         }
     }
 
+    fn wall_clock(&self) -> Option<WallClock> {
+        Some(WallClock {
+            started_at: self.started_at?,
+            limit: self.limits.max_wall_clock?,
+        })
+    }
+
     pub(super) fn check_wall_clock(&self) -> Result<(), Box<dyn Error>> {
-        let Some(limit) = self.limits.max_wall_clock else {
-            return Ok(());
-        };
-        let Some(started_at) = self.started_at else {
-            return Ok(());
-        };
-        let elapsed = started_at.elapsed();
-        if elapsed >= limit {
-            return Err(BudgetError::new(format!(
-                "wall-clock limit exceeded (max {})",
-                format_duration(limit)
-            ))
-            .into());
+        match self.wall_clock() {
+            Some(clock) => Ok(clock.check()?),
+            None => Ok(()),
+        }
+    }
+
+    /// Check the wall clock now and then.
+    ///
+    /// Every expression and every iteration does this. To ask for the time takes
+    /// longer than most of them, so only one in 16 does.
+    pub(super) fn poll_wall_clock(&mut self) -> Result<(), Box<dyn Error>> {
+        self.polls = self.polls.wrapping_add(1);
+        if self.polls.is_multiple_of(16) {
+            self.check_wall_clock()?;
         }
         Ok(())
     }
 
     pub(super) fn consume_step(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.usage.steps & 15 == 0 {
-            self.check_wall_clock()?;
-        }
         if let Some(max) = self.limits.max_steps {
             if self.usage.steps >= max {
-                return Err(BudgetError::new(format!("step limit exceeded (max {max})")).into());
+                return Err(BudgetError::exceeded("step", max).into());
             }
         }
         self.usage.steps = self.usage.steps.saturating_add(1);
@@ -315,14 +227,10 @@ impl Evaluator<'_> {
     }
 
     pub(super) fn consume_loop_iteration(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.usage.loop_iterations & 15 == 0 {
-            self.check_wall_clock()?;
-        }
+        self.poll_wall_clock()?;
         if let Some(max) = self.limits.max_loop_iterations {
             if self.usage.loop_iterations >= max {
-                return Err(
-                    BudgetError::new(format!("loop iteration limit exceeded (max {max})")).into(),
-                );
+                return Err(BudgetError::exceeded("loop iteration", max).into());
             }
         }
         self.usage.loop_iterations = self.usage.loop_iterations.saturating_add(1);
@@ -334,9 +242,7 @@ impl Evaluator<'_> {
         self.check_wall_clock()?;
         if let Some(max) = self.limits.max_call_depth {
             if self.call_depth >= max {
-                return Err(
-                    BudgetError::new(format!("call depth limit exceeded (max {max})")).into(),
-                );
+                return Err(BudgetError::exceeded("call depth", max).into());
             }
         }
         self.call_depth = self.call_depth.saturating_add(1);
@@ -361,12 +267,10 @@ impl Evaluator<'_> {
     /// [`Self::check_native_stack`] for the direct native-stack guard.
     pub(super) fn enter_eval(&mut self) -> Result<(), Box<dyn Error>> {
         self.check_native_stack()?;
+        self.poll_wall_clock()?;
         if let Some(max) = self.limits.max_eval_depth {
             if self.eval_depth >= max {
-                return Err(BudgetError::new(format!(
-                    "evaluation nesting limit exceeded (max {max})"
-                ))
-                .into());
+                return Err(BudgetError::exceeded("evaluation nesting", max).into());
             }
         }
         self.eval_depth = self.eval_depth.saturating_add(1);
@@ -400,33 +304,11 @@ impl Evaluator<'_> {
     /// documented meaning (a stack overflow is then the caller's risk). Any
     /// finite call- or evaluation-depth budget keeps the guard active.
     fn check_native_stack(&self) -> Result<(), Box<dyn Error>> {
-        if self.limits.max_call_depth.is_none() && self.limits.max_eval_depth.is_none() {
-            return Ok(());
-        }
-        if stacker::remaining_stack()
-            .is_some_and(|remaining| remaining < crate::limits::NATIVE_STACK_RED_ZONE_BYTES)
-        {
+        let is_limited =
+            self.limits.max_call_depth.is_some() || self.limits.max_eval_depth.is_some();
+        if is_limited && native_stack_left() == Some(0) {
             return Err(BudgetError::new("native stack limit exceeded").into());
         }
-        Ok(())
-    }
-
-    /// 検証と depth 観測を 1 パスで行う。
-    ///
-    /// スカラー(数値・文字列・真偽値など)も root 1 ノードとして数える。
-    /// 子が無いので depth は 0 相当だが、ノード予算は 0 のときに「ルートが
-    /// すでに 1 ノードである」ことで拒否する。Composite 値のときは子を展開
-    /// しながら数えるので、巨大な配列を 1 ノードとして誤認しない。
-    pub(super) fn check_value(&mut self, value: &Value) -> Result<(), Box<dyn Error>> {
-        let observed_depth = value::validate_value_limits_with_bytes(
-            value,
-            self.limits.max_value_depth,
-            self.limits.max_value_nodes,
-            self.limits.max_string_bytes,
-            self.limits.max_bytes_size,
-            self.limits.max_value_bytes,
-        )?;
-        self.usage.max_value_depth = self.usage.max_value_depth.max(observed_depth);
         Ok(())
     }
 
@@ -507,7 +389,7 @@ impl Evaluator<'_> {
             let stmt_span = stmt.span();
             let result = self
                 .eval_stmt(stmt)
-                .map_err(|err| attach_stmt_span(err, stmt_span))?;
+                .map_err(|err| attach_span(err, stmt_span))?;
             match result {
                 ExecFlow::Value(v) => last = v,
                 ExecFlow::Return(v) => return Ok(ExecFlow::Return(v)),
@@ -552,51 +434,29 @@ impl Evaluator<'_> {
 
     /// `to_s` of `value`, within the string limit.
     pub(super) fn display(&self, value: &Value) -> Result<String, BudgetError> {
-        let max = self.limits.max_string_bytes.unwrap_or(usize::MAX);
-        value
-            .display_bounded(max)
-            .map_err(|limit| BudgetError::new(format!("string size limit exceeded (max {limit})")))
+        let mut text = LimitedText::new(self.limits.max_string_bytes);
+        text.push(value)?;
+        Ok(text.into_string())
     }
 
-    /// Validate that a staged write carries only document-representable
-    /// values, then hand it to the active execution context.
-    ///
-    /// Auth sessions and their token projections are deliberately rejected
-    /// here rather than in a backend: they hold secrets, and letting the
-    /// in-memory backend accept what the emulator would refuse would persist
-    /// tokens into documents and split the backends' behavior.
-    pub(super) fn dispatch_write(&mut self, op: WriteOp) -> Result<(), Box<dyn Error>> {
-        let data = match &op {
-            WriteOp::Set { data, .. } | WriteOp::Update { data, .. } => Some(data),
-            WriteOp::Delete { .. } => None,
-        };
-        if let Some(data) = data {
-            for (field, value) in data {
-                reject_non_document_value(field, value)?;
-            }
+    /// Give a write to the open block, or to the backend if there is none.
+    pub(super) fn dispatch_write(&mut self, write: WriteOp) -> Result<(), Box<dyn Error>> {
+        if let Some(staged) = self.staging.writes_mut() {
+            return Ok(staged.push(write)?);
         }
-        match self.staging.writes_mut() {
-            None => {
-                self.check_wall_clock()?;
-                let result = self.services.firestore.apply(vec![op]).map_err(backend_err);
-                // A write that already persisted must not be turned into a
-                // timeout by a later re-check: the caller would retry and apply
-                // an `increment()` twice. The RPC itself is covered by the
-                // backend deadline configured in `with_limits`.
-                result
-            }
-            Some(staged) => {
-                staged.push(op).map_err(BudgetError::from)?;
-                Ok(())
-            }
-        }
+        self.check_wall_clock()?;
+        // The time is not checked again after the write: the caller would take
+        // the error for one that wrote nothing, and `increment()` twice.
+        let firestore = &mut self.services.firestore;
+        firestore.apply(vec![write]).map_err(backend_err)
     }
 
-    /// Evaluate one expression and validate the resulting `Value` against the
-    /// node/depth budgets.
+    /// Evaluate one expression and check its value against the limits.
     ///
-    /// This is the single entry point for expression evaluation, so it also
-    /// accounts for the evaluation-nesting budget. Every active `eval_expr`
+    /// Everything that a script can get is the value of an expression, so no
+    /// builtin has to check what it returns.
+    ///
+    /// This also accounts for the evaluation-nesting budget. Every active `eval_expr`
     /// frame on the native stack owns one counter unit, whether it belongs to
     /// a call argument, an array literal, an `if` body, and so on. Function
     /// calls additionally consume `max_call_depth` units through
@@ -607,31 +467,19 @@ impl Evaluator<'_> {
     /// unwinds through `finish_execution`, which resets the counter.
     pub(super) fn eval_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
         self.enter_eval()?;
-        let outcome = match self.eval_expr_inner(expr) {
-            Ok(flow) => {
-                // `Var` returns a value that was already validated when it
-                // was bound.
-                if let ExecFlow::Value(value) = &flow {
-                    if !matches!(expr.kind, ExprKind::Var(_)) {
-                        self.check_value(value)
-                            .map_err(|e| attach_expr_span(e, expr.span))
-                            .map(|()| flow)
-                    } else {
-                        Ok(flow)
-                    }
-                } else {
-                    Ok(flow)
+        let outcome = self.eval_expr_inner(expr).and_then(|flow| {
+            match &flow {
+                // The value of a variable was checked before it was bound.
+                ExecFlow::Value(value) if !matches!(expr.kind, ExprKind::Var(_)) => {
+                    let depth = self.limits.check_value(value)?;
+                    self.usage.max_value_depth = self.usage.max_value_depth.max(depth);
                 }
+                _ => {}
             }
-            Err(error) => Err(attach_expr_span(error, expr.span)),
-        };
+            Ok(flow)
+        });
         self.leave_eval();
-        outcome
-    }
-
-    pub(super) fn is_budget_error(err: &(dyn Error + 'static)) -> bool {
-        err.downcast_ref::<BudgetError>().is_some()
-            || err.downcast_ref::<QueryResultLimitExceeded>().is_some()
+        outcome.map_err(|error| attach_span(error, expr.span))
     }
 
     /// Dispatch one expression to its evaluator.
@@ -699,33 +547,20 @@ impl Evaluator<'_> {
         let ExprKind::StrInterp(pieces) = &expr.kind else {
             unreachable!()
         };
-        let mut out = String::new();
+        let mut text = LimitedText::new(self.limits.max_string_bytes);
         for piece in pieces {
             match piece {
-                StrPiece::Lit(s) => {
-                    if let Some(max) = self.limits.max_string_bytes {
-                        if out.len().saturating_add(s.len()) > max {
-                            return Err(BudgetError::new(format!(
-                                "string size limit exceeded (max {max})"
-                            ))
-                            .into());
-                        }
-                    }
-                    out.push_str(s);
-                }
+                StrPiece::Lit(literal) => text.push_str(literal)?,
                 StrPiece::Expr(e) => {
                     let v = match self.eval_expr(e)? {
                         ExecFlow::Value(v) => v,
                         flow @ ExecFlow::Return(_) => return Ok(flow),
                     };
-                    let max = self.limits.max_string_bytes.unwrap_or(usize::MAX);
-                    v.write_display_bounded(&mut out, max).map_err(|limit| {
-                        BudgetError::new(format!("string size limit exceeded (max {limit})"))
-                    })?;
+                    text.push(&v)?;
                 }
             }
         }
-        Ok(ExecFlow::Value(Value::from(out)))
+        Ok(ExecFlow::Value(Value::from(text.into_string())))
     }
 
     fn eval_binary_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
@@ -757,18 +592,6 @@ impl Evaluator<'_> {
                     ExecFlow::Value(v) => v,
                     flow @ ExecFlow::Return(_) => return Ok(flow),
                 };
-                if *op == BinOp::Add {
-                    if let (Value::Str(a), Value::Str(b)) = (&l, &r) {
-                        if let Some(max) = self.limits.max_string_bytes {
-                            if a.len().saturating_add(b.len()) > max {
-                                return Err(BudgetError::new(format!(
-                                    "string size limit exceeded (max {max})"
-                                ))
-                                .into());
-                            }
-                        }
-                    }
-                }
                 eval_binary(l, *op, r).map(ExecFlow::Value)
             }
         }
@@ -797,10 +620,7 @@ impl Evaluator<'_> {
         };
         let mut out = BTreeMap::new();
         let mut budget = TreeBudget::container(self.limits.value_cost());
-        for (index, (k, expr)) in entries.iter().enumerate() {
-            if index & 1023 == 0 {
-                self.check_wall_clock()?;
-            }
+        for (k, expr) in entries {
             budget.charge(ValueCost {
                 nodes: 0,
                 bytes: k.len(),
@@ -822,10 +642,7 @@ impl Evaluator<'_> {
         };
         let mut out = vec![];
         let mut budget = TreeBudget::container(self.limits.value_cost());
-        for (index, item) in items.iter().enumerate() {
-            if index & 1023 == 0 {
-                self.check_wall_clock()?;
-            }
+        for item in items {
             match self.eval_expr(item)? {
                 ExecFlow::Value(v) => {
                     budget.charge_value(&v)?;
@@ -858,26 +675,23 @@ impl Evaluator<'_> {
         let ExprKind::FieldAccess { receiver, name } = &expr.kind else {
             unreachable!()
         };
-        if let ExprKind::Var(var_name) = &receiver.kind {
-            if let Some(base_ref) = self.get_var(var_name) {
-                match base_ref {
-                    Value::Map(map) => {
-                        return Ok(ExecFlow::Value(
-                            map.get(name).cloned().unwrap_or(Value::Nil),
-                        ));
-                    }
-                    Value::AuthSession(session) => {
-                        return Ok(ExecFlow::Value(auth_session_field(session, name)));
-                    }
-                    _ => {}
-                }
+        // Most fields are those of a variable, which need not be copied for it.
+        if let ExprKind::Var(variable) = &receiver.kind {
+            if let Some(value) = self.get_var(variable).and_then(|value| field(value, name)) {
+                return Ok(ExecFlow::Value(value));
             }
         }
-        let base = match self.eval_expr(receiver)? {
-            ExecFlow::Value(v) => v,
+        let receiver = match self.eval_expr(receiver)? {
+            ExecFlow::Value(value) => value,
             flow @ ExecFlow::Return(_) => return Ok(flow),
         };
-        self.eval_field_access(base, name).map(ExecFlow::Value)
+        match field(&receiver, name) {
+            Some(value) => Ok(ExecFlow::Value(value)),
+            None if matches!(receiver, Value::Module(_)) => {
+                self.eval_call(Some(receiver), name, &[], None, expr.span)
+            }
+            None => Err(RuntimeError::UnsupportedFieldAccess.into()),
+        }
     }
 
     fn eval_call_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
@@ -923,9 +737,6 @@ impl Evaluator<'_> {
         };
         let mut last = Value::Nil;
         loop {
-            // The condition evaluation itself is a checkpoint: a long
-            // body must not be able to hide past the wall-clock budget.
-            self.check_wall_clock()?;
             let cond = match self.eval_expr(cond)? {
                 ExecFlow::Value(v) => v,
                 flow @ ExecFlow::Return(_) => return Ok(flow),
@@ -967,48 +778,13 @@ impl Evaluator<'_> {
         match try_result {
             Ok(flow) => Ok(flow),
             Err(err) => {
-                if Self::is_budget_error(&*err) {
-                    return Err(err);
-                }
+                let err_val = rescued(err)?;
                 // Discard any staged Firestore writes buffered during the failed try body,
                 // preserving writes staged before entering try. Unstaged side effects (e.g., File I/O)
                 // are outside the transaction buffer and cannot be rolled back.
                 if let Some(staged) = self.staging.writes_mut() {
                     staged.truncate(staged_before);
                 }
-
-                let (kind_str, message_str, code) =
-                    if let Some(uerr) = err.downcast_ref::<UserRaisedError>() {
-                        ("Runtime", uerr.message.clone(), None)
-                    } else if let Some(ferr) = err.downcast_ref::<FlareError>() {
-                        let k = match ferr.kind {
-                            ErrorKind::Runtime => "Runtime",
-                            ErrorKind::Backend => "Backend",
-                            ErrorKind::Parse => "Parse",
-                            ErrorKind::Lex => "Lex",
-                            ErrorKind::Budget => "Budget",
-                        };
-                        (k, ferr.message.clone(), backend_code(ferr.backend))
-                    } else if let Some(cap) = err.downcast_ref::<CapabilityError>() {
-                        (
-                            "Runtime",
-                            cap.to_string(),
-                            Some(capability_code(cap.service)),
-                        )
-                    } else {
-                        ("Runtime", err.to_string(), None)
-                    };
-                let mut err_map = BTreeMap::new();
-                err_map.insert("kind".to_string(), Value::from(kind_str));
-                err_map.insert("message".to_string(), Value::from(message_str));
-                err_map.insert(
-                    "code".to_string(),
-                    match code {
-                        Some(c) => Value::from(c),
-                        None => Value::Nil,
-                    },
-                );
-                let err_val = Value::from(err_map);
 
                 let scope = ScopeGuard::block(self);
                 if let Some(param) = err_param {
@@ -1036,32 +812,6 @@ impl Evaluator<'_> {
         outcome
     }
 
-    fn eval_field_access(&mut self, base: Value, name: &str) -> Result<Value, Box<dyn Error>> {
-        match base {
-            Value::Map(map) => Ok(map.get(name).cloned().unwrap_or(Value::Nil)),
-            Value::AuthSession(session) => Ok(auth_session_field(&session, name)),
-            Value::Module(module) => {
-                if let Some(spec) = lookup_module_builtin(module, name) {
-                    if spec.contract.positional == PositionalArity::Exact(0)
-                        && spec.contract.block == BlockPolicy::Forbidden
-                    {
-                        if let Some(service) = spec.required_service {
-                            self.require_service(service)?;
-                        }
-                        let flow = (spec.handler)(self, vec![], BTreeMap::new(), None)?;
-                        return Ok(flow.into_value());
-                    }
-                }
-                Err(RuntimeError::UnknownModuleMethod {
-                    module: module.name().to_string(),
-                    name: name.to_string(),
-                }
-                .into())
-            }
-            _ => Err(RuntimeError::UnsupportedFieldAccess.into()),
-        }
-    }
-
     /// Evaluate one call expression. Separated from the `match` arm so the
     /// depth guard can pair `enter_call` with `leave_call` on every exit path.
     pub(super) fn eval_call_body(
@@ -1072,119 +822,87 @@ impl Evaluator<'_> {
         block: Option<&Block>,
         call_span: Span,
     ) -> Result<ExecFlow, Box<dyn Error>> {
-        {
-            // The runtime history filter must observe every attempt to dispatch
-            // a credential-bearing auth builtin, before keyword/contract,
-            // type, validation, or service checks can fail.
-            if receiver.is_none()
-                && lookup_global_builtin(name).is_some_and(is_sensitive_auth_builtin)
-            {
-                self.sensitive_auth_called = true;
+        // Before anything can fail: the REPL must not keep a line with a password.
+        self.sensitive_auth_called |= mentions_sign_in(name);
+
+        // Everything that does not depend on the values of the arguments is
+        // checked before they are evaluated: a call that cannot run must not
+        // have their side effects.
+        validate_unique_keywords(args)?;
+        let receiver = match receiver {
+            Some(expr) => match self.eval_expr(expr)? {
+                ExecFlow::Value(value) => Some(value),
+                flow @ ExecFlow::Return(_) => return Ok(flow),
+            },
+            None => None,
+        };
+        self.eval_call(receiver, name, args, block, call_span)
+    }
+
+    fn eval_call(
+        &mut self,
+        receiver: Option<Value>,
+        name: &str,
+        args: &[CallArg],
+        block: Option<&Block>,
+        call_span: Span,
+    ) -> Result<ExecFlow, Box<dyn Error>> {
+        let builtin = match &receiver {
+            Some(Value::Module(module)) => lookup_module_builtin(*module, name),
+            Some(_) => None,
+            None => lookup_global_builtin(name),
+        };
+        let callee = match (receiver, builtin) {
+            (receiver, Some(spec)) => {
+                let label = || match &receiver {
+                    Some(module) => method_call_label(module, name),
+                    None => name.to_string(),
+                };
+                validate_call_contract(label, &spec.contract, args, block)?;
+                Callee::Builtin(spec)
             }
-            // Validate the call shape before evaluating argument
-            // expressions.  Invalid calls must not be able to perform
-            // writes (or other side effects) before their contract error
-            // is reported.  Keyword values are irrelevant for this
-            // pre-check; only their names and arity are needed.
-            // A receiver is the first expression in a method call.  Keep
-            // this evaluation here (rather than in `eval_call`) so a
-            // receiver failure is returned before any argument expression
-            // can run.
-            validate_unique_keywords(args)?;
-            let receiver_value = match receiver {
-                Some(expr) => {
-                    let value = match self.eval_expr(expr)? {
-                        ExecFlow::Value(v) => v,
-                        flow @ ExecFlow::Return(_) => return Ok(flow),
-                    };
-                    check_method_receiver(&value, name)?;
-                    Some(value)
-                }
-                None => None,
-            };
-            let has_keywords = args.iter().any(|a| matches!(a, CallArg::Keyword { .. }));
-            let keyword_names = if has_keywords {
-                keyword_names(args)
-            } else {
-                BTreeMap::new()
-            };
-            let spec = if let Some(rec @ Value::Module(module)) = receiver_value.as_ref() {
-                match lookup_module_builtin(*module, name) {
-                    Some(spec) => {
-                        if is_sensitive_auth_builtin(spec) {
-                            self.sensitive_auth_called = true;
-                        }
-                        let label = format!("{}.{name}", module.name());
-                        validate_call_contract(
-                            &label,
-                            positional_arg_count(args),
-                            &keyword_names,
-                            block,
-                            spec.contract,
-                        )?;
-                        Some(spec)
-                    }
-                    None => {
-                        validate_method_call(
-                            rec,
-                            name,
-                            positional_arg_count(args),
-                            &keyword_names,
-                            block,
-                        )?;
-                        None
-                    }
-                }
-            } else if let Some(rec) = receiver_value.as_ref() {
-                validate_method_call(rec, name, positional_arg_count(args), &keyword_names, block)?;
-                None
-            } else if let Some(spec) = lookup_global_builtin(name) {
-                if is_sensitive_auth_builtin(spec) {
-                    self.sensitive_auth_called = true;
-                }
-                validate_call_contract(
-                    name,
-                    positional_arg_count(args),
-                    &keyword_names,
-                    block,
-                    spec.contract,
-                )?;
-                Some(spec)
-            } else {
-                let Some(var) = self.get_var(name) else {
-                    return Err(RuntimeError::UndefinedFunction(name.to_string()).into());
-                };
-                let Value::Func(func) = var else {
-                    return Err(
-                        RuntimeError::CannotCallNonFunction(var.type_name().to_string()).into(),
-                    );
-                };
+            (Some(receiver), None) => {
+                let label = || method_call_label(&receiver, name);
+                validate_call_contract(label, method_contract(&receiver, name)?, args, block)?;
+                Callee::Method(receiver)
+            }
+            (None, None) => {
+                let func = self.function(name)?;
                 validate_user_call_contract(name, &func.params, args, block)?;
-                None
-            };
-
-            let required_service = spec.and_then(|spec| spec.required_service).or_else(|| {
-                receiver_value
-                    .as_ref()
-                    .and_then(|receiver| required_service_for_method(receiver, name))
-            });
-            if let Some(service) = required_service {
-                self.require_service(service)?;
+                Callee::Function(func)
             }
-            // Before the arguments are evaluated: a call that the open block
-            // does not allow must not have their side effects.
-            if let Some(operation) = staging_operation(receiver_value.as_ref(), name, spec) {
-                self.staging.check(operation)?;
-            }
+        };
+        if let Some(service) = callee.service(name) {
+            self.require_service(service)?;
+        }
+        if let Some(operation) = callee.operation(name) {
+            self.staging.check(operation)?;
+        }
 
-            // `args` is one ordered sequence; splitting it into
-            // positional/keyword collections for binding must not change
-            // the order in which the expressions above are evaluated.
-            let call_args = match self.eval_call_args(args)? {
-                ControlFlow::Continue(pair) => pair,
-                ControlFlow::Break(flow) => return Ok(flow),
-            };
-            self.eval_call(receiver_value, name, spec, call_args, block, call_span)
+        let (mut args, kwargs) = match self.eval_call_args(args)? {
+            ControlFlow::Continue(values) => values,
+            ControlFlow::Break(flow) => return Ok(flow),
+        };
+        match callee {
+            Callee::Builtin(spec) => {
+                // The only argument of a builtin with a name is its last one.
+                args.extend(kwargs.into_values());
+                (spec.handler)(self, args, block)
+            }
+            Callee::Method(receiver) => eval_method_call(self, receiver, name, args, block),
+            Callee::Function(func) => self
+                .call_user_func(&func, args, kwargs)
+                .map_err(|e| add_call_frame(e, name, call_span)),
+        }
+    }
+
+    fn function(&self, name: &str) -> Result<Arc<UserFunc>, RuntimeError> {
+        match self.get_var(name) {
+            Some(Value::Func(func)) => Ok(Arc::clone(func)),
+            Some(other) => Err(RuntimeError::CannotCallNonFunction(
+                other.type_name().to_string(),
+            )),
+            None => Err(RuntimeError::UndefinedFunction(name.to_string())),
         }
     }
 
@@ -1226,13 +944,8 @@ impl Evaluator<'_> {
     ) -> Result<ControlFlow<ExecFlow, CallArgValues>, Box<dyn Error>> {
         let mut argv = vec![];
         let mut kw = BTreeMap::new();
-        // A flat argument list can span a long evaluation interval, so the
-        // wall clock is re-checked here.
         let mut budget = TreeBudget::new(self.limits.value_cost());
-        for (index, arg) in args.iter().enumerate() {
-            if index & 1023 == 0 {
-                self.check_wall_clock()?;
-            }
+        for arg in args {
             match arg {
                 CallArg::Positional(expr) => match self.eval_expr(expr)? {
                     ExecFlow::Value(v) => {
@@ -1251,41 +964,6 @@ impl Evaluator<'_> {
             }
         }
         Ok(ControlFlow::Continue((argv, kw)))
-    }
-
-    pub(super) fn eval_call(
-        &mut self,
-        receiver: Option<Value>,
-        name: &str,
-        spec: Option<BuiltinSpec>,
-        (args, kwargs): CallArgValues,
-        block: Option<&Block>,
-        call_span: Span,
-    ) -> Result<ExecFlow, Box<dyn Error>> {
-        if let Some(rec) = receiver {
-            if let (Value::Module(_), Some(spec)) = (&rec, spec) {
-                return (spec.handler)(self, args, kwargs, block);
-            }
-            if !kwargs.is_empty() {
-                return Err("keyword args are not supported for method calls yet".into());
-            }
-            return eval_method_call(self, rec, name, args, kwargs, block);
-        }
-
-        // ビルトインはテーブル駆動で引く。ユーザー定義より優先されるため、
-        // 同名の fn 定義は `Stmt::Def` 側でエラーにする(is_builtin_name)。
-        if let Some(spec) = spec.or_else(|| lookup_global_builtin(name)) {
-            return (spec.handler)(self, args, kwargs, block);
-        }
-
-        let Some(var) = self.get_var(name).cloned() else {
-            return Err(RuntimeError::UndefinedFunction(name.to_string()).into());
-        };
-        let Value::Func(func) = var else {
-            return Err(RuntimeError::CannotCallNonFunction(var.type_name().to_string()).into());
-        };
-        self.call_user_func(&func, args, kwargs)
-            .map_err(|e| add_call_frame(e, name, call_span))
     }
 
     pub(super) fn call_user_func(
@@ -1331,28 +1009,27 @@ impl Evaluator<'_> {
         // call_block や batch/transaction のブロックから直接来た Return だけ。
         result.map(|flow| ExecFlow::Value(flow.into_value()))
     }
-    pub(super) fn call_block(
+
+    /// Runs `block` with as many of `args` as it has parameters. The contract
+    /// of the call has checked that they are enough.
+    pub(super) fn call_block<const N: usize>(
         &mut self,
         block: &Block,
-        args: Vec<Value>,
+        args: [Value; N],
     ) -> Result<ExecFlow, Box<dyn Error>> {
-        check_block_arity(block, args.len())?;
+        debug_assert!(block.params.len() <= N);
         self.check_native_stack()?;
         let scope = ScopeGuard::block(self);
-        // `ast::Block` is public with public fields, so a hand-built Block (via
-        // the public `eval_program`) can carry duplicate params even though the
-        // parser now rejects them. Without this, the only remaining path into
-        // duplicates reported a misleading "reassignment is not allowed: <name>".
-        validate_unique_params(&block.params, "block")?;
         for (param, value) in block.params.iter().zip(args) {
             scope.runtime.set_var(param, value)?;
         }
-        // `call_block` propagates Return to its caller (unlike `eval_call`,
-        // which consumes it): the `each`/`map` dispatch decides per item.
+        // `call_block` propagates Return to its caller (unlike a call of a
+        // function, which consumes it): the `each`/`map` dispatch decides per item.
         let result = scope.runtime.eval_block(&block.body);
         drop(scope);
         result
     }
+
     pub(super) fn get_var(&self, name: &str) -> Option<&Value> {
         self.bindings.get(name)
     }
@@ -1386,39 +1063,74 @@ impl Evaluator<'_> {
     }
 }
 
-fn is_sensitive_auth_builtin(spec: BuiltinSpec) -> bool {
-    spec.module == Some(BuiltinModule::Auth) && matches!(spec.method, "sign_in" | "sign_up")
+/// What a call runs.
+enum Callee {
+    Builtin(&'static BuiltinSpec),
+    /// A method of this receiver.
+    Method(Value),
+    Function(Arc<UserFunc>),
 }
 
-/// What a call does that not every block allows.
-fn staging_operation(
-    receiver: Option<&Value>,
-    name: &str,
-    spec: Option<BuiltinSpec>,
-) -> Option<Operation> {
-    let Some(spec) = spec else {
-        let is_query = matches!(
-            receiver,
-            Some(Value::CollectionRef(_) | Value::CollectionGroupRef(_) | Value::QueryRef(_))
-        );
-        return (is_query && matches!(name, "get" | "count")).then_some(Operation::Query);
-    };
-    match (spec.module?, spec.method) {
-        (BuiltinModule::Storage, _) => Some(Operation::Storage),
-        (BuiltinModule::Firestore, "batch") => Some(Operation::Open(BlockKind::Batch)),
-        (BuiltinModule::Firestore, "transaction") => Some(Operation::Open(BlockKind::Transaction)),
-        (BuiltinModule::Firestore, "get") => Some(Operation::Get),
-        _ => None,
+impl Callee {
+    /// The service without which the call cannot run.
+    fn service(&self, name: &str) -> Option<ServiceId> {
+        match self {
+            Self::Builtin(spec) => spec.required_service,
+            _ => self.runs_query(name).then_some(ServiceId::Firestore),
+        }
     }
+
+    /// What the call does that not every block allows. The functions that open a
+    /// block check that themselves.
+    fn operation(&self, name: &str) -> Option<Operation> {
+        let Self::Builtin(spec) = self else {
+            return self.runs_query(name).then_some(Operation::Query);
+        };
+        match (spec.module?, spec.method) {
+            (BuiltinModule::Storage, _) => Some(Operation::Storage),
+            (BuiltinModule::Firestore, "get") => Some(Operation::Get),
+            _ => None,
+        }
+    }
+
+    fn runs_query(&self, name: &str) -> bool {
+        matches!(
+            self,
+            Self::Method(
+                Value::CollectionRef(_) | Value::CollectionGroupRef(_) | Value::QueryRef(_)
+            )
+        ) && matches!(name, "get" | "count")
+    }
+}
+
+/// The Map that `rescue` binds for an error, unless it must not catch it.
+fn rescued(error: Box<dyn Error>) -> Result<Value, Box<dyn Error>> {
+    let (kind, message, code) = if let Some(error) = error.downcast_ref::<CapabilityError>() {
+        // Without the position, like every other message.
+        let message = CapabilityError::new(error.service).to_string();
+        ("Runtime", message, Some(capability_code(error.service)))
+    } else {
+        let error = error.downcast::<FlareError>()?;
+        let kind = match error.kind {
+            ErrorKind::Budget => return Err(error),
+            ErrorKind::Backend => "Backend",
+            _ => "Runtime",
+        };
+        (kind, error.message, error.backend.map(backend_code))
+    };
+    Ok(Value::from(BTreeMap::from([
+        ("kind".to_string(), Value::from(kind)),
+        ("message".to_string(), Value::from(message)),
+        ("code".to_string(), code.map_or(Value::Nil, Value::from)),
+    ])))
 }
 
 /// Map a typed backend sub-category to the `rescue` code string. Script
 /// authors branch on this code instead of matching backend messages.
-fn backend_code(backend: Option<BackendCategory>) -> Option<String> {
+fn backend_code(backend: BackendCategory) -> &'static str {
     use crate::auth::AuthErrorKind;
     use crate::storage::StorageErrorKind;
-    let backend = backend?;
-    let code = match backend {
+    match backend {
         BackendCategory::Auth(kind) => match kind {
             AuthErrorKind::Configuration => "auth/configuration",
             AuthErrorKind::UserNotFound => "auth/user-not-found",
@@ -1430,8 +1142,6 @@ fn backend_code(backend: Option<BackendCategory>) -> Option<String> {
             AuthErrorKind::MemoryLimit => "auth/memory-limit",
             AuthErrorKind::Network => "auth/network",
             AuthErrorKind::InvalidResponse => "auth/invalid-response",
-            AuthErrorKind::NotSignedIn => "auth/not-signed-in",
-            AuthErrorKind::SessionExpired => "auth/session-expired",
         },
         BackendCategory::Storage(kind) => match kind {
             StorageErrorKind::InvalidPath => "storage/invalid-path",
@@ -1443,19 +1153,15 @@ fn backend_code(backend: Option<BackendCategory>) -> Option<String> {
             StorageErrorKind::TooLarge => "storage/too-large",
             StorageErrorKind::Backend => "storage/backend",
         },
-        BackendCategory::Firestore => return Some("firestore/backend".into()),
-        BackendCategory::IO => return Some("io/backend".into()),
-    };
-    Some(code.to_string())
+    }
 }
 
 /// `rescue` code for an unavailable-service capability error.
-fn capability_code(service: ServiceId) -> String {
+fn capability_code(service: ServiceId) -> &'static str {
     match service {
         ServiceId::Firestore => "capability/firestore-unavailable",
         ServiceId::Auth => "capability/auth-unavailable",
         ServiceId::Storage => "capability/storage-unavailable",
         ServiceId::IO => "capability/io-unavailable",
     }
-    .to_string()
 }

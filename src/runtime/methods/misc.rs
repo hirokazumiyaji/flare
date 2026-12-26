@@ -1,7 +1,6 @@
 use std::error::Error;
 
-use crate::auth::AuthSession;
-use crate::error::BudgetError;
+use crate::error::check_limit;
 use crate::runtime::contract::CallContract;
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
@@ -38,11 +37,7 @@ pub fn eval_timestamp_method(
             check_timestamp_range(seconds)?;
             Ok(ExecFlow::Value(Value::Timestamp(Timestamp { seconds })))
         }
-        _ => Err(RuntimeError::UnknownMethod {
-            receiver: "timestamp".to_string(),
-            name: name.to_string(),
-        }
-        .into()),
+        _ => unreachable!("no contract for {name}"),
     }
 }
 
@@ -50,7 +45,6 @@ pub fn eval_bytes_method(
     rt: &mut Evaluator<'_>,
     bytes: &[u8],
     name: &str,
-    _args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
         "len" => Ok(ExecFlow::Value(Value::Int(bytes.len() as i64))),
@@ -60,34 +54,12 @@ pub fn eval_bytes_method(
             Ok(ExecFlow::Value(Value::from(s)))
         }
         "to_array" => {
-            if let Some(max) = rt.limits.max_value_nodes {
-                let total_nodes = bytes.len().saturating_add(1);
-                if total_nodes > max {
-                    return Err(
-                        BudgetError::new(format!("value node limit exceeded (max {max})")).into(),
-                    );
-                }
-            }
+            let nodes = bytes.len().saturating_add(1);
+            check_limit("value node", nodes, rt.limits.max_value_nodes)?;
             Ok(ExecFlow::Value(Value::Array(
                 bytes.iter().map(|b| Value::Int(i64::from(*b))).collect(),
             )))
         }
-        _ => Err(RuntimeError::UnknownMethod {
-            receiver: "bytes".to_string(),
-            name: name.to_string(),
-        }
-        .into()),
+        _ => unreachable!("no contract for {name}"),
     }
-}
-
-pub fn eval_auth_session_method(
-    _session: &AuthSession,
-    name: &str,
-    _args: Vec<Value>,
-) -> Result<ExecFlow, Box<dyn Error>> {
-    Err(RuntimeError::UnknownMethod {
-        receiver: "auth session".to_string(),
-        name: name.to_string(),
-    }
-    .into())
 }

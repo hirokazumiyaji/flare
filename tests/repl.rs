@@ -26,6 +26,7 @@ fn is_complete_input_detects_delimiters_and_strings() {
     assert!(is_complete_input("[\n  1,\n  2\n]"));
     assert!(is_complete_input("{\n  a: 1,\n  b: 2\n}"));
     assert!(is_complete_input("puts(\n  1,\n  2\n)"));
+    assert!(is_complete_input("puts(1))")); // an error, and more lines do not help
 
     // Issue #385 / #427: continuations must match the parser. The REPL
     // treats a trailing `.` or binary operator as incomplete so the next
@@ -52,7 +53,6 @@ fn runtime_repl_mode_allows_top_level_reassignment_and_redefinition() {
 
     // Enable REPL mode
     rt.set_repl_mode(true);
-    assert!(rt.repl_mode());
 
     // Top-level variable reassignment works
     let out = rt.run("a = 2").unwrap();
@@ -99,7 +99,7 @@ fn runtime_repl_mode_top_level_while_rebinds_counter() {
 fn repl_stream_runs_statements_preserves_state_and_handles_errors() {
     let mut rt = Runtime::new(InMemoryFirestore::default());
 
-    let input = b"a = 10\nb = a * 2\nb + 5\nundefined_var\nfn mul(x, y) {\n  x * y\n}\nmul(3, 4)\nexit\nignored_after_exit = 99\n";
+    let input = b"a = 10\n  \nb = a * 2\nb + 5\nundefined_var\nfn mul(x, y) {\n  x * y\n}\nmul(3, 4)\nexit\nignored_after_exit = 99\n";
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
 
@@ -142,7 +142,7 @@ fn repl_stream_hints_at_stray_continuations_without_waiting() {
     // The hint tells the author the previous line has already run and how
     // to keep the construct on one line, without the REPL buffering the next
     // physical line (piped drivers would hang).
-    let input = b"[1, 2, 3]\n.len()\nif false { 1 }\nelse { 2 }\nrescue |e| { 2 }\n";
+    let input = b"[1, 2, 3]\n.len()\nif false { 1 }\nelse { 2 }\nrescue |e| { 2 }\nelsewhere\n";
     let mut rt = Runtime::new(InMemoryFirestore::default());
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -151,8 +151,8 @@ fn repl_stream_hints_at_stray_continuations_without_waiting() {
     let err_lines: Vec<&str> = std::str::from_utf8(&stderr).unwrap().lines().collect();
     assert_eq!(
         err_lines.len(),
-        6,
-        "one error line and one hint per stray clause, got {err_lines:?}"
+        7,
+        "one error line and one hint per stray clause, and an error without one, got {err_lines:?}"
     );
     assert!(
         err_lines[0].contains("unexpected token: `.`"),
@@ -273,6 +273,11 @@ fn repl_completion_handles_unicode_and_cursor_boundaries() {
     let line = "x = \"こんにちは\" + pu";
     let (start, matches) = helper.complete(line, line.len(), &ctx).unwrap();
     assert_eq!(&line[start..], "pu");
+    assert!(matches.iter().any(|m| m.display == "puts"));
+
+    // Only the name before the cursor counts
+    let (start, matches) = helper.complete("pu + x", 2, &ctx).unwrap();
+    assert_eq!(start, 0);
     assert!(matches.iter().any(|m| m.display == "puts"));
 
     // Cursor landing inside multibyte character does not panic
@@ -508,88 +513,59 @@ fn repl_loop_handles_ctrl_d_eof_branches() {
     assert!(out_str.contains("=> 42"));
 }
 
+/// What the REPL saves in its history when somebody types these lines.
+fn history_of<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut lines = lines.into_iter().map(str::to_string);
+    let mut history = Vec::new();
+    flare::repl::run_repl_loop(
+        &mut Runtime::new(InMemoryFirestore::default()),
+        |_, _| lines.next().ok_or(rustyline::error::ReadlineError::Eof),
+        |entry| history.push(entry.to_string()),
+        std::io::sink(),
+        std::io::sink(),
+        false,
+    )
+    .unwrap();
+    history
+}
+
 #[test]
-fn repl_history_file_save_and_load_round_trip() {
-    use flare::repl::FlareHelper;
-    use rustyline::history::FileHistory;
-    use rustyline::Editor;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let history_path = temp_dir.path().join(".fl_history");
-
-    {
-        let mut rl = Editor::<FlareHelper, FileHistory>::new().unwrap();
-        rl.add_history_entry("a = 100").unwrap();
-        rl.add_history_entry("b = 200").unwrap();
-        rl.save_history(&history_path).unwrap();
-    }
-
-    {
-        let mut rl = Editor::<FlareHelper, FileHistory>::new().unwrap();
-        rl.load_history(&history_path).unwrap();
-        let entries: Vec<&str> = rl.history().iter().map(String::as_str).collect();
-        assert_eq!(entries, vec!["a = 100", "b = 200"]);
+fn an_input_with_a_password_is_not_saved_in_the_history() {
+    let functions = [
+        "fn login(email, password) { Auth.sign_in(email, password) }",
+        "fn misspelled(email, password) { Auht.sign_up(email, password) }",
+        "fn repeated(password) { auth_sign_in(email: password, email: password) }",
+    ];
+    for input in [
+        r#"auth_sign_up("a@example.com", "password")"#,
+        r#"user = Auth . sign_in("a@example.com", "password")"#,
+        "Auth.\n  sign_in(\n    \"a@example.com\",\n    \"password\"\n  )",
+        r#"AUTH.SIGN_IN("a@example.com", "password")"#,
+        r#"auth_sign_inn("a@example.com", "password")"#,
+        r#"aut_sign_in("a@example.com", "password")"#,
+        r#"Auth.sign _in("a@example.com", "password")"#,
+        r#"1auth_sign_in("a@example.com", "password")"#,
+        r#"auth_sign_in("a@example.com", "password") & 1"#,
+        r#"login("a@example.com", "password")"#,
+        r#"login("not an email", "password")"#,
+        r#"misspelled("a@example.com", "password")"#,
+        r#"repeated("password")"#,
+    ] {
+        let lines = functions.into_iter().chain(input.lines()).chain(["1 + 1"]);
+        assert_eq!(history_of(lines), ["1 + 1"], "{input}");
     }
 }
 
 #[test]
-fn sensitive_auth_inputs_are_detected() {
-    use flare::repl::is_sensitive_input;
-
-    // Direct builtin calls
-    assert!(is_sensitive_input(
-        "auth_sign_in(\"a@b.com\", \"password\")"
-    ));
-    assert!(is_sensitive_input(
-        "auth_sign_up(\"a@b.com\", \"password\")"
-    ));
-    assert!(is_sensitive_input("sign_in(\"a@b.com\", \"password\")"));
-    assert!(is_sensitive_input("sign_up(\"a@b.com\", \"password\")"));
-
-    // Module calls
-    assert!(is_sensitive_input(
-        "Auth.sign_in(\"a@b.com\", \"password\")"
-    ));
-    assert!(is_sensitive_input(
-        "Auth.sign_up(\"a@b.com\", \"password\")"
-    ));
-    assert!(is_sensitive_input(
-        "Auth . sign_in(\"a@b.com\", \"password\")"
-    ));
-    assert!(is_sensitive_input(
-        "Auth.auth_sign_in(\"a@b.com\", \"password\")"
-    ));
-
-    // Expressions and variables
-    assert!(is_sensitive_input(
-        "let res = auth_sign_in(\"a@b.com\", \"secret\")"
-    ));
-    assert!(is_sensitive_input(
-        "res = Auth.sign_in(\"a@b.com\", \"secret\")"
-    ));
-    assert!(is_sensitive_input(
-        "if true {\n  auth_sign_up(\"a@b.com\", \"password\")\n}"
-    ));
-
-    // Multi-line
-    assert!(is_sensitive_input(
-        "auth_sign_in(\n  \"a@b.com\",\n  \"secret\"\n)"
-    ));
-
-    // Case insensitivity
-    assert!(is_sensitive_input("AUTH_SIGN_IN(\"a@b.com\", \"secret\")"));
-    assert!(is_sensitive_input("AUTH.SIGN_IN(\"a@b.com\", \"secret\")"));
-
-    // Non-sensitive inputs
-    assert!(!is_sensitive_input("1 + 1"));
-    assert!(!is_sensitive_input("puts(\"hello\")"));
-    assert!(!is_sensitive_input("auth_current_user()"));
-    assert!(!is_sensitive_input("Auth.current_user()"));
-    assert!(!is_sensitive_input("auth_sign_out()"));
-    assert!(!is_sensitive_input("Auth.sign_out()"));
-    assert!(!is_sensitive_input("design_pattern = 1"));
-    assert!(!is_sensitive_input("assignment = 2"));
-    assert!(!is_sensitive_input("doc(\"users/1\").get()"));
+fn every_other_input_is_saved_in_the_history() {
+    let inputs = [
+        "auth_current_user()",
+        "Auth.sign_out()",
+        "design = 1",
+        r#"password = "secret""#,
+    ];
+    assert_eq!(history_of(inputs), inputs);
+    assert_eq!(history_of(["[1,", "2]"]), ["[1,\n2]"]);
 }
 
 #[test]
@@ -687,76 +663,6 @@ fn history_file_permissions_are_0600() {
 }
 
 #[test]
-fn repl_history_omits_sensitive_entries() {
-    use flare::repl::{is_sensitive_input, FlareHelper};
-    use rustyline::history::FileHistory;
-    use rustyline::Editor;
-
-    let mut rl = Editor::<FlareHelper, FileHistory>::new().unwrap();
-
-    let inputs = [
-        "x = 10",
-        "auth_sign_in(\"user@example.com\", \"secret\")",
-        "puts(x)",
-        "Auth.sign_up(\"new@example.com\", \"pass\")",
-        "y = 20",
-    ];
-
-    for input in inputs {
-        if !is_sensitive_input(input) {
-            let _ = rl.add_history_entry(input);
-        }
-    }
-
-    let history: Vec<String> = rl.history().iter().map(|s| s.to_string()).collect();
-    assert_eq!(history, vec!["x = 10", "puts(x)", "y = 20"]);
-}
-
-#[test]
-fn repl_history_omits_multiline_sensitive_entries() {
-    use flare::repl::{is_complete_input, is_sensitive_input, FlareHelper};
-    use rustyline::history::FileHistory;
-    use rustyline::Editor;
-
-    let mut rl = Editor::<FlareHelper, FileHistory>::new().unwrap();
-
-    let lines = [
-        "fn add(a, b) {",
-        "  a + b",
-        "}",
-        "auth_sign_in(",
-        "  \"user@example.com\",",
-        "  \"secret_pass\"",
-        ")",
-        "Auth.",
-        "  sign_up(",
-        "    \"other@example.com\",",
-        "    \"secret_pass2\"",
-        "  )",
-        "result = 42",
-    ];
-
-    let mut buffer = String::new();
-    for line in lines {
-        if !buffer.is_empty() {
-            buffer.push('\n');
-        }
-        buffer.push_str(line);
-
-        if is_complete_input(&buffer) {
-            let complete = std::mem::take(&mut buffer);
-            let trimmed = complete.trim();
-            if !is_sensitive_input(trimmed) {
-                let _ = rl.add_history_entry(trimmed);
-            }
-        }
-    }
-
-    let history: Vec<String> = rl.history().iter().map(|s| s.to_string()).collect();
-    assert_eq!(history, vec!["fn add(a, b) {\n  a + b\n}", "result = 42",]);
-}
-
-#[test]
 fn repl_completions_include_all_builtins_and_no_methods() {
     use flare::repl::{default_candidates, FlareHelper};
     use rustyline::completion::Completer;
@@ -826,22 +732,6 @@ fn repl_helper_default_matches_new() {
     }
 }
 
-/// `rustyline`'s `save_history` briefly lowers the process-wide umask while
-/// another test in this binary may be creating fixtures, so set the intended
-/// mode explicitly after each `mkdir` instead of relying on the inherited
-/// umask.
-#[cfg(unix)]
-fn set_mode(path: &std::path::Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-}
-
-#[cfg(unix)]
-fn create_dir_with_mode(path: &std::path::Path, mode: u32) {
-    std::fs::create_dir(path).unwrap();
-    set_mode(path, mode);
-}
-
 #[cfg(unix)]
 #[test]
 fn history_file_directory_is_rejected_without_chmodding_it() {
@@ -849,16 +739,17 @@ fn history_file_directory_is_rejected_without_chmodding_it() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp_dir = tempfile::tempdir().unwrap();
-    set_mode(temp_dir.path(), 0o700);
     let history_dir = temp_dir.path().join("history-dir");
-    create_dir_with_mode(&history_dir, 0o755);
     let nested = history_dir.join("sub");
-    create_dir_with_mode(&nested, 0o755);
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::set_permissions(&history_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(nested.join("secret.txt"), "secret").unwrap();
 
     // The low-level helper rejects the directory before chmodding it.
     let err = ensure_file_0600(&history_dir).unwrap_err();
     assert!(err.to_string().contains("directory"), "{err}");
+    let err = ensure_file_0600(&nested.join("secret.txt/history")).unwrap_err();
+    assert!(err.to_string().contains("cannot inspect"), "{err}");
     let mode = std::fs::metadata(&history_dir)
         .unwrap()
         .permissions()
@@ -898,7 +789,6 @@ fn history_file_symlink_is_rejected_without_touching_target() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp_dir = tempfile::tempdir().unwrap();
-    set_mode(temp_dir.path(), 0o700);
     let target = temp_dir.path().join("target.txt");
     std::fs::write(&target, "ORIGINAL FILE CONTENT\n").unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -976,7 +866,6 @@ fn history_file_special_file_is_rejected() {
     use std::os::unix::fs::FileTypeExt;
 
     let temp_dir = tempfile::tempdir().unwrap();
-    set_mode(temp_dir.path(), 0o700);
     let socket = temp_dir.path().join("history.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
 
@@ -1008,52 +897,6 @@ fn prepare_history_file_respects_disabled_history() {
         String::from_utf8_lossy(&warn)
     );
     assert!(!path.exists(), "--no-history must not create the file");
-}
-
-/// A wrapper function that hides the literal `Auth.sign_in` method name must
-/// still cause its call line to be skipped by `add_history`, because the
-/// runtime records that a sensitive auth builtin was invoked during the run.
-/// Passwords assigned to a variable on a separate line are still recorded,
-/// matching the spec.
-#[test]
-fn repl_skips_history_for_wrapper_sign_in_and_records_variable_assignments() {
-    use flare::repl::run_repl_loop;
-    use rustyline::error::ReadlineError;
-    use std::cell::RefCell;
-
-    let inputs = [
-        "fn login(e, p) { auth_sign_in(e, p) }",
-        r#"login("a@b.co", "hunter22")"#,
-        r#"pw = "hunter22""#,
-    ];
-    let mut iter = inputs
-        .iter()
-        .map(|line| Ok((*line).to_string()))
-        .chain(std::iter::once(Err(ReadlineError::Eof)));
-
-    let history: RefCell<Vec<String>> = RefCell::new(Vec::new());
-    let mut rt = Runtime::new(InMemoryFirestore::default());
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    run_repl_loop(
-        &mut rt,
-        |_rt, _prompt| iter.next().unwrap_or(Err(ReadlineError::Eof)),
-        |entry| history.borrow_mut().push(entry.to_string()),
-        &mut stdout,
-        &mut stderr,
-        false,
-    )
-    .unwrap();
-
-    let recorded = history.into_inner();
-    assert!(
-        !recorded.iter().any(|e| e.contains("login(\"a@b.co\"")),
-        "a wrapper call that invoked sign_in must not be recorded: {recorded:?}"
-    );
-    assert!(
-        recorded.iter().any(|e| e == "pw = \"hunter22\""),
-        "a password assigned on its own line must still be recorded: {recorded:?}"
-    );
 }
 
 /// A logical multi-megabyte physical line produced without allocating it in
@@ -1187,89 +1030,4 @@ fn repl_result_display_respects_max_string_bytes_in_stream_and_interactive() {
         String::from_utf8(interactive_stderr).unwrap(),
         expected_stderr
     );
-}
-/// #517: the runtime layer must trip as soon as a credential-bearing auth
-/// builtin is selected, not only after email/password validation succeeds.
-#[test]
-fn repl_skips_history_for_wrapper_auth_calls_rejected_by_validation() {
-    use flare::repl::run_repl_loop;
-    use rustyline::error::ReadlineError;
-    use std::cell::RefCell;
-
-    let inputs = [
-        "fn login(e, p) { Auth.sign_in(e, p) }",
-        "fn signup(e, p) { auth_sign_up(e, p) }",
-        r#"login("victim@example.com", "short")"#,
-        r#"login("not-an-email", "correct-horse-battery-staple")"#,
-        r#"signup("victim2@example.com", "12345")"#,
-        r#"signup("victim3@example.com", 12345)"#,
-        r#"pw = "hunter22""#,
-    ];
-    let mut iter = inputs
-        .iter()
-        .map(|line| Ok((*line).to_string()))
-        .chain(std::iter::once(Err(ReadlineError::Eof)));
-
-    let history: RefCell<Vec<String>> = RefCell::new(Vec::new());
-    let mut rt = Runtime::new(InMemoryFirestore::default());
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    run_repl_loop(
-        &mut rt,
-        |_rt, _prompt| iter.next().unwrap_or(Err(ReadlineError::Eof)),
-        |entry| history.borrow_mut().push(entry.to_string()),
-        &mut stdout,
-        &mut stderr,
-        false,
-    )
-    .unwrap();
-
-    let stderr = String::from_utf8(stderr).unwrap();
-    for expected in [
-        "auth password must be at least 6 characters",
-        "invalid auth email",
-        "expected string argument",
-    ] {
-        assert!(
-            stderr.contains(expected),
-            "missing {expected:?} in {stderr}"
-        );
-    }
-    let recorded = history.into_inner();
-    for call in [
-        r#"login("victim@example.com""#,
-        r#"login("not-an-email""#,
-        r#"signup("victim2@example.com""#,
-        r#"signup("victim3@example.com""#,
-    ] {
-        assert!(
-            !recorded.iter().any(|entry| entry.contains(call)),
-            "credential-bearing wrapper call {call:?} was persisted: {recorded:?}"
-        );
-    }
-    assert!(
-        recorded.iter().any(|e| e == r#"pw = "hunter22""#),
-        "an unrelated variable assignment must remain recorded: {recorded:?}"
-    );
-}
-
-#[test]
-fn validation_failures_still_mark_the_runtime_call_sensitive() {
-    let mut rt = Runtime::new(InMemoryFirestore::default());
-    let cases = [
-        r#"auth_sign_in("victim@example.com", "short")"#,
-        r#"Auth.sign_in("not-an-email", "correct-horse-battery-staple")"#,
-        r#"auth_sign_up("victim@example.com", 12345)"#,
-        r#"Auth.sign_up("victim@example.com")"#,
-    ];
-    for script in cases {
-        assert!(rt.run(script).is_err(), "{script} must fail validation");
-        assert!(
-            rt.took_sensitive_auth_call(),
-            "{script} must mark the run sensitive before validation"
-        );
-        // The next run resets the flag as before.
-        rt.run("1 + 1").unwrap();
-        assert!(!rt.took_sensitive_auth_call());
-    }
 }

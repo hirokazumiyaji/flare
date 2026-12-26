@@ -17,10 +17,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub fn builtin_yaml_generate(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow> {
-    let value = args.first().ok_or("expected value argument")?;
+    let value = &args[0];
     generated(rt, |out| {
         write_value(out, value, 0)?;
         Ok(out.write_all(b"\n")?)
