@@ -1,9 +1,8 @@
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::Write;
 
 use crate::ast::Block;
-use crate::error::{BudgetError, UserRaisedError};
+use crate::error::{check_limit, FlareError};
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::{
     expect_array, expect_int, parse_timestamp_arg, BYTES_ELEMENT_ERR, BYTES_USAGE,
@@ -13,7 +12,6 @@ use crate::value::{Timestamp, Value};
 pub fn builtin_puts(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let mut out = std::io::stdout().lock();
@@ -26,79 +24,57 @@ pub fn builtin_puts(
 pub fn builtin_raise(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = args.first().ok_or("expected 1 argument")?;
-    Err(UserRaisedError::new(rt.display(val)?).into())
+    let val = &args[0];
+    Err(FlareError::runtime(rt.display(val)?).into())
 }
 
 pub fn builtin_to_s(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = args.first().ok_or("expected 1 argument")?;
-    let res = Value::from(rt.display(val)?);
-    rt.check_value(&res)?;
-    Ok(ExecFlow::Value(res))
+    let text = rt.display(&args[0])?;
+    Ok(ExecFlow::Value(Value::from(text)))
 }
 
 pub fn builtin_inspect(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = args.first().ok_or("expected 1 argument")?;
-    let max = rt.limits.max_string_bytes.unwrap_or(usize::MAX);
-    let s = val
-        .inspect_bounded(usize::MAX, max)
-        .map_err(|limit| BudgetError::new(format!("string size limit exceeded (max {limit})")))?;
-    let res = Value::from(s);
-    rt.check_value(&res)?;
-    Ok(ExecFlow::Value(res))
+    let text = args[0].inspect_within(rt.limits.max_string_bytes)?;
+    Ok(ExecFlow::Value(Value::from(text)))
 }
 
 pub fn builtin_type_of(
-    rt: &mut Evaluator<'_>,
+    _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = args.first().ok_or("expected 1 argument")?;
-    let res = Value::from(val.type_name());
-    rt.check_value(&res)?;
-    Ok(ExecFlow::Value(res))
+    Ok(ExecFlow::Value(Value::from(args[0].type_name())))
 }
 
 pub fn builtin_to_i(
-    rt: &mut Evaluator<'_>,
+    _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let val = args.first().ok_or("expected 1 argument")?;
-    let res = match val {
-        Value::Int(i) => Value::Int(*i),
-        Value::Str(s) => {
-            let parsed = s
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| format!("invalid integer: {s}"))?;
-            Value::Int(parsed)
+    let number = match &args[0] {
+        Value::Int(number) => *number,
+        Value::Str(text) => {
+            let number = text.trim().parse();
+            number.map_err(|_| format!("invalid integer: {text}"))?
         }
         _ => return Err("to_i expects string or int argument".into()),
     };
-    rt.check_value(&res)?;
-    Ok(ExecFlow::Value(res))
+    Ok(ExecFlow::Value(Value::Int(number)))
 }
 
 pub fn builtin_array(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::from(args)))
@@ -107,7 +83,6 @@ pub fn builtin_array(
 pub fn builtin_range(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let (start, end, step) = match args.len() {
@@ -140,14 +115,8 @@ pub fn builtin_range(
         usize::try_from(steps).map_err(|_| "range count exceeds addressable size")?
     };
 
-    let total_nodes = count.saturating_add(1);
-    if let Some(limit) = rt.state.limits.max_value_nodes {
-        if total_nodes > limit {
-            return Err(
-                BudgetError::new(format!("value node limit exceeded (max {limit})")).into(),
-            );
-        }
-    }
+    let nodes = count.saturating_add(1);
+    check_limit("value node", nodes, rt.limits.max_value_nodes)?;
 
     let mut items = Vec::with_capacity(count);
     let mut cur = start;
@@ -163,7 +132,6 @@ pub fn builtin_range(
 pub fn builtin_len(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match args.first() {
@@ -178,7 +146,6 @@ pub fn builtin_len(
 pub fn builtin_now(
     _rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::Timestamp(Timestamp::now()?)))
@@ -187,7 +154,6 @@ pub fn builtin_now(
 pub fn builtin_timestamp(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::Timestamp(Timestamp {
@@ -198,33 +164,15 @@ pub fn builtin_timestamp(
 pub fn builtin_bytes(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    kwargs: BTreeMap<String, Value>,
-    block: Option<&Block>,
+    _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    if args.len() != 1 || !kwargs.is_empty() || block.is_some() {
-        return Err(BYTES_USAGE.into());
-    }
-    // `args.len() == 1` は上で保証されているので `next()` は必ず `Some`。
-    // 取り出しを下の `match` にまとめ、到達不能な `ok_or` 分岐を作らない。
-    let bytes = match args.into_iter().next() {
-        Some(Value::Str(s)) => {
-            if let Some(max) = rt.limits.max_bytes_size {
-                if s.len() > max {
-                    return Err(
-                        BudgetError::new(format!("bytes size limit exceeded (max {max})")).into(),
-                    );
-                }
-            }
+    let bytes = match &args[0] {
+        Value::Str(s) => {
+            check_limit("bytes size", s.len(), rt.limits.max_bytes_size)?;
             s.as_bytes().into()
         }
-        Some(Value::Array(items)) => {
-            if let Some(max) = rt.limits.max_bytes_size {
-                if items.len() > max {
-                    return Err(
-                        BudgetError::new(format!("bytes size limit exceeded (max {max})")).into(),
-                    );
-                }
-            }
+        Value::Array(items) => {
+            check_limit("bytes size", items.len(), rt.limits.max_bytes_size)?;
             items
                 .iter()
                 .map(|value| match value {
@@ -243,7 +191,6 @@ pub fn builtin_bytes(
 pub fn builtin_server_timestamp(
     _rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::ServerTimestamp))
@@ -252,7 +199,6 @@ pub fn builtin_server_timestamp(
 pub fn builtin_array_union(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::ArrayUnion(
@@ -263,7 +209,6 @@ pub fn builtin_array_union(
 pub fn builtin_array_remove(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::ArrayRemove(
@@ -274,7 +219,6 @@ pub fn builtin_array_remove(
 pub fn builtin_delete_field(
     _rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::DeleteField))
@@ -283,7 +227,6 @@ pub fn builtin_delete_field(
 pub fn builtin_increment(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     Ok(ExecFlow::Value(Value::Increment(expect_int(args.first())?)))

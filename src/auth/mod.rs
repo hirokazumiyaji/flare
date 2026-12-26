@@ -19,11 +19,17 @@ use std::error::Error;
 use std::fmt;
 
 use crate::domain::memory::SharedByteBudget;
-use crate::error::BackendByteLimitExceeded;
+use crate::error::BudgetError;
 use crate::value::Value;
 
 pub const DEFAULT_PROJECT_ID: &str = "flare-test";
 pub const DEFAULT_ID_TOKEN_TTL_SECONDS: i64 = 60 * 60;
+
+/// Whether a text has the name of a function that takes a password, such as
+/// `auth_sign_in` or `Auth.sign_up`, also with a typo before or after it.
+pub(crate) fn mentions_sign_in(text: &str) -> bool {
+    text.contains("sign_in") || text.contains("sign_up")
+}
 
 /// Broad, stable categories for authentication failures.
 ///
@@ -42,8 +48,6 @@ pub enum AuthErrorKind {
     MemoryLimit,
     Network,
     InvalidResponse,
-    NotSignedIn,
-    SessionExpired,
 }
 
 /// Errors returned by an authentication backend.
@@ -62,11 +66,9 @@ pub enum AuthError {
     PasswordTooLong,
     /// The user would not fit into `max_in_memory_backend_bytes`. Scripts see
     /// it as an uncatchable `BudgetError`.
-    MemoryLimit(BackendByteLimitExceeded),
+    MemoryLimit(BudgetError),
     Network(String),
     InvalidResponse(String),
-    NotSignedIn,
-    SessionExpired,
 }
 
 impl AuthError {
@@ -82,13 +84,7 @@ impl AuthError {
             Self::MemoryLimit(_) => AuthErrorKind::MemoryLimit,
             Self::Network(_) => AuthErrorKind::Network,
             Self::InvalidResponse(_) => AuthErrorKind::InvalidResponse,
-            Self::NotSignedIn => AuthErrorKind::NotSignedIn,
-            Self::SessionExpired => AuthErrorKind::SessionExpired,
         }
-    }
-
-    pub fn is(&self, kind: AuthErrorKind) -> bool {
-        self.kind() == kind
     }
 }
 
@@ -111,8 +107,6 @@ impl fmt::Display for AuthError {
             Self::MemoryLimit(limit) => limit.fmt(f),
             Self::Network(message) => write!(f, "auth network error: {message}"),
             Self::InvalidResponse(message) => write!(f, "invalid auth response: {message}"),
-            Self::NotSignedIn => write!(f, "auth user is not signed in"),
-            Self::SessionExpired => write!(f, "auth session has expired"),
         }
     }
 }
@@ -125,7 +119,7 @@ impl Error for AuthError {}
 /// optional fields mirror the useful fields in an Auth emulator user record;
 /// callers should use the normalized map returned by [`AuthUser::to_value`]
 /// when interacting with scripts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AuthUser {
     pub uid: String,
     pub email: String,
@@ -205,7 +199,7 @@ impl AuthUser {
 /// `Debug` and `Display` are redacted intentionally.  Rust callers that
 /// explicitly need to forward a token can use [`AuthToken::expose`], but the
 /// normal script and Rust display paths never do so.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AuthToken(String);
 
 impl AuthToken {
@@ -235,7 +229,7 @@ impl fmt::Display for AuthToken {
 }
 
 /// Result of a successful email/password authentication operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AuthSession {
     pub user: AuthUser,
     pub id_token: AuthToken,
@@ -305,65 +299,44 @@ pub trait Auth {
     fn sign_out(&mut self) -> Result<(), AuthError>;
 }
 
-/// Forwarding adapter so boxed backends (CLI selection, service builders)
-/// satisfy the same bound as concrete backends.
-impl<T: Auth + ?Sized> Auth for Box<T> {
-    fn is_available(&self) -> bool {
-        (**self).is_available()
-    }
+/// A host may choose a backend at run time, or lend its own to a runtime.
+macro_rules! forward {
+    ($pointer:ty) => {
+        impl<T: Auth + ?Sized> Auth for $pointer {
+            fn is_available(&self) -> bool {
+                (**self).is_available()
+            }
 
-    fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
-        (**self).set_timeout(timeout)
-    }
+            fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
+                (**self).set_timeout(timeout)
+            }
 
-    fn supports_backend_timeout(&self) -> bool {
-        (**self).supports_backend_timeout()
-    }
+            fn supports_backend_timeout(&self) -> bool {
+                (**self).supports_backend_timeout()
+            }
 
-    fn set_shared_memory_budget(&mut self, budget: SharedByteBudget) {
-        (**self).set_shared_memory_budget(budget)
-    }
+            fn set_shared_memory_budget(&mut self, budget: SharedByteBudget) {
+                (**self).set_shared_memory_budget(budget)
+            }
 
-    fn sign_up(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
-        (**self).sign_up(email, password)
-    }
-    fn sign_in(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
-        (**self).sign_in(email, password)
-    }
-    fn current_user(&self) -> Result<Option<AuthUser>, AuthError> {
-        (**self).current_user()
-    }
-    fn sign_out(&mut self) -> Result<(), AuthError> {
-        (**self).sign_out()
-    }
+            fn sign_up(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
+                (**self).sign_up(email, password)
+            }
+            fn sign_in(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
+                (**self).sign_in(email, password)
+            }
+            fn current_user(&self) -> Result<Option<AuthUser>, AuthError> {
+                (**self).current_user()
+            }
+            fn sign_out(&mut self) -> Result<(), AuthError> {
+                (**self).sign_out()
+            }
+        }
+    };
 }
 
-impl<T: Auth + ?Sized> Auth for &mut T {
-    fn is_available(&self) -> bool {
-        (**self).is_available()
-    }
-    fn set_timeout(&mut self, timeout: Option<std::time::Duration>) {
-        (**self).set_timeout(timeout)
-    }
-    fn supports_backend_timeout(&self) -> bool {
-        (**self).supports_backend_timeout()
-    }
-    fn set_shared_memory_budget(&mut self, budget: SharedByteBudget) {
-        (**self).set_shared_memory_budget(budget)
-    }
-    fn sign_up(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
-        (**self).sign_up(email, password)
-    }
-    fn sign_in(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
-        (**self).sign_in(email, password)
-    }
-    fn current_user(&self) -> Result<Option<AuthUser>, AuthError> {
-        (**self).current_user()
-    }
-    fn sign_out(&mut self) -> Result<(), AuthError> {
-        (**self).sign_out()
-    }
-}
+forward!(Box<T>);
+forward!(&mut T);
 
 /// Firebase's own limits.
 const MAX_EMAIL_BYTES: usize = 254;
@@ -372,16 +345,18 @@ const MAX_PASSWORD_CHARS: usize = 4096;
 
 pub fn validate_email(email: &str) -> Result<String, AuthError> {
     let email = email.trim();
-    if email.is_empty() || email.len() > MAX_EMAIL_BYTES || email.chars().any(char::is_whitespace) {
-        return Err(AuthError::InvalidEmail);
+    match email.split_once('@') {
+        Some((local, domain))
+            if !local.is_empty()
+                && domain.contains('.')
+                && !domain.contains('@')
+                && !email.contains(char::is_whitespace)
+                && email.len() <= MAX_EMAIL_BYTES =>
+        {
+            Ok(email.to_lowercase())
+        }
+        _ => Err(AuthError::InvalidEmail),
     }
-    let mut parts = email.split('@');
-    let local = parts.next().unwrap_or_default();
-    let domain = parts.next().unwrap_or_default();
-    if local.is_empty() || domain.is_empty() || parts.next().is_some() || !domain.contains('.') {
-        return Err(AuthError::InvalidEmail);
-    }
-    Ok(email.to_ascii_lowercase())
 }
 
 pub fn validate_password(password: &str) -> Result<(), AuthError> {

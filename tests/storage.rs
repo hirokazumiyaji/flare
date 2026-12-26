@@ -91,7 +91,7 @@ fn storage_can_be_selected_without_changing_firestore() {
     )
     .unwrap();
     assert_eq!(out, Value::Bytes(vec![1, 2].into()));
-    assert_eq!(storage.download("x").unwrap(), vec![1, 2]);
+    assert_eq!(storage.download(&"x".parse().unwrap()).unwrap(), vec![1, 2]);
 }
 
 struct RecordingTransport {
@@ -135,7 +135,7 @@ fn fake_transport_can_drive_the_emulator_contract() {
     };
     let mut direct = StorageEmulator::with_transport("p", transport).unwrap();
     direct
-        .upload("x", &[1, 2], "application/octet-stream")
+        .upload(&"x".parse().unwrap(), &[1, 2], "application/octet-stream")
         .unwrap();
     // This assertion mainly documents the public transport seam; the runtime
     // path above is the script-level vertical slice.

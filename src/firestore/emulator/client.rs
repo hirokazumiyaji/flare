@@ -1,5 +1,4 @@
-//! SDK 接続・トークン・runtime。`EmulatorClient` は接続済みを保証するため、
-//! 呼び出し側の遅延接続(`RefCell`)が不要になる。
+//! The connection to the emulator: its credentials and the deadline of a call.
 
 use std::error::Error;
 use std::future::Future;
@@ -7,30 +6,14 @@ use std::time::{Duration, Instant};
 
 use firestore::{FirestoreDb, FirestoreDbOptions};
 use gcloud_sdk::google::firestore::v1::GetDocumentRequest;
-use gcloud_sdk::tonic::Request;
+use gcloud_sdk::tonic::{Code, Request};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
-use super::path;
+use super::EmulatorConfig;
 use crate::error::FlareError;
 
-pub(super) struct EmulatorClient {
-    pub(super) db: FirestoreDb,
-    pub(super) runtime: Runtime,
-    pub(super) project_id: String,
-    /// `None` means that the runtime explicitly disabled the per-operation
-    /// deadline. The constructor chooses the initial value and `Runtime` may
-    /// replace it when it applies `RuntimeLimits::backend_timeout`.
-    pub(super) operation_timeout: Option<Duration>,
-}
-
-/// Collection used only for the connect-time liveness probe.  It is never
-/// written to; the probe is a read of a document that does not exist.
-const PROBE_COLLECTION: &str = "_flare_connection_probe";
-
-/// Fail-fast deadline for the connect step, independent of the caller's
-/// per-operation timeout.  A host that accepts a TCP connection but never
-/// completes the HTTP/2 handshake would otherwise block the caller for the
-/// whole operation timeout.
+/// A host that accepts connections and never answers must not block the caller
+/// for a whole operation, or forever if operations have no deadline.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Firestore emulator に対して使う資格情報。
@@ -45,111 +28,63 @@ pub enum EmulatorAuth {
     EnforceRules,
 }
 
-pub(super) fn connect(
-    host: &str,
-    project_id: &str,
-    auth: EmulatorAuth,
-    operation_timeout: Option<Duration>,
-) -> Result<EmulatorClient, Box<dyn Error>> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return Err(std::io::Error::other(
-            "Firestore emulator construction cannot run inside an active Tokio runtime",
-        )
-        .into());
-    }
-    crate::services::validate_emulator_host(host)
-        .map_err(|e| format!("FIRESTORE_EMULATOR_HOST is invalid: {e}"))?;
-    let runtime = RuntimeBuilder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("create tokio runtime for Firestore SDK");
-    let options = sdk_options(host, project_id);
-    // The SDK has its own (30 second) connect timeout.  Keep the connect step
-    // bounded by the shorter of the caller-supplied operation timeout and the
-    // dedicated connect deadline so an embedding caller is not forced to wait
-    // for the SDK's transport default.
-    //
-    // A caller that disabled the *operation* deadline (`RuntimeLimits`
-    // unlimited) still gets the connect deadline: disabling per-operation
-    // budgets must not turn a dead host into an unbounded constructor call.
-    let connect_timeout = match operation_timeout {
-        Some(limit) => limit.min(CONNECT_TIMEOUT),
-        None => CONNECT_TIMEOUT,
-    };
-    // One deadline for the whole connection sequence.  Client creation and the
-    // probe run back to back, so a separate full timeout for each would let a
-    // constructor configured for 5 seconds block for nearly 10.
-    let sequence_started = Instant::now();
-    let db = run_operation(
-        &runtime,
-        Some(connect_timeout),
-        "connect",
-        FirestoreDb::with_options_auth(options, emulator_auth_headers(auth)),
-    )?;
-    let probe_timeout = remaining_budget(connect_timeout, sequence_started.elapsed());
+pub(super) struct EmulatorClient {
+    pub(super) db: FirestoreDb,
+    pub(super) operation_timeout: Option<Duration>,
+    runtime: Runtime,
+}
 
-    // The SDK's channel can be created after the TCP socket is accepted even
-    // when the peer never completes the HTTP/2 handshake.  Probe one harmless
-    // read so `connect` has a real fail-fast deadline instead of returning a
-    // client that only fails on the user's first Firestore operation.
-    //
-    // The probe only proves that the peer speaks Firestore, so an answer that
-    // says "the request was refused" is still a reachable emulator: NOT_FOUND
-    // (the probe document does not exist) and PERMISSION_DENIED (security
-    // rules deny every read, which is exactly how the deploy-config deny rules
-    // are verified) both mean the request reached Firestore.  Any other status
-    // means something else is listening on this port, or that the credentials
-    // the caller asked for were rejected, and either way `connect` must fail
-    // instead of handing back a client that only fails on the first write.
-    // The probe path must be a legal Firestore document path: the emulator
-    // rejects reserved collection ids (`__name__`, `__reserved__`) with
-    // INVALID_ARGUMENT, which is a configuration error rather than a
-    // successful "no such document".
-    let probe_name = path::document_name(project_id, &format!("{}/probe", PROBE_COLLECTION));
-    let probe = {
-        let db = &db;
-        async move {
-            let mut service = db.client().get();
-            service
-                .get_document(Request::new(GetDocumentRequest {
-                    name: probe_name,
-                    mask: None,
-                    consistency_selector: None,
-                    request_options: None,
-                }))
-                .await
-        }
-    };
-    match runtime.block_on(async move { tokio::time::timeout(probe_timeout, probe).await }) {
-        // `Err(_)` is the deadline firing; the status itself is reported below.
-        Err(_) => {
-            return Err(FlareError::backend(format!(
-                "Firestore emulator connection probe timed out after {}ms (connect budget {}ms)",
-                probe_timeout.as_millis(),
-                connect_timeout.as_millis()
-            ))
-            .into())
-        }
-        Ok(Ok(_)) => {}
-        // A denied read is expected for the EnforceRules/deny-rules setup, and
-        // the emulator also answers UNAUTHENTICATED when the owner token is
-        // refused (the rules-deployed project rejects the owner's requests
-        // with exactly that status).  All three statuses prove the peer
-        // understood a Firestore request, which is what the probe is for.
-        Ok(Err(status)) if is_reachable_probe_answer(status.code()) => {}
-        Ok(Err(status)) => {
-            return Err(FlareError::backend(format!(
-                "Firestore emulator connection probe failed: {status}"
-            ))
-            .into())
-        }
+impl EmulatorClient {
+    /// The SDK also connects to a server that is no emulator, or that never
+    /// answers. So this asks for a document before it returns.
+    pub(super) fn connect(config: &EmulatorConfig) -> Result<Self, Box<dyn Error>> {
+        // Tokio panics if a runtime is dropped inside of another one.
+        refuse_active_runtime()?;
+        let runtime = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create tokio runtime for Firestore SDK");
+        let timeout = config.operation_timeout.unwrap_or(CONNECT_TIMEOUT);
+        let timeout = Some(timeout.min(CONNECT_TIMEOUT));
+        let db = run_operation(&runtime, timeout, "connect", async {
+            let options = sdk_options(&config.host, &config.project_id);
+            let auth = emulator_auth_headers(config.auth);
+            let db = FirestoreDb::with_options_auth(options, auth).await?;
+            // The emulator refuses a reserved name, such as `__probe__`.
+            let name = format!("{}/_flare_connection_probe/probe", db.get_documents_path());
+            let request = GetDocumentRequest {
+                name,
+                ..GetDocumentRequest::default()
+            };
+            match db.client().get().get_document(Request::new(request)).await {
+                Err(status) if !is_answer_of_firestore(status.code()) => {
+                    let message = format!("Firestore emulator connection probe failed: {status}");
+                    Err(FlareError::backend(message).into())
+                }
+                _ => Ok::<_, Box<dyn Error>>(db),
+            }
+        })?;
+        Ok(Self {
+            db,
+            operation_timeout: config.operation_timeout,
+            runtime,
+        })
     }
-    Ok(EmulatorClient {
-        db,
-        runtime,
-        project_id: project_id.to_string(),
-        operation_timeout,
-    })
+
+    pub(super) fn run<T, E: Into<Box<dyn Error>>>(
+        &self,
+        operation: &str,
+        future: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, Box<dyn Error>> {
+        run_operation(&self.runtime, self.operation_timeout, operation, future)
+    }
+}
+
+fn refuse_active_runtime() -> Result<(), Box<dyn Error>> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(_) => Err("the Firestore emulator cannot be used inside an active Tokio runtime".into()),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Run one synchronous SDK operation on the adapter's current-thread runtime.
@@ -158,22 +93,13 @@ pub(super) fn connect(
 /// the future is dropped, which cancels the request/stream before the runtime
 /// is returned to the caller.  The runtime is intentionally kept on the
 /// client and reused for the next operation.
-pub(super) fn run_operation<T, E, F>(
+fn run_operation<T, E: Into<Box<dyn Error>>>(
     runtime: &Runtime,
     timeout: Option<Duration>,
     operation: &str,
-    future: F,
-) -> Result<T, Box<dyn Error>>
-where
-    E: Into<Box<dyn Error>>,
-    F: Future<Output = Result<T, E>>,
-{
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return Err(std::io::Error::other(
-            "Firestore emulator calls cannot run inside an active Tokio runtime",
-        )
-        .into());
-    }
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, Box<dyn Error>> {
+    refuse_active_runtime()?;
     // A disabled deadline runs the operation to completion: nothing is dropped
     // on expiry, so a caller that opts out of the budget accepts that an
     // unresponsive backend blocks instead of being cancelled.
@@ -189,39 +115,18 @@ where
     }
 }
 
-/// Budget left for the connect probe after client creation consumed part of it.
-///
-/// `connect` advertises one fail-fast deadline for the whole sequence, so the
-/// probe may only spend what the client did not.  Saturating subtraction keeps
-/// the result non-negative, which makes a stalled probe fail immediately
-/// instead of being handed a second full budget.
-fn remaining_budget(connect_timeout: Duration, elapsed: Duration) -> Duration {
-    connect_timeout.saturating_sub(elapsed)
-}
-
-/// Statuses that still prove the peer is a Firestore emulator.
-///
-/// `UNAUTHENTICATED` is deliberately **not** accepted: an authentication
-/// gateway in front of a non-Firestore gRPC service answers with it, and so
-/// does an emulator that rejected the credentials the caller asked for.
-/// Returning a client in that state would move the failure to the caller's
-/// first real operation instead of reporting it at construction time.
-///
-/// Anything else (UNAVAILABLE, UNIMPLEMENTED, INTERNAL, ...) means the port
-/// belongs to a different service or the emulator is broken, and `connect`
-/// must not hand back a client that only fails on the caller's first write.
-fn is_reachable_probe_answer(code: gcloud_sdk::tonic::Code) -> bool {
-    matches!(
-        code,
-        gcloud_sdk::tonic::Code::NotFound | gcloud_sdk::tonic::Code::PermissionDenied
-    )
+/// Whether only Firestore answers like this when it does not have the document,
+/// or when its rules deny every read. Something else may be listening on the
+/// port, also something that asks for other credentials (`UNAUTHENTICATED`).
+fn is_answer_of_firestore(code: Code) -> bool {
+    matches!(code, Code::NotFound | Code::PermissionDenied)
 }
 
 fn timeout_error(operation: &str, elapsed: Duration, timeout: Duration) -> Box<dyn Error> {
     // `as_millis()` は切り捨てなので、500µs のような sub-millisecond の予算が
     // "timeout 0ms" と誤表示され、運用者が設定値を判断できなくなる。
-    // `Duration` の `Debug` は設定単位に合わせて出るため、runtime 側の
-    // `format_duration` と同じ表記に揃える。
+    // `Duration` の `Debug` は設定単位に合わせて出るため、`WallClock` と
+    // 同じ表記に揃える。
     FlareError::backend(format!(
         "Firestore emulator operation '{operation}' timed out: \
          elapsed {elapsed:?} exceeded timeout {timeout:?}"
@@ -246,7 +151,7 @@ fn ensure_url_scheme(host: &str) -> String {
 ///
 /// emulator 側で「有効な JWT 形式だが admin ではない」資格として扱われ、
 /// security rules を評価させる。`owner` は admin で rules をバイパスし、
-/// `unauthenticated` のような素の文字列は `invalid jwt` で 400 になるため、
+/// `unauthenticated` のような素の文字列は `invalid jwt` で 400 になる。
 const NON_ADMIN_AUTH_HEADER: &str = "Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1bmF1dGhvcmljYXRlZCJ9.";
 
 #[derive(Debug)]
@@ -296,7 +201,7 @@ impl gcloud_sdk::google_cloud_auth::credentials::CredentialsProvider for FlareEm
     }
 }
 
-pub(crate) fn emulator_auth_headers(auth: EmulatorAuth) -> gcloud_sdk::GoogleAuthHeaders {
+fn emulator_auth_headers(auth: EmulatorAuth) -> gcloud_sdk::GoogleAuthHeaders {
     let credentials = FlareEmulatorCredentials::new(auth);
     gcloud_sdk::GoogleAuthHeaders::from(
         gcloud_sdk::google_cloud_auth::credentials::Credentials::from(credentials),
@@ -337,7 +242,7 @@ mod tests {
             .build()
             .unwrap();
         let error = outer.block_on(async {
-            match connect("127.0.0.1:1", "project", EmulatorAuth::Owner, None) {
+            match EmulatorClient::connect(&EmulatorConfig::new("127.0.0.1:1", "project")) {
                 Err(error) => error.to_string(),
                 Ok(_) => panic!("construction inside Tokio should fail"),
             }
@@ -352,16 +257,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _listener = listener;
-            tx.send(
-                connect(
-                    &host,
-                    "p",
-                    EmulatorAuth::Owner,
-                    Some(Duration::from_secs(30)),
-                )
-                .is_err(),
-            )
-            .expect("send result");
+            let config = EmulatorConfig::new(host, "p");
+            assert!(config.operation_timeout.unwrap() > CONNECT_TIMEOUT);
+            tx.send(EmulatorClient::connect(&config).is_err())
+                .expect("send result");
         });
         assert!(rx
             .recv_timeout(CONNECT_TIMEOUT + Duration::from_secs(2))
@@ -378,46 +277,11 @@ mod tests {
     }
 
     #[test]
-    fn probe_accepts_refusals_but_rejects_other_services() {
-        // These two still prove the peer is a Firestore emulator: the probe
-        // document is absent, or the rules deny every read. The deny-rules CI
-        // check depends on the second case.
-        for code in [
-            gcloud_sdk::tonic::Code::NotFound,
-            gcloud_sdk::tonic::Code::PermissionDenied,
-        ] {
-            assert!(is_reachable_probe_answer(code), "{code:?}");
+    fn only_some_refusals_prove_that_firestore_answers() {
+        for code in (0..=16).map(Code::from) {
+            let expected = [Code::NotFound, Code::PermissionDenied].contains(&code);
+            assert_eq!(is_answer_of_firestore(code), expected, "{code:?}");
         }
-        // A port owned by a different service, or credentials the emulator
-        // refused, must still fail `connect` instead of handing back a client
-        // whose first real operation fails.
-        for code in [
-            gcloud_sdk::tonic::Code::Unauthenticated,
-            gcloud_sdk::tonic::Code::Unavailable,
-            gcloud_sdk::tonic::Code::Unimplemented,
-            gcloud_sdk::tonic::Code::Internal,
-            gcloud_sdk::tonic::Code::InvalidArgument,
-            gcloud_sdk::tonic::Code::DeadlineExceeded,
-        ] {
-            assert!(!is_reachable_probe_answer(code), "{code:?}");
-        }
-    }
-
-    #[test]
-    fn probe_only_gets_the_budget_the_client_creation_left() {
-        // Client creation plus the probe share one deadline.
-        let budget = Duration::from_millis(500);
-        assert_eq!(remaining_budget(budget, Duration::from_millis(0)), budget);
-        assert_eq!(
-            remaining_budget(budget, Duration::from_millis(200)),
-            Duration::from_millis(300)
-        );
-        // Overrunning the budget must not wrap around into a second full
-        // budget for the probe.
-        assert_eq!(
-            remaining_budget(budget, Duration::from_millis(900)),
-            Duration::ZERO
-        );
     }
 
     #[test]

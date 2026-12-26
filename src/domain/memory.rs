@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::accounting::{for_each_value, resized_total, Measure};
-use crate::error::BackendByteLimitExceeded;
+use super::accounting::{for_each_value, resized_total, LimitExceeded, Measure};
+use crate::error::BudgetError;
 use crate::value::Value;
 
 /// Charged for every value, name, and string on top of its content.
@@ -35,19 +35,26 @@ pub(crate) fn record_bytes(lengths: impl IntoIterator<Item = usize>) -> usize {
 /// Estimated heap bytes of the document `fields` stored at `path`.
 pub(crate) fn document_bytes(path: &str, fields: &BTreeMap<String, Value>) -> usize {
     let names = fields.keys().map(String::len);
-    let mut total = record_bytes(names.chain([path.len()]));
-    for field in fields.values() {
-        for_each_value(field, |value| {
-            let content = match value {
-                Value::Map(map) => {
-                    record_bytes(map.keys().map(String::len)).saturating_add(SHARED_BYTES)
-                }
-                Value::Array(_) | Value::ArrayUnion(_) | Value::ArrayRemove(_) => SHARED_BYTES,
-                other => Measure::of_node(other).cost.bytes,
-            };
-            total = total.saturating_add(SLOT_BYTES).saturating_add(content);
-        });
-    }
+    let values = fields.values().map(value_bytes);
+    values.fold(
+        record_bytes(names.chain([path.len()])),
+        usize::saturating_add,
+    )
+}
+
+/// Estimated heap bytes of a value and of all that is in it.
+pub(crate) fn value_bytes(value: &Value) -> usize {
+    let mut total = 0usize;
+    for_each_value(value, |value| {
+        let content = match value {
+            Value::Map(map) => {
+                record_bytes(map.keys().map(String::len)).saturating_add(SHARED_BYTES)
+            }
+            Value::Array(_) | Value::ArrayUnion(_) | Value::ArrayRemove(_) => SHARED_BYTES,
+            other => Measure::of_node(other).cost.bytes,
+        };
+        total = total.saturating_add(SLOT_BYTES).saturating_add(content);
+    });
     total
 }
 
@@ -79,13 +86,20 @@ impl SharedByteBudget {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The bytes that everything in this ledger counts now.
+    pub fn used(&self) -> usize {
+        self.state().used
+    }
+
     pub(crate) fn set_max(&self, max: Option<usize>) {
         self.state().max = max;
     }
 
-    fn resize(&self, previous: usize, next: usize) -> Result<(), BackendByteLimitExceeded> {
+    fn resize(&self, previous: usize, next: usize) -> Result<(), BudgetError> {
         let mut state = self.state();
-        state.used = resized_total(state.used, previous, next, state.max)?;
+        state.used = resized_total(state.used, previous, next, state.max).map_err(
+            |LimitExceeded { max }| BudgetError::exceeded("in-memory backend byte", max),
+        )?;
         Ok(())
     }
 
@@ -118,11 +132,7 @@ impl MemoryShare {
 
     /// Replace `previous` bytes of this share with `next`. A refusal changes
     /// nothing.
-    pub(crate) fn resize(
-        &mut self,
-        previous: usize,
-        next: usize,
-    ) -> Result<(), BackendByteLimitExceeded> {
+    pub(crate) fn resize(&mut self, previous: usize, next: usize) -> Result<(), BudgetError> {
         self.ledger.resize(previous, next)?;
         self.held = self.held - previous + next;
         Ok(())

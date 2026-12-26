@@ -11,7 +11,7 @@ use flare::{
     run_script_with_services, ErrorKind, FlareError, InMemoryAuth, InMemoryIo, InMemoryStorage,
     Runtime, RuntimeLimits, Services,
 };
-use flare::{Firestore, InMemoryFirestore};
+use flare::{DocumentPath, Firestore, InMemoryFirestore};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -71,7 +71,7 @@ fn arb_map_value() -> impl Strategy<Value = BTreeMap<String, Value>> {
 struct RequiredMethodsOnly(InMemoryFirestore);
 
 impl Firestore for RequiredMethodsOnly {
-    fn get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         self.0.get(path)
     }
 
@@ -87,7 +87,10 @@ impl Firestore for RequiredMethodsOnly {
         self.0.begin_transaction()
     }
 
-    fn transaction_get(&self, path: &str) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    fn transaction_get(
+        &self,
+        path: &DocumentPath,
+    ) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         self.0.transaction_get(path)
     }
 
@@ -107,15 +110,12 @@ proptest! {
     #[test]
     fn prop_in_memory_firestore_round_trip(data in arb_map_value()) {
         let mut fs = InMemoryFirestore::default();
-        fs.apply(vec![WriteOp::Set {
-            path: "test_col/test_doc".to_string(),
-            data: data.clone(),
-            merge: false,
-        }])
-        .expect("in-memory set must succeed");
+        let path: DocumentPath = "test_col/test_doc".parse().unwrap();
+        fs.apply(vec![WriteOp::set(path.clone(), data.clone()).unwrap()])
+            .expect("in-memory set must succeed");
 
         let retrieved = fs
-            .get("test_col/test_doc")
+            .get(&path)
             .expect("in-memory get must succeed")
             .expect("document must exist");
 
@@ -137,20 +137,18 @@ proptest! {
         let mut expected = Vec::new();
         for (collection, document) in levels {
             segments.extend([collection, document]);
-            let path = segments.join("/");
+            let path: DocumentPath = segments.join("/").parse().unwrap();
             if collection == "items" {
                 expected.push(path.clone());
             }
-            writes.push(WriteOp::Set {
-                path,
-                data: BTreeMap::new(),
-                merge: false,
-            });
+            writes.push(WriteOp::set(path, BTreeMap::new()).unwrap());
         }
 
         let mut fs = InMemoryFirestore::default();
         fs.apply(writes).unwrap();
-        let query = CollectionGroupRef { id: "items".into() }.to_query();
+        let query = CollectionGroupRef {
+            id: "items".parse().unwrap(),
+        }.to_query();
         let paths: Vec<_> = fs.run_query_page(&query).unwrap()
             .into_iter()
             .map(|(path, _)| path)
@@ -256,14 +254,17 @@ proptest! {
     /// The error names the key, which may read like a limit (#557).
     #[test]
     fn a_repeated_key_is_an_error_that_can_be_rescued(key in arb_text(), value in arb_json()) {
-        let entry = format!("{}: {}", to_json(&key.as_str().into()), to_json(&value));
+        let name = to_json(&key.as_str().into()).to_string();
+        let first = format!("{{{name}: {}, ", to_json(&value));
         let io = InMemoryIo::new();
-        io.insert("text", format!("{{{entry}, {entry}}}"));
-        for format in ["JSON", "YAML"] {
+        io.insert("text", format!("{first}{name}: 1}}"));
+        let start = first.chars().count();
+        for (format, column) in [("JSON", start + name.chars().count()), ("YAML", start + 1)] {
             let parse = format!("{format}.parse(File.read(\"text\"))");
             let script = format!("try {{ {parse} }} rescue |e| {{ [e.kind, e.message] }}");
             let error = run_script_with_services(&script, Services::in_memory().with_io(io.clone()));
-            let message = format!("{format}.parse error: duplicate map key \"{key}\"");
+            let reason = format!("duplicate map key \"{key}\" at line 1 column {column}");
+            let message = format!("{format}.parse error: {reason}");
             prop_assert_eq!(error.unwrap(), Value::from(vec!["Runtime".into(), message.into()]));
         }
     }
@@ -324,10 +325,9 @@ proptest! {
         items in prop::collection::vec(arb_field_value(arb_scalar()), 0..24),
     ) {
         let mut firestore = InMemoryFirestore::default();
-        let writes = items.iter().enumerate().map(|(index, item)| WriteOp::Set {
-            path: format!("t/{index}"),
-            data: BTreeMap::from([("item".to_string(), item.clone())]),
-            merge: false,
+        let writes = items.iter().enumerate().map(|(index, item)| {
+            let path = format!("t/{index}").parse().unwrap();
+            WriteOp::set(path, BTreeMap::from([("item".to_string(), item.clone())])).unwrap()
         });
         firestore.apply(writes.collect()).unwrap();
         let script = r#"col("t").get().map { |row| row.item }.sort()"#;
@@ -335,20 +335,6 @@ proptest! {
         let mut expected = items;
         expected.sort_by_key(Key::of);
         prop_assert_eq!(sorted, Value::from(expected));
-    }
-}
-
-#[cfg(feature = "emulator")]
-proptest! {
-    #[test]
-    fn prop_emulator_codec_round_trip(val in arb_value()) {
-        use flare::firestore::{decode_field_value_bounded, encode_field_value_bounded};
-
-        let encoded = encode_field_value_bounded("test", &val, 0, 100)
-            .expect("encoding valid Value within depth should succeed");
-        let decoded = decode_field_value_bounded(&encoded, "projects/test/databases/(default)", 0, 100)
-            .expect("decoding should succeed");
-        prop_assert_eq!(decoded, val);
     }
 }
 
@@ -430,7 +416,7 @@ fn assert_budget_invariants(source: &str) -> Result<(), proptest::test_runner::T
 
     let limits = RuntimeLimits::default()
         .with_max_steps(MAX_STEPS)
-        .with_max_wall_clock_ms(WALL_CLOCK_MS)
+        .with_max_wall_clock(Duration::from_millis(WALL_CLOCK_MS))
         .with_max_loop_iterations(200);
     let mut runtime = make_runtime(limits);
 

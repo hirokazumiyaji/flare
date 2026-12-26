@@ -1,60 +1,45 @@
-use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::ast::Block;
 use crate::domain::staging::{BlockKind, Operation, Staging};
-use crate::firestore::{validate_merge_set_expansion, validate_write_data, WriteOp};
-use crate::runtime::error::RuntimeError;
+use crate::firestore::WriteOp;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::runtime::{
-    backend_err, expect_doc_path, expect_map, expect_string, validate_collection_group_id,
-    validate_collection_path, validate_doc_path,
-};
+use crate::runtime::{backend_err, expect_doc_path, expect_map, expect_string};
 use crate::value::{CollectionGroupRef, CollectionRef, DocRef, Value};
 
 pub fn builtin_doc(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let path = expect_string(args.first())?;
-    validate_doc_path(path)?;
-    Ok(ExecFlow::Value(Value::DocRef(DocRef {
-        path: path.to_string(),
-    })))
+    let path = expect_string(args.first())?.parse()?;
+    Ok(ExecFlow::Value(Value::DocRef(DocRef { path })))
 }
 
 pub fn builtin_col(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let path = expect_string(args.first())?;
-    validate_collection_path(path)?;
+    let path = expect_string(args.first())?.parse()?;
     Ok(ExecFlow::Value(Value::CollectionRef(CollectionRef {
-        path: path.to_string(),
+        path,
     })))
 }
 
 pub fn builtin_col_group(
     _rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let id = expect_string(args.first())?;
-    validate_collection_group_id(id)?;
-    Ok(ExecFlow::Value(Value::CollectionGroupRef(
-        CollectionGroupRef { id: id.to_string() },
-    )))
+    let id = expect_string(args.first())?.parse()?;
+    let group = CollectionGroupRef { id };
+    Ok(ExecFlow::Value(Value::CollectionGroupRef(group)))
 }
 
 pub fn builtin_get(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path = expect_doc_path(args.first())?;
@@ -62,8 +47,8 @@ pub fn builtin_get(
     // Evaluating the argument may have staged a write since the call was checked.
     rt.staging.check(Operation::Get)?;
     let document = match rt.staging {
-        Staging::Transaction(_) => rt.services.firestore.transaction_get(path),
-        _ => rt.services.firestore.get(path),
+        Staging::Transaction(_) => rt.services.firestore.transaction_get(&path),
+        _ => rt.services.firestore.get(&path),
     };
     let v = document.map_err(backend_err)?.unwrap_or(Value::Nil);
     // `get` only reads, so a deadline that fires afterwards cannot invalidate
@@ -75,66 +60,52 @@ pub fn builtin_get(
 pub fn builtin_set(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let mut args = args.into_iter();
-    let path = expect_doc_path(args.next().as_ref())?.to_string();
+    let path = expect_doc_path(args.next().as_ref())?;
     let data = expect_map(args.next())?;
-    let merge = match (args.next(), kwargs.get("merge")) {
-        (_, Some(Value::Bool(v))) => *v,
-        (Some(Value::Bool(v)), None) => v,
-        (None, None) => false,
-        _ => return Err("set merge must be bool".into()),
+    let merge = match args.next() {
+        Some(Value::Bool(merge)) => merge,
+        Some(_) => return Err("set merge must be bool".into()),
+        None => false,
     };
-    // merge set のキーは update と同じ field path なので、Map 深さの起点を
-    // セグメント数から決める。replacement set はリテラル名として扱う。
-    validate_write_data(&data, merge)?;
-    if merge {
-        validate_merge_set_expansion(&data)?;
-    }
-    rt.dispatch_write(WriteOp::Set { path, data, merge })?;
+    rt.dispatch_write(match merge {
+        true => WriteOp::merge(path, data)?,
+        false => WriteOp::set(path, data)?,
+    })?;
     Ok(ExecFlow::Value(Value::Nil))
 }
 
 pub fn builtin_update(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let mut args = args.into_iter();
-    let path = expect_doc_path(args.next().as_ref())?.to_string();
+    let path = expect_doc_path(args.next().as_ref())?;
     let data = expect_map(args.next())?;
-    validate_write_data(&data, true)?;
-    rt.dispatch_write(WriteOp::Update { path, data })?;
+    rt.dispatch_write(WriteOp::update(path, data)?)?;
     Ok(ExecFlow::Value(Value::Nil))
 }
 
 pub fn builtin_delete(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let path = expect_doc_path(args.first())?.to_string();
-    rt.dispatch_write(WriteOp::Delete { path })?;
+    let path = expect_doc_path(args.first())?;
+    rt.dispatch_write(WriteOp::delete(path))?;
     Ok(ExecFlow::Value(Value::Nil))
 }
 
 pub fn builtin_batch(
     rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let Some(stmts) = block else {
-        return Err(RuntimeError::RequiresBlock("batch".to_string()).into());
-    };
-    if !stmts.params.is_empty() {
-        return Err(RuntimeError::BlockTakesNoParameters("batch".to_string()).into());
-    }
-    let (flow, writes) = rt.run_staged_block(BlockKind::Batch, &stmts.body)?;
+    let block = block.expect("the contract requires a block");
+    let (flow, writes) = rt.run_staged_block(BlockKind::Batch, &block.body)?;
     rt.services.firestore.apply(writes).map_err(backend_err)?;
     Ok(flow)
 }
@@ -152,15 +123,11 @@ impl Drop for RollbackGuard<'_, '_> {
 pub fn builtin_transaction(
     rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
-    _kwargs: BTreeMap<String, Value>,
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let Some(stmts) = block else {
-        return Err(RuntimeError::RequiresBlock("transaction".to_string()).into());
-    };
-    if !stmts.params.is_empty() {
-        return Err(RuntimeError::BlockTakesNoParameters("transaction".to_string()).into());
-    }
+    let block = block.expect("the contract requires a block");
+    // Before the backend begins a transaction that nothing would end.
+    rt.staging.check(Operation::Open(BlockKind::Transaction))?;
     // An earlier block may have failed to roll back.
     rt.roll_back_open_transaction();
     rt.check_wall_clock()?;
@@ -170,7 +137,7 @@ pub fn builtin_transaction(
         .map_err(backend_err)?;
     let guard = RollbackGuard(rt);
     let rt = &mut *guard.0;
-    let (flow, writes) = rt.run_staged_block(BlockKind::Transaction, &stmts.body)?;
+    let (flow, writes) = rt.run_staged_block(BlockKind::Transaction, &block.body)?;
     rt.services
         .firestore
         .commit_transaction(writes)

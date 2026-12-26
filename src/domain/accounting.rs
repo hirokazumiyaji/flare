@@ -99,15 +99,16 @@ impl Measure {
             Value::CollectionRef(collection) => node.add_string(&collection.path),
             Value::CollectionGroupRef(group) => node.add_string(&group.id),
             Value::QueryRef(query) => {
-                let (QuerySource::Collection(source) | QuerySource::CollectionGroup(source)) =
-                    &query.source;
-                node.add_string(source);
+                node.add_string(match &query.source {
+                    QuerySource::Collection(path) => path,
+                    QuerySource::CollectionGroup(id) => id,
+                });
                 for filter in &query.filters {
-                    node.add_string(&filter.field);
+                    node.add_string(filter.field().as_str());
                 }
                 for (field, _) in &query.order_by {
                     node.cost.nodes += 1;
-                    node.add_string(field);
+                    node.add_string(field.as_str());
                 }
             }
             Value::AuthSession(session) => {
@@ -215,7 +216,7 @@ impl CostLimits {
         next: ValueCost,
     ) -> Result<ValueCost, Box<dyn Error>> {
         let error = |unit: &str, LimitExceeded { max }| {
-            BudgetError::new(format!("{} {unit} limit exceeded (max {max})", self.name))
+            BudgetError::exceeded(&format!("{} {unit}", self.name), max)
         };
         Ok(ValueCost {
             bytes: resized_total(used.bytes, previous.bytes, next.bytes, self.bytes)
@@ -268,15 +269,28 @@ impl TreeBudget {
 mod tests {
     use super::*;
     use crate::auth::AuthUser;
+    use crate::domain::paths::CollectionPath;
+    use crate::limits::RuntimeLimits;
     use crate::value::{
-        validate_value_limits_with_bytes, CollectionGroupRef, CollectionRef, Direction, DocRef,
-        QueryFilter, QueryOp, QueryRef, Shared, Timestamp,
+        CollectionGroupRef, CollectionRef, Direction, DocRef, QueryFilter, QueryOp, QueryRef,
+        Shared, Timestamp,
     };
     use proptest::collection::{btree_map, vec};
     use proptest::prelude::*;
+    use std::fmt::Debug;
+    use std::str::FromStr;
 
     fn arb_text() -> impl Strategy<Value = String> {
         "[a-zé/]{0,12}"
+    }
+
+    /// Texts of the pattern `valid` as the type that checks them.
+    fn checked<T: FromStr<Err: Debug> + Debug>(valid: &'static str) -> impl Strategy<Value = T> {
+        valid.prop_map(|text| text.parse().unwrap())
+    }
+
+    fn arb_collection() -> impl Strategy<Value = CollectionPath> {
+        prop_oneof![checked("[a-zé]{1,6}"), checked("[a-z]/[a-z]/[a-zé]{1,6}")]
     }
 
     fn arb_session() -> impl Strategy<Value = Value> {
@@ -315,9 +329,10 @@ mod tests {
             vec(any::<u8>(), 0..12).prop_map(|bytes| Value::Bytes(bytes.into())),
             arb_text().prop_map(Value::from),
             arb_text().prop_map(Value::Opaque),
-            arb_text().prop_map(|path| Value::DocRef(DocRef { path })),
-            arb_text().prop_map(|path| Value::CollectionRef(CollectionRef { path })),
-            arb_text().prop_map(|id| Value::CollectionGroupRef(CollectionGroupRef { id })),
+            checked("[a-zé]{1,6}/[a-zé]{1,6}").prop_map(|path| Value::DocRef(DocRef { path })),
+            arb_collection().prop_map(|path| Value::CollectionRef(CollectionRef { path })),
+            checked("[a-zé]{1,6}")
+                .prop_map(|id| Value::CollectionGroupRef(CollectionGroupRef { id })),
             arb_session(),
         ];
         leaf.prop_recursive(4, 48, 6, |inner| {
@@ -327,24 +342,20 @@ mod tests {
                 vec(inner.clone(), 0..6).prop_map(|items| Value::ArrayRemove(items.into())),
                 btree_map(arb_text(), inner.clone(), 0..6).prop_map(Value::from),
                 (
-                    arb_text(),
-                    any::<bool>(),
-                    vec((arb_text(), inner), 0..4),
-                    vec(arb_text(), 0..4),
+                    prop_oneof![
+                        arb_collection().prop_map(QuerySource::Collection),
+                        checked("[a-zé]{1,6}").prop_map(QuerySource::CollectionGroup),
+                    ],
+                    vec((checked("[a-zé]{1,6}"), inner), 0..4),
+                    vec(checked("[a-zé]{1,6}"), 0..4),
                 )
-                    .prop_map(|(source, grouped, filters, order_by)| {
+                    .prop_map(|(source, filters, order_by)| {
                         Value::QueryRef(Shared::from(QueryRef {
-                            source: if grouped {
-                                QuerySource::CollectionGroup(source)
-                            } else {
-                                QuerySource::Collection(source)
-                            },
+                            source,
                             filters: filters
                                 .into_iter()
-                                .map(|(field, value)| QueryFilter {
-                                    field,
-                                    op: QueryOp::Eq,
-                                    value,
+                                .filter_map(|(field, value)| {
+                                    QueryFilter::new(field, QueryOp::Eq, value).ok()
                                 })
                                 .collect(),
                             order_by: order_by
@@ -392,9 +403,8 @@ mod tests {
             match value {
                 Value::Str(s) => self.strings.push(s.len()),
                 Value::Opaque(s) => self.strings.push(s.len()),
-                Value::DocRef(DocRef { path }) | Value::CollectionRef(CollectionRef { path }) => {
-                    self.strings.push(path.len())
-                }
+                Value::DocRef(DocRef { path }) => self.strings.push(path.len()),
+                Value::CollectionRef(CollectionRef { path }) => self.strings.push(path.len()),
                 Value::CollectionGroupRef(CollectionGroupRef { id }) => self.strings.push(id.len()),
                 Value::Bytes(bytes) => self.byte_sequences.push(bytes.len()),
                 Value::Array(items) | Value::ArrayUnion(items) | Value::ArrayRemove(items) => {
@@ -409,18 +419,17 @@ mod tests {
                     }
                 }
                 Value::QueryRef(query) => {
-                    match &query.source {
-                        QuerySource::Collection(s) | QuerySource::CollectionGroup(s) => {
-                            self.strings.push(s.len())
-                        }
-                    }
+                    self.strings.push(match &query.source {
+                        QuerySource::Collection(path) => path.len(),
+                        QuerySource::CollectionGroup(id) => id.len(),
+                    });
                     for (field, _) in &query.order_by {
                         self.nodes += 1;
-                        self.strings.push(field.len());
+                        self.strings.push(field.as_str().len());
                     }
                     for filter in &query.filters {
-                        self.strings.push(filter.field.len());
-                        self.visit(&filter.value, depth + 1);
+                        self.strings.push(filter.field().as_str().len());
+                        self.visit(filter.value(), depth + 1);
                     }
                 }
                 Value::AuthSession(session) => {
@@ -458,11 +467,17 @@ mod tests {
         }
 
         #[test]
-        fn the_validator_admits_exactly_what_was_measured(value in arb_value()) {
+        fn the_limits_admit_exactly_what_was_measured(value in arb_value()) {
             let Measure { cost, depth, longest_string, longest_bytes } = Measure::of(&value);
-            let admits = |limits: [usize; 5]| {
-                let [depth, nodes, string, bytes, total] = limits.map(Some);
-                validate_value_limits_with_bytes(&value, depth, nodes, string, bytes, total).is_ok()
+            let admits = |[depth, nodes, string, bytes, total]: [usize; 5]| {
+                RuntimeLimits::unlimited()
+                    .with_max_value_depth(depth)
+                    .with_max_value_nodes(nodes)
+                    .with_max_string_bytes(string)
+                    .with_max_bytes_size(bytes)
+                    .with_max_value_bytes(total)
+                    .check_value(&value)
+                    .is_ok()
             };
             let exact = [depth, cost.nodes, longest_string, longest_bytes, cost.bytes];
             prop_assert!(admits(exact));

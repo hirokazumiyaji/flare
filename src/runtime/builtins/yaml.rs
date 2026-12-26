@@ -6,6 +6,7 @@ mod parse;
 pub use generate::builtin_yaml_generate;
 pub use parse::builtin_yaml_parse;
 
+use super::codecs::{not_an_integer, out_of_range};
 use crate::value::Value;
 
 /// The value of a plain scalar in the core schema (YAML 1.2.2, §10.3.2), which
@@ -32,7 +33,7 @@ fn resolve(text: &str) -> Result<Option<Value>, String> {
         let sign = if text.starts_with('-') { "-" } else { "" };
         return match i64::from_str_radix(&format!("{sign}{digits}"), radix) {
             Ok(number) => Ok(Some(Value::Int(number))),
-            Err(_) => Err(format!("number {text} is out of range for Int")),
+            Err(_) => Err(out_of_range(text)),
         };
     }
     // `f64::from_str` also reads words, such as `inf`.
@@ -43,8 +44,4 @@ fn resolve(text: &str) -> Result<Option<Value>, String> {
         return Err(not_an_integer(text));
     }
     Ok(None)
-}
-
-fn not_an_integer(text: &str) -> String {
-    format!("number {text} is not an integer (Float is unsupported)")
 }
