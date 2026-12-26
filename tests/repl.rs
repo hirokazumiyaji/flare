@@ -18,6 +18,8 @@ fn is_complete_input_detects_delimiters_and_strings() {
     assert!(!is_complete_input("[1, 2,"));
     assert!(!is_complete_input("{ a: 1,"));
     assert!(!is_complete_input("puts("));
+    assert!(!is_complete_input("puts([\"}\", # ]"));
+    assert!(is_complete_input("puts([\"}\", # ]\n1])"));
     assert!(!is_complete_input("\"unterminated string"));
     assert!(!is_complete_input("\"unterminated #{1 + "));
 
@@ -133,6 +135,21 @@ fn repl_stream_runs_statements_preserves_state_and_handles_errors() {
     // Verify exit stopped execution before reading later lines
     assert_eq!(rt.run("a").unwrap(), Value::Int(10));
     assert!(rt.run("ignored_after_exit").is_err());
+}
+
+#[test]
+fn a_mismatched_closer_does_not_consume_the_next_input() {
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    for input in ["([)", "({]", "[[}", ") +"] {
+        let script = format!("{input}\n2 + 3\nexit\n9\n");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        run_stream(&mut rt, script.as_bytes(), &mut stdout, &mut stderr, false).unwrap();
+        assert_eq!(stdout, b"=> 5\n", "{input}");
+        let error = String::from_utf8(stderr).unwrap();
+        assert!(error.starts_with("error: 1:"), "{error}");
+        assert_eq!(error.lines().count(), 1, "{error}");
+    }
 }
 
 #[test]

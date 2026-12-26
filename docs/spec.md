@@ -542,7 +542,7 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
   ```
 - Interactive REPL features:
   - Evaluates inputs line-by-line or block-by-block and prints results as `=> <inspect representation>`.
-  - Continuation prompt (`fl* `) for multiline blocks, functions, arrays, and maps until all brackets and quotes are balanced. A complete input runs at once, without waiting for the next line. Unlike in a script file, a line that starts with `.`, `else`, or `rescue` therefore cannot continue the line before it: it is an error, followed by a `hint:` line that says how to write the construct instead (end the line with `.`, or keep `} else {` / `} rescue |e| {` on one line).
+  - Continuation prompt (`fl* `) for multiline blocks, functions, arrays, and maps until all brackets and quotes are balanced. A complete input runs at once. If a closing bracket does not match the innermost opening bracket, the REPL reports the syntax error and starts a new input on the next line. Unlike in a script file, a line that starts with `.`, `else`, or `rescue` therefore cannot continue the line before it: it is an error, followed by a `hint:` line that says how to write the construct instead (end the line with `.`, or keep `} else {` / `} rescue |e| {` on one line).
   - Maintains variables, functions, and service sessions (Firestore, Auth, Storage) across statements.
   - Allows top-level variable re-assignment and function re-definition within the interactive session.
   - Line editing and persistent history via `rustyline` with Tab-completion for keywords, modules, builtins, and in-scope variables.
