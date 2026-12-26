@@ -2050,6 +2050,14 @@ fn csv_parse_reports_where_a_record_has_the_wrong_width() {
             "record 3 (line 3): expected 2 fields, found 1",
         ),
         (
+            "a,b\r1\r",
+            "record 2 (line 2): expected 2 fields, found 1",
+        ),
+        (
+            "a,\"x\ry\"\r\n\r1,2\n3",
+            "record 3 (line 5): expected 2 fields, found 1",
+        ),
+        (
             "a,b\n\n\n1\n",
             "record 2 (line 4): expected 2 fields, found 1",
         ),
