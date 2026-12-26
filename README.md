@@ -62,6 +62,14 @@ cargo install --git https://github.com/hirokazumiyaji/flare --locked --features 
 cargo run --locked --bin fl -- path/to/script.fl
 ```
 
+Check syntax without executing expressions or initializing backends. Successful checks are silent and exit 0. Syntax errors include line and column positions on stderr and exit 1. Parser limits still apply. `--check` rejects the REPL and does not check variable resolution or runtime errors.
+
+```bash
+fl --check path/to/script.fl
+fl --check -e 'x = 1' -e 'puts(x)'
+echo 'puts("hello")' | fl --check -
+```
+
 Enable the Firestore emulator backend explicitly with the `emulator` feature. `FIRESTORE_EMULATOR_HOST` is required; the default project ID is `flare-test`. The in-memory backend obtains the request time for `server_timestamp()` at most once per commit. Rust callers can inject a deterministic clock with `InMemoryFirestore::with_clock(...)`:
 
 ```bash

@@ -42,6 +42,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut inline: Vec<String> = vec![];
     let mut use_stdin = false;
     let mut repl = false;
+    let mut check = false;
     let mut quiet = false;
     let mut no_history = false;
     let mut history_file: Option<PathBuf> = None;
@@ -63,6 +64,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some("--help" | "-h") => return Ok(print_usage()?),
             Some("--version" | "-V") => return Ok(print_version()?),
             Some("--repl" | "-i") => repl = true,
+            Some("--check") => check = true,
             Some("--quiet" | "-q") => quiet = true,
             Some("--no-history") => no_history = true,
             Some("--history-file") => history_file = Some(value("a path")?.into()),
@@ -103,6 +105,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     });
 
     let limits = if unlimited { no_limits } else { default_limits };
+
+    if check {
+        let src = source
+            .read(limits.max_source_bytes)?
+            .ok_or("--check cannot be combined with REPL")?;
+        let parser_limits = limits.parser_limits();
+        let tokens = flare::lexer::lex_spanned_with_limits(&src, parser_limits)?;
+        flare::parser::Parser::from_spanned_with_limits(tokens, parser_limits).parse_program()?;
+        return Ok(());
+    }
 
     let project = resolve_project_config(|key| env::var(key).ok())?;
 
@@ -248,12 +260,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // required-host check from waiting on input.
     let selected_auth = select_auth(&auth_backend, project.project_id.as_deref().unwrap())?;
 
-    let src = match source {
-        ScriptSource::Repl => None,
-        ScriptSource::Inline(script) => Some(script),
-        ScriptSource::Stdin => Some(read_stdin(limits.max_source_bytes)?),
-        ScriptSource::File(path) => Some(read_script_file(&path, limits.max_source_bytes)?),
-    };
+    let src = source.read(limits.max_source_bytes)?;
 
     // The script has been read, so the Storage emulator may now be probed.
     // `auto` keeps its best-effort fallback; an explicit backend reports the
@@ -327,6 +334,17 @@ enum ScriptSource {
     Inline(String),
     Stdin,
     File(PathBuf),
+}
+
+impl ScriptSource {
+    fn read(self, max_source_bytes: Option<usize>) -> Result<Option<String>, Box<dyn Error>> {
+        Ok(match self {
+            Self::Repl => None,
+            Self::Inline(script) => Some(script),
+            Self::Stdin => Some(read_stdin(max_source_bytes)?),
+            Self::File(path) => Some(read_script_file(&path, max_source_bytes)?),
+        })
+    }
 }
 
 /// Decide what to run, or explain why the arguments contradict each other.
@@ -534,7 +552,7 @@ fn usage_text() -> String {
     #[cfg(not(feature = "emulator"))]
     let emulator_timeout_usage = "";
     line!(
-        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator]{} [budget options] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]",
+        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator]{} [budget options] [--check] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]",
         emulator_timeout_usage
     );
     line!();
@@ -542,6 +560,9 @@ fn usage_text() -> String {
     line!("    <script-file>  run a script file");
     line!("    -             read a script from stdin");
     line!("    -e <script>   run an inline script (repeatable, joined by newlines)");
+    line!(
+        "    --check       check script syntax without execution or backends (silent on success)"
+    );
     line!("    --            end option parsing; remaining script operands (- still reads stdin)");
     line!("    --repl, -i    start interactive REPL");
     line!("    (no args)     start REPL when interactive (TTY), or read from stdin when piped");

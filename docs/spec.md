@@ -526,7 +526,7 @@ A Timestamp holds whole seconds. Firestore stores fractions of a second, for exa
 ## 10. CLI (`fl`)
 
 ```
-usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [budget options] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]
+usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [budget options] [--check] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]
 ```
 
 - Builds with the `emulator` feature accept `--emulator-timeout-ms <ms>` (alias `--timeout-ms`) after `--auth-backend`, and their usage line shows it. Builds without the feature omit it from the usage line.
@@ -539,6 +539,12 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
   fl -- -dash.fl   # dash-prefixed file name after option termination
   fl            # Starts interactive REPL on a terminal (TTY)
   fl --repl     # Explicitly starts interactive REPL
+  ```
+- `--check` checks syntax using the same lexer, parser, and parser limits as normal execution, without initializing backends or evaluating expressions. It accepts a file, stdin (`-` or piped input without an operand), and repeated `-e` arguments joined with newlines. `--` retains its usual operand behavior. Valid input produces no output and exits 0. Lexical or syntax errors print line and column positions to stderr and exit 1. Source-byte, token, parser-depth, and interpolation-depth limits apply, including `--unlimited` and explicit overrides. Backend and project configuration are not required or resolved. Variable resolution and runtime errors are outside its scope. Combining it with `--repl` / `-i`, or invoking it without a script source on a TTY, is an error.
+  ```sh
+  fl --check script.fl
+  fl --check -e 'x = 1' -e 'puts(x)'
+  echo 'puts("hello")' | fl --check -
   ```
 - Interactive REPL features:
   - Evaluates inputs line-by-line or block-by-block and prints results as `=> <inspect representation>`.
