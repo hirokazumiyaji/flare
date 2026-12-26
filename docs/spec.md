@@ -36,7 +36,7 @@ puts "found #{rows}"
 
 - Source code is UTF-8 text. One leading UTF-8 BOM (`U+FEFF`) is stripped before lexing, so a file saved by a Windows editor behaves the same as one without. Only the first byte sequence is stripped; later BOM characters stay in the source as ordinary unexpected characters.
 - Statements are separated by a newline or `;`.
-- Newlines are ignored **inside** map literals `{ ... }`, array literals `[ ... ]`, argument lists `( ... )`, function and block parameter lists, grouping parentheses `( expr )`, and index brackets `[ ... ]`, as in Ruby. Newlines within an **expression** used as an element, value, or argument are also ignored, so literals and argument lists may span multiple lines. Newlines before or after a **binary operator or postfix** `.` / `[]` remain part of the same expression. **Trailing commas** are allowed (`{a: 1,}`, `[1, 2,]`, `f(a, b, )`):
+- Newlines are ignored **inside** map literals `{ ... }`, array literals `[ ... ]`, argument lists `( ... )`, function and block parameter lists, grouping parentheses `( expr )`, and index brackets `[ ... ]`, as in Ruby. Newlines within an **expression** used as an element, value, or argument are also ignored, so literals and argument lists may span multiple lines. Newlines before or after a **binary operator or postfix** `.` / `[]` remain part of the same expression. Inside these delimiters, a newline before the arguments does not change which function or method is called. Newlines around `:` in maps and keyword arguments and `=` in parameter defaults are also ignored. **Trailing commas** are allowed (`{a: 1,}`, `[1, 2,]`, `f(a, b, )`):
   ```ruby
   set("users/1", {
     name: "a",

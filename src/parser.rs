@@ -135,6 +135,7 @@ impl Parser {
     }
     fn parse_fn_params(&mut self) -> Result<Vec<FuncParam>, Box<dyn Error>> {
         let mut params = vec![];
+        self.skip_newlines_inside_delimiter();
         if self.at(&Token::LParen) {
             self.bump();
             // Newlines inside default expressions must be transparent, as in `parse_args`.
@@ -143,6 +144,7 @@ impl Parser {
             let mut seen_default = false;
             let parsed = self.parse_comma_separated(Token::RParen, |p| {
                 let name = p.parse_unique_param(&mut seen, "function")?;
+                p.skip_newlines_inside_delimiter();
                 let default = if p.at(&Token::Eq) {
                     p.bump();
                     seen_default = true;
@@ -415,6 +417,7 @@ impl Parser {
                     return Err(self.parse_err("floating-point literals are not supported"));
                 }
                 let name = self.expect_ident()?;
+                self.skip_newlines_inside_delimiter();
                 if self.at(&Token::LParen)
                     || (self.at(&Token::LBrace) && self.suppress_block_calls == 0)
                 {
@@ -522,6 +525,7 @@ impl Parser {
             }
             Token::Ident(name) => {
                 self.bump();
+                self.skip_newlines_inside_delimiter();
                 // `(` 付き・引数開始トークン・`{` ブロックのいずれかが続けば
                 // 呼び出し。`parse_args` は空の引数列を返すので `LBrace` の
                 // 分岐は不要(ブロックは `parse_optional_brace_block` が読む)。
@@ -601,6 +605,7 @@ impl Parser {
                 }
             };
             let key = require_unique(&mut seen, key, span, "map key")?;
+            p.skip_newlines_inside_delimiter();
             p.expect(Token::Colon)?;
             let value = p.parse_expr()?;
             Ok((key, value))
@@ -727,12 +732,15 @@ impl Parser {
 
     fn parse_kwarg(&mut self) -> Result<Option<(String, Expr)>, Box<dyn Error>> {
         if let Token::Ident(name) = self.peek().clone() {
-            if self.peek_n(1) == Some(&Token::Colon) {
-                self.bump();
+            let start = self.pos;
+            self.bump();
+            self.skip_newlines_inside_delimiter();
+            if self.at(&Token::Colon) {
                 self.bump();
                 let value = self.parse_expr()?;
                 return Ok(Some((name, value)));
             }
+            self.pos = start;
         }
         Ok(None)
     }
