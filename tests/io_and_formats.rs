@@ -1194,6 +1194,164 @@ csv_from_arrays = CSV.generate(arrays)
 }
 
 #[test]
+fn csv_generate_explicit_headers_project_maps_in_order() {
+    let script = r#"
+CSV.generate([
+  {name: "Ada", age: 37, details: {nested: [1]}, __name__: "users/a"},
+  {name: "Bob", details: bytes([1])}
+], headers: ["age", "name", "missing"])
+"#;
+    assert_eq!(
+        run_script(script).unwrap(),
+        Value::from("age,name,missing\n37,Ada,\n,Bob,\n")
+    );
+    assert_eq!(
+        run_script(r#"CSV.generate([{a: 1}, {b: 2}])"#).unwrap(),
+        Value::from("a,b\n1,\n,2\n")
+    );
+}
+
+#[test]
+fn csv_generate_explicit_headers_support_call_forms_and_empty_rows() {
+    for call in [
+        r#"CSV.generate([], headers: ["name", "age"])"#,
+        r#"CSV.generate([], ["name", "age"])"#,
+        r#"csv_generate([], headers: ["name", "age"])"#,
+        r#"csv_generate([], ["name", "age"])"#,
+    ] {
+        assert_eq!(
+            run_script(call).unwrap(),
+            Value::from("name,age\n"),
+            "{call}"
+        );
+    }
+    assert_eq!(run_script("CSV.generate([])").unwrap(), Value::from(""));
+    assert_eq!(
+        run_script(r#"CSV.generate([{}], headers: ["name"])"#).unwrap(),
+        Value::from("name\n\"\"\n")
+    );
+}
+
+#[test]
+fn csv_generate_explicit_headers_preserve_quoting_and_scalar_rules() {
+    let script = r#"CSV.generate([
+      {"a,b": "say \"hi\"\nnext", t: timestamp(0), r: doc("users/a"), b: true, n: nil}
+    ], headers: ["a,b", "t", "r", "b", "n"])"#;
+    assert_eq!(
+        run_script(script).unwrap(),
+        Value::from(
+            "\"a,b\",t,r,b,n\n\"say \"\"hi\"\"\nnext\",1970-01-01T00:00:00+00:00,users/a,true,\n"
+        )
+    );
+    for (cell, kind) in [("[1]", "Array"), ("{x: 1}", "Map"), ("bytes([1])", "Bytes")] {
+        let script = format!(r#"CSV.generate([{{a: {cell}}}], headers: ["a"])"#);
+        assert!(run_script(&script)
+            .unwrap_err()
+            .to_string()
+            .contains(&format!("cannot convert {kind} to CSV")));
+    }
+}
+
+#[test]
+fn csv_generate_explicit_headers_reject_invalid_options_and_rows() {
+    for option in [
+        "nil",
+        "false",
+        "1",
+        "\"a\"",
+        "{}",
+        "[]",
+        "[1]",
+        "[\"a\", nil]",
+    ] {
+        let script = format!("CSV.generate([], headers: {option})");
+        assert!(
+            run_script(&script)
+                .unwrap_err()
+                .to_string()
+                .contains("headers must be a nonempty array of strings"),
+            "{script}"
+        );
+    }
+    for (call, message) in [
+        (
+            r#"CSV.generate([], headers: ["a", "a"])"#,
+            "duplicate header key",
+        ),
+        (
+            r#"CSV.generate([[1]], headers: ["a"])"#,
+            "requires all elements to be maps",
+        ),
+        (
+            r#"CSV.generate([{a: 1}, []], headers: ["a"])"#,
+            "requires all elements to be maps",
+        ),
+        (
+            r#"CSV.generate([1], headers: ["a"])"#,
+            "requires all elements to be maps",
+        ),
+        (r#"CSV.generate(1, headers: ["a"])"#, "expects an array"),
+        (
+            r#"CSV.generate([], ["a"], headers: ["a"])"#,
+            "duplicate argument headers",
+        ),
+        (
+            r#"csv_generate([], ["a"], headers: ["a"])"#,
+            "duplicate argument headers",
+        ),
+        (
+            r#"CSV.generate([], headers: ["a"], headers: ["b"])"#,
+            "duplicate keyword argument: headers",
+        ),
+        (
+            r#"CSV.generate([], other: ["a"])"#,
+            "unknown keyword arguments: other",
+        ),
+    ] {
+        let error = run_script(call).unwrap_err().to_string();
+        assert!(error.contains(message), "{call}: {error}");
+    }
+}
+
+#[test]
+fn csv_generate_explicit_headers_enforce_output_limits() {
+    let names: Vec<_> = (0..2000).map(|i| format!("column{i}")).collect();
+    let wide = format!(
+        "CSV.generate([], headers: {})",
+        serde_json::to_string(&names).unwrap()
+    );
+    let error = run_script_with_services_and_limits(
+        &wide,
+        Services::in_memory(),
+        RuntimeLimits::default().with_max_string_bytes(100),
+    )
+    .unwrap_err();
+    assert_uncatchable_budget(error, "string size limit exceeded (max 100)");
+    for (call, max) in [
+        (r#"CSV.generate([], headers: ["name"])"#, 4),
+        (r#"CSV.generate([{a: "b"}], headers: ["a"])"#, 3),
+    ] {
+        let script = format!("try {{ {call} }} rescue {{ \"rescued\" }}");
+        let error = run_script_with_services_and_limits(
+            &script,
+            Services::in_memory(),
+            RuntimeLimits::default().with_max_string_bytes(max),
+        )
+        .unwrap_err();
+        assert_uncatchable_budget(error, &format!("string size limit exceeded (max {max})"));
+    }
+    assert_eq!(
+        run_script_with_services_and_limits(
+            r#"CSV.generate([], headers: ["name"])"#,
+            Services::in_memory(),
+            RuntimeLimits::default().with_max_string_bytes(5)
+        )
+        .unwrap(),
+        Value::from("name\n")
+    );
+}
+
+#[test]
 fn csv_generate_says_which_row_has_another_length() {
     for (rows, expected) in [
         (
