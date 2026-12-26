@@ -596,6 +596,20 @@ fn query_limit_still_wins_when_under_the_materialization_budget() {
 }
 
 #[test]
+fn query_first_materializes_only_one_row() {
+    let mut rt = runtime_with(RuntimeLimits::default());
+    let out = rt
+        .run(
+            r#"set("orders/a", {n: 1})
+set("orders/b", {n: 2})
+col("orders").limit(2).first().n"#,
+        )
+        .unwrap();
+    assert_eq!(out, Value::Int(1));
+    assert_eq!(rt.usage().query_results, 1);
+}
+
+#[test]
 fn unlimited_budgets_are_an_explicit_opt_in() {
     // `unlimited()` removes every guard.  Recursion still consumes the native
     // Rust stack, so the depth here stays well inside a 2 MiB test-thread
