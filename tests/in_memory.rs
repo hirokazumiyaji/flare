@@ -3072,6 +3072,91 @@ fn document_name_filter_values_require_valid_paths() {
 }
 
 #[test]
+fn document_name_scalar_filters_reject_arrays_before_execution() {
+    for op in ["==", "!=", ">", ">=", "<", "<="] {
+        for value in ["[]", r#"["c/a"]"#, r#"[doc("c/a")]"#, r#"[["c/a"]]"#] {
+            let source = format!(r#"col("c").where("__name__", "{op}", {value})"#);
+            let error = run_script(&source).unwrap_err().to_string();
+            assert!(
+                error.contains("__name__ filter requires a document path string or doc()"),
+                "{source}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn document_name_membership_filters_require_flat_path_arrays_before_execution() {
+    for op in ["in", "not-in"] {
+        for value in [
+            r#"[["c/a"]]"#,
+            "[[]]",
+            r#"["c/a", [doc("c/b")]]"#,
+            "[1]",
+            "[nil]",
+            "[{}]",
+        ] {
+            let source = format!(r#"col("c").where("__name__", "{op}", {value})"#);
+            let error = run_script(&source).unwrap_err().to_string();
+            assert!(
+                error.contains("__name__ filter requires a document path string or doc()"),
+                "{source}: {error}"
+            );
+        }
+        for value in [r#""c/a""#, r#"doc("c/a")"#] {
+            let source = format!(r#"col("c").where("__name__", "{op}", {value})"#);
+            let error = run_script(&source).unwrap_err().to_string();
+            assert!(error.contains(&format!("{op} filter requires an array value")));
+        }
+    }
+}
+
+#[test]
+fn document_name_filters_preserve_path_and_array_comparisons() {
+    let source = r#"set("c/a", {v: [1]})
+set("c/b", {v: [2]})
+set("c/c", {v: [3]})
+[
+  col("c").where("__name__", "==", doc("c/b")).count(),
+  col("c").where("__name__", "!=", "c/b").count(),
+  col("c").where("__name__", "in", ["c/a", doc("c/b")]).count(),
+  col("c").where("__name__", "not-in", ["c/a", doc("c/b")]).count(),
+  col("c").where("__name__", "in", []).count(),
+  col("c").where("__name__", "not-in", []).count(),
+  col("c").where("v", "==", [1]).count(),
+  col("c").where("v", "!=", [1]).count(),
+  col("c").where("v", "in", [[1], [2]]).count(),
+  col("c").where("v", "not-in", [[1], [2]]).count()
+]"#;
+    assert_eq!(
+        run_script(source).unwrap(),
+        Value::from(
+            vec![1, 2, 2, 1, 0, 3, 1, 2, 2, 1]
+                .into_iter()
+                .map(Value::Int)
+                .collect::<Vec<_>>()
+        )
+    );
+}
+
+#[test]
+fn document_name_membership_filters_preserve_value_limits() {
+    for (op, max) in [("in", 30), ("not-in", 10)] {
+        for count in [max, max + 1] {
+            let values = vec![r#""c/a""#; count].join(", ");
+            let source = format!(r#"col("c").where("__name__", "{op}", [{values}])"#);
+            let result = run_script(&source);
+            if count == max {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(&format!("{op} filters support at most {max} elements")));
+            }
+        }
+    }
+}
+
+#[test]
 fn where_validates_nested_filter_string_sizes() {
     // 1,499 bytes are valid; 1,500 bytes are rejected for equality,
     // membership, and array_contains filters, including nested Map / Array

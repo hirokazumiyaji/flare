@@ -28,15 +28,21 @@ impl QueryFilter {
     /// with `__name__` becomes its path.
     pub fn new(field: QueryFieldPath, op: QueryOp, value: Value) -> Result<Self, Box<dyn Error>> {
         let value = if field.is_document_id() {
-            let op = match op {
+            let unsupported = match op {
                 QueryOp::ArrayContains => Some("array_contains"),
                 QueryOp::ArrayContainsAny => Some("array_contains_any"),
                 _ => None,
             };
-            if let Some(op) = op {
+            if let Some(op) = unsupported {
                 return Err(format!("{op} filter is not supported on {field}").into());
             }
-            to_document_paths(value)?
+            match (op, value) {
+                (QueryOp::In | QueryOp::NotIn, Value::Array(items)) => {
+                    let paths = items.into_inner().into_iter().map(to_document_path);
+                    Value::from(paths.collect::<Result<Vec<_>, _>>()?)
+                }
+                (_, value) => to_document_path(value)?,
+            }
         } else {
             check_operand(field.as_str(), &value)?;
             value
@@ -110,14 +116,10 @@ impl QueryFilter {
 }
 
 /// The names of documents are only compared with other names.
-fn to_document_paths(value: Value) -> Result<Value, Box<dyn Error>> {
+fn to_document_path(value: Value) -> Result<Value, Box<dyn Error>> {
     match value {
         Value::Str(path) => Ok(Value::Str(DocumentPath::try_from(path)?.into())),
         Value::DocRef(reference) => Ok(Value::Str(reference.path.into())),
-        Value::Array(items) => {
-            let paths = items.iter().cloned().map(to_document_paths);
-            Ok(Value::from(paths.collect::<Result<Vec<_>, _>>()?))
-        }
         other => Err(format!(
             "__name__ filter requires a document path string or doc(), got {}",
             other.inspect()
