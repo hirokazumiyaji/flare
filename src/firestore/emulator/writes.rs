@@ -40,8 +40,8 @@ pub(super) fn commit_error(error: Box<dyn Error>, writes: &[WriteOp]) -> Box<dyn
 /// `read` は検証に対象 document が必要になったときだけ呼ばれる。同じ
 /// batch / transaction commit 内の後続 write は、先行 write の結果に対して
 /// 検証する。
-pub(super) fn check_intermediate_fields<F>(
-    writes: &[WriteOp],
+pub(super) fn check_intermediate_fields<'a, F>(
+    writes: &'a [WriteOp],
     mut read: F,
 ) -> Result<(), Box<dyn Error>>
 where
@@ -58,10 +58,7 @@ where
 
     // document path → projected state (`None` は存在しない)。
     let mut projected: BTreeMap<&DocumentPath, Option<BTreeMap<String, Value>>> = BTreeMap::new();
-    for write in writes
-        .iter()
-        .filter(|write| documents.contains(&write.path))
-    {
+    let mut project = |write: &'a WriteOp| -> Result<(), Box<dyn Error>> {
         let current = match projected.remove(&write.path) {
             Some(state) => state,
             None if matches!(write.change, Change::Merge { .. }) => read(&write.path)?,
@@ -70,6 +67,20 @@ where
         // The server sets the time. Here it only has to be a Timestamp.
         let next = write.apply(current.as_ref(), || Ok(Timestamp { seconds: 0 }))?;
         projected.insert(&write.path, next);
+        Ok(())
+    };
+    for (index, write) in writes.iter().enumerate() {
+        if !documents.contains(&write.path) {
+            continue;
+        }
+        if let Err(error) = project(write) {
+            // A precondition left to the server may fail before this write.
+            writes[..index]
+                .iter()
+                .filter(|earlier| !documents.contains(&earlier.path))
+                .try_for_each(project)?;
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -376,6 +387,38 @@ mod tests {
         })
         .unwrap();
         assert_eq!(reads, ["users/a"]);
+    }
+
+    #[test]
+    fn mixed_writes_report_the_first_error_in_commit_order() {
+        let missing = || update_at("users/b", []);
+        let nested = || {
+            merge([
+                ("y", Value::Array(vec![].into())),
+                ("y.x", Value::ArrayUnion(vec![].into())),
+            ])
+        };
+        let not_found = || Err("document not found: users/b".to_string());
+        let no_map = || Err("cannot update field path: field \"y\" is not a map".to_string());
+        let path = || "users/b".parse().unwrap();
+        for (writes, expected) in [
+            (vec![missing(), nested()], (not_found(), 2)),
+            (vec![nested(), missing()], (no_map(), 1)),
+            (
+                vec![
+                    WriteOp::set(path(), Fields::new()).unwrap(),
+                    missing(),
+                    nested(),
+                ],
+                (no_map(), 1),
+            ),
+            (
+                vec![WriteOp::delete(path()), missing(), nested()],
+                (not_found(), 1),
+            ),
+        ] {
+            assert_eq!(check(writes, None), expected);
+        }
     }
 
     #[test]
