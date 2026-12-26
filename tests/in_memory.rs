@@ -1935,6 +1935,76 @@ fn newlines_inside_contained_expressions_are_ignored() {
 }
 
 #[test]
+fn newlines_inside_delimiters_preserve_call_dispatch() {
+    for (expression, expected) in [
+        (
+            "[len([1]), len@([1])]",
+            Value::from(vec![Value::Int(1), Value::Int(1)]),
+        ),
+        ("{value: len@([1])}.value", Value::Int(1)),
+        ("array(len@([1]))", Value::from(vec![Value::Int(1)])),
+        ("(len@([1]))", Value::Int(1)),
+        ("[7][len@([])]", Value::Int(7)),
+        ("(fn(x = len@([1])) { x })()", Value::Int(1)),
+        ("[len@\"abc\"]", Value::from(vec![Value::Int(3)])),
+        (
+            "[m.keys@()]",
+            Value::from(vec![Value::from(vec![Value::from("keys")])]),
+        ),
+    ] {
+        for separator in ["", "\n\n# ignored within the delimiter\n"] {
+            let source = format!(
+                "len = fn(x) {{ 99 }}\nm = {{keys: fn() {{ 99 }}}}\n{}",
+                expression.replace('@', separator)
+            );
+            assert_eq!(run_script(&source).unwrap(), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn newlines_around_keys_and_default_parameters_are_ignored() {
+    for (source, expected) in [
+        ("{key\n:\n3}.key", 3),
+        ("{\"key\"\n:\n3}.key", 3),
+        ("fn f(\na\n=\n2,\nb\n=\n3\n) { a + b }\nf(b\n:\n4)", 6),
+        ("(fn(\na\n=\n2,\nb\n=\n3\n) { a + b })(b\n:\n4)", 6),
+        ("(fn\n(x\n=\n2) { x })()", 2),
+        ("fn f(x) { x }\n[f x\n:\n4][0]", 4),
+    ] {
+        assert_eq!(
+            run_script(source).unwrap(),
+            Value::Int(expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn newlines_before_calls_preserve_statement_boundaries() {
+    for statement in ["f\n(1)", "m.keys\n(1)"] {
+        for (expression, expected) in [
+            (statement.to_owned(), Value::Int(1)),
+            (
+                format!("[(fn() {{ {statement} }})()]"),
+                Value::from(vec![Value::Int(1)]),
+            ),
+            (
+                format!("[if true {{ {statement} }}]"),
+                Value::from(vec![Value::Int(1)]),
+            ),
+            (
+                format!("[[0].map {{ |x| {statement} }}]"),
+                Value::from(vec![Value::from(vec![Value::Int(1)])]),
+            ),
+        ] {
+            let source = format!("f = fn(x) {{ 99 }}\nm = {{keys: fn(x) {{ 99 }}}}\n{expression}");
+            assert_eq!(run_script(&source).unwrap(), expected, "{source}");
+        }
+    }
+}
+
+#[test]
 fn functions_do_not_see_caller_locals() {
     let err = run_script("fn f() { x }\nfn g() { x = 1\n  f() }\ng()").unwrap_err();
     assert!(format!("{err}").contains("undefined variable: x"), "{err}");
