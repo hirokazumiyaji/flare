@@ -351,6 +351,24 @@ mod tests {
     }
 
     #[test]
+    fn only_documents_with_nested_updates_need_a_read() {
+        let writes = [
+            update_at("users/b", [("name", Value::from("Bob"))]),
+            update([("active", Value::Bool(true))]),
+            update([("profile.name", Value::from("Alice"))]),
+            update([("profile.age", Value::Int(30))]),
+            WriteOp::merge("users/c".parse().unwrap(), fields([("age", Value::Int(20))])).unwrap(),
+        ];
+        let mut reads = Vec::new();
+        check_intermediate_fields(&writes, |path| {
+            reads.push(path.to_string());
+            Ok(Some(Fields::new()))
+        })
+        .unwrap();
+        assert_eq!(reads, ["users/a"]);
+    }
+
+    #[test]
     fn a_path_through_a_field_that_is_no_map_is_refused() {
         let one = || Value::Int(1);
         let map = |name, value| Value::from(fields([(name, value)]));
