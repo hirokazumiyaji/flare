@@ -822,23 +822,21 @@ fn fl_timeout_environment_override_and_cli_precedence_are_observable() {
     );
 }
 
-/// Minimal in-process HTTP/2 + gRPC listener that behaves like a Firestore
-/// emulator for the small surface `fl` needs. The connection probe
-/// (`_flare_connection_probe/probe`) is answered with NOT_FOUND so client
-/// construction succeeds; each later request is answered with NOT_FOUND after
-/// `response_delay`, or left pending forever when the delay is `None`.
-///
-/// This lets the CLI tests observe the per-RPC deadline end to end: a stalled
-/// `get` must be cancelled at the configured timeout, not at the runtime's
-/// default 5,000 ms. A real emulator is not required.
+/// The Firebase emulator cannot simulate unsupported RPCs or stalled requests.
 #[cfg(feature = "emulator")]
 mod fake_emulator {
-    use std::collections::HashMap;
+    use gcloud_sdk::google::firestore::v1::{
+        value::ValueType, AggregationResult, Document, RunAggregationQueryResponse,
+        RunQueryResponse, Value,
+    };
+    use gcloud_sdk::prost::Message;
+    use gcloud_sdk::tonic::Code;
+    use std::collections::{HashMap, VecDeque};
     use std::io::{self, Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -847,17 +845,36 @@ mod fake_emulator {
     const PROBE_MARKER: &[u8] = b"_flare_connection_probe";
     const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
+    pub(crate) enum Response {
+        Status(Code),
+        Documents(u8),
+        Count(i64),
+    }
+
     pub(crate) struct FakeEmulator {
         address: String,
         shutdown: Arc<AtomicBool>,
         accept: Option<thread::JoinHandle<()>>,
         cancelled_rpc: Receiver<Duration>,
+        requests: Arc<AtomicUsize>,
     }
 
     impl FakeEmulator {
         /// Start the listener. `response_delay == None` leaves the first
         /// non-probe request pending so only the client's deadline can end it.
         pub(crate) fn start(response_delay: Option<Duration>) -> Self {
+            Self::listen(response_delay, Vec::new())
+        }
+
+        pub(crate) fn scripted(responses: Vec<Response>) -> Self {
+            Self::listen(None, responses)
+        }
+
+        pub(crate) fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+
+        fn listen(response_delay: Option<Duration>, responses: Vec<Response>) -> Self {
             let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake emulator");
             let address = listener
                 .local_addr()
@@ -866,6 +883,9 @@ mod fake_emulator {
             let shutdown = Arc::new(AtomicBool::new(false));
             let accept_shutdown = Arc::clone(&shutdown);
             let (cancelled_tx, cancelled_rpc) = mpsc::channel();
+            let responses = Arc::new(Mutex::new(VecDeque::from(responses)));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let observed_requests = Arc::clone(&requests);
             let accept = thread::spawn(move || {
                 for connection in listener.incoming() {
                     if accept_shutdown.load(Ordering::SeqCst) {
@@ -873,11 +893,19 @@ mod fake_emulator {
                     }
                     let Ok(connection) = connection else { break };
                     let cancelled = cancelled_tx.clone();
+                    let responses = Arc::clone(&responses);
+                    let requests = Arc::clone(&observed_requests);
                     // The CLI can open more than one connection (and a stalled
                     // RPC must not block the next one), so serve each
                     // independently.
                     thread::spawn(move || {
-                        let _ = serve_connection(connection, response_delay, cancelled);
+                        let _ = serve_connection(
+                            connection,
+                            response_delay,
+                            cancelled,
+                            responses,
+                            requests,
+                        );
                     });
                 }
             });
@@ -886,6 +914,7 @@ mod fake_emulator {
                 shutdown,
                 accept: Some(accept),
                 cancelled_rpc,
+                requests,
             }
         }
 
@@ -918,6 +947,8 @@ mod fake_emulator {
         mut stream: TcpStream,
         response_delay: Option<Duration>,
         cancelled: mpsc::Sender<Duration>,
+        responses: Arc<Mutex<VecDeque<Response>>>,
+        requests: Arc<AtomicUsize>,
     ) -> io::Result<()> {
         let mut preface = [0_u8; 24];
         stream.read_exact(&mut preface)?;
@@ -959,6 +990,12 @@ mod fake_emulator {
                     {
                         send_not_found(&mut stream, stream_id)?;
                     } else if !body.is_empty() {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        let response = responses.lock().unwrap().pop_front();
+                        if let Some(response) = response {
+                            send_response(&mut stream, stream_id, response)?;
+                            continue;
+                        }
                         match response_delay {
                             Some(delay) => {
                                 thread::sleep(delay);
@@ -1003,20 +1040,194 @@ mod fake_emulator {
         stream.write_all(payload)
     }
 
-    /// Trailers-only gRPC response with `grpc-status: 5` (NOT_FOUND).
     fn send_not_found(stream: &mut TcpStream, stream_id: u32) -> io::Result<()> {
-        // HPACK literals without Huffman coding or dynamic-table state:
-        //   :status: 200                    (static table index 8)
-        //   content-type: application/grpc (literal, static name index 31)
-        //   grpc-status: 5                 (literal, new name)
-        let mut block = vec![0x88];
-        block.extend_from_slice(&[0x0f, 0x10, 0x10]);
+        send_response(stream, stream_id, Response::Status(Code::NotFound))
+    }
+
+    fn send_response(stream: &mut TcpStream, stream_id: u32, response: Response) -> io::Result<()> {
+        let mut block = vec![0x88, 0x0f, 0x10, 0x10];
         block.extend_from_slice(b"application/grpc");
+        let (status, messages) = match response {
+            Response::Status(code) => (code, vec![]),
+            Response::Documents(count) => {
+                let rows = (0..count).map(|id| {
+                    let name =
+                        format!("projects/flare-test/databases/(default)/documents/users/{id}");
+                    RunQueryResponse {
+                        document: Some(Document {
+                            name,
+                            ..Document::default()
+                        }),
+                        ..RunQueryResponse::default()
+                    }
+                    .encode_to_vec()
+                });
+                (Code::Ok, rows.collect())
+            }
+            Response::Count(count) => {
+                let value = Value {
+                    value_type: Some(ValueType::IntegerValue(count)),
+                };
+                let result = AggregationResult {
+                    aggregate_fields: [("n".to_string(), value)].into(),
+                };
+                let row = RunAggregationQueryResponse {
+                    result: Some(result),
+                    ..RunAggregationQueryResponse::default()
+                };
+                (Code::Ok, vec![row.encode_to_vec()])
+            }
+        };
+        if status == Code::Ok {
+            write_frame(stream, 0x1, 0x4, stream_id, &block)?;
+            block.clear();
+            for message in messages {
+                let mut data = vec![0];
+                data.extend_from_slice(&(message.len() as u32).to_be_bytes());
+                data.extend_from_slice(&message);
+                write_frame(stream, 0x0, 0, stream_id, &data)?;
+            }
+        }
         block.extend_from_slice(&[0x00, 0x0b]);
         block.extend_from_slice(b"grpc-status");
-        block.extend_from_slice(&[0x01, b'5']);
-        // END_STREAM | END_HEADERS
+        let status = (status as i32).to_string();
+        block.push(status.len() as u8);
+        block.extend_from_slice(status.as_bytes());
         write_frame(stream, 0x1, 0x5, stream_id, &block)
+    }
+}
+
+#[cfg(feature = "emulator")]
+fn emulator_count(emulator: &fake_emulator::FakeEmulator, max: &str) -> std::process::Output {
+    Command::new(FL_EXE)
+        .args([
+            "--backend",
+            "emulator",
+            "--emulator-timeout-ms",
+            "750",
+            "--storage-backend",
+            "in-memory",
+            "--max-query-results",
+            max,
+            "-e",
+            "col(\"users\").offset(10).limit(0).count()",
+        ])
+        .env("FIRESTORE_EMULATOR_HOST", emulator.host())
+        .env("FIRESTORE_PROJECT_ID", "flare-test")
+        .env_remove("FIREBASE_PROJECT_ID")
+        .env_remove("GCLOUD_PROJECT")
+        .env_remove("FIRESTORE_EMULATOR_TIMEOUT_MS")
+        .output()
+        .expect("spawn fl")
+}
+
+#[cfg(feature = "emulator")]
+#[test]
+fn fl_count_falls_back_only_for_unimplemented_aggregation() {
+    use fake_emulator::{FakeEmulator, Response};
+    use gcloud_sdk::tonic::Code;
+
+    for (count, max, expected) in [(0, "0", "=> 0\n"), (2, "2", "=> 2\n")] {
+        let emulator = FakeEmulator::scripted(vec![
+            Response::Status(Code::Unimplemented),
+            Response::Documents(count),
+        ]);
+        let out = emulator_count(&emulator, max);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        assert_eq!(emulator.requests(), 2);
+    }
+}
+
+#[cfg(feature = "emulator")]
+#[test]
+fn fl_count_unimplemented_fallback_enforces_budget() {
+    use fake_emulator::{FakeEmulator, Response};
+    use gcloud_sdk::tonic::Code;
+
+    let emulator = FakeEmulator::scripted(vec![
+        Response::Status(Code::Unimplemented),
+        Response::Documents(2),
+    ]);
+    let out = emulator_count(&emulator, "1");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("query result limit exceeded (max 1)"));
+    assert_eq!(emulator.requests(), 2);
+}
+
+#[cfg(feature = "emulator")]
+#[test]
+fn fl_count_aggregation_success_does_not_query_documents() {
+    use fake_emulator::{FakeEmulator, Response};
+
+    for (max, succeeds) in [("2", true), ("1", false)] {
+        let emulator = FakeEmulator::scripted(vec![Response::Count(2)]);
+        let out = emulator_count(&emulator, max);
+        assert_eq!(
+            out.status.success(),
+            succeeds,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if succeeds {
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "=> 2\n");
+        } else {
+            assert!(String::from_utf8_lossy(&out.stderr)
+                .contains("query result limit exceeded (max 1)"));
+        }
+        assert_eq!(emulator.requests(), 1);
+    }
+}
+
+#[cfg(feature = "emulator")]
+#[test]
+fn fl_count_propagates_aggregation_and_fallback_errors() {
+    use fake_emulator::{FakeEmulator, Response};
+    use gcloud_sdk::tonic::Code;
+
+    for (responses, requests, code) in [
+        (
+            vec![Response::Status(Code::PermissionDenied)],
+            1,
+            Some(Code::PermissionDenied),
+        ),
+        (
+            vec![Response::Status(Code::DeadlineExceeded)],
+            1,
+            Some(Code::DeadlineExceeded),
+        ),
+        (
+            vec![Response::Status(Code::Unavailable)],
+            1,
+            Some(Code::Unavailable),
+        ),
+        (
+            vec![
+                Response::Status(Code::Unimplemented),
+                Response::Status(Code::PermissionDenied),
+            ],
+            2,
+            Some(Code::PermissionDenied),
+        ),
+        (vec![], 1, None),
+        (vec![Response::Status(Code::Unimplemented)], 2, None),
+    ] {
+        let emulator = FakeEmulator::scripted(responses);
+        let out = emulator_count(&emulator, "2");
+        assert!(!out.status.success());
+        assert_eq!(
+            emulator.requests(),
+            requests,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        let expected = code.map_or_else(|| "timed out".to_string(), |code| code.to_string());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&expected));
     }
 }
 

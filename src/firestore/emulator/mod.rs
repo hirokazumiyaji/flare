@@ -297,16 +297,24 @@ impl Firestore for FirestoreEmulator {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        let server_query = self.server_query(query);
         // The server cannot be asked for the documents that have the fields of
         // `order_by`.
         if query.order_by.is_empty() && server_selects_exactly(&query.filters) {
-            let count = self.count_on_server(server_query)?;
-            return match usize::try_from(count)? <= max_results {
-                true => Ok(count),
-                false => Err(QueryResultLimitExceeded { max_results }.into()),
-            };
+            match self.count_on_server(self.server_query(query)) {
+                Ok(count) => {
+                    return match usize::try_from(count)? <= max_results {
+                        true => Ok(count),
+                        false => Err(QueryResultLimitExceeded { max_results }.into()),
+                    };
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<gcloud_sdk::tonic::Status>()
+                        .is_some_and(|status| status.code() == Code::Unimplemented) => {}
+                Err(error) => return Err(error),
+            }
         }
+        let server_query = self.server_query(query);
         let mut count = 0;
         self.for_each_match("count", server_query, query, max_results, |_, fields| {
             count += i64::from(query.has_order_fields(&fields));
