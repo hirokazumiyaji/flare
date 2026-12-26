@@ -12,6 +12,144 @@ use std::process::{Command, Stdio};
 const FL_EXE: &str = env!("CARGO_BIN_EXE_fl");
 
 #[test]
+fn fl_check_accepts_all_script_sources_without_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("-script.fl");
+    std::fs::write(&path, "\u{feff}puts(\"file\")").unwrap();
+    let mut file = Command::new(FL_EXE);
+    file.args(["--check"]).arg(&path);
+    let mut terminated = Command::new(FL_EXE);
+    terminated
+        .args(["--check", "--", "-script.fl"])
+        .current_dir(dir.path());
+    for out in [
+        file.output().unwrap(),
+        terminated.output().unwrap(),
+        Command::new(FL_EXE)
+            .args(["--check", "-e", "fn f() {", "-e", "puts(1)", "-e", "}"])
+            .output()
+            .unwrap(),
+        run_fl_with_piped_stdin(&["--check"], "puts(\"pipe\")"),
+        run_fl_with_piped_stdin(&["--check", "-"], "puts(\"stdin\")"),
+        run_fl_with_piped_stdin(&["--check", "--", "-"], ""),
+    ] {
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+    }
+}
+
+#[test]
+fn fl_check_skips_execution_and_backend_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("output");
+    let source = format!(
+        "puts(\"hello\")\nFile.write({:?}, \"written\")\nset(\"users/1\", {{a: 1}})\nunknown_variable\n1 / 0",
+        path.to_str().unwrap()
+    );
+    let out = Command::new(FL_EXE)
+        .args([
+            "--check",
+            "--backend",
+            "emulator",
+            "--storage-backend",
+            "emulator",
+            "--auth-backend",
+            "emulator",
+            "-e",
+            &source,
+        ])
+        .env_remove("FIRESTORE_EMULATOR_HOST")
+        .env_remove("FIREBASE_STORAGE_EMULATOR_HOST")
+        .env_remove("FIREBASE_AUTH_EMULATOR_HOST")
+        .env("FIREBASE_PROJECT_ID", "one")
+        .env("FIRESTORE_PROJECT_ID", "two")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn fl_check_reports_the_same_positioned_errors_and_parser_limits_as_execution() {
+    for (options, source) in [
+        (vec![], "1\n@"),
+        (vec![], "1\n)"),
+        (vec!["--max-source-bytes", "1"], "\u{feff}1"),
+        (vec!["--max-tokens", "2"], "1 + 2"),
+        (vec!["--max-parser-depth", "1"], "[[[1]]]"),
+        (vec!["--max-interpolation-depth", "0"], "\"#{1}\""),
+        (vec!["--unlimited", "--max-tokens", "2"], "1 + 2"),
+    ] {
+        let run = |check: bool| {
+            let mut command = Command::new(FL_EXE);
+            command
+                .args(&options)
+                .args(["--storage-backend", "in-memory"]);
+            if check {
+                command.arg("--check");
+            }
+            command.args(["-e", source]).output().unwrap()
+        };
+        let normal = run(false);
+        let checked = run(true);
+        assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+        assert!(checked.stdout.is_empty(), "{checked:?}");
+        assert_eq!(checked.stderr, normal.stderr, "{source}");
+        assert!(
+            String::from_utf8_lossy(&checked.stderr).starts_with("error: 1:")
+                || String::from_utf8_lossy(&checked.stderr).starts_with("error: 2:")
+        );
+    }
+    let out = Command::new(FL_EXE)
+        .args(["--check", "--unlimited", "-e", "1 + 2"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn fl_check_rejects_explicit_repl() {
+    for option in ["--repl", "-i"] {
+        let out = Command::new(FL_EXE)
+            .args(["--check", option])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(out.stderr, b"error: --check cannot be combined with REPL\n");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fl_check_rejects_implicit_terminal_repl() {
+    use std::os::unix::io::FromRawFd;
+    let (mut master, mut slave) = (0, 0);
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0);
+    let _terminal = unsafe { std::fs::File::from_raw_fd(master) };
+    let mut command = Command::new(FL_EXE);
+    command
+        .arg("--check")
+        .stdin(unsafe { Stdio::from_raw_fd(slave) });
+    let out = output_within_a_minute(&mut command);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(out.stderr, b"error: --check cannot be combined with REPL\n");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
 fn fl_help_exits_zero() {
     let status = Command::new(FL_EXE)
         .args(["--help"])
