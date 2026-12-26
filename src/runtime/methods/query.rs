@@ -17,6 +17,7 @@ pub const QUERY_METHODS: &MethodTable = &[
     ("limit", CallContract::exact(1)),
     ("offset", CallContract::exact(1)),
     ("count", CallContract::exact(0)),
+    ("first", CallContract::exact(0)),
     ("get", CallContract::exact(0)),
 ];
 
@@ -64,6 +65,11 @@ pub fn eval_query_method(
             // `count` returns a number, not rows. Counting still walks
             // every match, so it must respect the candidate budget too.
             Ok(Value::Int(count_query_with_budget(rt, &unpaged)?))
+        }
+        "first" => {
+            query.limit = Some(query.limit.unwrap_or(1).min(1));
+            let first = run_query_with_budget(rt, &query)?.into_iter().next();
+            Ok(first.map_or(Value::Nil, |(path, fields)| wrap_doc(path, fields)))
         }
         "get" => {
             let rows = run_query_with_budget(rt, &query)?.into_iter();
