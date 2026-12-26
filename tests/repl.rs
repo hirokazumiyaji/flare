@@ -136,6 +136,21 @@ fn repl_stream_runs_statements_preserves_state_and_handles_errors() {
 }
 
 #[test]
+fn a_mismatched_closer_does_not_consume_the_next_input() {
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    for input in ["([)", "({]", "[[}", ") +"] {
+        let script = format!("{input}\n2 + 3\nexit\n9\n");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        run_stream(&mut rt, script.as_bytes(), &mut stdout, &mut stderr, false).unwrap();
+        assert_eq!(stdout, b"=> 5\n", "{input}");
+        let error = String::from_utf8(stderr).unwrap();
+        assert!(error.starts_with("error: 1:"), "{error}");
+        assert_eq!(error.lines().count(), 1, "{error}");
+    }
+}
+
+#[test]
 fn repl_stream_hints_at_stray_continuations_without_waiting() {
     // Each REPL submission is evaluated on its own (spec §10): a line that
     // starts with `.`, `else`, or `rescue` cannot continue the one before it.
