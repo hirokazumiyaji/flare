@@ -379,6 +379,38 @@ mod tests {
     }
 
     #[test]
+    fn mixed_writes_report_the_first_error_in_commit_order() {
+        let missing = || update_at("users/b", []);
+        let nested = || {
+            merge([
+                ("y", Value::Array(vec![].into())),
+                ("y.x", Value::ArrayUnion(vec![].into())),
+            ])
+        };
+        let not_found = || Err("document not found: users/b".to_string());
+        let no_map = || Err("cannot update field path: field \"y\" is not a map".to_string());
+        let path = || "users/b".parse().unwrap();
+        for (writes, expected) in [
+            (vec![missing(), nested()], (not_found(), 2)),
+            (vec![nested(), missing()], (no_map(), 1)),
+            (
+                vec![
+                    WriteOp::set(path(), Fields::new()).unwrap(),
+                    missing(),
+                    nested(),
+                ],
+                (no_map(), 1),
+            ),
+            (
+                vec![WriteOp::delete(path()), missing(), nested()],
+                (not_found(), 1),
+            ),
+        ] {
+            assert_eq!(check(writes, None), expected);
+        }
+    }
+
+    #[test]
     fn a_path_through_a_field_that_is_no_map_is_refused() {
         let one = || Value::Int(1);
         let map = |name, value| Value::from(fields([(name, value)]));
