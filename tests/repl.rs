@@ -18,6 +18,8 @@ fn is_complete_input_detects_delimiters_and_strings() {
     assert!(!is_complete_input("[1, 2,"));
     assert!(!is_complete_input("{ a: 1,"));
     assert!(!is_complete_input("puts("));
+    assert!(!is_complete_input("puts([\"}\", # ]"));
+    assert!(is_complete_input("puts([\"}\", # ]\n1])"));
     assert!(!is_complete_input("\"unterminated string"));
     assert!(!is_complete_input("\"unterminated #{1 + "));
 

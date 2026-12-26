@@ -132,8 +132,8 @@ impl Helper for FlareHelper {}
 
 /// Check if the input buffer represents a complete statement or block.
 ///
-/// Returns `false` if there are unclosed brackets (`{`, `(`, `[`) or an
-/// unterminated string/interpolation, indicating continuation is needed.
+/// Returns `false` when the REPL needs another line. A mismatched closing
+/// bracket is complete because more input cannot fix it.
 pub fn is_complete_input(source: &str) -> bool {
     is_complete_input_with_limits(source, ParserLimits::default())
 }
@@ -150,15 +150,13 @@ pub fn is_complete_input_with_limits(source: &str, limits: ParserLimits) -> bool
         Err(err) => return !err.to_string().contains("unterminated string"),
     };
 
-    let mut open_delim = 0isize;
+    let mut open = Vec::new();
     for token in &spanned {
         match token.token {
-            Token::LBrace | Token::LParen | Token::LBracket => {
-                open_delim += 1;
-            }
-            Token::RBrace | Token::RParen | Token::RBracket => {
-                open_delim -= 1;
-            }
+            Token::LBrace | Token::LParen | Token::LBracket => open.push(&token.token),
+            Token::RBrace if !matches!(open.pop(), Some(Token::LBrace)) => return true,
+            Token::RParen if !matches!(open.pop(), Some(Token::LParen)) => return true,
+            Token::RBracket if !matches!(open.pop(), Some(Token::LBracket)) => return true,
             _ => {}
         }
     }
@@ -193,7 +191,7 @@ pub fn is_complete_input_with_limits(source: &str, limits: ParserLimits) -> bool
         return false;
     }
 
-    open_delim <= 0
+    open.is_empty()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
