@@ -140,41 +140,11 @@ jobs:
 
       - name: Verify feature boundaries
         if: matrix.os == 'ubuntu-24.04'
-        run: |
-          set -euo pipefail
-          test "$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["features"].get("default", []))')" = "['cli']"
-          # The main acceptance criterion is that a minimal build does not link
-          # the emulator SDK or terminal control. Assert the resolved dependency
-          # graph, not just the declared feature list: re-declaring firestore /
-          # gcloud-sdk / prost-types / rustyline as non-optional would leave the
-          # line above green while restoring resolution, compile-time and
-          # binary-size costs.
-          if cargo tree --prefix none --edges normal --no-default-features \
-            | grep -E '^(firestore|gcloud-sdk|prost-types) v'; then
-            echo "emulator SDK must not be in the default dependency graph" >&2
-            exit 1
-          fi
-          if cargo tree --prefix none --edges normal --no-default-features \
-            | grep -E '^rustyline v'; then
-            echo "rustyline must not be in the minimal dependency graph" >&2
-            exit 1
-          fi
-          # The emulator client talks to the loopback over plain HTTP. OpenSSL
-          # (via `native-tls`) must not re-enter the graph through the Firestore
-          # SDK defaults; `firestore` and `gcloud-sdk` are declared with
-          # `default-features = false` precisely so the graph stays on rustls.
-          if cargo tree --locked --features emulator --target x86_64-unknown-linux-gnu \
-            --prefix none --edges normal \
-            | grep -E '^(openssl-sys|native-tls) v'; then
-            echo "openssl-sys / native-tls must not be in the emulator graph" >&2
-            exit 1
-          fi
+        run: python3 scripts/check-features.py
 
       - name: Build release binary
         run: cargo build --release --bin fl --locked
 
-  # Keep the optional dependency boundary covered in CI.  The default build
-  # is in-memory-only; `emulator` is the explicit opt-in build.
   feature-builds:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

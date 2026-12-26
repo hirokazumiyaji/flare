@@ -49,7 +49,7 @@ tar -xzf flare-0.1.0-linux-x86_64.tar.gz
 install -m 0755 flare-0.1.0-linux-x86_64/fl ~/.local/bin/fl
 ```
 
-Or build from source with `cargo install`. Add `--features emulator` to include the Firestore/Auth/Storage emulator backends:
+You can also build from source with `cargo install`. Add `--features emulator` for the Firestore and Auth emulators. The Storage emulator client uses the standard library and is available in every build.
 
 ```bash
 cargo install --git https://github.com/hirokazumiyaji/flare --locked --features emulator
@@ -58,7 +58,7 @@ cargo install --git https://github.com/hirokazumiyaji/flare --locked --features 
 ## Usage
 
 ```bash
-# Default build: in-memory only; the emulator SDK is not linked
+# The default build uses in-memory Firestore and Auth.
 cargo run --locked --bin fl -- path/to/script.fl
 ```
 
@@ -225,7 +225,7 @@ cargo test --locked --test release           # release tag/package validation
 cargo test --locked --test auth              # in-memory Auth contract tests
 cargo test --locked --test firebase_config   # Firebase deployment guard
 
-# Minimal build (in-memory only, no CLI/REPL)
+# Minimal library build without the CLI, REPL, or Firestore and Auth SDKs
 cargo check --locked --no-default-features --all-targets
 cargo test --locked --no-default-features --all-targets
 
@@ -251,7 +251,7 @@ When connected to a persistent emulator, rerunning a command or splitting integr
 
 - **Required status checks for `main`:** `Dependency check (cargo-deny)`, `Documentation`, `Test (ubuntu-24.04)`, `Test (macos-26)`, `feature-builds (no-default-features, --no-default-features)`, `feature-builds (emulator, --features emulator)`, and `integration-emulator`. A PR cannot be merged until every one of these checks is green.
 - **`test` job:** runs `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --all-targets --locked`, and `cargo build --release --bin fl --locked` with the pinned Rust toolchain and `Cargo.lock`; logs tool versions.
-- **`feature-builds` job:** checks the default, `--no-default-features`, and `--features emulator` build boundaries.
+- **Feature checks.** The Linux test job runs `python3 scripts/check-features.py` to check the dependencies of the default, minimal, and emulator builds. The `feature-builds` job tests and lints the minimal and emulator builds.
 - **`integration-emulator` job:** starts the Firestore, Storage, and Auth emulators with Firebase CLI 15.31.0, logs tool versions, and runs each integration suite. It runs the Firestore emulator suite twice against the same emulator to detect test interference.
 - CI uses a reusable workflow. CD for a `v*` tag runs the same jobs, including integration tests. The release job depends on this gate and the tag version check, so a tag cannot be published if branch CI was skipped.
 - **CD:** builds and releases the Linux (`linux-x86_64`) and macOS (`aarch64-apple-darwin`) `fl` binaries with `--features emulator` only when the tag without its `v` prefix (for example, `v0.1.0` → `0.1.0`) matches the `flare` package version from `cargo metadata --no-deps`.
