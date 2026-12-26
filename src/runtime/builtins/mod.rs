@@ -406,7 +406,7 @@ pub static BUILTIN_SPECS: [BuiltinSpec; 45] = {
             Some(CSV),
             "generate",
             "csv_generate",
-            CallContract::exact(1),
+            CallContract::exact(1).with_optional("headers"),
             None,
             codecs::builtin_csv_generate,
         ),

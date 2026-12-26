@@ -443,13 +443,14 @@ pub fn builtin_csv_generate(
     };
     generated(rt, |out| {
         let mut writer = csv::Writer::from_writer(out);
-        match rows.first() {
-            Some(Value::Map(_)) => write_csv_maps(&mut writer, rows)?,
-            Some(Value::Array(_)) => write_csv_arrays(&mut writer, rows)?,
-            Some(_) => {
+        let headers = args.get(1);
+        match (rows.first(), headers) {
+            (Some(Value::Map(_)), _) | (_, Some(_)) => write_csv_maps(&mut writer, rows, headers)?,
+            (Some(Value::Array(_)), _) => write_csv_arrays(&mut writer, rows)?,
+            (Some(_), _) => {
                 return Err("CSV.generate expects an array of maps or array of arrays".into())
             }
-            None => {}
+            (None, _) => {}
         }
         Ok(writer.flush()?)
     })
@@ -458,14 +459,38 @@ pub fn builtin_csv_generate(
 fn write_csv_maps(
     writer: &mut csv::Writer<impl std::io::Write>,
     rows: &[Value],
+    explicit_headers: Option<&Value>,
 ) -> Result<(), Box<dyn Error>> {
     let mut headers = Vec::new();
     let mut seen = BTreeSet::new();
+    match explicit_headers {
+        Some(Value::Array(names)) if !names.is_empty() => {
+            for name in names.iter() {
+                let Value::Str(name) = name else {
+                    return Err("CSV.generate headers must be a nonempty array of strings".into());
+                };
+                if !seen.insert(name.as_str()) {
+                    return Err(
+                        format!("CSV.generate error: duplicate header key \"{name}\"").into(),
+                    );
+                }
+                headers.push(name.as_str());
+            }
+        }
+        Some(_) => return Err("CSV.generate headers must be a nonempty array of strings".into()),
+        None => {}
+    }
     for row in rows {
         let Value::Map(map) = row else {
             return Err("CSV.generate with map rows requires all elements to be maps".into());
         };
-        headers.extend(map.keys().filter(|name| seen.insert(*name)));
+        if explicit_headers.is_none() {
+            headers.extend(
+                map.keys()
+                    .map(String::as_str)
+                    .filter(|name| seen.insert(*name)),
+            );
+        }
     }
     writer.write_record(&headers)?;
     for row in rows {
