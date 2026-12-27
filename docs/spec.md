@@ -296,6 +296,7 @@ total = len(rows)                                            # Number of items
 |----|------|
 | `array.each { \|item\| ... }` | Evaluates the block with each item bound to its parameter; returns nil. **Can be used directly on query results (`.get()`).** |
 | `array.map { \|item\| expr }` | Returns a new Array of block results for each item |
+| `array.group_by { \|item\| key }` | Returns a Map from string keys to Arrays of original items, preserving order within each group. Map keys are sorted |
 | `array.filter { \|item\| expr }` | Returns a new Array of items for which the block evaluates to a truthy value |
 | `array.find { \|item\| expr }` | Returns the first item for which the block evaluates to a truthy value, or nil if none matches |
 | `array.contains(val)` | Returns Bool indicating whether the array contains `val` |
@@ -344,11 +345,20 @@ total = len(rows)                                            # Number of items
 | `array.select { \|item\| expr }` | Alias for `filter` |
 | `array.reject { \|item\| expr }` | Returns a new Array of items for which the block evaluates to a falsey value |
 - `contains`, `has_key`, `split`, `starts_with`, `ends_with`, `str.contains`, `map.delete`, `map.merge`, `to_s(val)`, `inspect(val)`, `type_of(val)`, `to_i(val)` take exactly 1 argument. `array.slice`, `str.slice`, `str.replace` take exactly 2 arguments. `array.join` and `array.reduce` take 0 or 1 argument. `range` takes 1 to 3 arguments.
-- A block is required for `each`, `map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `reduce`, `inject`, `sort_by`, `any`, `all`, and `int.times`. The number of block parameters must match the number supplied by the caller (`[1].each { \|a, b\| ... }` errors; **this is checked even for empty arrays**).
-- `each`, `map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `array.to_h()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
+- A block is required for `each`, `map`, `group_by`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `reduce`, `inject`, `sort_by`, `any`, `all`, and `int.times`. The number of block parameters must match the number supplied by the caller (`[1].each { \|a, b\| ... }` errors; **this is checked even for empty arrays**).
+- `each`, `map`, `group_by`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `array.to_h()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
 - Assigning to an outer-scope name inside a block errors, consistent with variable immutability.
-- A `return` inside a block exits the block and becomes the return value of the **enclosing function**. Iteration in `each` / `map` / `reduce` / `times` / `find` / `filter` / `sort_by` / `any` / `all` stops there, so later items are not processed. This propagation applies only when returning from a block to an outer function. A `Return` within the function itself (the body or a block in that body) is consumed as that function’s result. A nested block’s `return` belongs to the innermost **function**.
+- A `return` inside a block exits the block and becomes the return value of the **enclosing function**. Iteration in `each` / `map` / `reduce` / `times` / `find` / `filter` / `group_by` / `sort_by` / `any` / `all` stops there, so later items are not processed. This propagation applies only when returning from a block to an outer function. A `Return` within the function itself (the body or a block in that body) is consumed as that function’s result. A nested block’s `return` belongs to the innermost **function**.
 - There is no `for` statement. For bounded loops and iteration without reassignment, use `range(...)`, `n.times { ... }`, `each`, `each_with_index`, `map`, `map_with_index`, `reduce`, and `select`. `while` remains for special cases such as waiting on external side effects.
+
+`group_by` evaluates its required one-parameter block once per item. The key must be a string. Other types raise an error. An empty Array returns an empty Map without calling the block. The source Array is unchanged. Each item consumes one loop iteration, and the resulting Map, including group keys and nested Arrays, is subject to the usual value size and depth limits (§13).
+
+```ruby
+rows = col("sales").where("paid", "==", true).order_by("sold_at").get()
+by_team = rows.group_by { |row| row.team }
+by_team.keys()   # Team names in sorted order
+by_team["west"].map { |row| row.amount }   # Sales amounts in sold_at order
+```
 
 ### Methods and Immutability
 

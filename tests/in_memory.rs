@@ -5307,6 +5307,160 @@ test_ewi_return()
 }
 
 #[test]
+fn array_group_by_preserves_query_rows_and_evaluates_once_per_row() {
+    let out = run_script(
+        r#"
+set("sales/one", {team: "west", amount: 120, order: 1})
+set("sales/two", {team: "east", amount: 80, order: 2})
+set("sales/three", {team: "west", amount: 50, order: 3})
+set("calls/group", {count: 0})
+rows = col("sales").order_by("order").get()
+groups = rows.group_by { |row|
+    update("calls/group", {count: increment(1)})
+    row.team
+}
+[groups.keys(), groups.west == [rows[0], rows[2]], groups.east == [rows[1]],
+ rows.map { |row| row.amount }, get("calls/group").count]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        run_script(r#"[["east", "west"], true, true, [120, 80, 50], 3]"#).unwrap()
+    );
+    assert_eq!(
+        run_script(r#"[1, 1, 2].group_by { |n| n.to_s() }"#).unwrap(),
+        run_script(r#"{"1": [1, 1], "2": [2]}"#).unwrap()
+    );
+    assert_eq!(
+        run_script(r#"["é", ""].group_by { |key| key }"#).unwrap(),
+        run_script(r#"{"é": ["é"], "": [""]}"#).unwrap()
+    );
+    assert_eq!(
+        run_script(r#"[].group_by { |n| raise("not called") }"#).unwrap(),
+        Value::from(BTreeMap::new())
+    );
+}
+
+#[test]
+fn array_group_by_rejects_invalid_calls_and_keys() {
+    for (script, expected) in [
+        ("[].group_by()", "requires { ... } block"),
+        ("[].group_by { 1 }", "block expects 0 argument(s), got 1"),
+        (
+            "[].group_by { |a, b| a }",
+            "block expects 2 argument(s), got 1",
+        ),
+        ("[].group_by(1) { |a| a }", "too many positional arguments"),
+        ("[].group_by(key: 1) { |a| a }", "unknown keyword"),
+    ] {
+        let err = run_script(script).unwrap_err();
+        assert!(err.to_string().contains(expected), "{script}: {err}");
+    }
+    for key in ["1", "true", "nil", "[]", "{}"] {
+        let script = format!("[1].group_by {{ |n| {key} }}");
+        let err = run_script(&script).unwrap_err();
+        assert!(
+            err.to_string().contains("group_by key must be a string"),
+            "{script}: {err}"
+        );
+    }
+}
+
+#[test]
+fn array_group_by_propagates_return_and_loop_limits() {
+    let out = run_script(
+        r#"
+fn group_until_two() {
+    [1, 2, 3].group_by { |n|
+        if n == 2 { return 42 }
+        if n == 3 { raise("not reached") }
+        "key"
+    }
+    0
+}
+group_until_two()
+"#,
+    )
+    .unwrap();
+    assert_eq!(out, Value::Int(42));
+    let script = r#"[1, 2, 3].group_by { |n| "key" }"#;
+    assert!(
+        run_script_with_limits(script, RuntimeLimits::default().with_max_loop_iterations(3))
+            .is_ok()
+    );
+    let err = run_script_with_limits(script, RuntimeLimits::default().with_max_loop_iterations(2))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("loop iteration limit exceeded"),
+        "{err}"
+    );
+}
+
+#[test]
+fn array_group_by_enforces_value_budgets() {
+    for (script, limits, expected) in [
+        (
+            r#"[1, 2].group_by { |n| "key" }"#,
+            RuntimeLimits::default().with_max_value_nodes(3),
+            "value node limit exceeded",
+        ),
+        (
+            r#"[1].group_by { |n| "key" }"#,
+            RuntimeLimits::default().with_max_value_depth(1),
+            "value nesting limit exceeded",
+        ),
+        (
+            r#"["ab", "cd"].group_by { |key| key }"#,
+            RuntimeLimits::default().with_max_value_bytes(7),
+            "value byte limit exceeded",
+        ),
+        (
+            r#"[1].group_by { |n| "ab" + "cd" }"#,
+            RuntimeLimits::default().with_max_string_bytes(3),
+            "string size limit exceeded",
+        ),
+    ] {
+        let err = run_script_with_limits(script, limits).unwrap_err();
+        assert!(err.to_string().contains(expected), "{script}: {err}");
+    }
+    assert!(run_script_with_limits(
+        r#"["ab", "ab"].group_by { |key| key }"#,
+        RuntimeLimits::default().with_max_value_bytes(6)
+    )
+    .is_ok());
+    assert!(run_script_with_limits(
+        r#"[1, 2].group_by { |n| "key" }"#,
+        RuntimeLimits::default().with_max_value_nodes(4)
+    )
+    .is_ok());
+}
+
+#[test]
+fn array_group_by_stops_incrementally_at_value_budgets() {
+    for limits in [
+        RuntimeLimits::default().with_max_value_nodes(5),
+        RuntimeLimits::default().with_max_value_bytes(8),
+    ] {
+        let mut runtime = Runtime::with_limits(InMemoryFirestore::default(), limits);
+        let err = runtime
+            .run(
+                r#"
+set("c/a", {n: 0})
+[1, 2, 3, 4].group_by { |n|
+    update("c/a", {n: increment(1)})
+    n.to_s() + "aaa"
+}
+"#,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("value "), "{err}");
+        runtime.set_limits(RuntimeLimits::default());
+        assert_eq!(runtime.run(r#"get("c/a").n"#).unwrap(), Value::Int(3));
+    }
+}
+
+#[test]
 fn array_select_and_reject_methods_work() {
     let out = run_script("[1, 2, 3, 4, 5].select { |x| x > 2 }").unwrap();
     assert_eq!(
