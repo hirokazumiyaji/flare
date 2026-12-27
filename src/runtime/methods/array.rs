@@ -59,6 +59,7 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("any?", CallContract::exact(0).with_optional_block(1, 1)),
     ("all?", CallContract::exact(0).with_optional_block(1, 1)),
     ("none?", CallContract::exact(0).with_optional_block(1, 1)),
+    ("one?", CallContract::exact(0).with_optional_block(1, 1)),
     ("count", CallContract::range(0, 1).with_optional_block(1, 1)),
     ("sum", CallContract::range(0, 1).with_optional_block(1, 1)),
     ("reduce", CallContract::range(0, 1).with_block(2, 2)),
@@ -89,8 +90,9 @@ fn eval_array_quantifier(
     name: &str,
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let decisive = !matches!(name, "all" | "all?");
-    let result = matches!(name, "any" | "any?");
+    let target = !matches!(name, "all" | "all?");
+    let stop_after = if name == "one?" { 2 } else { 1 };
+    let mut matches = 0;
     for item in items {
         rt.consume_loop_iteration()?;
         let truthy = match block {
@@ -100,11 +102,18 @@ fn eval_array_quantifier(
             },
             None => item.truthy(),
         };
-        if truthy == decisive {
-            return Ok(ExecFlow::Value(Value::Bool(result)));
+        if truthy == target {
+            matches += 1;
+            if matches == stop_after {
+                break;
+            }
         }
     }
-    Ok(ExecFlow::Value(Value::Bool(!result)))
+    let result = match name {
+        "any" | "any?" | "one?" => matches == 1,
+        _ => matches == 0,
+    };
+    Ok(ExecFlow::Value(Value::Bool(result)))
 }
 
 fn eval_array_count(
@@ -302,7 +311,7 @@ pub fn eval_array_block_method(
             }
             Ok(ExecFlow::Value(Value::Nil))
         }
-        "any" | "all" | "any?" | "all?" | "none?" => {
+        "any" | "all" | "any?" | "all?" | "none?" | "one?" => {
             eval_array_quantifier(rt, items, name, Some(block))
         }
         "count" => eval_array_count(rt, items, args.first(), Some(block)),
@@ -376,7 +385,7 @@ pub fn eval_array_method(
     args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
-        "any?" | "all?" | "none?" => eval_array_quantifier(rt, items, name, None),
+        "any?" | "all?" | "none?" | "one?" => eval_array_quantifier(rt, items, name, None),
         "count" => eval_array_count(rt, items, args.first(), None),
         "sum" => eval_array_sum(rt, items, args, None),
         "tally" => {
