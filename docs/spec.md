@@ -54,7 +54,7 @@ puts "found #{rows}"
   ]
   ```
   In contrast, newlines remain statement separators inside `{ ... }` statement blocks for `fn`, `if`, `while`, and methods with blocks. Newlines outside delimiters also separate statements. Inside delimiters, `;` is not equivalent to a newline; elements are separated only by commas, so forms such as `[;1]` are errors.
-- Outside every delimiter, a newline also continues the expression when (a) the line ends with a binary operator (`+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`), (b) the line ends with `.`, or (c) the next line starts with `.`. Newlines before and after the keywords `else` and `rescue` are ignored too, so such a clause may start on the line after the preceding block. Method-chain and arithmetic continuations can therefore be written without wrapping parentheses:
+- Outside every delimiter, a newline also continues the expression when (a) the line ends with a binary operator (`+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`), (b) the line ends with `.` or `&.`, or (c) the next line starts with `.` or `&.`. Newlines before and after the keywords `else` and `rescue` are ignored too, so such a clause may start on the line after the preceding block. Method-chain and arithmetic continuations can therefore be written without wrapping parentheses:
   ```ruby
   col("users")
     .where("age", ">=", 20)
@@ -199,6 +199,20 @@ bytes([1, 2]).len          # => 2
 
 `"hi".split` fails at the receiver's position with `string method split is missing positional arguments: expected 1, got 0`; `[1].map` requires a block. With `max_call_depth: 0`, `[1].len` fails with a positioned call-depth budget error while `{len: 1}.len` still returns `1`. Inside a user function, the implicit dispatch consumes another call-depth slot. Query methods such as `col("users").get` also retain service availability, staging, and query-result budget checks.
 
+### Safe navigation
+
+`&.` evaluates the receiver once. If it is `nil`, the result of that step is `nil`. Arguments, the block and the method body do not run. Any other receiver, including `false`, follows the rules for `.`. A bare Map field still reads a key. Only the step written with `&.` is guarded.
+
+```ruby
+user = get("users/guest")
+user&.profile&.name&.trim    # nil if the document, profile or name is missing
+user&.tags&.map { |s| s.upcase }
+nil&.unknown(raise("unused"))  # => nil
+false&.nil?                    # => false
+```
+
+Each step uses the same parser and evaluation depth limits as its `.` counterpart. An explicit call still enters the call-depth guard and checks duplicate keyword names before evaluating the receiver. A line ending in `&.` continues at the REPL.
+
 ### Operators and Precedence (Low to High)
 
 | Precedence | Operator | Supported types |
@@ -210,7 +224,7 @@ bytes([1, 2]).len          # => 2
 | 4 | `+` `-` | `+`: Int pairs / Str pairs (concatenation) / Array pairs (concatenation). `-`: Int pairs / Timestamp − Timestamp → Int (difference in seconds). Other types are errors |
 | 5 | `*` `/` `%` | Int only. `/` and `%` **truncate toward zero**: `-7 / 2 == -3`, `-7 % 2 == -1` (Ruby and mruby return `-4` / `1`); this matters for shard arithmetic such as `hash % n` when `hash` can be negative. `/ 0` and `% 0` report `division by zero`. |
 | 6 | `!` `-` (unary) | `!v` accepts any value and returns `Bool(!truthy(v))`. `-v` accepts Int only (`integer overflow` on overflow). |
-| 7 (highest) | `.method(...)` / `expr[expr]` | Method calls and indexing (see §4, Indexing) |
+| 7 (highest) | `.method(...)` / `&.method(...)` / `expr[expr]` | Method calls and indexing (see §4, Indexing) |
 
 - `&&` returns its left operand if false (`false` / `nil`) without evaluating the right operand; otherwise it evaluates and returns the right operand.
 - `||` returns its left operand if truthy without evaluating the right operand; otherwise it evaluates and returns the right operand.
