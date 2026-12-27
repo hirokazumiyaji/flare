@@ -53,6 +53,7 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("any?", CallContract::exact(0).with_optional_block(1, 1)),
     ("all?", CallContract::exact(0).with_optional_block(1, 1)),
     ("none?", CallContract::exact(0).with_optional_block(1, 1)),
+    ("count", CallContract::range(0, 1).with_optional_block(1, 1)),
     ("sum", CallContract::range(0, 1).with_optional_block(1, 1)),
     ("reduce", CallContract::range(0, 1).with_block(2, 2)),
     ("inject", CallContract::range(0, 1).with_block(2, 2)),
@@ -96,6 +97,32 @@ fn eval_array_quantifier(
         }
     }
     Ok(ExecFlow::Value(Value::Bool(!result)))
+}
+
+fn eval_array_count(
+    rt: &mut Evaluator<'_>,
+    items: &[Value],
+    target: Option<&Value>,
+    block: Option<&Block>,
+) -> Result<ExecFlow, Box<dyn Error>> {
+    let mut count = 0;
+    if let Some(target) = target {
+        for item in items {
+            rt.consume_loop_iteration()?;
+            count += i64::from(item == target);
+        }
+    } else if let Some(block) = block {
+        for item in items {
+            rt.consume_loop_iteration()?;
+            match rt.call_block(block, [item.clone()])? {
+                ExecFlow::Value(value) => count += i64::from(value.truthy()),
+                flow @ ExecFlow::Return(_) => return Ok(flow),
+            }
+        }
+    } else {
+        count = items.len() as i64;
+    }
+    Ok(ExecFlow::Value(Value::Int(count)))
 }
 
 fn eval_array_sum(
@@ -229,6 +256,7 @@ pub fn eval_array_block_method(
         "any" | "all" | "any?" | "all?" | "none?" => {
             eval_array_quantifier(rt, items, name, Some(block))
         }
+        "count" => eval_array_count(rt, items, args.first(), Some(block)),
         "sum" => eval_array_sum(rt, items, args, Some(block)),
         "reduce" | "inject" => {
             let mut items = items.iter();
@@ -276,6 +304,7 @@ pub fn eval_array_method(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
         "any?" | "all?" | "none?" => eval_array_quantifier(rt, items, name, None),
+        "count" => eval_array_count(rt, items, args.first(), None),
         "sum" => eval_array_sum(rt, items, args, None),
         "contains" | "include?" => {
             let found = items.contains(&args[0]);
