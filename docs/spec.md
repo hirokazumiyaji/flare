@@ -111,6 +111,14 @@ Only `false` and `nil` are false. Everything else is true, including `0`, `""`, 
 
 Only decimal notation is supported. Write negative values with unary minus (`-5`, `-(a + b)`). The lexer reports `integer literal out of range` for literals outside the i64 range. `-9223372036854775808` (`i64::MIN`) cannot be written as a literal because its positive part is out of range; write it as `0 - 9223372036854775807 - 1`. If unary negation overflows (for example, applying `-` to `i64::MIN`), it reports `integer overflow`.
 
+A single underscore may separate decimal digits: `1_000_000`, `1_2_34`, and `-1_000` are valid. Leading zeros remain decimal (`0_010` is `10`). Consecutive or trailing underscores (`1__000`, `1_`) report `integer separator must be between digits` at the underscore without a following digit. `_1` remains an identifier. Each grouped integer is one token, including inside interpolation. This syntax applies only to literals; `"1_000".to_i()` and `to_i("1_000")` still report `invalid integer: 1_000`.
+
+```ruby
+batch_size = 1_000
+maximum = 1_000_000
+"#{maximum / batch_size}"  # => "1000"
+```
+
 ### String Literals
 
 Strings use double or single quotes and may contain real newlines, preserving their original line endings.
