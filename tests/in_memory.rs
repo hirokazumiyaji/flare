@@ -162,6 +162,75 @@ set("a/3", {n: 3})"#;
 }
 
 #[test]
+fn collection_membership_requires_complete_path_components() {
+    let result = run_script(
+        r#"set("users/a", {n: 1})
+set("users2/b", {n: 2})
+set("users/a/posts/c", {n: 3})
+set("teams/a/endusers/d", {n: 4})
+set("teams/a/users/e", {n: 5})
+[col("users").count(), col_group("users").count(),
+ col("users").where("__name__", "==", "users2/b").count(),
+ col("users").where("__name__", "==", "users/a/posts/c").count(),
+ col_group("users").where("__name__", "==", "teams/a/endusers/d").count()]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Value::from(vec![
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+        ])
+    );
+}
+
+#[test]
+fn named_equality_preserves_get_first_count_and_page_results() {
+    let actual = run_script(
+        r#"
+set("users/a", {n: 1})
+set("users/b", {n: 2})
+set("teams/t/users/a", {n: 3})
+q = col("users").where("__name__", "==", doc("users/a"))
+missing = col("users").where("__name__", "==", "users/missing")
+[
+  q.get()[0]["n"], q.first()["n"], q.count(),
+  q.limit(0).get().len(), q.limit(0).first(), q.limit(0).count(),
+  q.offset(1).get().len(), q.offset(1).first(), q.offset(1).count(),
+  q.order_by("missing").get().len(), q.order_by("missing").first(), q.order_by("missing").count(),
+  missing.get().len(), missing.first(), missing.count(),
+  col_group("users").where("__name__", "==", "teams/t/users/a").first()["n"]
+]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        actual,
+        Value::from(vec![
+            Value::Int(1),
+            Value::Int(1),
+            Value::Int(1),
+            Value::Int(0),
+            Value::Nil,
+            Value::Int(1),
+            Value::Int(0),
+            Value::Nil,
+            Value::Int(1),
+            Value::Int(0),
+            Value::Nil,
+            Value::Int(0),
+            Value::Int(0),
+            Value::Nil,
+            Value::Int(0),
+            Value::Int(3),
+        ])
+    );
+}
+
+#[test]
 fn document_name_array_contains_filters_are_rejected() {
     // `__name__` holds a reference, not an array; Firestore rejects
     // `array_contains*` on it, so flare rejects it at query construction
@@ -1292,6 +1361,7 @@ fn a_block_refuses_every_storage_call_and_query() {
             "col_group(\"c\")",
             "Firestore.col(\"c\")",
             "col(\"c\").where(\"n\", \"==\", 1)",
+            "col(\"c\").where(\"__name__\", \"==\", \"c/d\")",
         ] {
             for run in ["get", "count", "first"] {
                 let err = run_script(&format!("{block} {{ {query}.{run}() }}")).unwrap_err();
