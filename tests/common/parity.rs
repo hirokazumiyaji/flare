@@ -29,14 +29,17 @@ fn first_document_on_page() -> (String, Value) {
     let group = unique("orders");
     let collection = format!("users/{group}/{group}");
     let script = format!(
-        r#"set("{collection}/a", {{n: 2}})
-set("{collection}/b", {{n: 3}})
+        r#"set("{collection}/a", {{n: 2, rank: 5}})
+set("{collection}/b", {{n: 3, rank: 5}})
 set("{collection}/c", {{n: 1}})
 orders = col("{collection}")
 page = orders.where("n", ">=", 1).order_by("n", "desc").offset(1).limit(2)
 [
   orders.first()["__name__"],
   col_group("{group}").first()["__name__"],
+  orders.order_by("rank", "desc").first()["__name__"],
+  orders.order_by("rank").order_by("n", "desc").first().n,
+  orders.order_by("n", "desc").limit(1).get()[0].n,
   page.first().n,
   page.get().len(),
   orders.where("n", "==", 4).first(),
@@ -47,7 +50,10 @@ page = orders.where("n", ">=", 1).order_by("n", "desc").offset(1).limit(2)
     let first = Value::from(format!("{collection}/a"));
     let expected = Value::from(vec![
         first.clone(),
+        first.clone(),
         first,
+        Value::Int(3),
+        Value::Int(3),
         Value::Int(2),
         Value::Int(2),
         Value::Nil,
