@@ -1864,6 +1864,106 @@ fn method_calls_in_conditions_do_not_consume_control_flow_braces() {
 }
 
 #[test]
+fn condition_bare_calls_accept_positional_keyword_and_predicate_arguments() {
+    for name in ["positive", "positive?"] {
+        for args in ["1", "n: 1"] {
+            for condition in [
+                format!("if {name} {args} {{ 7 }} else {{ 9 }}"),
+                format!("if false {{ 9 }} else if {name} {args} {{ 7 }} else {{ 9 }}"),
+            ] {
+                let source = format!("fn {name}(n) {{ n > 0 }}\n{condition}");
+                assert_eq!(run_script(&source).unwrap(), Value::Int(7), "{source}");
+            }
+            let source = format!(
+                r#"fn {name}(n) {{ get("counter/a")["n"] < n }}
+set("counter/a", {{n: 0}})
+while {name} {args} {{
+  update("counter/a", {{n: get("counter/a")["n"] + 1}})
+}}
+get("counter/a")["n"]"#
+            );
+            assert_eq!(run_script(&source).unwrap(), Value::Int(1), "{source}");
+        }
+    }
+}
+
+#[test]
+fn condition_bare_calls_preserve_argument_evaluation_and_binding_order() {
+    for head in ["if", "if false { nil } else if", "while"] {
+        let source = format!(
+            r#"set("effects/arguments", {{n: 0}})
+fn mark(n) {{
+  update("effects/arguments", {{n: get("effects/arguments")["n"] * 10 + n}})
+  n
+}}
+fn check(b, a) {{
+  if b != 2 || a != 1 {{ raise("wrong argument binding") }}
+  false
+}}
+{head} check a: mark(1), mark(2) {{ raise("unexpected body") }}
+get("effects/arguments")["n"]"#
+        );
+        assert_eq!(run_script(&source).unwrap(), Value::Int(12), "{source}");
+    }
+}
+
+#[test]
+fn condition_bare_calls_preserve_delimited_blocks_and_operator_precedence() {
+    let prefix = "fn identity(n) { n }\nfn positive(n) { n > 0 }\n";
+    for condition in [
+        "identity ([1].any { |n| n > 0 })",
+        "identity n: ([1].any { |n| n > 0 })",
+        "identity n: {ok: [1].any { |n| n > 0 }}[\"ok\"]",
+        "identity n: [[1].any { |n| n > 0 }][0]",
+        "identity n: [true][[0].map { |n| n }[0]]",
+        "identity positive 1",
+        "positive n: -1 * -2",
+        "positive(-1) == false",
+        "!positive n: -1",
+    ] {
+        let source = format!("{prefix}if {condition} {{ 7 }} else {{ 9 }}");
+        assert_eq!(run_script(&source).unwrap(), Value::Int(7), "{source}");
+    }
+    for condition in ["n - 1 == 0", "values[0] == 1", "values [0] == 1"] {
+        let source = format!("n = 1\nvalues = [1]\nif {condition} {{ 7 }}");
+        assert_eq!(run_script(&source).unwrap(), Value::Int(7), "{source}");
+    }
+}
+
+#[test]
+fn condition_bare_calls_reject_invalid_arguments_and_control_flow_blocks() {
+    for (source, expected) in [
+        (
+            "fn f(n) { n }; if f n: 1, n: 2 { 7 }",
+            "duplicate keyword argument: n",
+        ),
+        (
+            "fn f(n) { n }; if f other: 1 { 7 }",
+            "unknown keyword arguments: other",
+        ),
+        (
+            "fn f(n) { n }; while f 1, 2 { 7 }",
+            "too many positional args",
+        ),
+        (
+            "fn f(n) { n }; if f 1 { |n| n }",
+            "block parameters are not allowed here",
+        ),
+        (
+            "fn f(n) { n }; while f n: false { |n| n }",
+            "block parameters are not allowed here",
+        ),
+        (
+            "fn f(n) { n }; if f 1, { 7 }",
+            "object key must be string or identifier",
+        ),
+    ] {
+        let err = run_script(source).unwrap_err();
+        assert!(err.to_string().contains(expected), "{source}: {err}");
+    }
+}
+
+#[test]
 fn block_calls_still_work_outside_conditions() {
     let out = run_script("batch { set(\"users/bb\", {n: 1}) }\nget(\"users/bb\")[\"n\"]").unwrap();
     assert_eq!(out, Value::Int(1));
@@ -2646,7 +2746,7 @@ fn parse_errors_use_source_spellings_not_debug_token_names() {
         ("{a 1}", "expected `:`, got integer `1`"),
         ("try { 1 }", "expected `rescue`, got end of input"),
         (
-            "if get \"a/b\" { 1 } else { 2 }",
+            "if true \"a/b\" { 1 } else { 2 }",
             "expected `{`, got string",
         ),
         ("1.5", "floating-point literals are not supported"),

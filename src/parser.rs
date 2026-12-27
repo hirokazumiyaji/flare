@@ -545,7 +545,7 @@ impl Parser {
                 // 呼び出し。`parse_args` は空の引数列を返すので `LBrace` の
                 // 分岐は不要(ブロックは `parse_optional_brace_block` が読む)。
                 if self.at(&Token::LParen)
-                    || (self.is_arg_start() && self.suppress_block_calls == 0)
+                    || self.is_arg_start()
                     || (self.at(&Token::LBrace) && self.suppress_block_calls == 0)
                 {
                     let args = self.parse_args()?;
@@ -1276,6 +1276,27 @@ mod tests {
         assert!(parse_with_depth("while while while true {1} {1} {1}", 2).is_err());
         assert!(parse_with_depth("f f f 1", 3).is_ok());
         assert!(parse_with_depth("f f f 1", 2).is_err());
+    }
+
+    #[test]
+    fn condition_bare_calls_enforce_nesting_and_token_limits() {
+        for head in ["if", "if false { 0 } else if", "while"] {
+            for argument in ["1", "n: 1"] {
+                let source = format!("{head} {}{argument} {{ 1 }}", "f ".repeat(64));
+                let err = parse_with_depth(&source, 8).unwrap_err();
+                assert!(err.to_string().contains("nesting limit exceeded"), "{err}");
+            }
+            let source = format!("{head} f f 1 {{ 1 }}");
+            let depth = if head.starts_with("if false") { 4 } else { 3 };
+            parse_with_depth(&source, depth).unwrap();
+            assert!(parse_with_depth(&source, depth - 1).is_err());
+            let tokens = crate::lexer::lex(&source).unwrap();
+            let max = tokens.len() - 2;
+            let err = Parser::new_with_limits(tokens, token_budget(max))
+                .parse_program()
+                .unwrap_err();
+            assert!(err.to_string().contains("token limit exceeded"), "{err}");
+        }
     }
 
     #[test]

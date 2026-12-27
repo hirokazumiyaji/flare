@@ -308,6 +308,9 @@ f(10)                              # 11
 ```
 
 - Positional and keyword arguments can be mixed. Positional values bind first, then keywords bind by name. Missing, extra, or unknown arguments error.
+- Calls without parentheses also work in `if`, `else if`, and `while` conditions, including predicate names and mixed positional/keyword arguments, with the same evaluation and binding order as other calls: `if positive 1 { true }`, `else if positive? n: 1 { true }`, `while below limit: 3 { advance() }`.
+- In a condition, the following `{ ... }` belongs to the control-flow body. To use a block call within a condition, enclose it in a delimiter, as in `if ([1].any { |n| n > 0 }) { true }`.
+- Calls without parentheses retain indexing and subtraction precedence: `if values[0] { ... }` indexes a value, and `if n - 1 { ... }` subtracts. Pass a negative first positional argument with parentheses, as in `if positive(-1) { ... }`.
 - **Default arguments**: Parameters can define defaults using `param = expr` (e.g. `fn f(a, b = 2)`). Default expressions are evaluated at call time only when the argument is omitted. They are evaluated in the function scope where only globals are visible (they cannot access other parameters or caller locals). Parameters without defaults cannot follow parameters with defaults.
 - **Anonymous functions**: `fn(params) { body }` expressions create anonymous functions as first-class `Func` values. They follow Flare's static scope rules (only global variables and function parameters are accessible; caller locals are not captured).
 - Built-in module calls accept the same keyword arguments as their global aliases. Other receiver methods keep their documented contracts; query and collection methods do not accept keywords.
