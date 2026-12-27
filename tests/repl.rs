@@ -46,6 +46,31 @@ fn is_complete_input_detects_delimiters_and_strings() {
 }
 
 #[test]
+fn single_quoted_strings_continue_until_the_closing_quote() {
+    for source in [
+        "'unfinished",
+        "'escaped\\'",
+        "'trailing\\",
+        "\"#{'unfinished",
+    ] {
+        assert!(!is_complete_input(source), "{source}");
+    }
+    for source in ["'#{missing}'", "'line\nend'", "\"#{'}'}\""] {
+        assert!(is_complete_input(source), "{source}");
+    }
+
+    let mut runtime = Runtime::new(InMemoryFirestore::default());
+    let input = b"value = 'line\n:vars\n#{missing}'\nvalue\n2 + 3\nexit\n";
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    run_stream(&mut runtime, &input[..], &mut stdout, &mut stderr, false).unwrap();
+    assert!(stderr.is_empty(), "{stderr:?}");
+    assert_eq!(
+        stdout,
+        b"=> \"line\\n:vars\\n\\#{missing}\"\n=> \"line\\n:vars\\n\\#{missing}\"\n=> 5\n"
+    );
+}
+
+#[test]
 fn runtime_repl_mode_allows_top_level_reassignment_and_redefinition() {
     let mut rt = Runtime::new(InMemoryFirestore::default());
 

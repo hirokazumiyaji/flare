@@ -51,6 +51,9 @@ str_interp_open="#{"
 str_backslash_n="\x5cn"
 str_backslash_t="\x5ct"
 str_backslash_dquote="\x5c\x22"
+str_backslash_squote="\x5c\x27"
+str_backslash_backslash="\x5c\x5c"
+str_single_quoted="'#{literal}'"
 
 # Numbers and literals
 lit_zero="0"

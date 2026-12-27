@@ -1020,6 +1020,133 @@ fn supports_ruby_style_string_interpolation() {
 }
 
 #[test]
+fn single_quoted_strings_are_literal_except_for_quote_and_backslash_escapes() {
+    for (source, expected) in [
+        ("''", ""),
+        ("'こんにちは #{missing}'", "こんにちは #{missing}"),
+        (r##"'{"hello": "#{1}"}'"##, r##"{"hello": "#{1}"}"##),
+        (r"'it\'s \\ fine'", "it's \\ fine"),
+        (r#"'\n\r\t\"\#{1}\q'"#, r#"\n\r\t\"\#{1}\q"#),
+        ("'line\nnext'", "line\nnext"),
+        ("'line\r\nnext'", "line\r\nnext"),
+        ("'line\rnext'", "line\rnext"),
+        ("'line\\\nnext'", "line\\\nnext"),
+    ] {
+        assert_eq!(
+            run_script(source).unwrap(),
+            Value::from(expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn single_quoted_strings_work_in_interpolation_and_map_keys() {
+    for (source, expected) in [
+        (
+            r##""#{'hello'} #{'}'} #{'#{missing}'}""##,
+            "hello } #{missing}",
+        ),
+        (r##""#{'"quoted"'}#{"#{'日本語'}"}""##, "\"quoted\"日本語"),
+        (r##"{'#{missing}': 'value'}['#{missing}']"##, "value"),
+        (r#""it's #{1}\n\t\q""#, "it's 1\n\tq"),
+    ] {
+        assert_eq!(
+            run_script(source).unwrap(),
+            Value::from(expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn single_quoted_strings_report_opening_quote_on_unterminated_input() {
+    for (source, expected) in [
+        ("'missing", "1:1: unterminated string literal"),
+        ("1\n  '日本語\nmissing", "2:3: unterminated string literal"),
+        ("  'trailing\\", "1:3: unterminated string literal"),
+        ("  'escaped\\'", "1:3: unterminated string literal"),
+        (r##""#{'missing"##, "1:4: unterminated string literal"),
+    ] {
+        assert_eq!(flare::lexer::lex(source).unwrap_err().to_string(), expected);
+    }
+}
+
+#[test]
+fn single_quoted_strings_preserve_following_token_locations() {
+    use flare::error::Span;
+    use flare::lexer::{lex_spanned, StrPart, Token};
+
+    for ending in ["\n", "\r\n", "\r"] {
+        let source = format!("  '日{ending}本' + 1");
+        let tokens = lex_spanned(&source).unwrap();
+        assert_eq!(tokens[0].span, Span::new(1, 3));
+        assert_eq!(
+            tokens[0].token,
+            Token::Str(vec![StrPart::Lit(format!("日{ending}本"))])
+        );
+        assert_eq!(tokens[1].token, Token::Plus);
+        assert_eq!(tokens[1].span, Span::new(2, 4));
+        assert_eq!(tokens[2].span, Span::new(2, 6));
+    }
+}
+
+#[test]
+fn single_quoted_strings_obey_lexer_and_parser_token_budgets() {
+    use flare::lexer::{lex, lex_with_limits};
+    use flare::limits::ParserLimits;
+    use flare::parser::Parser;
+
+    for (source, count) in [("'#{1 + missing}'", 1), (r##""#{'#{missing}'}""##, 3)] {
+        for max in [count, count - 1] {
+            let limits = ParserLimits {
+                max_tokens: Some(max),
+                ..ParserLimits::default()
+            };
+            assert_eq!(lex_with_limits(source, limits).is_ok(), max == count);
+            assert_eq!(
+                Parser::new_with_limits(lex(source).unwrap(), limits)
+                    .parse_program()
+                    .is_ok(),
+                max == count
+            );
+        }
+    }
+    assert!(lex_with_limits(
+        "'#{missing}'",
+        ParserLimits {
+            max_interpolation_depth: Some(0),
+            ..ParserLimits::default()
+        }
+    )
+    .is_ok());
+}
+
+#[test]
+fn single_quoted_strings_obey_decoded_utf8_string_budgets() {
+    for (source, expected) in [(r"'日\'\\'", "日'\\"), (r"'\n'", r"\n")] {
+        let bytes = expected.len();
+        assert_eq!(
+            run_script_with_limits(
+                source,
+                RuntimeLimits::default().with_max_string_bytes(bytes)
+            )
+            .unwrap(),
+            Value::from(expected)
+        );
+        let error = run_script_with_limits(
+            source,
+            RuntimeLimits::default().with_max_string_bytes(bytes - 1),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("string size limit exceeded"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn disallows_variable_reassignment() {
     let err = run_script("a = 1\na = 2").unwrap_err();
     assert!(format!("{err}").contains("reassignment is not allowed"));

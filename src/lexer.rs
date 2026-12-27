@@ -272,10 +272,10 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
-                '"' => {
+                '"' | '\'' => {
                     let span = self.span();
                     self.bump();
-                    let token = self.lex_string_token(span)?;
+                    let token = self.lex_string_token(span, c)?;
                     return Ok(Some(self.spanned(token, span)));
                 }
                 '(' | ')' | ',' | '{' | '}' | '[' | ']' | '.' | ':' | '+' | '-' | '*' | '/'
@@ -374,9 +374,9 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// 文字列リテラルの中身を読む。開始 `"` は消費済みであること。
+    /// 文字列リテラルの中身を読む。開始引用符は消費済みであること。
     /// `open` は開き引用符の位置で、未終端のときはそれを指す。
-    fn lex_string_token(&mut self, open: Span) -> Result<Token, Box<dyn Error>> {
+    fn lex_string_token(&mut self, open: Span, quote: char) -> Result<Token, Box<dyn Error>> {
         let mut parts: Vec<StrPart> = vec![];
         let mut lit = String::new();
         loop {
@@ -384,22 +384,29 @@ impl<'a> Lexer<'a> {
                 FlareError::lex("unterminated string literal", open.line, open.col)
             })?;
             match ch {
-                '"' => break,
+                ch if ch == quote => break,
                 '\\' => {
                     let esc = self.bump().ok_or_else(|| {
                         FlareError::lex("unterminated string literal", open.line, open.col)
                     })?;
-                    lit.push(match esc {
-                        'n' => '\n',
-                        'r' => '\r',
-                        't' => '\t',
-                        '"' => '"',
-                        '\\' => '\\',
-                        '#' => '#',
-                        other => other,
-                    });
+                    if quote == '\'' {
+                        if !matches!(esc, '\'' | '\\') {
+                            lit.push('\\');
+                        }
+                        lit.push(esc);
+                    } else {
+                        lit.push(match esc {
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            '"' => '"',
+                            '\\' => '\\',
+                            '#' => '#',
+                            other => other,
+                        });
+                    }
                 }
-                '#' if self.peek() == Some('{') => {
+                '#' if quote == '"' && self.peek() == Some('{') => {
                     let interp_open = Span::new(self.line, self.col - 1);
                     self.bump();
                     if !lit.is_empty() {
