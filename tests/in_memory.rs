@@ -510,6 +510,40 @@ fn supports_keyword_arguments_like_ruby() {
 }
 
 #[test]
+fn mixed_call_arguments_preserve_scope_order_and_keyword_errors() {
+    let script = r#"
+a = 10
+fn mark(n) {
+    set("log/args", {n: get("log/args").n * 10 + n})
+    n
+}
+fn combine(a, b = mark(3), c = a, d = 4) { [a, b, c, d] }
+set("log/args", {n: 0})
+x = combine(d: mark(1), mark(2))
+y = (fn(a, b = a, c = 0) { [a, b, c] })(c: 9, a: 5)
+[x, y, get("log/args").n]
+"#;
+    assert_eq!(
+        run_script(script).unwrap(),
+        run_script("[[2, 3, 10, 1], [5, 10, 9], 123]").unwrap()
+    );
+
+    for (call, error) in [
+        ("f(y: bad(), x: 4, y: 1)", "duplicate keyword argument: y"),
+        ("nil&.f(z: 2, z: bad())", "duplicate keyword argument: z"),
+        (
+            "(fn(a) { a })(z: bad(), m: 1)",
+            "unknown keyword arguments: m, z",
+        ),
+        ("f(1, a: bad())", "duplicate argument a: specified both"),
+    ] {
+        let script = format!("fn f(a, b = bad()) {{ a }}\n{call}");
+        let err = run_script(&script).unwrap_err();
+        assert!(err.to_string().contains(error), "{call}: {err}");
+    }
+}
+
+#[test]
 fn call_evaluation_visits_receiver_before_arguments() {
     let mut runtime = Runtime::new(InMemoryFirestore::default());
     let source = r#"
