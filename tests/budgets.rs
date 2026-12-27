@@ -610,6 +610,20 @@ col("orders").limit(2).first().n"#,
 }
 
 #[test]
+fn query_first_counts_later_candidates_without_an_order_field() {
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_query_results(1));
+    let err = rt
+        .run(
+            r#"set("orders/a", {rank: 1})
+set("orders/b", {n: 2})
+col("orders").order_by("rank").first()"#,
+        )
+        .unwrap_err();
+    assert_budget_error(err, "query result limit exceeded");
+    assert_eq!(rt.usage().query_results, 0);
+}
+
+#[test]
 fn unlimited_budgets_are_an_explicit_opt_in() {
     // `unlimited()` removes every guard.  Recursion still consumes the native
     // Rust stack, so the depth here stays well inside a 2 MiB test-thread

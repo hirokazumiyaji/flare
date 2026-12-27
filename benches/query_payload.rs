@@ -79,6 +79,7 @@ fn ordered_pages() {
     firestore.apply(writes).unwrap();
     println!("{ROWS} documents ordered by rank");
     for (offset, limit) in [
+        (0, 1),
         (0, 10),
         (5_000, 10),
         (9_000, 10),
