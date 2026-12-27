@@ -173,7 +173,7 @@ impl<'a> Lexer<'a> {
 
     fn bump(&mut self) -> Option<char> {
         let ch = self.chars.next()?;
-        if ch == '\n' {
+        if ch == '\n' || (ch == '\r' && self.peek() != Some('\n')) {
             self.line += 1;
             self.col = 1;
         } else {
@@ -228,12 +228,15 @@ impl<'a> Lexer<'a> {
                 return Ok(None);
             };
             match c {
-                ' ' | '\t' | '\r' => {
+                ' ' | '\t' => {
                     self.bump();
                 }
-                '\n' => {
+                '\r' | '\n' => {
                     let span = self.span();
                     self.bump();
+                    if c == '\r' && self.peek() == Some('\n') {
+                        self.bump();
+                    }
                     return Ok(Some(self.spanned(Token::Newline, span)));
                 }
                 ';' => {
@@ -241,20 +244,11 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     return Ok(Some(self.spanned(Token::Semicolon, span)));
                 }
-                '#' => loop {
-                    match self.peek() {
-                        // コメント終端の改行は Newline トークンとして残す。
-                        Some('\n') => {
-                            let span = self.span();
-                            self.bump();
-                            return Ok(Some(self.spanned(Token::Newline, span)));
-                        }
-                        Some(_) => {
-                            self.bump();
-                        }
-                        None => return Ok(None),
+                '#' => {
+                    while self.peek().is_some_and(|ch| !matches!(ch, '\r' | '\n')) {
+                        self.bump();
                     }
-                },
+                }
                 '0'..='9' => {
                     let span = self.span();
                     let mut s = String::new();
