@@ -205,7 +205,7 @@ fn repl_commands_list_modules_and_bindings_without_evaluating_values() {
     );
     assert!(out.lines().any(|line| line == "read write"), "{out}");
     assert!(
-        out.lines().any(|line| line == "File print read write"),
+        out.lines().any(|line| line == "File args print read write"),
         "{out}"
     );
     assert_eq!(rt.run("add(2)").unwrap(), Value::Int(5));
