@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use super::{Firestore, QueryCandidates, WriteOp};
@@ -9,7 +8,7 @@ use crate::domain::paths::DocumentPath;
 use crate::domain::query::QueryMatch;
 use crate::error::BudgetError;
 use crate::limits::WallClock;
-use crate::value::{QueryOp, QueryRef, Timestamp, Value};
+use crate::value::{QueryOp, QueryRef, Shared, Timestamp, Value};
 
 /// in-memory backend が `server_timestamp()` の request time を取得する時計。
 ///
@@ -25,15 +24,15 @@ use crate::value::{QueryOp, QueryRef, Timestamp, Value};
 pub type RequestClock = Arc<dyn Fn() -> Result<Timestamp, Box<dyn Error>> + Send + Sync + 'static>;
 
 type DocMap = BTreeMap<String, Value>;
-type DocStore = HashMap<DocumentPath, Rc<DocMap>>;
+type DocStore = HashMap<DocumentPath, Shared<DocMap>>;
 /// Documents as they were before a write, `None` where there was none.
-type Replaced = Vec<(DocumentPath, Option<Rc<DocMap>>)>;
+type Replaced = Vec<(DocumentPath, Option<Shared<DocMap>>)>;
 
 pub struct InMemoryFirestore {
     docs: DocStore,
     /// The documents that were replaced since the open transaction began, as
     /// it still has to see them.
-    transaction: Option<HashMap<DocumentPath, Option<Rc<DocMap>>>>,
+    transaction: Option<HashMap<DocumentPath, Option<Shared<DocMap>>>>,
     request_clock: RequestClock,
     /// The aggregate `document_bytes` of `docs`.
     memory: MemoryShare,
@@ -83,10 +82,7 @@ impl Firestore for InMemoryFirestore {
     }
 
     fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
-        Ok(self
-            .docs
-            .get(path)
-            .map(|doc| Value::from(doc.as_ref().clone())))
+        Ok(self.docs.get(path).cloned().map(Value::Map))
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -145,7 +141,7 @@ impl Firestore for InMemoryFirestore {
             Some(before) => before.as_ref(),
             None => self.docs.get(path),
         };
-        Ok(document.map(|doc| Value::from(doc.as_ref().clone())))
+        Ok(document.cloned().map(Value::Map))
     }
 
     fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -207,7 +203,7 @@ impl InMemoryFirestore {
             }
             visited += 1;
             if query.covers(path) && query.selects(path, doc) {
-                return Some(Ok((path, doc.as_ref())));
+                return Some(Ok((path, &**doc)));
             }
         })
     }
@@ -234,10 +230,10 @@ impl InMemoryFirestore {
             }
             let bytes =
                 |doc: Option<&DocMap>| doc.map_or(0, |doc| document_bytes(&write.path, doc));
-            let old = self.docs.get(&write.path).map(Rc::as_ref);
+            let old = self.docs.get(&write.path).map(|doc| &**doc);
             let new = write.apply(old, &mut request_time)?;
             self.memory.resize(bytes(old), bytes(new.as_ref()))?;
-            let old = put(&mut self.docs, &write.path, new.map(Rc::new));
+            let old = put(&mut self.docs, &write.path, new.map(Shared::from));
             replaced.push((write.path, old));
             Ok(())
         });
@@ -253,7 +249,11 @@ impl InMemoryFirestore {
 }
 
 /// Store a document, or remove it, and return the one before.
-fn put(docs: &mut DocStore, path: &DocumentPath, doc: Option<Rc<DocMap>>) -> Option<Rc<DocMap>> {
+fn put(
+    docs: &mut DocStore,
+    path: &DocumentPath,
+    doc: Option<Shared<DocMap>>,
+) -> Option<Shared<DocMap>> {
     match doc {
         Some(doc) => docs.insert(path.clone(), doc),
         None => docs.remove(path),
@@ -473,7 +473,7 @@ mod tests {
                                     .filter(|(path, fields)| {
                                         query.covers(path) && query.selects(path, fields)
                                     })
-                                    .map(|(path, fields)| (path.clone(), fields.as_ref().clone()))
+                                    .map(|(path, fields)| (path.clone(), (**fields).clone()))
                                     .collect();
                                 assert_eq!(fs.run_query(&query).unwrap(), scanned);
                                 for budget in [0, 1, usize::MAX] {
@@ -741,54 +741,27 @@ mod tests {
         ])
         .unwrap();
 
-        let untouched = Rc::as_ptr(fs.docs.get(&doc("users/a")).unwrap());
-        let updated_before = Rc::as_ptr(fs.docs.get(&doc("users/b")).unwrap());
+        let untouched = fs.docs[&doc("users/a")].clone();
+        let updated_before = fs.docs[&doc("users/b")].clone();
         fs.apply(vec![update_doc("users/b", 1)]).unwrap();
-        assert_eq!(
-            Rc::as_ptr(fs.docs.get(&doc("users/a")).unwrap()),
-            untouched,
-            "untouched document payload must stay shared across apply"
-        );
-        assert_ne!(
-            Rc::as_ptr(fs.docs.get(&doc("users/b")).unwrap()),
-            updated_before,
-            "updated document must take a private payload"
-        );
+        assert!(std::ptr::eq(&*fs.docs[&doc("users/a")], &*untouched));
+        assert!(!std::ptr::eq(&*fs.docs[&doc("users/b")], &*updated_before));
     }
 
     #[test]
     fn sequential_apply_does_not_clone_unrelated_entries() {
-        // #400: one write must no longer trigger an O(store size) clone of
-        // every entry. Seed an unrelated document and verify its `Rc` is
-        // still shared with an outside clone after many sequential writes
-        // to disjoint paths (pre-fix, each `apply` cloned the whole map and
-        // bumped every `Rc`'s strong_count mid-call, but we also cannot
-        // observe that; the surviving invariant is that the stored `Rc`
-        // never gets replaced by a new allocation, so `Rc::as_ptr` stays
-        // stable).
         let mut fs = InMemoryFirestore::default();
         fs.apply(vec![set_doc("witness/a", 0)]).unwrap();
-        let witness_ptr = Rc::as_ptr(fs.docs.get(&doc("witness/a")).unwrap());
-        let witness_handle = Rc::clone(fs.docs.get(&doc("witness/a")).unwrap());
+        let path = doc("witness/a");
+        let witness = fs.docs[&path].clone();
 
         for i in 0..2_000 {
             fs.apply(vec![set_doc(&format!("items/{i}"), i)]).unwrap();
         }
 
-        assert_eq!(
-            Rc::as_ptr(fs.docs.get(&doc("witness/a")).unwrap()),
-            witness_ptr,
-            "unrelated document must not be rewritten during disjoint writes"
-        );
-        // The strong count counts the stored `Rc` plus the outside handle.
-        // A full-store clone would have transiently bumped it on every
-        // apply (indirectly by reallocating entries); the in-place path
-        // never clones the witness entry, so there are exactly two owners.
-        assert_eq!(
-            Rc::strong_count(&witness_handle),
-            2,
-            "unrelated document must not be cloned by sequential writes"
-        );
+        assert!(std::ptr::eq(&*fs.docs[&path], &*witness));
+        fs.docs.remove(&path);
+        assert!(witness.try_into_inner().is_some());
     }
 
     #[test]
