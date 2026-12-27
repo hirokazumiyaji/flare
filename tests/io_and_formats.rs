@@ -1363,6 +1363,116 @@ csv_from_arrays = CSV.generate(arrays)
 }
 
 #[test]
+fn csv_delimiter_reads_and_writes_quoted_fields_and_projected_headers() {
+    let result = run_script(
+        r#"
+source = "﻿name;city;note\r\n\"A;B\";Kyoto;\"row 1\nrow 2\"\r\n"
+rows = CSV.parse(source, delimiter: ";", headers: true)
+tsv = CSV.generate(rows, headers: ["city", "name"], delimiter: "\t")
+[rows[0].name, rows[0].note, tsv, csv_parse(tsv, true, delimiter: "\t")[0].city,
+ csv_generate(rows, ["name", "city"], delimiter: ";"),
+ CSV.generate([], delimiter: ";", headers: ["name", "city"])]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Value::from(vec![
+            Value::from("A;B"),
+            Value::from("row 1\nrow 2"),
+            Value::from("city\tname\nKyoto\tA;B\n"),
+            Value::from("Kyoto"),
+            Value::from("name;city\n\"A;B\";Kyoto\n"),
+            Value::from("name;city\n"),
+        ])
+    );
+}
+
+#[test]
+fn csv_delimiter_without_headers_keeps_array_rows_and_width_diagnostics() {
+    let output = run_script(
+        r#"
+rows = [["x,y", "a\tb", "東京"], ["2", "", "3"]]
+text = csv_generate(rows, delimiter: "\t")
+[text, CSV.parse(text, delimiter: "\t") == rows]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        output,
+        Value::from(vec![
+            Value::from("x,y\t\"a\tb\"\t東京\n2\t\t3\n"),
+            Value::Bool(true),
+        ])
+    );
+    let err = run_script(r#"CSV.parse("a;b\r\n\"a\nb\";2\r3", headers: true, delimiter: ";")"#)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("record 3 (line 4): expected 2 fields, found 1"),
+        "{err}"
+    );
+}
+
+#[test]
+fn csv_delimiter_rejects_invalid_bytes_and_argument_conflicts() {
+    for delimiter in ["", "||", "💡", "\"", "\r", "\n", "\0"] {
+        let escaped = delimiter.replace('"', "\\\"");
+        for call in [r#"CSV.parse("x""#, "CSV.generate([]"] {
+            let error = run_script(&format!(r#"{call}, delimiter: "{escaped}")"#)).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid CSV delimiter"),
+                "{error}"
+            );
+        }
+    }
+    for (script, expected) in [
+        (r#"CSV.parse("a", delimiter: nil)"#, "invalid CSV delimiter"),
+        (r#"csv_generate([], delimiter: 1)"#, "invalid CSV delimiter"),
+        (
+            r#"CSV.parse("a", true, headers: false, delimiter: ";")"#,
+            "duplicate argument headers",
+        ),
+        (
+            r#"CSV.parse("a", delimiter: ";", delimiter: "|")"#,
+            "duplicate keyword",
+        ),
+        (
+            r#"CSV.generate([], delimiter: ";", other: raise("late"))"#,
+            "unknown keyword arguments: other",
+        ),
+        (
+            r#"CSV.parse("a", true, ";")"#,
+            "too many positional arguments",
+        ),
+    ] {
+        let err = run_script(script).unwrap_err();
+        assert!(err.to_string().contains(expected), "{script}: {err}");
+    }
+}
+
+#[test]
+fn csv_delimiter_respects_field_and_output_limits() {
+    for (script, limits, message) in [
+        (
+            r#"CSV.parse("a;b;c;d;e", delimiter: ";")"#,
+            RuntimeLimits::default().with_max_value_nodes(5),
+            "value node limit exceeded",
+        ),
+        (
+            r#"CSV.generate([["a;b", "c"]], delimiter: ";")"#,
+            RuntimeLimits::default().with_max_string_bytes(6),
+            "string size limit exceeded",
+        ),
+    ] {
+        let source = format!("try {{ {script} }} rescue {{ \"rescued\" }}");
+        let error = run_script_with_services_and_limits(&source, Services::in_memory(), limits)
+            .unwrap_err();
+        assert_uncatchable_budget(error, message);
+    }
+}
+
+#[test]
 fn csv_generate_explicit_headers_project_maps_in_order() {
     let script = r#"
 CSV.generate([
