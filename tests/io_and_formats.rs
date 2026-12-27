@@ -2510,6 +2510,37 @@ fn csv_parse_stops_in_the_middle_of_a_record() {
 }
 
 #[test]
+fn csv_parse_preserves_independent_rows_after_the_first_width_check() {
+    let header = "f,e,d,c,b,a\r\n";
+    let data = "東,2,3,4,5,6\r\n,\"a,b\",,x,,\r\n西,,\"a\r\nb\",,,終";
+    for (headers, text, expected) in [
+        (
+            false,
+            data.to_owned(),
+            r#"[["東","2","3","4","5","6"],["","a,b","","x","",""],["西","","a\r\nb","","","終"]]"#,
+        ),
+        (
+            true,
+            format!("{header}{data}"),
+            r#"[
+                {f:"東",e:"2",d:"3",c:"4",b:"5",a:"6"},
+                {f:"",e:"a,b",d:"",c:"x",b:"",a:""},
+                {f:"西",e:"",d:"a\r\nb",c:"",b:"",a:"終"}
+            ]"#,
+        ),
+    ] {
+        let limits = RuntimeLimits::default().with_max_value_nodes(22);
+        assert_eq!(
+            csv_parse_with(limits, &text, headers).unwrap(),
+            run_script(expected).unwrap()
+        );
+        let limits = RuntimeLimits::default().with_max_value_nodes(21);
+        let error = csv_parse_with(limits, &text, headers).unwrap_err();
+        assert!(error.contains("value node limit exceeded"), "{error}");
+    }
+}
+
+#[test]
 fn csv_parse_reports_where_a_record_has_the_wrong_width() {
     for (text, message) in [
         (
