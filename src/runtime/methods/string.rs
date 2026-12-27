@@ -9,14 +9,18 @@ use super::{slice_bounds, MethodTable};
 
 pub const STR_METHODS: &MethodTable = &[
     ("len", CallContract::exact(0)),
+    ("empty?", CallContract::exact(0)),
     ("trim", CallContract::exact(0)),
     ("to_i", CallContract::exact(0)),
     ("upcase", CallContract::exact(0)),
     ("downcase", CallContract::exact(0)),
     ("split", CallContract::exact(1)),
     ("starts_with", CallContract::exact(1)),
+    ("start_with?", CallContract::exact(1)),
     ("ends_with", CallContract::exact(1)),
+    ("end_with?", CallContract::exact(1)),
     ("contains", CallContract::exact(1)),
+    ("include?", CallContract::exact(1)),
     ("replace", CallContract::exact(2)),
     ("slice", CallContract::exact(2)),
 ];
@@ -29,6 +33,7 @@ pub fn eval_string_method(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
         "len" => Ok(ExecFlow::Value(Value::Int(s.char_count() as i64))),
+        "empty?" => Ok(ExecFlow::Value(Value::Bool(s.is_empty()))),
         "trim" => Ok(ExecFlow::Value(Value::from(s.trim()))),
         "upcase" => Ok(ExecFlow::Value(Value::from(s.to_uppercase()))),
         "downcase" => Ok(ExecFlow::Value(Value::from(s.to_lowercase()))),
@@ -81,24 +86,24 @@ pub fn eval_string_method(
             }
             Ok(ExecFlow::Value(Value::from(parts)))
         }
-        "starts_with" => {
+        "starts_with" | "start_with?" => {
             let prefix = match args.first() {
                 Some(Value::Str(prefix)) => prefix,
-                _ => return Err("starts_with prefix must be a string".into()),
+                _ => return Err(format!("{name} prefix must be a string").into()),
             };
             Ok(ExecFlow::Value(Value::Bool(s.starts_with(prefix.as_str()))))
         }
-        "ends_with" => {
+        "ends_with" | "end_with?" => {
             let suffix = match args.first() {
                 Some(Value::Str(suffix)) => suffix,
-                _ => return Err("ends_with suffix must be a string".into()),
+                _ => return Err(format!("{name} suffix must be a string").into()),
             };
             Ok(ExecFlow::Value(Value::Bool(s.ends_with(suffix.as_str()))))
         }
-        "contains" => {
+        "contains" | "include?" => {
             let substr = match args.first() {
                 Some(Value::Str(substr)) => substr,
-                _ => return Err("contains substring must be a string".into()),
+                _ => return Err(format!("{name} substring must be a string").into()),
             };
             Ok(ExecFlow::Value(Value::Bool(s.contains(substr.as_str()))))
         }

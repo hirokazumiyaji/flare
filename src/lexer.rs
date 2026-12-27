@@ -256,6 +256,17 @@ impl<'a> Lexer<'a> {
                         if d.is_ascii_digit() {
                             s.push(d);
                             self.bump();
+                        } else if d == '_' {
+                            let separator = self.span();
+                            self.bump();
+                            if !self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                                return Err(FlareError::lex(
+                                    "integer separator must be between digits",
+                                    separator.line,
+                                    separator.col,
+                                )
+                                .into());
+                            }
                         } else {
                             break;
                         }
@@ -345,6 +356,10 @@ impl<'a> Lexer<'a> {
                         } else {
                             break;
                         }
+                    }
+                    if self.peek() == Some('?') {
+                        self.bump();
+                        s.push('?');
                     }
                     let t = match s.as_str() {
                         "fn" => Token::Fn,
