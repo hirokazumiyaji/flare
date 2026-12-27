@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::io::Write;
 
 use crate::ast::Block;
 use crate::error::{check_limit, FlareError};
@@ -14,11 +13,7 @@ pub fn builtin_puts(
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
-    let mut out = std::io::stdout().lock();
-    for value in &args {
-        writeln!(out, "{}", rt.display(value)?)?;
-    }
-    Ok(ExecFlow::Value(Value::Nil))
+    super::io::write_lines(rt, &args, &mut std::io::stdout().lock())
 }
 
 pub fn builtin_raise(
