@@ -153,6 +153,8 @@ Single-quoted strings keep `#{...}` literally. They decode only `\'` and `\\`. O
 
 Map keys must be identifiers or string literals. Values may be any expression. A repeated key is a parse error (`duplicate map key: <name>`), also when it is written once as an identifier and once as a string literal: `{a: 1, "a": 2}`.
 
+An identifier key with no value expression, as in `{team:, total:}`, reads the same-named variable (`{team: team, total: total}`). Quoted keys still require values. Explicit values, including expressions on following lines inside delimiters, take precedence over this shorthand.
+
 ### Byte Sequences
 
 `bytes([0, 255, 128])` creates `Bytes` from an array of Int values in `0..=255`, and `bytes("fire")` creates `Bytes` by explicitly converting a UTF-8 string. There is no implicit conversion from string literals to UTF-8 byte sequences; use explicit `bytes(str)` or `bytes(array)`.
@@ -322,6 +324,7 @@ f(10)                              # 11
 ```
 
 - Positional and keyword arguments can be mixed. Positional values bind first, then keywords bind by name. Missing, extra, or unknown arguments error.
+- A keyword with no value expression reads the same-named variable: `CSV.parse(source, headers:)` means `CSV.parse(source, headers: headers)`. This also works without parentheses, as in `CSV.parse source, headers:`. The shorthand uses normal variable scope and reports an undefined name at the label; `nil` and `false` are passed as values rather than omitted arguments.
 - Calls without parentheses also work in `if`, `else if`, and `while` conditions, including predicate names and mixed positional/keyword arguments, with the same evaluation and binding order as other calls: `if positive 1 { true }`, `else if positive? n: 1 { true }`, `while below limit: 3 { advance() }`.
 - In a condition, the following `{ ... }` belongs to the control-flow body. To use a block call within a condition, enclose it in a delimiter, as in `if ([1].any { |n| n > 0 }) { true }`.
 - Calls without parentheses retain indexing and subtraction precedence: `if values[0] { ... }` indexes a value, and `if n - 1 { ... }` subtracts. Pass a negative first positional argument with parentheses, as in `if positive(-1) { ... }`.
