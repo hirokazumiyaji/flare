@@ -15,6 +15,8 @@ pub const STR_METHODS: &MethodTable = &[
     ("trim", CallContract::exact(0)),
     ("strip", CallContract::exact(0)),
     ("chars", CallContract::exact(0)),
+    ("lines", CallContract::exact(0)),
+    ("chomp", CallContract::exact(0)),
     ("to_i", CallContract::exact(0)),
     ("upcase", CallContract::exact(0)),
     ("downcase", CallContract::exact(0)),
@@ -39,6 +41,15 @@ pub fn eval_string_method(
         "len" | "size" | "length" => Ok(ExecFlow::Value(Value::Int(s.char_count() as i64))),
         "empty?" => Ok(ExecFlow::Value(Value::Bool(s.is_empty()))),
         "trim" | "strip" => Ok(ExecFlow::Value(Value::from(s.trim()))),
+        "chomp" => Ok(ExecFlow::Value(Value::from(
+            s.strip_suffix("\r\n")
+                .or_else(|| s.strip_suffix(['\n', '\r']))
+                .unwrap_or(s),
+        ))),
+        "lines" => {
+            let parts = s.split_inclusive('\n');
+            string_parts(rt, parts.clone().count(), parts.map(Value::from))
+        }
         "upcase" => Ok(ExecFlow::Value(Value::from(s.to_uppercase()))),
         "downcase" => Ok(ExecFlow::Value(Value::from(s.to_lowercase()))),
         "replace" => {
