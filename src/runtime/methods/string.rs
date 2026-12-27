@@ -28,6 +28,8 @@ pub const STR_METHODS: &MethodTable = &[
     ("contains", CallContract::exact(1)),
     ("include?", CallContract::exact(1)),
     ("replace", CallContract::exact(2)),
+    ("delete_prefix", CallContract::exact(1)),
+    ("delete_suffix", CallContract::exact(1)),
     ("slice", CallContract::exact(2)),
 ];
 
@@ -68,6 +70,22 @@ pub fn eval_string_method(
             let bytes = kept.saturating_add(occurrences.saturating_mul(to.len()));
             check_limit("string size", bytes, rt.limits.max_string_bytes)?;
             Ok(ExecFlow::Value(Value::from(s.replace(from.as_str(), to))))
+        }
+        "delete_prefix" | "delete_suffix" => {
+            let affix = match args.first() {
+                Some(Value::Str(affix)) => affix,
+                _ => return Err(format!("{name} argument must be a string").into()),
+            };
+            let stripped = if name == "delete_prefix" {
+                s.strip_prefix(affix.as_str())
+            } else {
+                s.strip_suffix(affix.as_str())
+            };
+            let value = match stripped {
+                Some(rest) if rest.len() != s.len() => Value::from(rest),
+                _ => Value::Str(s.clone()),
+            };
+            Ok(ExecFlow::Value(value))
         }
         "slice" => {
             let (start, len) = slice_bounds(&args)?;

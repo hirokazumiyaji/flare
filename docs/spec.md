@@ -414,6 +414,8 @@ On Array, Str, Bytes, and Map, `.size()` and `.length()` are aliases for `.len()
 | `str.upcase()` | Returns a copy of the string converted to uppercase |
 | `str.downcase()` | Returns a copy of the string converted to lowercase |
 | `str.replace(from, to)` | Returns a copy of the string with all occurrences of `from` replaced by `to`. An empty `from` occurs before every character and at the end |
+| `str.delete_prefix(prefix)` | Removes one literal prefix. `"users/users/a".delete_prefix("users/")` returns `"users/a"`. |
+| `str.delete_suffix(suffix)` | Removes one literal suffix. `"orders.csv.csv".delete_suffix(".csv")` returns `"orders.csv"`. |
 | `str.slice(start, len)` | Returns a substring of up to `len` Unicode characters starting at `start`; truncated to the available range when `start` or `start + len` is past the end. Neither may be negative |
 | `str.trim()` / `str.strip()` | Returns a copy of the string with leading and trailing Unicode whitespace removed. `" a\t b ".strip.split` is `["a", "b"]` |
 | `str.len()` / `len(str)` | Number of Unicode characters in the string (Int) |
@@ -435,6 +437,7 @@ On Array, Str, Bytes, and Map, `.size()` and `.length()` are aliases for `.len()
 | `array.select { \|item\| expr }` | Alias for `filter` |
 | `array.reject { \|item\| expr }` | Returns a new Array of items for which the block evaluates to a falsey value |
 - `contains`, `has_key`, `starts_with`, `ends_with`, `str.contains`, `map.delete`, `map.merge`, `to_s(val)`, `inspect(val)`, `type_of(val)`, `to_i(val)` take exactly 1 argument. `array.slice`, `str.slice`, `str.replace` take exactly 2 arguments. `str.split`, `array.join`, `array.reduce`, and `array.sum` take 0 or 1 argument. `range` takes 1 to 3 arguments.
+- `str.delete_prefix` and `str.delete_suffix` require one positional Str argument and accept no keywords or blocks. Matching is exact, with no Unicode normalization. An empty or unmatched argument leaves the value unchanged. The usual value limits apply (§13).
 - `dig` accepts one or more positional keys. Each Map needs a Str key and each Array needs an Int index. `"a.b"` names a single key. Traversing a scalar raises an error. All arguments are evaluated before traversal, even if a key is missing. Like indexing, `dig` uses no loop iterations.
 - A block is required for `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `reduce`, `inject`, `sort_by`, `min_by`, `max_by`, `any`, `all`, and `int.times`. The number of block parameters must match the number supplied by the caller (`[1].each { \|a, b\| ... }` errors; **this is checked even for empty arrays**).
 - `map.fetch` takes 1 or 2 positional arguments, no keywords, and an optional block with zero or one parameter. Call shape and block arity are checked before arguments run, even on a hit. Receiver, key, and default expressions use normal evaluation order; the default expression runs even on a hit or when a block is supplied. `return` from an argument or the fallback block propagates normally. Bare `m.fetch` reads a Map field, as with other Map field names; use parentheses to call the method.
