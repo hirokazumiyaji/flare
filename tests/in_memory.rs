@@ -7036,6 +7036,26 @@ fn issue_184_map_dot_access_does_not_shadow_methods_and_distinguishes_syntax() {
 }
 
 #[test]
+fn grouped_errors_point_to_the_failing_expression_and_call_site() {
+    use flare::{FlareError, Span};
+
+    for script in ["x = (\n\n  missing\n)", "((\n\n  missing()\n))"] {
+        let err = run_script(script).unwrap_err();
+        let error = err.downcast_ref::<FlareError>().unwrap();
+        assert_eq!(error.span, Some(Span::new(3, 3)), "{error}");
+    }
+
+    let err = run_script("fn bad() { (\n  1 / 0\n) }\n((\n    bad()\n))").unwrap_err();
+    let error = err.downcast_ref::<FlareError>().unwrap();
+    assert_eq!(error.span, Some(Span::new(2, 3)));
+    assert_eq!(error.frames[0].span, Span::new(5, 5));
+
+    let err = run_script("x = (\n  1 + 2").unwrap_err();
+    let error = err.downcast_ref::<FlareError>().unwrap();
+    assert_eq!(error.span, Some(Span::new(2, 8)));
+}
+
+#[test]
 fn runtime_error_diagnostics_precise_span_type_names_and_stack_trace() {
     use flare::{FlareError, Span};
 
