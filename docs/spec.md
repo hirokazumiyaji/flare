@@ -397,6 +397,7 @@ On Array, Str, Bytes, and Map, `.size()` and `.length()` are aliases for `.len()
 | `array.none?` / `array.none? { \|item\| expr }` | Returns Bool indicating whether no element (or result of an optional one-parameter block) is truthy; true for an empty Array. For example, `[false, nil].none?` returns true |
 | `map.each { \|key, value\| ... }` | Visits each entry in sorted key order; returns nil |
 | `map.map { \|key, value\| expr }` | Returns an Array of block results in sorted key order, including `nil` and `false` |
+| `map.select { \|key, value\| expr }` / `map.reject { \|key, value\| expr }` | Returns a Map of the original entries whose block results are truthy (`select`) or falsey (`reject`). For example, `row.reject { \|k,v\| k.start_with?("_") }` removes fields starting with an underscore. |
 | `map.transform_values { \|value\| expr }` | Returns a new Map with the same keys and transformed values, including `nil` and `false` |
 | `map.keys()` | Returns an Array of all keys in the Map |
 | `map.values()` | Returns an Array of all values in the Map |
@@ -481,7 +482,7 @@ statuses = ["paid", "new", "paid"]
 statuses.tally   # {new: 1, paid: 2}
 ```
 
-`map.each` and `map.map` take a two-parameter block. `map.transform_values` takes a one-parameter block. All three require a block, check its parameters even on an empty Map, and accept no positional or keyword arguments. They visit each entry in sorted key order without building a separate Array of keys or pairs. Each visit consumes one loop iteration. An error or `return` stops iteration immediately. `map` and `transform_values` charge each result against the value node and byte budgets, including output keys for `transform_values`. Value depth limits also apply (§13). Bare `m.map`, `m.each`, and `m.transform_values` read Map fields.
+`map.each`, `map.map`, `map.select`, and `map.reject` take a two-parameter block. `map.transform_values` takes a one-parameter block. These methods require a block, check its parameters even on an empty Map, and accept no positional or keyword arguments. They visit each entry in sorted key order without building a separate Array of keys or pairs. Each visit consumes one loop iteration. An error or `return` stops iteration immediately. `map` and `transform_values` charge each result against the value node and byte budgets, including output keys for `transform_values`. Value depth limits also apply (§13). Bare `m.map`, `m.each`, `m.select`, `m.reject`, and `m.transform_values` read Map fields.
 
 ```ruby
 rows = col("sales").where("paid", "==", true).get()
