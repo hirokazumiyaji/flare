@@ -31,6 +31,19 @@ fn fib(n) {
     }
     let recursion_elapsed = start.elapsed();
 
+    runtime
+        .run("fn combine(a, b = 2, c = 3) { a + b + c }")
+        .unwrap();
+    for call in ["combine(i, 2, 3)", "combine(i, c: 3, b: 2)", "combine(i)"] {
+        let source = format!("range(0, 10000).map {{ |i| {call} }}.last()");
+        let start = Instant::now();
+        for _ in 0..5 {
+            let value = black_box(runtime.run(&source).unwrap());
+            assert_eq!(value, flare::value::Value::Int(10004));
+        }
+        println!("  {call} x50000: {:?}", start.elapsed());
+    }
+
     // 2. Loop benchmark: array iteration via .each
     runtime
         .run("items = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]")

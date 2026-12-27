@@ -16,8 +16,7 @@ use crate::runtime::builtins::{
     is_builtin_name, lookup_global_builtin, lookup_module_builtin, BuiltinSpec,
 };
 use crate::runtime::contract::{
-    validate_call_contract, validate_func_params, validate_unique_keywords,
-    validate_user_call_contract,
+    validate_call_contract, validate_func_params, validate_user_call_contract, CallShape,
 };
 use crate::runtime::error::RuntimeError;
 use crate::runtime::methods::{eval_method_call, method_call_label, method_contract};
@@ -29,7 +28,7 @@ use super::*;
 
 pub(crate) use super::ExecFlow;
 
-type CallArgValues = (Vec<Value>, BTreeMap<String, Value>);
+type CallArgValues<'a> = (Vec<Value>, BTreeMap<&'a str, Value>);
 
 pub(crate) struct Evaluator<'a> {
     pub(crate) services: ServiceAccess<'a>,
@@ -694,7 +693,14 @@ impl Evaluator<'_> {
             Some(value) => Ok(ExecFlow::Value(value)),
             None => {
                 self.enter_call()?;
-                let outcome = self.eval_call(Some(receiver), name, &[], None, expr.span);
+                let outcome = self.eval_call(
+                    Some(receiver),
+                    name,
+                    &[],
+                    CallShape::default(),
+                    None,
+                    expr.span,
+                );
                 self.leave_call();
                 outcome
             }
@@ -833,7 +839,7 @@ impl Evaluator<'_> {
         // Everything that does not depend on the values of the arguments is
         // checked before they are evaluated: a call that cannot run must not
         // have their side effects.
-        validate_unique_keywords(args)?;
+        let shape = CallShape::of(args)?;
         let receiver = match receiver {
             Some(expr) => match self.eval_expr(expr)? {
                 ExecFlow::Value(Value::Nil) if safe => return Ok(ExecFlow::Value(Value::Nil)),
@@ -842,7 +848,7 @@ impl Evaluator<'_> {
             },
             None => None,
         };
-        self.eval_call(receiver, name, args, block.as_ref(), expr.span)
+        self.eval_call(receiver, name, args, shape, block.as_ref(), expr.span)
     }
 
     fn eval_call(
@@ -850,6 +856,7 @@ impl Evaluator<'_> {
         receiver: Option<Value>,
         name: &str,
         args: &[CallArg],
+        shape: CallShape<'_>,
         block: Option<&Block>,
         call_span: Span,
     ) -> Result<ExecFlow, Box<dyn Error>> {
@@ -864,17 +871,17 @@ impl Evaluator<'_> {
                     Some(module) => method_call_label(module, name),
                     None => name.to_string(),
                 };
-                validate_call_contract(label, &spec.contract, args, block)?;
+                validate_call_contract(label, &spec.contract, shape, block)?;
                 Callee::Builtin(spec)
             }
             (Some(receiver), None) => {
                 let label = || method_call_label(&receiver, name);
-                validate_call_contract(label, method_contract(&receiver, name)?, args, block)?;
+                validate_call_contract(label, method_contract(&receiver, name)?, shape, block)?;
                 Callee::Method(receiver)
             }
             (None, None) => {
                 let func = self.function(name)?;
-                validate_user_call_contract(name, &func.params, args, block)?;
+                validate_user_call_contract(name, &func.params, shape, block)?;
                 Callee::Function(func)
             }
         };
@@ -923,7 +930,7 @@ impl Evaluator<'_> {
         block: Option<&Block>,
         call_span: Span,
     ) -> Result<ExecFlow, Box<dyn Error>> {
-        validate_unique_keywords(args)?;
+        let shape = CallShape::of(args)?;
         let callee_val = match self.eval_expr(callee)? {
             ExecFlow::Value(v) => v,
             flow @ ExecFlow::Return(_) => return Ok(flow),
@@ -936,7 +943,7 @@ impl Evaluator<'_> {
                 );
             }
         };
-        validate_user_call_contract("anonymous function", &func.params, args, block)?;
+        validate_user_call_contract("anonymous function", &func.params, shape, block)?;
 
         let (argv, kw) = match self.eval_call_args(args)? {
             ControlFlow::Continue(pair) => pair,
@@ -948,10 +955,10 @@ impl Evaluator<'_> {
 
     /// Evaluate a call argument list into positional and keyword value
     /// collections, short-circuiting on `Return` from any argument expression.
-    fn eval_call_args(
+    fn eval_call_args<'args>(
         &mut self,
-        args: &[CallArg],
-    ) -> Result<ControlFlow<ExecFlow, CallArgValues>, Box<dyn Error>> {
+        args: &'args [CallArg],
+    ) -> Result<ControlFlow<ExecFlow, CallArgValues<'args>>, Box<dyn Error>> {
         let mut argv = vec![];
         let mut kw = BTreeMap::new();
         let mut budget = TreeBudget::new(self.limits.value_cost());
@@ -967,7 +974,7 @@ impl Evaluator<'_> {
                 CallArg::Keyword { name, value } => match self.eval_expr(value)? {
                     ExecFlow::Value(v) => {
                         budget.charge_value(&v)?;
-                        kw.insert(name.clone(), v);
+                        kw.insert(name.as_str(), v);
                     }
                     flow @ ExecFlow::Return(_) => return Ok(ControlFlow::Break(flow)),
                 },
@@ -976,41 +983,30 @@ impl Evaluator<'_> {
         Ok(ControlFlow::Continue((argv, kw)))
     }
 
-    pub(super) fn call_user_func(
+    fn call_user_func(
         &mut self,
         func: &UserFunc,
-        args: Vec<Value>,
-        mut kwargs: BTreeMap<String, Value>,
+        mut args: Vec<Value>,
+        mut kwargs: BTreeMap<&str, Value>,
     ) -> Result<ExecFlow, Box<dyn Error>> {
         let scope = ScopeGuard::function(self);
-        if kwargs.is_empty() && args.len() == func.params.len() {
-            for (param, value) in func.params.iter().zip(args) {
-                scope.runtime.set_var(&param.name, value)?;
+        // Defaults see globals, never parameters bound earlier in the same call.
+        for param in &func.params[args.len()..] {
+            if let Some(value) = kwargs.remove(param.name.as_str()) {
+                args.push(value);
+                continue;
             }
-        } else {
-            // Callers must pre-validate via `validate_user_call_contract` so default
-            // expressions do not run on invalid calls and side effects stay off.
-            let mut bound = Vec::with_capacity(func.params.len());
-            let mut args = args.into_iter();
-            for param in &*func.params {
-                if let Some(v) = args.next().or_else(|| kwargs.remove(&param.name)) {
-                    bound.push((param.name.clone(), v));
-                    continue;
-                }
-                if let Some(default_expr) = &param.default {
-                    let flow = scope.runtime.eval_expr(default_expr)?;
-                    let v = match flow {
-                        ExecFlow::Value(v) => v,
-                        ExecFlow::Return(v) => return Ok(ExecFlow::Value(v)),
-                    };
-                    bound.push((param.name.clone(), v));
-                    continue;
-                }
-                unreachable!("missing argument caught by pre-validation");
+            let default = param
+                .default
+                .as_ref()
+                .expect("missing argument caught by pre-validation");
+            match scope.runtime.eval_expr(default)? {
+                ExecFlow::Value(value) => args.push(value),
+                ExecFlow::Return(value) => return Ok(ExecFlow::Value(value)),
             }
-            for (name, val) in bound {
-                scope.runtime.set_var(&name, val)?;
-            }
+        }
+        for (param, value) in func.params.iter().zip(args) {
+            scope.runtime.set_var(&param.name, value)?;
         }
         let result = scope.runtime.eval_block(&func.body);
         drop(scope);
