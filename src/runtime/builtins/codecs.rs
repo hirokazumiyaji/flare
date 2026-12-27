@@ -436,20 +436,35 @@ pub fn builtin_csv_parse(
 /// way JSON does, and so unsupported composite / binary values fail loudly
 /// instead of writing a Ruby-looking `inspect` representation into the
 /// output (§17.2).
-fn csv_cell(v: &Value) -> Result<String, Box<dyn Error>> {
+fn csv_cell(v: &Value) -> Result<Cow<'_, str>, Box<dyn Error>> {
     match v {
-        Value::Str(s) => Ok(s.to_string()),
-        Value::Nil => Ok(String::new()),
-        Value::Int(i) => Ok(i.to_string()),
-        Value::Bool(b) => Ok(b.to_string()),
+        Value::Str(s) => Ok(Cow::Borrowed(s)),
+        Value::Nil => Ok(Cow::Borrowed("")),
+        Value::Int(i) => Ok(Cow::Owned(i.to_string())),
+        Value::Bool(b) => Ok(Cow::Borrowed(if *b { "true" } else { "false" })),
         Value::Timestamp(ts) => ts
             .to_rfc3339()
+            .map(Cow::Owned)
             .map_err(|e| -> Box<dyn Error> { format!("CSV.generate error: {e}").into() }),
-        Value::DocRef(d) => Ok(d.path.to_string()),
-        Value::CollectionRef(c) => Ok(c.path.to_string()),
-        Value::CollectionGroupRef(cg) => Ok(cg.id.to_string()),
+        Value::DocRef(d) => Ok(Cow::Borrowed(&d.path)),
+        Value::CollectionRef(c) => Ok(Cow::Borrowed(&c.path)),
+        Value::CollectionGroupRef(cg) => Ok(Cow::Borrowed(&cg.id)),
         other => Err(format!("cannot convert {} to CSV", other.type_name()).into()),
     }
+}
+
+fn write_csv_record<'a>(
+    writer: &mut csv::Writer<impl std::io::Write>,
+    record: &mut Vec<Cow<'a, str>>,
+    cells: impl Iterator<Item = &'a Value>,
+) -> Result<(), Box<dyn Error>> {
+    // Conversion errors in a row take precedence over its output limit.
+    record.clear();
+    for cell in cells {
+        record.push(csv_cell(cell)?);
+    }
+    writer.write_record(record.iter().map(|cell| cell.as_bytes()))?;
+    Ok(())
 }
 
 pub fn builtin_csv_generate(
@@ -515,13 +530,13 @@ fn write_csv_maps(
         }
     }
     writer.write_record(&headers)?;
+    let mut record = Vec::with_capacity(headers.len());
     for row in rows {
         let Value::Map(map) = row else { unreachable!() };
         let cells = headers
             .iter()
-            .map(|name| csv_cell(map.get(*name).unwrap_or(&Value::Nil)));
-        let record = cells.collect::<Result<Vec<_>, _>>()?;
-        writer.write_record(&record)?;
+            .map(|name| map.get(*name).unwrap_or(&Value::Nil));
+        write_csv_record(writer, &mut record, cells)?;
     }
     Ok(())
 }
@@ -531,6 +546,7 @@ fn write_csv_arrays(
     rows: &[Value],
 ) -> Result<(), Box<dyn Error>> {
     let mut width = None;
+    let mut record = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         let Value::Array(cells) = row else {
             return Err("CSV.generate with array rows requires all elements to be arrays".into());
@@ -544,8 +560,7 @@ fn write_csv_arrays(
             )
             .into());
         }
-        let record = cells.iter().map(csv_cell).collect::<Result<Vec<_>, _>>()?;
-        writer.write_record(&record)?;
+        write_csv_record(writer, &mut record, cells.iter())?;
     }
     Ok(())
 }
