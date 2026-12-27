@@ -28,9 +28,36 @@ const BINARY_LEVELS: &[&[(Token, BinOp)]] = &[
     ],
 ];
 
+enum Tokens {
+    Plain(Vec<Token>),
+    Spanned(Vec<SpannedToken>),
+}
+
+impl Tokens {
+    fn get(&self, index: usize) -> Option<&Token> {
+        match self {
+            Self::Plain(tokens) => tokens.get(index),
+            Self::Spanned(tokens) => tokens.get(index).map(|s| &s.token),
+        }
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut Token> {
+        match self {
+            Self::Plain(tokens) => tokens.get_mut(index),
+            Self::Spanned(tokens) => tokens.get_mut(index).map(|s| &mut s.token),
+        }
+    }
+
+    fn source_count(&self) -> usize {
+        match self {
+            Self::Plain(tokens) => count_source_tokens(tokens),
+            Self::Spanned(tokens) => count_source_tokens(tokens.iter().map(|s| &s.token)),
+        }
+    }
+}
+
 pub struct Parser {
-    tokens: Vec<Token>,
-    spans: Vec<Option<Span>>,
+    tokens: Tokens,
     pos: usize,
     // Reapplying limits must still count interpolation tokens moved into the AST.
     source_token_count: Option<usize>,
@@ -55,10 +82,12 @@ impl Parser {
     }
 
     pub fn new_with_limits(tokens: Vec<Token>, limits: ParserLimits) -> Self {
-        let spans = vec![None; tokens.len()];
+        Self::from_tokens(Tokens::Plain(tokens), limits)
+    }
+
+    fn from_tokens(tokens: Tokens, limits: ParserLimits) -> Self {
         Self {
             tokens,
-            spans,
             pos: 0,
             source_token_count: None,
             suppress_block_calls: 0,
@@ -80,24 +109,9 @@ impl Parser {
     }
 
     pub fn from_spanned_with_limits(spanned: Vec<SpannedToken>, limits: ParserLimits) -> Self {
-        let mut tokens = Vec::with_capacity(spanned.len());
-        let mut spans = Vec::with_capacity(spanned.len());
-        for s in spanned {
-            tokens.push(s.token);
-            spans.push(Some(s.span));
-        }
-        Self {
-            tokens,
-            spans,
-            pos: 0,
-            source_token_count: None,
-            suppress_block_calls: 0,
-            depth: 0,
-            nesting: 0,
-            limits,
-            rescue_continuation: false,
-        }
+        Self::from_tokens(Tokens::Spanned(spanned), limits)
     }
+
     pub fn parse_program(&mut self) -> Result<Vec<Stmt>, Box<dyn Error>> {
         self.check_token_budget()?;
         let mut program = Vec::new();
@@ -983,7 +997,7 @@ impl Parser {
         // omits it from `tokens_emitted`, so exact-at-limit decisions match.
         let count = *self
             .source_token_count
-            .get_or_insert_with(|| count_source_tokens(&self.tokens));
+            .get_or_insert_with(|| self.tokens.source_count());
         let Some(max) = self.limits.max_tokens else {
             return Ok(());
         };
@@ -1182,7 +1196,10 @@ impl Parser {
         self.tokens.get(self.pos).unwrap_or(&Token::Eof)
     }
     fn peek_span(&self) -> Option<Span> {
-        self.spans.get(self.pos).and_then(|s| *s)
+        match &self.tokens {
+            Tokens::Plain(_) => None,
+            Tokens::Spanned(tokens) => tokens.get(self.pos).map(|s| s.span),
+        }
     }
     fn parse_err(&self, message: impl Into<String>) -> Box<dyn Error> {
         FlareError::parse(message, self.peek_span()).into()
@@ -1210,7 +1227,7 @@ impl Parser {
         Ok(name)
     }
     fn take_string_parts(&mut self) -> Vec<StrPart> {
-        let Token::Str(parts) = &mut self.tokens[self.pos] else {
+        let Some(Token::Str(parts)) = self.tokens.get_mut(self.pos) else {
             unreachable!()
         };
         let parts = mem::take(parts);
@@ -1239,7 +1256,7 @@ fn require_unique(
 /// 最上位の `Vec<Token>` の長さだけでは数え切れない。補間の入れ子は
 /// 文字列リテラルの深さと同じなので、補間がネストしてもこの再帰は
 /// source のネスト数以内で終わる。
-fn count_source_tokens(tokens: &[Token]) -> usize {
+fn count_source_tokens<'a>(tokens: impl IntoIterator<Item = &'a Token>) -> usize {
     let mut count = 0usize;
     for token in tokens {
         // Top-level trailing `Eof` is synthetic (lex pushes it after
