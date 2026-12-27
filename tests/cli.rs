@@ -3188,6 +3188,51 @@ fn fl_stats_keeps_failures_and_rejects_modes_without_one_run() {
 }
 
 #[test]
+fn fl_sales_report_example_exports_only_csv() {
+    let example = "examples/scripts/13_sales_report.fl";
+    let sample = Command::new(FL_EXE)
+        .args(["--quiet", example])
+        .output()
+        .unwrap();
+    assert!(sample.status.success(), "{sample:?}");
+    assert_eq!(sample.stdout, "team,total\n東,2000\n西,700\n".as_bytes());
+    assert!(sample.stderr.is_empty(), "{sample:?}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("売上 12.csv");
+    let run = |rows: &str| {
+        std::fs::write(&path, format!("team,amount,status\n{rows}")).unwrap();
+        Command::new(FL_EXE)
+            .args(["--quiet", "--arg"])
+            .arg(&path)
+            .arg(example)
+            .output()
+            .unwrap()
+    };
+    for (input, expected) in [
+        ("", "team,total\n"),
+        ("東,25,pending\n", "team,total\n"),
+        (
+            " 西 ,3,paid\n\"東京,南\",42,paid\n西,4,paid\n西,5,refunded\n",
+            "team,total\n\"東京,南\",42\n西,7\n",
+        ),
+    ] {
+        let out = run(input);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, expected.as_bytes());
+        assert!(out.stderr.is_empty(), "{out:?}");
+    }
+
+    let invalid = run("東,100,paid\n西,unknown,paid\n");
+    assert!(!invalid.status.success(), "{invalid:?}");
+    assert!(invalid.stdout.is_empty(), "{invalid:?}");
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("invalid integer"),
+        "{invalid:?}"
+    );
+}
+
+#[test]
 fn fl_quiet_suppresses_only_the_result_line() {
     for arg in ["--quiet", "-q"] {
         let out = Command::new(FL_EXE)
