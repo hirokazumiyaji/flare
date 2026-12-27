@@ -80,6 +80,23 @@ Flare supports a subset of Ruby syntax with immutable bindings and brace-delimit
 
 `puts("a\n")` writes two newlines after `a`. Use `IO.print` to preserve the exact text, as in the [sales report](../examples/scripts/13_sales_report.fl).
 
+### Upgrading Flare
+
+A call that used to raise an unknown-method error can now succeed. For example, `try { [3, 1, 2].min() } rescue { -1 }` returned `-1` before Flare had `Array.min`. It now returns `1`, and `[].min()` returns `nil` without entering `rescue`. Run these branches with representative data when upgrading. `fl --check` only checks syntax.
+
+If the rule is to return `-1` for an empty list of integers, test for that case explicitly. This example returns `[-1, 1]` both before and after the addition of `min`.
+
+```ruby
+fn minimum_or_missing(values) {
+  if values.len() == 0 { -1 } else { values.sort().first() }
+}
+[minimum_or_missing([]), minimum_or_missing([3, 1, 2])]
+```
+
+Once every target supports `min`, use `if values.empty? { -1 } else { values.min }` to avoid sorting. For Maps, `row.size` still reads a field and `row.size()` calls the method. Use `row.key?("size")` to distinguish a missing field from one that holds `nil`.
+
+Rust embedders that match exhaustively on tokens or expressions need to handle `lexer::Token::SafeDot`, `ast::ExprKind::SafeFieldAccess` and `ast::ExprKind::SafeCall` for `&.`. If you depend on query order, use `Firestore::run_query_page`. The candidate order from `Firestore::run_query` is unspecified and can change when a query looks up paths directly.
+
 ## 3. Values and Types
 
 | Type | Example | Description |
