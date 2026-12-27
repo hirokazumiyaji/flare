@@ -7,7 +7,7 @@ use super::{Firestore, QueryCandidates, WriteOp};
 use crate::domain::memory::{document_bytes, MemoryShare, SharedByteBudget};
 use crate::domain::paths::DocumentPath;
 use crate::limits::WallClock;
-use crate::value::{QueryRef, Timestamp, Value};
+use crate::value::{QueryOp, QueryRef, Timestamp, Value};
 
 /// in-memory backend が `server_timestamp()` の request time を取得する時計。
 ///
@@ -170,8 +170,24 @@ impl InMemoryFirestore {
         &'a self,
         query: &'a QueryRef,
     ) -> impl Iterator<Item = (&'a DocumentPath, &'a DocMap)> {
-        self.docs
+        let named = query
+            .filters
             .iter()
+            .find(|filter| filter.field().is_document_id() && filter.op() == QueryOp::Eq);
+        let (document, scan) = match named {
+            Some(filter) => {
+                let Value::Str(path) = filter.value() else {
+                    unreachable!("a document-name equality operand is a checked path");
+                };
+                let path = DocumentPath::try_from(path.clone())
+                    .expect("a document-name filter has a valid path");
+                (self.docs.get_key_value(&path), Default::default())
+            }
+            None => (None, self.docs.iter()),
+        };
+        document
+            .into_iter()
+            .chain(scan)
             .map(|(path, doc)| (path, doc.as_ref()))
             .filter(|(path, doc)| query.covers(path) && query.selects(path, doc))
     }
@@ -289,6 +305,125 @@ mod tests {
             },
             _ => None,
         }
+    }
+
+    #[test]
+    fn named_equality_matches_the_scan_for_candidates_pages_counts_and_budgets() {
+        let mut fs = InMemoryFirestore::default();
+        fs.apply(vec![
+            set_doc("users/a", 1),
+            set_doc("users/b", 2),
+            set_doc("teams/t/users/a", 1),
+            set_doc("other/a", 1),
+            set_doc("users/日", 1),
+        ])
+        .unwrap();
+        for source in [
+            QuerySource::Collection("users".parse().unwrap()),
+            QuerySource::Collection("teams/t/users".parse().unwrap()),
+            QuerySource::CollectionGroup("users".parse().unwrap()),
+        ] {
+            for path in [
+                "users/a",
+                "users/b",
+                "users/missing",
+                "teams/t/users/a",
+                "other/a",
+                "users/日",
+            ] {
+                for operand in [
+                    Value::from(path),
+                    Value::DocRef(crate::value::DocRef { path: doc(path) }),
+                ] {
+                    let name = QueryFilter::new("__name__".parse().unwrap(), QueryOp::Eq, operand)
+                        .unwrap();
+                    for (field, op, value) in [
+                        ("n", QueryOp::Eq, Value::Int(1)),
+                        ("n", QueryOp::Eq, Value::Int(2)),
+                        ("__name__", QueryOp::Eq, Value::from("users/b")),
+                        ("__name__", QueryOp::Ne, Value::from(path)),
+                    ] {
+                        let other = QueryFilter::new(field.parse().unwrap(), op, value).unwrap();
+                        for order in [None, Some("n"), Some("missing"), Some("__name__")] {
+                            for (offset, limit) in [
+                                (None, None),
+                                (None, Some(0)),
+                                (None, Some(1)),
+                                (Some(1), Some(1)),
+                            ] {
+                                let query = QueryRef {
+                                    source: source.clone(),
+                                    filters: vec![other.clone(), name.clone()],
+                                    order_by: order
+                                        .into_iter()
+                                        .map(|field| (field.parse().unwrap(), Direction::Desc))
+                                        .collect(),
+                                    offset,
+                                    limit,
+                                };
+                                let scanned: QueryCandidates = fs
+                                    .docs
+                                    .iter()
+                                    .filter(|(path, fields)| {
+                                        query.covers(path) && query.selects(path, fields)
+                                    })
+                                    .map(|(path, fields)| (path.clone(), fields.as_ref().clone()))
+                                    .collect();
+                                assert_eq!(fs.run_query(&query).unwrap(), scanned);
+                                for budget in [0, 1, usize::MAX] {
+                                    let expected = if limit == Some(0) {
+                                        Ok(vec![])
+                                    } else {
+                                        query.page_of(scanned.clone(), budget)
+                                    };
+                                    assert_eq!(
+                                        fs.run_query_bounded(&query, budget)
+                                            .map_err(|e| e.to_string()),
+                                        expected.map_err(|e| e.to_string())
+                                    );
+                                    let expected = query
+                                        .count_in(scanned.iter().map(|(_, fields)| fields), budget);
+                                    assert_eq!(
+                                        fs.count_query_bounded(&query, budget)
+                                            .map_err(|e| e.to_string()),
+                                        expected.map_err(|e| e.to_string())
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn named_equality_reads_current_documents_during_and_after_transactions() {
+        let mut fs = InMemoryFirestore::default();
+        let query = QueryRef {
+            source: QuerySource::Collection("users".parse().unwrap()),
+            filters: vec![QueryFilter::new(
+                "__name__".parse().unwrap(),
+                QueryOp::Eq,
+                Value::from("users/a"),
+            )
+            .unwrap()],
+            order_by: vec![],
+            offset: None,
+            limit: None,
+        };
+        fs.apply(vec![set_doc("users/a", 1)]).unwrap();
+        fs.begin_transaction().unwrap();
+        fs.apply(vec![update_doc("users/a", 2)]).unwrap();
+        assert_eq!(fs.run_query_page(&query).unwrap()[0].1["n"], Value::Int(2));
+        assert_eq!(
+            fs.transaction_get(&doc("users/a")).unwrap(),
+            Some(Value::from(BTreeMap::from([("n".into(), Value::Int(1))])))
+        );
+        fs.apply(vec![WriteOp::delete(doc("users/a"))]).unwrap();
+        assert_eq!(fs.count_query(&query).unwrap(), 0);
+        fs.commit_transaction(vec![set_doc("users/a", 3)]).unwrap();
+        assert_eq!(fs.run_query_page(&query).unwrap()[0].1["n"], Value::Int(3));
     }
 
     #[test]
