@@ -16,6 +16,39 @@ fn runtime_with(limits: RuntimeLimits) -> Runtime<InMemoryFirestore> {
     Runtime::with_limits(InMemoryFirestore::default(), limits)
 }
 
+#[test]
+fn io_args_rechecks_cached_values_after_limits_change() {
+    let mut rt = runtime_with(RuntimeLimits::default());
+    rt.set_args(vec!["日本語".into()]);
+    assert_eq!(rt.run("IO.args().len()").unwrap(), Value::Int(1));
+    for (limits, error) in [
+        (
+            RuntimeLimits::default().with_max_string_bytes(8),
+            "string size",
+        ),
+        (
+            RuntimeLimits::default().with_max_value_bytes(8),
+            "value byte",
+        ),
+        (
+            RuntimeLimits::default().with_max_value_nodes(1),
+            "value node",
+        ),
+        (
+            RuntimeLimits::default().with_max_value_depth(0),
+            "value nesting",
+        ),
+    ] {
+        rt.set_limits(limits);
+        assert_budget_error(
+            rt.run("try { IO.args() } rescue { nil }").unwrap_err(),
+            error,
+        );
+    }
+    rt.set_limits(RuntimeLimits::default());
+    assert_eq!(rt.run("IO.args()[0]").unwrap(), Value::from("日本語"));
+}
+
 fn assert_budget_error(err: Box<dyn std::error::Error>, needle: &str) {
     assert_budget_error_kind(err, ErrorKind::Budget, needle)
 }

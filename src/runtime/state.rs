@@ -4,8 +4,10 @@ use crate::domain::bindings::Bindings;
 use crate::domain::memory::SharedByteBudget;
 use crate::domain::staging::{Backend, Staging};
 use crate::limits::{RuntimeLimits, RuntimeUsage};
+use crate::value::{Shared, Value};
 
 pub(crate) struct RuntimeState {
+    pub(super) script_args: Shared<Vec<Value>>,
     pub(super) bindings: Bindings,
     pub(super) staging: Staging,
     pub(super) limits: RuntimeLimits,
@@ -29,6 +31,7 @@ pub(crate) struct RuntimeState {
 impl RuntimeState {
     pub(crate) fn new(limits: RuntimeLimits) -> Self {
         Self {
+            script_args: vec![].into(),
             bindings: Bindings::new(),
             staging: Staging::Normal(Backend::Idle),
             limits,

@@ -12,6 +12,131 @@ use std::process::{Command, Stdio};
 const FL_EXE: &str = env!("CARGO_BIN_EXE_fl");
 
 #[test]
+fn fl_script_args_preserve_text_in_every_run_mode() {
+    let options = [
+        "--storage-backend",
+        "in-memory",
+        "--arg",
+        "",
+        "--arg",
+        " two words ",
+        "--arg",
+        "007",
+        "--arg",
+        "日本語",
+        "--arg",
+        "--help",
+        "--arg",
+        "--",
+    ];
+    let expected = "=> [\"\", \" two words \", \"007\", \"日本語\", \"--help\", \"--\"]\n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("-args.fl");
+    std::fs::write(&path, "IO.args()").unwrap();
+    for out in [
+        Command::new(FL_EXE)
+            .args(options)
+            .args(["-e", "IO.args()"])
+            .output()
+            .unwrap(),
+        Command::new(FL_EXE)
+            .args(options)
+            .arg(&path)
+            .output()
+            .unwrap(),
+        Command::new(FL_EXE)
+            .args(options)
+            .args(["--", "-args.fl"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap(),
+        run_fl_with_piped_stdin(&options, "IO.args()"),
+        run_fl_with_piped_stdin(&[options.as_slice(), &["-"]].concat(), "IO.args()"),
+    ] {
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+    }
+    let out = run_fl_with_piped_stdin(
+        &[options.as_slice(), &["--repl", "--quiet", "--no-history"]].concat(),
+        "puts(JSON.generate(IO.args()))\nputs(IO.args().len())\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "[\"\",\" two words \",\"007\",\"日本語\",\"--help\",\"--\"]\n6\n"
+    );
+    let out = Command::new(FL_EXE)
+        .args(["-e", "IO.args()"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"=> []\n");
+}
+
+#[test]
+fn fl_script_args_keep_source_rules_and_report_missing_values() {
+    for (args, error) in [
+        (vec!["--arg"], "--arg requires a string argument"),
+        (
+            vec!["--arg", "x", "a.fl", "b.fl"],
+            "expected exactly one script file",
+        ),
+        (
+            vec!["--arg", "x", "-e", "1", "a.fl"],
+            "-e cannot be combined",
+        ),
+        (vec!["--arg", "x", "-", "a.fl"], "cannot read from both"),
+        (
+            vec!["--arg", "x", "--", "a.fl", "--arg", "y"],
+            "expected exactly one script file",
+        ),
+    ] {
+        let out = Command::new(FL_EXE).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(error),
+            "{out:?}"
+        );
+    }
+    let out = Command::new(FL_EXE).args(["--help"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--arg <text>"));
+    let out = Command::new(FL_EXE)
+        .args(["--check", "--arg", "x", "-e", "IO.args()"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn fl_script_args_obey_value_budgets() {
+    for (option, max, error) in [
+        ("--max-value-nodes", "1", "value node"),
+        ("--max-value-depth", "0", "value nesting"),
+        ("--max-value-bytes", "2", "value byte"),
+        ("--max-string-bytes", "2", "string size"),
+    ] {
+        let out = Command::new(FL_EXE)
+            .args([
+                "--quiet",
+                option,
+                max,
+                "--arg",
+                "日本",
+                "-e",
+                "try { IO.args() } rescue { nil }",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(error),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
 fn fl_check_accepts_all_script_sources_without_output() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("-script.fl");
@@ -356,6 +481,7 @@ fn fl_rejects_non_utf8_option_values_without_panicking() {
     for (option, expected_error) in [
         ("--backend", "--backend value must be valid UTF-8"),
         ("-e", "-e value must be valid UTF-8"),
+        ("--arg", "--arg value must be valid UTF-8"),
     ] {
         let out = Command::new(FL_EXE)
             .arg(option)

@@ -40,6 +40,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut emulator_timeout: Option<(String, Duration)> = None;
     let mut paths: Vec<PathBuf> = vec![];
     let mut inline: Vec<String> = vec![];
+    let mut script_args = vec![];
     let mut use_stdin = false;
     let mut repl = false;
     let mut check = false;
@@ -80,6 +81,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             Some("--unlimited") => unlimited = true,
             Some("-e") => inline.push(value("a script argument")?),
+            Some("--arg") => script_args.push(value("a string argument")?),
             // Every remaining word is a script, so that a file name may start
             // with a dash. `-` still means stdin.
             Some("--") => {
@@ -301,6 +303,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         .with_project(project);
 
     let mut rt = flare::Runtime::from_services_with_limits(services, limits);
+    rt.set_args(script_args);
 
     let Some(src) = src else {
         let mut repl_options = flare::repl::ReplOptions::resolve().with_quiet(quiet);
@@ -574,7 +577,7 @@ fn usage_text() -> String {
     #[cfg(not(feature = "emulator"))]
     let emulator_timeout_usage = "";
     line!(
-        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator]{} [budget options] [--check] [--stats] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]",
+        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator]{} [budget options] [--check] [--stats] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [--arg <text>]... [-e <script>]... [--] [<script-file> | -]",
         emulator_timeout_usage
     );
     line!();
@@ -582,6 +585,7 @@ fn usage_text() -> String {
     line!("    <script-file>  run a script file");
     line!("    -             read a script from stdin");
     line!("    -e <script>   run an inline script (repeatable, joined by newlines)");
+    line!("    --arg <text>  append a string to IO.args() (repeatable; default [])");
     line!(
         "    --check       check script syntax without execution or backends (silent on success)"
     );

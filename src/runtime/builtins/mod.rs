@@ -58,7 +58,7 @@ pub fn universal_value_builtin(name: &str) -> Option<Builtin> {
     }
 }
 
-pub static BUILTIN_SPECS: [BuiltinSpec; 48] = {
+pub static BUILTIN_SPECS: [BuiltinSpec; 49] = {
     use BuiltinModule::{Auth, File, Firestore, Storage, CSV, IO, JSON, YAML};
     use ServiceId::{
         Auth as AuthService, Firestore as FirestoreService, Storage as StorageService,
@@ -354,6 +354,14 @@ pub static BUILTIN_SPECS: [BuiltinSpec; 48] = {
             Some(AuthService),
             auth::builtin_auth_sign_out,
         ),
+        BuiltinSpec {
+            module: Some(IO),
+            method: "args",
+            global_name: None,
+            contract: CallContract::exact(0),
+            required_service: None,
+            handler: io::builtin_io_args,
+        },
         BuiltinSpec {
             module: Some(IO),
             method: "print",

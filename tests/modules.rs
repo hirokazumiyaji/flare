@@ -4,6 +4,56 @@ use flare::{
 };
 
 #[test]
+fn io_args_is_module_only_and_defaults_to_empty_without_services() {
+    assert!(flare::builtin_module_methods().contains(&(BuiltinModule::IO, "args")));
+    for name in ["args", "io_args"] {
+        assert!(!flare::builtin_names().contains(&name));
+    }
+    assert_eq!(
+        run_script_with_services(
+            "fn args() { 1 }\nfn io_args() { 2 }\n[args(), io_args(), IO.args()]",
+            Services::empty(ProjectConfig::default()),
+        )
+        .unwrap(),
+        Value::from(vec![Value::Int(1), Value::Int(2), Value::from(vec![])])
+    );
+    for (source, error) in [
+        ("IO.args(missing())", "expected 0"),
+        (
+            "IO.args(nope: missing())",
+            "unknown keyword arguments: nope",
+        ),
+        ("IO.args() { 1 }", "does not take a block"),
+    ] {
+        let err = run_script_with_services(source, Services::in_memory()).unwrap_err();
+        assert!(err.to_string().contains(error), "{err}");
+    }
+}
+
+#[test]
+fn io_args_only_exposes_explicit_runtime_arguments_and_persists_across_runs() {
+    let mut rt = Runtime::from_services(Services::empty(ProjectConfig::default()));
+    let expected = Value::from(vec![Value::from("007"), Value::from("日本語")]);
+    rt.set_args(vec!["007".into(), "日本語".into()]);
+    assert_eq!(rt.run("IO.args()").unwrap(), expected);
+    assert_eq!(
+        rt.run("m = IO\nfn supplied() { m.args() }\nsupplied()")
+            .unwrap(),
+        expected
+    );
+    rt.set_repl_mode(true);
+    rt.run("saved = IO.args()").unwrap();
+    rt.set_args(vec!["replacement".into()]);
+    assert_eq!(rt.run("saved").unwrap(), expected);
+    assert_eq!(
+        rt.run("IO.args()").unwrap(),
+        Value::from(vec![Value::from("replacement")])
+    );
+    rt.set_args(vec![]);
+    assert_eq!(rt.run("IO.args()").unwrap(), Value::from(vec![]));
+}
+
+#[test]
 fn io_print_is_module_only_and_available_without_file_io() {
     assert!(flare::builtin_module_methods().contains(&(BuiltinModule::IO, "print")));
     for name in ["print", "io_print"] {
