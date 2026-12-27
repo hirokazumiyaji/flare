@@ -6,6 +6,8 @@ use std::sync::Arc;
 use super::{Firestore, QueryCandidates, WriteOp};
 use crate::domain::memory::{document_bytes, MemoryShare, SharedByteBudget};
 use crate::domain::paths::DocumentPath;
+use crate::domain::query::QueryMatch;
+use crate::error::BudgetError;
 use crate::limits::WallClock;
 use crate::value::{QueryOp, QueryRef, Timestamp, Value};
 
@@ -98,10 +100,9 @@ impl Firestore for InMemoryFirestore {
     }
 
     fn run_query(&self, query: &QueryRef) -> Result<QueryCandidates, Box<dyn Error>> {
-        Ok(self
-            .matches(query)
-            .map(|(path, doc)| (path.clone(), doc.clone()))
-            .collect())
+        self.matches(query)
+            .map(|row| row.map(|(path, doc)| (path.clone(), doc.clone())))
+            .collect()
     }
 
     /// Only the documents of the page are copied.
@@ -125,7 +126,7 @@ impl Firestore for InMemoryFirestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        query.count_in(self.matches(query).map(|(_, doc)| doc), max_results)
+        query.count_in(self.matches(query), max_results)
     }
 
     fn begin_transaction(&mut self) -> Result<(), Box<dyn Error>> {
@@ -169,12 +170,22 @@ impl InMemoryFirestore {
     fn matches<'a>(
         &'a self,
         query: &'a QueryRef,
-    ) -> impl Iterator<Item = (&'a DocumentPath, &'a DocMap)> {
+    ) -> impl Iterator<Item = QueryMatch<&'a DocumentPath, &'a DocMap>> {
+        self.checked_matches(query, || {
+            self.wall_clock.map_or(Ok(()), |clock| clock.check())
+        })
+    }
+
+    fn checked_matches<'a>(
+        &'a self,
+        query: &'a QueryRef,
+        mut check: impl FnMut() -> Result<(), BudgetError> + 'a,
+    ) -> impl Iterator<Item = QueryMatch<&'a DocumentPath, &'a DocMap>> {
         let named = query
             .filters
             .iter()
             .find(|filter| filter.field().is_document_id() && filter.op() == QueryOp::Eq);
-        let (document, scan) = match named {
+        let (mut document, mut scan) = match named {
             Some(filter) => {
                 let Value::Str(path) = filter.value() else {
                     unreachable!("a document-name equality operand is a checked path");
@@ -185,11 +196,20 @@ impl InMemoryFirestore {
             }
             None => (None, self.docs.iter()),
         };
-        document
-            .into_iter()
-            .chain(scan)
-            .map(|(path, doc)| (path, doc.as_ref()))
-            .filter(|(path, doc)| query.covers(path) && query.selects(path, doc))
+        let mut visited = 0usize;
+        std::iter::from_fn(move || loop {
+            let (path, doc) = scan.next().or_else(|| document.take())?;
+            // A filter can reject the whole store without yielding a match.
+            if visited.is_multiple_of(128) {
+                if let Err(error) = check() {
+                    return Some(Err(error.into()));
+                }
+            }
+            visited += 1;
+            if query.covers(path) && query.selects(path, doc) {
+                return Some(Ok((path, doc.as_ref())));
+            }
+        })
     }
 
     /// Apply all of `writes` or none, and return the documents they replaced.
@@ -308,6 +328,92 @@ mod tests {
     }
 
     #[test]
+    fn expired_query_clock_interrupts_matching_and_rejected_documents() {
+        use std::time::{Duration, Instant};
+
+        let mut fs = seed_ordered_users();
+        fs.set_wall_clock(Some(WallClock {
+            started_at: Instant::now(),
+            limit: Duration::ZERO,
+        }));
+        let mut unrelated = adult_query();
+        unrelated.source = QuerySource::Collection("other".parse().unwrap());
+        let mut rejected = adult_query();
+        rejected.filters =
+            vec![QueryFilter::new("age".parse().unwrap(), QueryOp::Eq, Value::Int(80)).unwrap()];
+        let mut named = adult_query();
+        named.filters = vec![QueryFilter::new(
+            "__name__".parse().unwrap(),
+            QueryOp::Eq,
+            Value::from("users/a"),
+        )
+        .unwrap()];
+        for query in [unrelated, rejected, adult_query(), named] {
+            for err in [
+                fs.run_query(&query).unwrap_err(),
+                fs.run_query_bounded(&query, 0).unwrap_err(),
+                fs.run_query_page(&query).unwrap_err(),
+                fs.count_query(&query).unwrap_err(),
+            ] {
+                assert!(err.is::<BudgetError>(), "{err}");
+                assert!(err.to_string().contains("wall-clock"), "{err}");
+            }
+        }
+        let mut empty = adult_query();
+        empty.limit = Some(0);
+        assert!(fs.run_query_bounded(&empty, 0).unwrap().is_empty());
+        fs.set_wall_clock(None);
+        assert_eq!(fs.run_query(&adult_query()).unwrap().len(), 3);
+        assert_eq!(fs.run_query_page(&adult_query()).unwrap().len(), 1);
+        assert_eq!(fs.count_query(&adult_query()).unwrap(), 3);
+    }
+
+    #[test]
+    fn query_clock_stops_a_scan_before_it_can_report_a_partial_result() {
+        let mut fs = InMemoryFirestore::default();
+        fs.apply(
+            (0..300)
+                .map(|n| set_doc(&format!("users/{n}"), n))
+                .collect(),
+        )
+        .unwrap();
+        let mut query = QueryRef {
+            source: QuerySource::Collection("users".parse().unwrap()),
+            filters: vec![],
+            order_by: vec![],
+            offset: None,
+            limit: Some(1),
+        };
+        let expire_on_second_poll = || {
+            let mut polls = 0;
+            move || {
+                polls += 1;
+                match polls {
+                    1 => Ok(()),
+                    2 => Err(BudgetError::new("deadline")),
+                    _ => panic!("polled after deadline"),
+                }
+            }
+        };
+        let mut seen = 0;
+        let rows = fs
+            .checked_matches(&query, expire_on_second_poll())
+            .inspect(|row| {
+                seen += usize::from(row.is_ok());
+            });
+        let error = query.page_of(rows, 128).unwrap_err();
+        assert!(error.is::<BudgetError>());
+        assert_eq!(seen, 128);
+
+        query
+            .filters
+            .push(QueryFilter::new("n".parse().unwrap(), QueryOp::Eq, Value::Int(-1)).unwrap());
+        let rejected = fs.checked_matches(&query, expire_on_second_poll());
+        let error = query.count_in(rejected, 0).unwrap_err();
+        assert!(error.is::<BudgetError>());
+    }
+
+    #[test]
     fn named_equality_matches_the_scan_for_candidates_pages_counts_and_budgets() {
         let mut fs = InMemoryFirestore::default();
         fs.apply(vec![
@@ -374,15 +480,17 @@ mod tests {
                                     let expected = if limit == Some(0) {
                                         Ok(vec![])
                                     } else {
-                                        query.page_of(scanned.clone(), budget)
+                                        query.page_of(scanned.clone().into_iter().map(Ok), budget)
                                     };
                                     assert_eq!(
                                         fs.run_query_bounded(&query, budget)
                                             .map_err(|e| e.to_string()),
                                         expected.map_err(|e| e.to_string())
                                     );
-                                    let expected = query
-                                        .count_in(scanned.iter().map(|(_, fields)| fields), budget);
+                                    let expected = query.count_in(
+                                        scanned.iter().map(|(path, fields)| Ok((path, fields))),
+                                        budget,
+                                    );
                                     assert_eq!(
                                         fs.count_query_bounded(&query, budget)
                                             .map_err(|e| e.to_string()),
@@ -596,7 +704,7 @@ mod tests {
             limit: None,
         };
         let matches = fs.matches(&query).inspect(|_| polls += 1);
-        let err = query.count_in(matches.map(|(_, doc)| doc), 2).unwrap_err();
+        let err = query.count_in(matches, 2).unwrap_err();
         assert!(
             err.to_string()
                 .contains("query result limit exceeded (max 2)"),
