@@ -1,2 +1,2 @@
-# `Shared` remembers the measure of its content, which is no part of its hash.
-ignore-interior-mutability = ["flare::value::shared::Shared", ".."]
+# Cached measures and character offsets never affect a key's equality or hash.
+ignore-interior-mutability = ["flare::value::shared::Shared", "flare::value::text::IndexedText", ".."]
