@@ -35,7 +35,22 @@ pub const MODULES: &[&str] = &[
     "YAML",
 ];
 
-pub const REPL_COMMANDS: &[&str] = &["exit", "quit"];
+pub const REPL_COMMANDS: &[&str] = &["exit", "quit", ":help", ":vars"];
+
+fn module_methods(name: &str) -> Option<Vec<String>> {
+    let module = match name {
+        "IO.File" => BuiltinModule::File,
+        _ => BuiltinModule::from_name(name)?,
+    };
+    let mut methods: Vec<_> = crate::runtime::builtin_module_methods()
+        .into_iter()
+        .filter(|(m, _)| *m == module)
+        .map(|(_, method)| method.to_string())
+        .collect();
+    methods.sort_unstable();
+    methods.dedup();
+    Some(methods)
+}
 
 /// Default completion candidates: keywords, module names, runtime builtins,
 /// and REPL commands.
@@ -103,33 +118,23 @@ impl Completer for FlareHelper {
             .rfind(|(_, c)| !c.is_alphanumeric() && *c != '_')
             .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
-        let prefix = &line[start..pos];
-        let module = sub[..start].strip_suffix('.').and_then(|receiver| {
+        let start = if sub[..start].trim_start() == ":" {
+            start - 1
+        } else {
+            start
+        };
+        let prefix = &sub[start..];
+        let methods = sub[..start].strip_suffix('.').and_then(|receiver| {
             let name = receiver
                 .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
                 .next()?;
-            match name {
-                "IO.File" => Some(BuiltinModule::File),
-                name => BuiltinModule::from_name(name),
-            }
+            module_methods(name)
         });
-        if prefix.is_empty() && module.is_none() {
+        if prefix.is_empty() && methods.is_none() {
             return Ok((pos, Vec::new()));
         }
         let globals = self.candidates.borrow();
-        let mut methods: Vec<String>;
-        let candidates: &[String] = if let Some(module) = module {
-            methods = crate::runtime::builtin_module_methods()
-                .into_iter()
-                .filter(|(m, _)| *m == module)
-                .map(|(_, method)| method.to_string())
-                .collect();
-            methods.sort_unstable();
-            methods.dedup();
-            &methods
-        } else {
-            &globals
-        };
+        let candidates = methods.as_deref().unwrap_or(&globals);
         let matches: Vec<Pair> = candidates
             .iter()
             .filter(|c| c.starts_with(prefix))
@@ -562,7 +567,8 @@ fn take_line<F: Firestore, S: Storage>(
     stderr: &mut impl Write,
     quiet: bool,
 ) -> Result<bool, Box<dyn Error>> {
-    if !buffer.is_empty() {
+    let fresh = buffer.is_empty();
+    if !fresh {
         buffer.push('\n');
     }
     buffer.push_str(line);
@@ -570,6 +576,32 @@ fn take_line<F: Firestore, S: Storage>(
     if let Some(max) = limits.max_source_bytes.filter(|max| buffer.len() > *max) {
         buffer.clear();
         writeln!(stderr, "error: source size limit exceeded (max {max})")?;
+        return Ok(true);
+    }
+    if fresh && line.trim_start().starts_with(':') {
+        buffer.clear();
+        let mut words = line.split_whitespace();
+        match (words.next(), words.next(), words.next()) {
+            (Some(":help"), None, _) => {
+                writeln!(stdout, ":help [module]  list commands or module methods")?;
+                writeln!(stdout, ":vars           list global names")?;
+                writeln!(stdout, "exit, quit      end the session")?;
+                writeln!(stdout, "Modules  {}", MODULES.join(" "))?;
+            }
+            (Some(":help"), Some(name), None) => match module_methods(name) {
+                Some(methods) => writeln!(stdout, "{}", methods.join(" "))?,
+                None => writeln!(stderr, "error: unknown module {name}. Try :help")?,
+            },
+            (Some(":vars"), None, _) => {
+                let mut names = rt.global_variable_names();
+                names.sort_unstable();
+                if names.is_empty() {
+                    names.push("(no bindings)".into());
+                }
+                writeln!(stdout, "{}", names.join(" "))?;
+            }
+            _ => writeln!(stderr, "error: invalid REPL command. Try :help")?,
+        }
         return Ok(true);
     }
     if !is_complete_input_with_limits(buffer, limits) {

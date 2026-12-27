@@ -37,7 +37,7 @@ fn section(out: &mut String, title: &str, prefix: &str, tokens: &[impl AsRef<str
     write!(out, "\n# {title}\n").unwrap();
     for token in tokens {
         let token = token.as_ref();
-        let name = token.to_lowercase().replace('.', "_");
+        let name = token.to_lowercase().replace(['.', ':'], "_");
         writeln!(out, "{prefix}_{}=\"{token}\"", name.trim_matches('_')).unwrap();
     }
 }
