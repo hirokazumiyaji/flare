@@ -227,6 +227,81 @@ fn repl_commands_list_modules_and_bindings_without_evaluating_values() {
 }
 
 #[test]
+fn repl_type_help_lists_sorted_unique_methods_in_stream_and_quiet_modes() {
+    let types = [
+        ("Array", "map", "where"),
+        ("Str", "upcase", "map"),
+        ("Map", "keys", "upcase"),
+        ("Bytes", "to_array", "keys"),
+        ("Int", "times", "len"),
+        ("Timestamp", "to_unix", "times"),
+        ("CollectionRef", "doc", "map"),
+        ("CollectionGroupRef", "where", "doc"),
+        ("QueryRef", "where", "doc"),
+    ];
+    for quiet in [false, true] {
+        let mut rt = Runtime::new(InMemoryFirestore::default());
+        let mut query_methods = Vec::new();
+        for (name, present, absent) in types {
+            rt.run(&format!("{name} = 7")).unwrap();
+            let input = format!(":help {name}\n");
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            run_stream(&mut rt, input.as_bytes(), &mut out, &mut err, quiet).unwrap();
+            assert!(err.is_empty(), "{name}: {err:?}");
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(out.lines().count(), 1, "{name}: {out}");
+            let methods: Vec<_> = out.split_whitespace().collect();
+            assert!(methods.windows(2).all(|pair| pair[0] < pair[1]), "{out}");
+            for method in ["nil?", "to_s", "inspect", "type_of", present] {
+                assert!(methods.contains(&method), "{name}: {method}: {out}");
+            }
+            assert!(!methods.contains(&absent), "{name}: {out}");
+            assert_eq!(rt.run(name).unwrap(), Value::Int(7));
+            if name.ends_with("Ref") {
+                query_methods.push(
+                    methods
+                        .into_iter()
+                        .filter(|method| *method != "doc")
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+        }
+        assert!(query_methods.windows(2).all(|pair| pair[0] == pair[1]));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_stream(&mut rt, &b":help\n"[..], &mut out, &mut err, quiet).unwrap();
+        assert!(err.is_empty(), "{err:?}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(":help [module|type]"), "{out}");
+        let targets: Vec<_> = out
+            .lines()
+            .find(|line| line.starts_with("Types "))
+            .unwrap()
+            .split_whitespace()
+            .skip(1)
+            .collect();
+        assert_eq!(targets, types.map(|(name, _, _)| name));
+    }
+}
+
+#[test]
+fn repl_type_help_preserves_bindings_modules_and_command_errors() {
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    let input = b"Array = 7\n:help Array\n:help IO.File\n:help File\n:help Missing\n:help Array extra\n:help raise(\"called\")\n";
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    run_stream(&mut rt, &input[..], &mut out, &mut err, true).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert_eq!(&lines[1..], ["read write", "read write"]);
+    assert_eq!(rt.run("Array").unwrap(), Value::Int(7));
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "error: unknown module Missing. Try :help\nerror: invalid REPL command. Try :help\nerror: unknown module raise(\"called\"). Try :help\n"
+    );
+}
+
+#[test]
 fn repl_commands_recover_and_do_not_intercept_multiline_strings() {
     let mut rt = Runtime::new(InMemoryFirestore::default());
     let input = b":help Missing\n:vars more\n:unknown\n\"line\n:vars\nend\"\n2 + 3\nexit\n";

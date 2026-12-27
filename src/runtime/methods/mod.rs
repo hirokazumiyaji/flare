@@ -85,6 +85,18 @@ const UNIVERSAL_METHODS: &MethodTable = &[
 
 const COLLECTION_METHODS: &MethodTable = &[("doc", CallContract::exact(1))];
 
+pub(crate) const VALUE_TYPE_METHODS: &[(&str, &[&MethodTable])] = &[
+    ("Array", &[array::ARRAY_METHODS]),
+    ("Str", &[string::STR_METHODS]),
+    ("Map", &[map::MAP_METHODS]),
+    ("Bytes", &[misc::BYTES_METHODS]),
+    ("Int", &[int::INT_METHODS]),
+    ("Timestamp", &[misc::TIMESTAMP_METHODS]),
+    ("CollectionRef", &[COLLECTION_METHODS, query::QUERY_METHODS]),
+    ("CollectionGroupRef", &[query::QUERY_METHODS]),
+    ("QueryRef", &[query::QUERY_METHODS]),
+];
+
 /// What a call of the method `name` of `receiver` may pass.
 pub fn method_contract(
     receiver: &Value,
@@ -111,18 +123,26 @@ pub fn method_contract(
 
 /// Every method name that some value accepts after `.`, sorted.
 pub fn value_method_names() -> Vec<&'static str> {
-    let tables = [
-        UNIVERSAL_METHODS,
-        COLLECTION_METHODS,
-        query::QUERY_METHODS,
-        array::ARRAY_METHODS,
-        string::STR_METHODS,
-        misc::TIMESTAMP_METHODS,
-        misc::BYTES_METHODS,
-        map::MAP_METHODS,
-        int::INT_METHODS,
-    ];
-    let mut names: Vec<_> = tables.concat().into_iter().map(|(name, _)| name).collect();
+    method_names(
+        VALUE_TYPE_METHODS
+            .iter()
+            .flat_map(|(_, tables)| tables.iter().copied()),
+    )
+}
+
+#[cfg(feature = "cli")]
+pub(crate) fn type_method_names(name: &str) -> Option<Vec<&'static str>> {
+    VALUE_TYPE_METHODS
+        .iter()
+        .find(|(type_name, _)| *type_name == name)
+        .map(|(_, tables)| method_names(tables.iter().copied()))
+}
+
+fn method_names(tables: impl Iterator<Item = &'static MethodTable>) -> Vec<&'static str> {
+    let mut names: Vec<_> = tables
+        .chain([UNIVERSAL_METHODS])
+        .flat_map(|table| table.iter().map(|(name, _)| *name))
+        .collect();
     names.sort();
     names.dedup();
     names

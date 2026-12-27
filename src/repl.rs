@@ -17,6 +17,7 @@ use crate::firestore::Firestore;
 use crate::lexer::{lex_spanned_with_limits, Token};
 use crate::limits::ParserLimits;
 use crate::parser::Parser;
+use crate::runtime::methods::{type_method_names, VALUE_TYPE_METHODS};
 use crate::runtime::Runtime;
 use crate::storage::Storage;
 use crate::value::{BuiltinModule, Value};
@@ -606,12 +607,17 @@ fn take_line<F: Firestore, S: Storage>(
         let mut words = line.split_whitespace();
         match (words.next(), words.next(), words.next()) {
             (Some(":help"), None, _) => {
-                writeln!(stdout, ":help [module]  list commands or module methods")?;
-                writeln!(stdout, ":vars           list global names")?;
-                writeln!(stdout, "exit, quit      end the session")?;
+                writeln!(stdout, ":help [module|type]  list commands or methods")?;
+                writeln!(stdout, ":vars                list global names")?;
+                writeln!(stdout, "exit, quit           end the session")?;
                 writeln!(stdout, "Modules  {}", MODULES.join(" "))?;
+                let types: Vec<_> = VALUE_TYPE_METHODS.iter().map(|(name, _)| *name).collect();
+                writeln!(stdout, "Types    {}", types.join(" "))?;
             }
-            (Some(":help"), Some(name), None) => match module_methods(name) {
+            (Some(":help"), Some(name), None) => match module_methods(name).or_else(|| {
+                type_method_names(name)
+                    .map(|methods| methods.into_iter().map(str::to_owned).collect())
+            }) {
                 Some(methods) => writeln!(stdout, "{}", methods.join(" "))?,
                 None => writeln!(stderr, "error: unknown module {name}. Try :help")?,
             },
