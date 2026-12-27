@@ -71,7 +71,7 @@ puts "found #{rows}"
 | Type | Example | Description |
 |----|----|------|
 | Int | `42` | 64-bit signed integer. **Numbers are integers only** (Float is unsupported). |
-| Str | `"hello"` | UTF-8 string |
+| Str | `"hello"` / `'hello'` | UTF-8 string |
 | Bytes | `bytes("fire")` / `bytes([0, 255])` | Arbitrary immutable byte sequence independent of UTF-8 strings; Storage content round-trips losslessly. Strings become UTF-8 bytes; every integer array element must be in `0..=255`. Decode back with `b.to_str()` (errors on invalid UTF-8) or `b.to_array()` (bytes as Ints). |
 | Bool | `true` / `false` | Boolean |
 | Nil | `nil` | No value. `get` for a missing document also returns nil. |
@@ -113,9 +113,9 @@ Only decimal notation is supported. Write negative values with unary minus (`-5`
 
 ### String Literals
 
-Only double-quoted strings are supported. Escapes: `\n`, `\r`, `\t`, `\"`, and `\\`. For any other `\x`, the `x` remains unchanged.
+Strings use double or single quotes and may contain real newlines, preserving their original line endings.
 
-String interpolation with `#{expression}` is supported:
+Double-quoted strings decode `\n`, `\r`, `\t`, `\"`, and `\\`. With other escapes, `\x` becomes `x`. Use `#{expression}` to insert the result of an expression.
 
 ```ruby
 name = "fire"
@@ -125,6 +125,16 @@ name = "fire"
 - The contents of `#{}` must be **one expression**; statements or multiple expressions are errors.
 - Write `\#{` to escape `#{` and include it literally.
 - Interpolation inside a map literal **key** (`{"k#{1}": v}`) is an error.
+
+Single-quoted strings keep `#{...}` literally. They decode only `\'` and `\\`. Other backslashes remain literal, including those in `\n`, `\"`, and `\#{`. Double quotes need no escaping.
+
+```ruby
+'hello #{1}'             # => "hello #{1}"
+'{"message": "hello"}'   # => "{\"message\": \"hello\"}"
+'it\'s a backslash: \\'  # => "it's a backslash: \\"
+"value: #{'#{1}'}"       # => "value: #{1}"
+{'#{1}': 'literal key'}
+```
 
 ### Array and Map Literals
 
