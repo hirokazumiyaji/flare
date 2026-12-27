@@ -74,30 +74,35 @@ impl CallContract {
     }
 }
 
-pub fn validate_unique_keywords(args: &[CallArg]) -> Result<(), Box<dyn Error>> {
-    let mut seen = BTreeSet::<&str>::new();
-    for arg in args {
-        if let CallArg::Keyword { name, .. } = arg {
-            if !seen.insert(name.as_str()) {
-                return Err(RuntimeError::DuplicateKeywordArgument(name.clone()).into());
+#[derive(Default)]
+pub(super) struct CallShape<'a> {
+    positional: usize,
+    keywords: BTreeSet<&'a str>,
+}
+
+impl<'a> CallShape<'a> {
+    pub(super) fn of(args: &'a [CallArg]) -> Result<Self, Box<dyn Error>> {
+        let mut keywords = BTreeSet::new();
+        for arg in args {
+            if let CallArg::Keyword { name, .. } = arg {
+                if !keywords.insert(name.as_str()) {
+                    return Err(RuntimeError::DuplicateKeywordArgument(name.clone()).into());
+                }
             }
         }
+        Ok(Self {
+            positional: args.len() - keywords.len(),
+            keywords,
+        })
     }
-    Ok(())
 }
 
-pub fn positional_arg_count(args: &[CallArg]) -> usize {
-    args.iter()
-        .filter(|arg| matches!(arg, CallArg::Positional(_)))
-        .count()
-}
-
-pub fn validate_unique_params(params: &[String], kind: &str) -> Result<(), Box<dyn Error>> {
-    let mut seen = HashSet::with_capacity(params.len());
-    for param in params {
-        if !seen.insert(param.as_str()) {
+fn validate_unique_params(params: &[String]) -> Result<(), Box<dyn Error>> {
+    // Block arity is already checked and capped at two.
+    for (i, param) in params.iter().enumerate() {
+        if params[..i].contains(param) {
             return Err(RuntimeError::DuplicateParam {
-                kind: kind.to_string(),
+                kind: "block".to_string(),
                 name: param.clone(),
             }
             .into());
@@ -127,33 +132,26 @@ pub fn validate_func_params(params: &[FuncParam], kind: &str) -> Result<(), Box<
     Ok(())
 }
 
-fn keyword_names(args: &[CallArg]) -> BTreeSet<&str> {
-    args.iter()
-        .filter_map(|arg| match arg {
-            CallArg::Keyword { name, .. } => Some(name.as_str()),
-            CallArg::Positional(_) => None,
-        })
-        .collect()
-}
-
-pub fn validate_user_call_contract(
+pub(super) fn validate_user_call_contract(
     name: &str,
     params: &[FuncParam],
-    args: &[CallArg],
+    shape: CallShape<'_>,
     block: Option<&Block>,
 ) -> Result<(), Box<dyn Error>> {
     if block.is_some() {
         return Err(RuntimeError::BlockNotAllowed(name.to_string()).into());
     }
-    let positional_count = positional_arg_count(args);
-    if positional_count > params.len() {
+    let CallShape {
+        positional,
+        mut keywords,
+    } = shape;
+    if positional > params.len() {
         return Err(RuntimeError::TooManyPositionalArgs.into());
     }
-    let mut keywords = keyword_names(args);
     let mut missing = None;
     for (index, param) in params.iter().enumerate() {
         let by_keyword = keywords.remove(param.name.as_str());
-        if index < positional_count {
+        if index < positional {
             if by_keyword {
                 return Err(RuntimeError::DuplicateArgument(param.name.clone()).into());
             }
@@ -178,15 +176,17 @@ fn reject_unknown_keywords(names: BTreeSet<&str>) -> Result<(), Box<dyn Error>> 
 }
 
 /// Checks a call of a builtin function or of a method. `label` names it in an error.
-pub fn validate_call_contract(
+pub(super) fn validate_call_contract(
     label: impl Fn() -> String,
     contract: &CallContract,
-    args: &[CallArg],
+    shape: CallShape<'_>,
     block: Option<&Block>,
 ) -> Result<(), Box<dyn Error>> {
     let Arity { min, max } = contract.positional;
-    let actual = positional_arg_count(args);
-    let mut keywords = keyword_names(args);
+    let CallShape {
+        positional: actual,
+        mut keywords,
+    } = shape;
     if let Some((name, _)) = contract.keyword_only {
         keywords.remove(name);
     }
@@ -227,7 +227,7 @@ pub fn validate_call_contract(
             if !(min..=max).contains(&expected) {
                 return Err(RuntimeError::WrongBlockArity { expected, got: max }.into());
             }
-            validate_unique_params(&block.params, "block")
+            validate_unique_params(&block.params)
         }
     }
 }
