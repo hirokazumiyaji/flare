@@ -215,10 +215,11 @@ proptest! {
             }
             let mut stored = Documents::new();
             let mut bytes = 0;
-            for (path, fields) in &firestore.docs {
-                let fields_of = fields.iter().flat_map(|(name, value)| leaves(vec![name.clone()], value));
+            for (path, doc) in &firestore.docs {
+                let fields_of = doc.fields.iter().flat_map(|(name, value)| leaves(vec![name.clone()], value));
                 stored.insert(path.clone(), fields_of.collect());
-                bytes += document_bytes(path, fields);
+                prop_assert_eq!(doc.bytes, document_bytes(path, &doc.fields));
+                bytes += doc.bytes;
             }
             prop_assert_eq!(&stored, &documents);
             prop_assert_eq!(firestore.memory.held(), bytes);
