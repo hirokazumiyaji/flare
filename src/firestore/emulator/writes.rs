@@ -15,21 +15,23 @@ use crate::domain::writes::{Change, Transform};
 use crate::firestore::WriteOp;
 use crate::value::{Timestamp, Value};
 
-/// The error of a commit that the server refused. The server does not say which
-/// document an update did not find, so the message has all that had to exist.
+/// The server may omit the path that failed a precondition.
 pub(super) fn commit_error(error: Box<dyn Error>, writes: &[WriteOp]) -> Box<dyn Error> {
-    let updated: BTreeSet<&str> = writes
+    let (required, message) = match error.downcast_ref::<Status>().map(Status::code) {
+        Some(Code::NotFound | Code::FailedPrecondition) => (true, "document not found"),
+        Some(Code::AlreadyExists) => (false, "document already exists"),
+        _ => return error,
+    };
+    let paths: BTreeSet<_> = writes
         .iter()
-        .filter(|write| matches!(write.change, Change::Merge { must_exist, .. } if must_exist))
+        .filter(|write| write.required_existence() == Some(required))
         .map(|write| write.path.as_str())
         .collect();
-    match error.downcast_ref::<Status>().map(Status::code) {
-        Some(Code::NotFound | Code::FailedPrecondition) if !updated.is_empty() => {
-            let updated = Vec::from_iter(updated).join(", ");
-            format!("document not found: {updated}").into()
-        }
-        _ => error,
+    if paths.is_empty() {
+        return error;
     }
+    let paths = Vec::from_iter(paths).join(", ");
+    format!("{message}: {paths}").into()
 }
 
 /// `update` / merge `set` の dotted field path の中間フィールドが Map でない
@@ -47,9 +49,18 @@ pub(super) fn check_intermediate_fields<'a, F>(
 where
     F: FnMut(&DocumentPath) -> Result<Option<BTreeMap<String, Value>>, Box<dyn Error>>,
 {
+    // The emulator can reject conflicting writes as invalid arguments before checking their order.
+    let mut exists_after = BTreeMap::new();
     let documents: BTreeSet<_> = writes
         .iter()
-        .filter(|write| uses_field_paths(write))
+        .filter(|write| {
+            let previous =
+                exists_after.insert(&write.path, !matches!(write.change, Change::Delete));
+            uses_field_paths(write)
+                || previous
+                    .zip(write.required_existence())
+                    .is_some_and(|(exists, required)| exists != required)
+        })
         .map(|write| &write.path)
         .collect();
     if documents.is_empty() {
@@ -61,7 +72,11 @@ where
     let mut project = |write: &'a WriteOp| -> Result<(), Box<dyn Error>> {
         let current = match projected.remove(&write.path) {
             Some(state) => state,
-            None if matches!(write.change, Change::Merge { .. }) => read(&write.path)?,
+            None if matches!(write.change, Change::Merge { .. })
+                || write.required_existence().is_some() =>
+            {
+                read(&write.path)?
+            }
             None => None,
         };
         // The server sets the time. Here it only has to be a Timestamp.
@@ -89,31 +104,30 @@ where
 fn uses_field_paths(write: &WriteOp) -> bool {
     match &write.change {
         Change::Merge { values, .. } => values.paths().any(|path| path.names().len() > 1),
-        Change::Replace(_) | Change::Delete => false,
+        Change::Replace { .. } | Change::Delete => false,
     }
 }
 
 pub(super) fn build_write(codec: &Codec, write: &WriteOp) -> Result<Write, Box<dyn Error>> {
     let name = codec.document_name(&write.path);
-    let (values, update_mask, current_document) = match &write.change {
+    let (values, update_mask) = match &write.change {
         Change::Delete => {
             return Ok(Write {
                 operation: Some(write::Operation::Delete(name)),
                 ..Write::default()
             })
         }
-        Change::Replace(values) => (values, None, None),
-        Change::Merge { values, must_exist } => {
+        Change::Replace { values, .. } => (values, None),
+        Change::Merge { values, .. } => {
             // The server deletes a field that only the mask has.
             let written = values.plain.keys().chain(&values.deletes);
             let field_paths = written.map(ToString::to_string).collect();
-            let exists = Precondition {
-                condition_type: Some(precondition::ConditionType::Exists(true)),
-            };
-            let current_document = must_exist.then_some(exists);
-            (values, Some(DocumentMask { field_paths }), current_document)
+            (values, Some(DocumentMask { field_paths }))
         }
     };
+    let current_document = write.required_existence().map(|exists| Precondition {
+        condition_type: Some(precondition::ConditionType::Exists(exists)),
+    });
     let mut fields = BTreeMap::new();
     for (path, value) in &values.plain {
         path.write(&mut fields, Some(value.clone()))?;
@@ -334,6 +348,21 @@ mod tests {
     }
 
     #[test]
+    fn create_is_an_atomic_replacement_with_an_absence_precondition() {
+        let path = "users/a".parse().unwrap();
+        let data = fields([("a.b", Value::Increment(3)), ("name", Value::from("Ada"))]);
+        let mut replacement = encode(WriteOp::set(path, data.clone()).unwrap());
+        let created = WriteOp::create("users/a".parse().unwrap(), data).unwrap();
+        replacement.current_document = Some(Precondition {
+            condition_type: Some(precondition::ConditionType::Exists(false)),
+        });
+        assert_eq!(encode(created.clone()), replacement);
+        assert_eq!(check(vec![created.clone()], None), (Ok(()), 0));
+        let error = commit_error(Status::already_exists("of the server").into(), &[created]);
+        assert_eq!(error.to_string(), "document already exists: users/a");
+    }
+
+    #[test]
     fn a_missing_document_is_one_that_an_update_is_for() {
         let one = || [("x", Value::Int(1))];
         let update = |path| update_at(path, one());
@@ -401,7 +430,19 @@ mod tests {
         let not_found = || Err("document not found: users/b".to_string());
         let no_map = || Err("cannot update field path: field \"y\" is not a map".to_string());
         let path = || "users/b".parse().unwrap();
+        let create = || WriteOp::create(path(), Fields::new()).unwrap();
+        let exists = || Err("document already exists: users/b".to_string());
         for (writes, expected) in [
+            (vec![create(), create(), nested()], (exists(), 1)),
+            (
+                vec![
+                    WriteOp::set(path(), Fields::new()).unwrap(),
+                    create(),
+                    nested(),
+                ],
+                (exists(), 0),
+            ),
+            (vec![nested(), create(), create()], (no_map(), 1)),
             (vec![missing(), nested()], (not_found(), 2)),
             (vec![nested(), missing()], (no_map(), 1)),
             (
@@ -414,7 +455,12 @@ mod tests {
             ),
             (
                 vec![WriteOp::delete(path()), missing(), nested()],
-                (not_found(), 1),
+                (not_found(), 0),
+            ),
+            (vec![WriteOp::delete(path()), missing()], (not_found(), 0)),
+            (
+                vec![WriteOp::delete(path()), create(), missing()],
+                (Ok(()), 0),
             ),
         ] {
             assert_eq!(check(writes, None), expected);

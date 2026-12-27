@@ -77,6 +77,18 @@ pub fn builtin_set(
     Ok(ExecFlow::Value(Value::Nil))
 }
 
+pub fn builtin_create(
+    rt: &mut Evaluator<'_>,
+    args: Vec<Value>,
+    _block: Option<&Block>,
+) -> Result<ExecFlow, Box<dyn Error>> {
+    let mut args = args.into_iter();
+    let path = expect_doc_path(args.next().as_ref())?;
+    let data = expect_map(args.next())?;
+    rt.dispatch_write(WriteOp::create(path, data)?)?;
+    Ok(ExecFlow::Value(Value::Nil))
+}
+
 pub fn builtin_update(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
