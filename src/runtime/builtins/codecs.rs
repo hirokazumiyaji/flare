@@ -287,11 +287,11 @@ struct CsvFields<'a> {
 }
 
 impl<'a> CsvFields<'a> {
-    fn new(text: &'a str) -> Self {
+    fn new(text: &'a str, delimiter: u8) -> Self {
         Self {
             text,
             position: 0,
-            reader: csv_core::Reader::new(),
+            reader: csv_core::ReaderBuilder::new().delimiter(delimiter).build(),
             field: vec![0; 4096],
         }
     }
@@ -356,8 +356,13 @@ fn read_csv_header(
 
 /// Parse a CSV text into an array of maps (with `headers`) or arrays, charging
 /// every field before it is stored.
-fn parse_csv(text: &str, headers: bool, limits: CostLimits) -> Result<Value, Box<dyn Error>> {
-    let mut fields = CsvFields::new(text);
+fn parse_csv(
+    text: &str,
+    headers: bool,
+    delimiter: u8,
+    limits: CostLimits,
+) -> Result<Value, Box<dyn Error>> {
+    let mut fields = CsvFields::new(text, delimiter);
     let mut budget = TreeBudget::container(limits);
     let (names, mut width) = if headers {
         // A row with more fields than this is over the limit in any case.
@@ -400,15 +405,29 @@ fn parse_csv(text: &str, headers: bool, limits: CostLimits) -> Result<Value, Box
     Ok(Value::from(rows))
 }
 
+fn csv_arguments(args: &[Value]) -> Result<(&[Value], u8), Box<dyn Error>> {
+    let (delimiter, positional) = args.split_last().unwrap();
+    let invalid =
+        "invalid CSV delimiter: expected a single ASCII character other than CR, LF, NUL or quote";
+    let Value::Str(text) = delimiter else {
+        return Err(invalid.into());
+    };
+    match text.as_bytes() {
+        [byte] if !matches!(byte, b'\r' | b'\n' | b'"' | 0) => Ok((positional, *byte)),
+        _ => Err(invalid.into()),
+    }
+}
+
 pub fn builtin_csv_parse(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
+    let (args, delimiter) = csv_arguments(&args)?;
     let text = expect_string(args.first())?;
     let headers = args.get(1).is_some_and(Value::truthy);
 
-    let rows = parse_csv(text, headers, rt.limits.value_cost())?;
+    let rows = parse_csv(text, headers, delimiter, rt.limits.value_cost())?;
     Ok(ExecFlow::Value(rows))
 }
 
@@ -438,11 +457,14 @@ pub fn builtin_csv_generate(
     args: Vec<Value>,
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
+    let (args, delimiter) = csv_arguments(&args)?;
     let Value::Array(rows) = &args[0] else {
         return Err("CSV.generate expects an array".into());
     };
     generated(rt, |out| {
-        let mut writer = csv::Writer::from_writer(out);
+        let mut writer = csv::WriterBuilder::new()
+            .delimiter(delimiter)
+            .from_writer(out);
         let headers = args.get(1);
         match (rows.first(), headers) {
             (Some(Value::Map(_)), _) | (_, Some(_)) => write_csv_maps(&mut writer, rows, headers)?,
@@ -586,7 +608,7 @@ mod tests {
             nodes,
             bytes,
         };
-        parse_csv(text, headers, limits).map_err(|error| error.to_string())
+        parse_csv(text, headers, b',', limits).map_err(|error| error.to_string())
     }
 
     #[test]

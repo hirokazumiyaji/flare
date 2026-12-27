@@ -15,8 +15,9 @@ pub struct Arity {
 #[derive(Clone, Copy)]
 pub struct CallContract {
     pub positional: Arity,
-    /// The name of the last argument, if a call may pass it by its name.
+    /// The name of the last positional argument, if it can also be named.
     pub keyword: Option<&'static str>,
+    pub keyword_only: Option<(&'static str, &'static str)>,
     /// The parameters of the block, if the call needs one.
     pub block: Option<Arity>,
 }
@@ -26,6 +27,7 @@ impl CallContract {
         Self {
             positional: Arity { min, max },
             keyword: None,
+            keyword_only: None,
             block: None,
         }
     }
@@ -42,6 +44,11 @@ impl CallContract {
     pub const fn with_optional(mut self, name: &'static str) -> Self {
         self.positional.max += 1;
         self.keyword = Some(name);
+        self
+    }
+
+    pub const fn with_keyword_only(mut self, name: &'static str, default: &'static str) -> Self {
+        self.keyword_only = Some((name, default));
         self
     }
 
@@ -164,6 +171,9 @@ pub fn validate_call_contract(
     let Arity { min, max } = contract.positional;
     let actual = positional_arg_count(args);
     let mut keywords = keyword_names(args);
+    if let Some((name, _)) = contract.keyword_only {
+        keywords.remove(name);
+    }
     if let Some(keyword) = contract.keyword {
         // Before the count, so that a value passed in both ways is always called that.
         if keywords.remove(keyword) && actual >= max {
