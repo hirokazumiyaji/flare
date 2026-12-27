@@ -172,16 +172,19 @@ impl QueryRef {
     #[inline]
     pub(crate) fn covers(&self, path: &DocumentPath) -> bool {
         match &self.source {
-            QuerySource::Collection(source) => path
-                .strip_prefix(source.as_str())
-                .and_then(|suffix| suffix.strip_prefix('/'))
-                .is_some_and(|name| !name.contains('/')),
+            QuerySource::Collection(source) => {
+                let Some((parent, [b'/', name @ ..])) =
+                    path.as_bytes().split_at_checked(source.len())
+                else {
+                    return false;
+                };
+                parent == source.as_bytes() && !name.contains(&b'/')
+            }
             QuerySource::CollectionGroup(id) => {
                 let (collection, _) = path.rsplit_once('/').expect("a document has a collection");
                 collection
-                    .rsplit_once('/')
-                    .map_or(collection, |(_, name)| name)
-                    == id.as_str()
+                    .strip_suffix(id.as_str())
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
             }
         }
     }
@@ -387,6 +390,33 @@ mod tests {
     fn reference(path: &str) -> Value {
         let path = path.parse().unwrap();
         Value::DocRef(DocRef { path })
+    }
+
+    #[test]
+    fn scope_matches_complete_collection_segments() {
+        for (name, path, direct, group) in [
+            ("日", "日/x", true, true),
+            ("日", "teams/t/日/x", false, true),
+            ("日", "毎日/x", false, false),
+            ("日", "日記/x", false, false),
+            ("日", "日/x/items/y", false, false),
+            ("a", "日/x", false, false),
+            ("a", "a/x/a/y", false, true),
+            ("abc", "a/x", false, false),
+            ("users", "teams/t/myusers/x", false, false),
+        ] {
+            let path = path.parse().unwrap();
+            let mut query = QueryRef {
+                source: QuerySource::Collection(name.parse().unwrap()),
+                filters: vec![],
+                order_by: vec![],
+                offset: None,
+                limit: None,
+            };
+            assert_eq!(query.covers(&path), direct, "{name}, {path}");
+            query.source = QuerySource::CollectionGroup(name.parse().unwrap());
+            assert_eq!(query.covers(&path), group, "{name}, {path}");
+        }
     }
 
     #[test]

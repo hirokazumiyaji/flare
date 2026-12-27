@@ -37,19 +37,38 @@ fn main() {
                 .collect(),
         )
         .unwrap();
-        for (label, field, value, found) in [
-            ("named-hit", "__name__", Value::from("items/3"), true),
+        for (label, field, op, value, found) in [
+            (
+                "named-hit",
+                "__name__",
+                QueryOp::Eq,
+                Value::from("items/3"),
+                true,
+            ),
             (
                 "named-miss",
                 "__name__",
+                QueryOp::Eq,
                 Value::from("items/missing"),
                 false,
             ),
-            ("scan", "n", Value::Int(3), true),
+            (
+                "named-list",
+                "__name__",
+                QueryOp::In,
+                Value::from(vec![
+                    Value::from("items/3"),
+                    Value::from("items/missing"),
+                    Value::from("unrelated/1"),
+                    Value::from("items/3"),
+                ]),
+                true,
+            ),
+            ("scan", "n", QueryOp::Eq, Value::Int(3), true),
         ] {
             let query = QueryRef {
                 source: QuerySource::Collection("items".parse().unwrap()),
-                filters: vec![QueryFilter::new(field.parse().unwrap(), QueryOp::Eq, value).unwrap()],
+                filters: vec![QueryFilter::new(field.parse().unwrap(), op, value).unwrap()],
                 order_by: vec![],
                 offset: None,
                 limit: Some(1),
