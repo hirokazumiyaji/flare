@@ -70,6 +70,8 @@ fl --check -e 'x = 1' -e 'puts(x)'
 echo 'puts("hello")' | fl --check -
 ```
 
+Use `fl --stats script.fl` to see execution counters and elapsed microseconds on stderr, including when a script exceeds a budget. Pair it with `--quiet` to keep only the script's own output on stdout.
+
 Enable the Firestore emulator backend explicitly with the `emulator` feature. `FIRESTORE_EMULATOR_HOST` is required; the default project ID is `flare-test`. The in-memory backend obtains the request time for `server_timestamp()` at most once per commit. Rust callers can inject a deterministic clock with `InMemoryFirestore::with_clock(...)`:
 
 ```bash
