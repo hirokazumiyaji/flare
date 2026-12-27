@@ -6,10 +6,81 @@ use std::error::Error;
 use super::accounting::{cost_of, CostLimits, ValueCost};
 use crate::value::Value;
 
+#[derive(Debug)]
+enum Scope {
+    Inline([Option<(String, Value)>; 2]),
+    Hashed(HashMap<String, Value>),
+}
+
+impl Scope {
+    fn get(&self, name: &str) -> Option<&Value> {
+        match self {
+            Self::Inline(slots) => slots
+                .iter()
+                .flatten()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value),
+            Self::Hashed(values) => values.get(name),
+        }
+    }
+
+    fn bind(
+        &mut self,
+        name: &str,
+        value: Value,
+        live: ValueCost,
+        limits: CostLimits,
+    ) -> Result<ValueCost, Box<dyn Error>> {
+        match self {
+            Self::Inline(slots) => {
+                if let Some((_, bound)) = slots.iter_mut().flatten().find(|(key, _)| key == name) {
+                    let live = limits.resize(live, cost_of(bound), cost_of(&value))?;
+                    *bound = value;
+                    return Ok(live);
+                }
+                let live = limits.resize(live, ValueCost::default(), cost_of(&value))?;
+                if let Some(slot) = slots.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = Some((name.to_string(), value));
+                } else {
+                    let mut values = HashMap::with_capacity(3);
+                    for (name, value) in slots.iter_mut().filter_map(Option::take) {
+                        values.insert(name, value);
+                    }
+                    values.insert(name.to_string(), value);
+                    *self = Self::Hashed(values);
+                }
+                Ok(live)
+            }
+            Self::Hashed(values) => {
+                let slot = values.entry(name.to_string());
+                let previous = match &slot {
+                    Entry::Occupied(bound) => cost_of(bound.get()),
+                    Entry::Vacant(_) => ValueCost::default(),
+                };
+                let live = limits.resize(live, previous, cost_of(&value))?;
+                slot.insert_entry(value);
+                Ok(live)
+            }
+        }
+    }
+
+    fn release(&self, live: &mut ValueCost) {
+        let mut release = |value: &Value| {
+            let cost = cost_of(value);
+            live.nodes -= cost.nodes;
+            live.bytes -= cost.bytes;
+        };
+        match self {
+            Self::Inline(slots) => slots.iter().flatten().for_each(|(_, value)| release(value)),
+            Self::Hashed(values) => values.values().for_each(release),
+        }
+    }
+}
+
 /// A stack of scopes, outermost (global) first.
 #[derive(Debug)]
 pub(crate) struct Bindings {
-    scopes: Vec<HashMap<String, Value>>,
+    scopes: Vec<Scope>,
     /// First scope of the running function. It sees its own scopes and the
     /// global one, but none of its callers'.
     function_base: usize,
@@ -27,7 +98,7 @@ pub(crate) struct ScopeMark {
 impl Bindings {
     pub(crate) fn new() -> Self {
         Self {
-            scopes: vec![HashMap::new()],
+            scopes: vec![Scope::Hashed(HashMap::new())],
             function_base: 0,
             live: ValueCost::default(),
         }
@@ -39,7 +110,7 @@ impl Bindings {
             depth: self.scopes.len(),
             function_base: self.function_base,
         };
-        self.scopes.push(HashMap::new());
+        self.scopes.push(Scope::Inline([None, None]));
         mark
     }
 
@@ -52,17 +123,15 @@ impl Bindings {
 
     /// Drop every scope opened since `mark` and release what they held.
     pub(crate) fn leave(&mut self, mark: ScopeMark) {
-        for value in self.scopes[mark.depth..].iter().flat_map(HashMap::values) {
-            let cost = cost_of(value);
-            self.live.nodes -= cost.nodes;
-            self.live.bytes -= cost.bytes;
+        for scope in &self.scopes[mark.depth..] {
+            scope.release(&mut self.live);
         }
         self.scopes.truncate(mark.depth);
         self.function_base = mark.function_base;
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&Value> {
-        let mut own = self.scopes[self.function_base..].iter().rev();
+        let mut own = self.scopes[self.function_base.max(1)..].iter().rev();
         own.find_map(|scope| scope.get(name))
             .or_else(|| self.scopes[0].get(name))
     }
@@ -76,20 +145,14 @@ impl Bindings {
         limits: CostLimits,
     ) -> Result<(), Box<dyn Error>> {
         let scope = self.scopes.last_mut().expect("the global scope never ends");
-        let slot = scope.entry(name.to_string());
-        let previous = match &slot {
-            Entry::Occupied(bound) => cost_of(bound.get()),
-            Entry::Vacant(_) => ValueCost::default(),
-        };
-        self.live = limits.resize(self.live, previous, cost_of(&value))?;
-        slot.insert_entry(value);
+        self.live = scope.bind(name, value, self.live, limits)?;
         Ok(())
     }
 
     pub(crate) fn in_innermost(&self, name: &str) -> bool {
         self.scopes
             .last()
-            .is_some_and(|scope| scope.contains_key(name))
+            .is_some_and(|scope| scope.get(name).is_some())
     }
 
     pub(crate) fn only_global(&self) -> bool {
@@ -97,7 +160,10 @@ impl Bindings {
     }
 
     pub(crate) fn global_names(&self) -> impl Iterator<Item = &String> {
-        self.scopes[0].keys()
+        match &self.scopes[0] {
+            Scope::Hashed(values) => values.keys(),
+            Scope::Inline(_) => unreachable!("the global scope is always hashed"),
+        }
     }
 }
 
@@ -131,7 +197,7 @@ mod tests {
             1 => Just(Step::EnterBlock),
             1 => Just(Step::EnterFunction),
             1 => (1..4usize).prop_map(Step::Leave),
-            4 => ("[a-c]", value).prop_map(|(name, value)| Step::Bind(name, value)),
+            4 => ("[a-d]", value).prop_map(|(name, value)| Step::Bind(name, value)),
         ]
     }
 
@@ -204,7 +270,11 @@ mod tests {
                     }
                 }
                 prop_assert_eq!(bindings.live, total(&model));
-                for name in ["a", "b", "c"] {
+                prop_assert_eq!(bindings.only_global(), model.len() == 1);
+                let mut globals = bindings.global_names().cloned().collect::<Vec<_>>();
+                globals.sort();
+                prop_assert_eq!(globals, model[0].1.keys().cloned().collect::<Vec<_>>());
+                for name in ["a", "b", "c", "d"] {
                     prop_assert_eq!(bindings.get(name), lookup(&model, name));
                     prop_assert_eq!(
                         bindings.in_innermost(name),
@@ -212,6 +282,63 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn local_scopes_promote_and_release_every_binding() {
+        let limits = CostLimits {
+            name: "live binding",
+            nodes: None,
+            bytes: None,
+        };
+        let mut bindings = Bindings::new();
+        bindings.bind("a", Value::from("global"), limits).unwrap();
+        let global_cost = bindings.live;
+        let mark = bindings.enter_block();
+        for (i, name) in ["a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
+            bindings.bind(name, Value::Int(i as i64), limits).unwrap();
+            assert_eq!(bindings.live.nodes, global_cost.nodes + i + 1);
+        }
+        for (i, name) in ["a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
+            assert_eq!(bindings.get(name), Some(&Value::Int(i as i64)));
+        }
+        let inner = bindings.enter_function();
+        bindings.bind("b", Value::from("function"), limits).unwrap();
+        assert_eq!(bindings.get("a"), Some(&Value::from("global")));
+        assert_eq!(bindings.get("b"), Some(&Value::from("function")));
+        assert_eq!(bindings.get("c"), None);
+        bindings.leave(inner);
+        assert_eq!(bindings.get("b"), Some(&Value::Int(1)));
+        bindings.leave(mark);
+        assert_eq!(bindings.live, global_cost);
+        assert_eq!(bindings.get("a"), Some(&Value::from("global")));
+        assert_eq!(bindings.get("b"), None);
+    }
+
+    #[test]
+    fn replacements_and_refusals_preserve_inline_and_hashed_scopes() {
+        for count in 1..=3 {
+            let limits = CostLimits {
+                name: "live binding",
+                nodes: Some(count),
+                bytes: Some(count * 2),
+            };
+            let mut bindings = Bindings::new();
+            let mark = bindings.enter_block();
+            for name in ["a", "b", "c"].into_iter().take(count) {
+                bindings.bind(name, Value::from("xx"), limits).unwrap();
+            }
+            bindings.bind("a", Value::from("yy"), limits).unwrap();
+            let live = bindings.live;
+            for (name, value) in [("a", Value::from("zzz")), ("d", Value::Int(0))] {
+                assert!(bindings.bind(name, value, limits).is_err());
+                assert_eq!(bindings.live, live);
+                assert_eq!(bindings.get("a"), Some(&Value::from("yy")));
+                assert_eq!(bindings.get("d"), None);
+            }
+            bindings.leave(mark);
+            assert_eq!(bindings.live, ValueCost::default());
         }
     }
 }
