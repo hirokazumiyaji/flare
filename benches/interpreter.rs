@@ -175,6 +175,21 @@ fn fib(n) {
     black_box(rt.run(reads).unwrap());
     let large_reads_elapsed = start.elapsed();
 
+    rt.run(r#"wide = range(0, 512).map { |i| [i.to_s(), i] }.to_h()"#)
+        .unwrap();
+    for (operation, size) in [
+        (r#"wide.delete("missing")"#, 512),
+        (r#"wide.except("x", "y")"#, 512),
+        ("{}.merge(wide)", 512),
+        (r#"wide.delete("2").delete("3").delete("4")"#, 509),
+    ] {
+        let script = format!("range(0, 1200).sum {{ |i| {operation}.size() }}");
+        let start = Instant::now();
+        let value = black_box(rt.run(&script).unwrap());
+        assert_eq!(value, flare::value::Value::Int(size * 1200));
+        println!("  {operation} x1200: {:?}", start.elapsed());
+    }
+
     // 7. ASCII string scan, quadratic before issue #569.
     rt.run(r#"text = range(0, 10000).map { |i| "0123456789" }.join()"#)
         .unwrap();

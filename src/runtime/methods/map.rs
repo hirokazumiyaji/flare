@@ -5,7 +5,7 @@ use crate::ast::Block;
 use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::runtime::contract::CallContract;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::value::Value;
+use crate::value::{Shared, Value};
 
 use super::MethodTable;
 
@@ -33,7 +33,7 @@ pub const MAP_METHODS: &MethodTable = &[
 
 pub fn eval_map_method(
     rt: &mut Evaluator<'_>,
-    map: &BTreeMap<String, Value>,
+    mut map: Shared<BTreeMap<String, Value>>,
     name: &str,
     args: Vec<Value>,
     block: Option<&Block>,
@@ -43,7 +43,7 @@ pub fn eval_map_method(
             let block = block.expect("validated required block");
             let mut results = (name == "map").then(Vec::new);
             let mut budget = TreeBudget::container(rt.limits.value_cost());
-            for (key, value) in map {
+            for (key, value) in &map {
                 rt.consume_loop_iteration()?;
                 match rt.call_block(block, [Value::from(key.as_str()), value.clone()])? {
                     ExecFlow::Value(value) => {
@@ -61,7 +61,7 @@ pub fn eval_map_method(
             let block = block.expect("validated required block");
             let mut out = BTreeMap::new();
             let mut budget = TreeBudget::container(rt.limits.value_cost());
-            for (key, value) in map {
+            for (key, value) in &map {
                 rt.consume_loop_iteration()?;
                 match rt.call_block(block, [value.clone()])? {
                     ExecFlow::Value(value) => {
@@ -132,41 +132,54 @@ pub fn eval_map_method(
             Ok(ExecFlow::Value(Value::from(out)))
         }
         "except" => {
-            let mut keys = Vec::with_capacity(args.len());
+            let mut keys = Vec::new();
             for key in &args {
                 rt.poll_wall_clock()?;
                 let Value::Str(key) = key else {
                     return Err("except key must be a string".into());
                 };
-                keys.push(key.as_str());
-            }
-            keys.sort_unstable();
-            let mut out = BTreeMap::new();
-            for (key, value) in map {
-                rt.poll_wall_clock()?;
-                if keys.binary_search(&key.as_str()).is_err() {
-                    out.insert(key.clone(), value.clone());
+                if map.contains_key(key.as_str()) {
+                    keys.push(key.as_str());
                 }
             }
-            Ok(ExecFlow::Value(Value::from(out)))
+            if keys.is_empty() {
+                return Ok(ExecFlow::Value(Value::Map(map)));
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            let mut kept = Vec::with_capacity(map.len() - keys.len());
+            let mut removed = keys.into_iter().peekable();
+            for (key, value) in &map {
+                rt.poll_wall_clock()?;
+                if removed.next_if_eq(&key.as_str()).is_none() {
+                    kept.push((key.clone(), value.clone()));
+                }
+            }
+            Ok(ExecFlow::Value(Value::Map(kept.into_iter().collect())))
         }
         "delete" => {
             let key = match args.first() {
                 Some(Value::Str(k)) => k,
                 _ => return Err("delete key must be a string".into()),
             };
-            let mut new_map = map.clone();
-            new_map.remove(key.as_str());
-            Ok(ExecFlow::Value(Value::from(new_map)))
+            if map.contains_key(key.as_str()) {
+                map.make_mut().remove(key.as_str());
+            }
+            Ok(ExecFlow::Value(Value::Map(map)))
         }
         "merge" => {
             let other = match args.first() {
                 Some(Value::Map(m)) => m,
                 _ => return Err("merge argument must be a map".into()),
             };
-            let mut new_map = map.clone();
-            new_map.extend(other.iter().map(|(k, v)| (k.clone(), v.clone())));
-            Ok(ExecFlow::Value(Value::from(new_map)))
+            if map.is_empty() {
+                return Ok(ExecFlow::Value(Value::Map(other.clone())));
+            }
+            if !other.is_empty() {
+                map.make_mut()
+                    .extend(other.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            Ok(ExecFlow::Value(Value::Map(map)))
         }
         _ => unreachable!("no contract for {name}"),
     }
