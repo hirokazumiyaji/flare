@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use crate::ast::Block;
+use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::runtime::contract::CallContract;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::Value;
@@ -9,6 +10,8 @@ use crate::value::Value;
 use super::MethodTable;
 
 pub const MAP_METHODS: &MethodTable = &[
+    ("each", CallContract::exact(0).with_block(2, 2)),
+    ("transform_values", CallContract::exact(0).with_block(1, 1)),
     ("dig", CallContract::range(1, usize::MAX)),
     ("fetch", CallContract::range(1, 2).with_optional_block(0, 1)),
     ("keys", CallContract::exact(0)),
@@ -33,6 +36,37 @@ pub fn eval_map_method(
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
+        "each" => {
+            let block = block.expect("validated required block");
+            for (key, value) in map {
+                rt.consume_loop_iteration()?;
+                match rt.call_block(block, [Value::from(key.as_str()), value.clone()])? {
+                    ExecFlow::Value(_) => {}
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            Ok(ExecFlow::Value(Value::Nil))
+        }
+        "transform_values" => {
+            let block = block.expect("validated required block");
+            let mut out = BTreeMap::new();
+            let mut budget = TreeBudget::container(rt.limits.value_cost());
+            for (key, value) in map {
+                rt.consume_loop_iteration()?;
+                match rt.call_block(block, [value.clone()])? {
+                    ExecFlow::Value(value) => {
+                        budget.charge(ValueCost {
+                            nodes: 0,
+                            bytes: key.len(),
+                        })?;
+                        budget.charge_value(&value)?;
+                        out.insert(key.clone(), value);
+                    }
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            Ok(ExecFlow::Value(Value::from(out)))
+        }
         "fetch" => {
             let key = match args.first() {
                 Some(Value::Str(key)) => key,

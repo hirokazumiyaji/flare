@@ -374,6 +374,8 @@ On Array, Str, Bytes, and Map, `.size()` and `.length()` are aliases for `.len()
 | `array.any?` / `array.any? { \|item\| expr }` | Returns Bool indicating whether any element (or result of an optional one-parameter block) is truthy; false for an empty Array. For example, `rows.any? { \|row\| row.paid }` |
 | `array.all?` / `array.all? { \|item\| expr }` | Returns Bool indicating whether all elements (or results of an optional one-parameter block) are truthy; true for an empty Array |
 | `array.none?` / `array.none? { \|item\| expr }` | Returns Bool indicating whether no element (or result of an optional one-parameter block) is truthy; true for an empty Array. For example, `[false, nil].none?` returns true |
+| `map.each { \|key, value\| ... }` | Visits each entry in sorted key order; returns nil |
+| `map.transform_values { \|value\| expr }` | Returns a new Map with the same keys and transformed values, including `nil` and `false` |
 | `map.keys()` | Returns an Array of all keys in the Map |
 | `map.values()` | Returns an Array of all values in the Map |
 | `map.has_key(key)` | Returns Bool indicating whether the Map contains the string key |
@@ -419,7 +421,7 @@ On Array, Str, Bytes, and Map, `.size()` and `.length()` are aliases for `.len()
 - `str.split` accepts only an optional positional Str separator; `str.chars` and `str.strip` accept no arguments. These string methods accept no keywords or blocks. Split results and `chars` check the array node plus one node per piece against `max_value_nodes` before allocating the result.
 - `array.sum` accepts an optional block with exactly one parameter, checked even for empty arrays. It evaluates the initial argument before the block and visits items once in source order without an intermediate Array. A block `return` exits the enclosing function and stops summation.
 - Assigning to an outer-scope name inside a block errors, consistent with variable immutability.
-- A `return` inside a block exits the block and becomes the return value of the **enclosing function**. Iteration in `each` / `map` / `reduce` / `times` / `find` / `filter` / `filter_map` / `group_by` / `sort_by` / `any` / `all` / `any?` / `all?` / `none?` stops there, so later items are not processed. This propagation applies only when returning from a block to an outer function. A `Return` within the function itself (the body or a block in that body) is consumed as that function’s result. A nested block’s `return` belongs to the innermost **function**.
+- A `return` inside a block exits the block and becomes the return value of the **enclosing function**. Iteration in `each` / `map` / `reduce` / `times` / `find` / `filter` / `filter_map` / `group_by` / `transform_values` / `sort_by` / `any` / `all` / `any?` / `all?` / `none?` stops there, so later items are not processed. This propagation applies only when returning from a block to an outer function. A `Return` within the function itself (the body or a block in that body) is consumed as that function’s result. A nested block’s `return` belongs to the innermost **function**.
 - There is no `for` statement. For bounded loops and iteration without reassignment, use `range(...)`, `n.times { ... }`, `each`, `each_with_index`, `map`, `map_with_index`, `reduce`, and `select`. `while` remains for special cases such as waiting on external side effects.
 
 ```ruby
@@ -435,6 +437,16 @@ rows = col("sales").where("paid", "==", true).order_by("sold_at").get()
 by_team = rows.group_by { |row| row.team }
 by_team.keys()   # Team names in sorted order
 by_team["west"].map { |row| row.amount }   # Sales amounts in sold_at order
+```
+
+`map.each` requires exactly two block parameters and `map.transform_values` requires exactly one. Neither accepts positional or keyword arguments. Both require a block and validate its parameters even for an empty Map. They visit entries in sorted key order without an intermediate entries Array. Each visited entry consumes one loop iteration. A block error or `return` stops iteration immediately. `transform_values` leaves the source unchanged and charges output keys and values incrementally against the value node and byte budgets (§13); value depth limits also apply. Bare fields such as `m.each` and `m.transform_values` still read Map keys.
+
+```ruby
+rows = col("sales").where("paid", "==", true).get()
+totals = rows.group_by { |row| row.team }.transform_values { |group|
+    group.sum { |row| row.amount }
+}
+totals.each { |team, total| puts("#{team}: #{total}") }
 ```
 
 ### Predicates
