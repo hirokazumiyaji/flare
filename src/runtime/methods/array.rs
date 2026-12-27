@@ -36,6 +36,7 @@ fn sort_in_time<T>(
 pub const ARRAY_METHODS: &MethodTable = &[
     ("each", CallContract::exact(0).with_block(1, 1)),
     ("map", CallContract::exact(0).with_block(1, 1)),
+    ("filter_map", CallContract::exact(0).with_block(1, 1)),
     ("group_by", CallContract::exact(0).with_block(1, 1)),
     ("filter", CallContract::exact(0).with_block(1, 1)),
     ("select", CallContract::exact(0).with_block(1, 1)),
@@ -80,12 +81,13 @@ pub fn eval_array_block_method(
             }
             Ok(ExecFlow::Value(Value::Nil))
         }
-        "map" | "map_with_index" => {
+        "map" | "map_with_index" | "filter_map" => {
             let mut out = vec![];
             let mut budget = TreeBudget::container(rt.limits.value_cost());
             for (item, index) in items.iter().zip(0..) {
                 rt.consume_loop_iteration()?;
                 match rt.call_block(block, [item.clone(), Value::Int(index)])? {
+                    ExecFlow::Value(v) if name == "filter_map" && !v.truthy() => continue,
                     ExecFlow::Value(v) => {
                         budget.charge_value(&v)?;
                         out.push(v);
