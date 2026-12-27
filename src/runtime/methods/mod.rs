@@ -102,23 +102,26 @@ pub fn method_contract(
     receiver: &Value,
     name: &str,
 ) -> Result<&'static CallContract, RuntimeError> {
-    let tables: &[&MethodTable] = match receiver {
-        Value::CollectionRef(_) => &[COLLECTION_METHODS, query::QUERY_METHODS],
-        Value::CollectionGroupRef(_) | Value::QueryRef(_) => &[query::QUERY_METHODS],
-        Value::Array(_) => &[array::ARRAY_METHODS],
-        Value::Str(_) => &[string::STR_METHODS],
-        Value::Timestamp(_) => &[misc::TIMESTAMP_METHODS],
-        Value::Bytes(_) => &[misc::BYTES_METHODS],
-        Value::Map(_) => &[map::MAP_METHODS],
-        Value::Int(_) => &[int::INT_METHODS],
-        _ => &[],
+    let lookup = |table: &'static MethodTable| {
+        table
+            .iter()
+            .find_map(|(method, contract)| (*method == name).then_some(contract))
     };
-    tables
-        .iter()
-        .chain([&UNIVERSAL_METHODS])
-        .flat_map(|table| table.iter())
-        .find_map(|(method, contract)| (*method == name).then_some(contract))
-        .ok_or_else(|| unknown_method(receiver, name))
+    match receiver {
+        Value::CollectionRef(_) => {
+            lookup(COLLECTION_METHODS).or_else(|| lookup(query::QUERY_METHODS))
+        }
+        Value::CollectionGroupRef(_) | Value::QueryRef(_) => lookup(query::QUERY_METHODS),
+        Value::Array(_) => lookup(array::ARRAY_METHODS),
+        Value::Str(_) => lookup(string::STR_METHODS),
+        Value::Timestamp(_) => lookup(misc::TIMESTAMP_METHODS),
+        Value::Bytes(_) => lookup(misc::BYTES_METHODS),
+        Value::Map(_) => lookup(map::MAP_METHODS),
+        Value::Int(_) => lookup(int::INT_METHODS),
+        _ => None,
+    }
+    .or_else(|| lookup(UNIVERSAL_METHODS))
+    .ok_or_else(|| unknown_method(receiver, name))
 }
 
 /// Every method name that some value accepts after `.`, sorted.
