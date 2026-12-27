@@ -12,6 +12,10 @@ use super::MethodTable;
 pub const TIMESTAMP_METHODS: &MethodTable = &[
     ("to_unix", CallContract::exact(0)),
     ("to_rfc3339", CallContract::exact(0)),
+    ("iso8601", CallContract::exact(0)),
+    ("year", CallContract::exact(0)),
+    ("month", CallContract::exact(0)),
+    ("day", CallContract::exact(0)),
     ("add_seconds", CallContract::exact(1)),
 ];
 
@@ -29,7 +33,12 @@ pub fn eval_timestamp_method(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
         "to_unix" => Ok(ExecFlow::Value(Value::Int(ts.seconds))),
-        "to_rfc3339" => Ok(ExecFlow::Value(Value::from(ts.to_rfc3339()?))),
+        "to_rfc3339" | "iso8601" => Ok(ExecFlow::Value(Value::from(ts.to_rfc3339()?))),
+        "year" => Ok(ExecFlow::Value(Value::Int(i64::from(ts.to_utc()?.year())))),
+        "month" => Ok(ExecFlow::Value(Value::Int(i64::from(u8::from(
+            ts.to_utc()?.month(),
+        ))))),
+        "day" => Ok(ExecFlow::Value(Value::Int(i64::from(ts.to_utc()?.day())))),
         "add_seconds" => {
             let seconds = ts
                 .seconds

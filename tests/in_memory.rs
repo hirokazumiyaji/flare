@@ -4686,6 +4686,91 @@ fn update_applies_plain_before_descendant_increment() {
 }
 
 #[test]
+fn timestamp_calendar_fields_and_iso8601_use_utc() {
+    for (input, year, month, day, text) in [
+        ("-1", 1969, 12, 31, "1969-12-31T23:59:59+00:00"),
+        ("0", 1970, 1, 1, "1970-01-01T00:00:00+00:00"),
+        (
+            r#""2000-02-29T12:34:56Z""#,
+            2000,
+            2,
+            29,
+            "2000-02-29T12:34:56+00:00",
+        ),
+        (
+            r#""2026-01-01T00:00:00+09:00""#,
+            2025,
+            12,
+            31,
+            "2025-12-31T15:00:00+00:00",
+        ),
+        (
+            r#""2024-02-28T23:30:00-01:00""#,
+            2024,
+            2,
+            29,
+            "2024-02-29T00:30:00+00:00",
+        ),
+        ("-62135596800", 1, 1, 1, "0001-01-01T00:00:00+00:00"),
+        ("253402300799", 9999, 12, 31, "9999-12-31T23:59:59+00:00"),
+    ] {
+        let script = format!(
+            "t = timestamp({input})\n[t.year, t.month(), t.day, t.iso8601(), t.to_rfc3339()]"
+        );
+        assert_eq!(
+            run_script(&script).unwrap(),
+            Value::Array(
+                vec![
+                    Value::Int(year),
+                    Value::Int(month),
+                    Value::Int(day),
+                    Value::from(text),
+                    Value::from(text),
+                ]
+                .into()
+            ),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn timestamp_calendar_methods_reject_arguments_and_blocks() {
+    for method in ["year", "month", "day", "iso8601"] {
+        for (suffix, expected) in [
+            (
+                r#"(raise("argument evaluated"))"#,
+                "too many positional arguments",
+            ),
+            ("(nope: true)", "unknown keyword"),
+            ("() {}", "does not take a block"),
+        ] {
+            let script = format!("timestamp(0).{method}{suffix}");
+            let err = run_script(&script).unwrap_err();
+            assert!(err.to_string().contains(expected), "{script}: {err}");
+        }
+    }
+}
+
+#[test]
+fn timestamp_calendar_range_after_add_seconds() {
+    for script in [
+        "timestamp(-62135596800).add_seconds(-1)",
+        "timestamp(253402300799).add_seconds(1)",
+    ] {
+        let err = run_script(script).unwrap_err();
+        assert!(err.to_string().contains("timestamp out of range"), "{err}");
+    }
+    assert_eq!(
+        run_script(
+            "[timestamp(-62135596800).add_seconds(86400).day(), timestamp(253402300799).add_seconds(-86400).day()]"
+        )
+        .unwrap(),
+        Value::Array(vec![Value::Int(2), Value::Int(30)].into())
+    );
+}
+
+#[test]
 fn timestamp_comparison_diff_and_rfc3339() {
     // 比較: Timestamp 同士は秒で比較できる。
     let out = run_script(
