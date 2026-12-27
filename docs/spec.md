@@ -197,7 +197,7 @@ bytes([1, 2]).len          # => 2
 {}.len                    # => nil (Map field; use {}.len() for size)
 ```
 
-`"hi".split` fails at the receiver's position with `string method split is missing positional arguments: expected 1, got 0`; `[1].map` requires a block. With `max_call_depth: 0`, `[1].len` fails with a positioned call-depth budget error while `{len: 1}.len` still returns `1`. Inside a user function, the implicit dispatch consumes another call-depth slot. Query methods such as `col("users").get` also retain service availability, staging, and query-result budget checks.
+`"hi".contains` fails at the receiver's position with `string method contains is missing positional arguments: expected 1, got 0`; `[1].map` requires a block. With `max_call_depth: 0`, `[1].len` fails with a positioned call-depth budget error while `{len: 1}.len` still returns `1`. Inside a user function, the implicit dispatch consumes another call-depth slot. Query methods such as `col("users").get` also retain service availability, staging, and query-result budget checks.
 
 ### Safe navigation
 
@@ -378,7 +378,8 @@ total = len(rows)                                            # Number of items
 | `map.delete(key)` | Returns a copy of the Map with `key` removed |
 | `map.merge(other)` | Returns a new Map with entries from `other` merged into a copy of `self`; on key collision, the value in `other` wins |
 | `map.len()` / `len(map)` | Number of Map entries (Int) |
-| `str.split(sep)` | Splits the string into an Array of substrings and keeps the empty ones: `"a,,b,".split(",")` is `["a", "", "b", ""]`. An empty `sep` splits it into its characters |
+| `str.split([sep])` | With no separator, splits on runs of Unicode whitespace and omits empty pieces: `" a\t b\r\n".split` is `["a", "b"]`; empty or whitespace-only input gives `[]`. An explicit separator stays literal and keeps empty pieces: `"a,,b,".split(",")` is `["a", "", "b", ""]`, and `" a  b ".split(" ")` is `["", "a", "", "b", ""]`. An empty `sep` gives Unicode scalar characters without leading/trailing empty pieces |
+| `str.chars()` | Same as `str.split("")`: `"日本é".chars` is `["日", "本", "e", "́"]`; empty input gives `[]`. Combining marks and joined emoji remain separate Unicode scalars |
 | `str.starts_with(prefix)` | Returns Bool indicating whether the string begins with prefix |
 | `str.ends_with(suffix)` | Returns Bool indicating whether the string ends with suffix |
 | `str.contains(substr)` | Returns Bool indicating whether the string contains substr |
@@ -386,7 +387,7 @@ total = len(rows)                                            # Number of items
 | `str.downcase()` | Returns a copy of the string converted to lowercase |
 | `str.replace(from, to)` | Returns a copy of the string with all occurrences of `from` replaced by `to`. An empty `from` occurs before every character and at the end |
 | `str.slice(start, len)` | Returns a substring of up to `len` Unicode characters starting at `start`; truncated to the available range when `start` or `start + len` is past the end. Neither may be negative |
-| `str.trim()` | Returns a copy of the string with leading and trailing whitespace removed |
+| `str.trim()` / `str.strip()` | Returns a copy of the string with leading and trailing Unicode whitespace removed. `" a\t b ".strip.split` is `["a", "b"]` |
 | `str.len()` / `len(str)` | Number of Unicode characters in the string (Int) |
 | `len(bytes)` / `bytes.len()` | Number of Bytes bytes |
 | `bytes.to_str()` | Decodes the Bytes as UTF-8 and returns a Str. Invalid UTF-8 errors at the offending byte offset (`invalid UTF-8 at byte N`); replacement characters are not inserted. |
@@ -403,12 +404,13 @@ total = len(rows)                                            # Number of items
 | `array.map_with_index { \|item, i\| expr }` | Returns a new Array of block results for each item and its 0-based index (Int) |
 | `array.select { \|item\| expr }` | Alias for `filter` |
 | `array.reject { \|item\| expr }` | Returns a new Array of items for which the block evaluates to a falsey value |
-- `contains`, `has_key`, `split`, `starts_with`, `ends_with`, `str.contains`, `map.delete`, `map.merge`, `to_s(val)`, `inspect(val)`, `type_of(val)`, `to_i(val)` take exactly 1 argument. `array.slice`, `str.slice`, `str.replace` take exactly 2 arguments. `array.join`, `array.reduce`, and `array.sum` take 0 or 1 argument. `range` takes 1 to 3 arguments.
+- `contains`, `has_key`, `starts_with`, `ends_with`, `str.contains`, `map.delete`, `map.merge`, `to_s(val)`, `inspect(val)`, `type_of(val)`, `to_i(val)` take exactly 1 argument. `array.slice`, `str.slice`, `str.replace` take exactly 2 arguments. `str.split`, `array.join`, `array.reduce`, and `array.sum` take 0 or 1 argument. `range` takes 1 to 3 arguments.
 - `dig` accepts one or more positional keys. Each Map needs a Str key and each Array needs an Int index. `"a.b"` names a single key. Traversing a scalar raises an error. All arguments are evaluated before traversal, even if a key is missing. Like indexing, `dig` uses no loop iterations.
 - A block is required for `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `reduce`, `inject`, `sort_by`, `any`, `all`, and `int.times`. The number of block parameters must match the number supplied by the caller (`[1].each { \|a, b\| ... }` errors; **this is checked even for empty arrays**).
 - `map.fetch` takes 1 or 2 positional arguments, no keywords, and an optional block with zero or one parameter. Call shape and block arity are checked before arguments run, even on a hit. Receiver, key, and default expressions use normal evaluation order; the default expression runs even on a hit or when a block is supplied. `return` from an argument or the fallback block propagates normally. Bare `m.fetch` reads a Map field, as with other Map field names; use parentheses to call the method.
-- `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `any?`, `all?`, `none?`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `array.to_h()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
+- `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `any?`, `all?`, `none?`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `array.to_h()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.strip()`, `str.chars()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
 - Array `any`, `all`, `any?`, `all?`, and `none?` visit items in source order and stop as soon as the answer is determined. Only `false` and `nil` are falsey. Each visited item consumes one loop iteration. A block error or `return` propagates immediately. The optional blocks of `any?`, `all?`, and `none?` must have exactly one parameter, checked even for empty Arrays.
+- `str.split` accepts only an optional positional Str separator; `str.chars` and `str.strip` accept no arguments. These string methods accept no keywords or blocks. Split results and `chars` check the array node plus one node per piece against `max_value_nodes` before allocating the result.
 - `array.sum` accepts an optional block with exactly one parameter, checked even for empty arrays. It evaluates the initial argument before the block and visits items once in source order without an intermediate Array. A block `return` exits the enclosing function and stops summation.
 - Assigning to an outer-scope name inside a block errors, consistent with variable immutability.
 - A `return` inside a block exits the block and becomes the return value of the **enclosing function**. Iteration in `each` / `map` / `reduce` / `times` / `find` / `filter` / `filter_map` / `group_by` / `sort_by` / `any` / `all` / `any?` / `all?` / `none?` stops there, so later items are not processed. This propagation applies only when returning from a block to an outer function. A `Return` within the function itself (the body or a block in that body) is consumed as that function’s result. A nested block’s `return` belongs to the innermost **function**.

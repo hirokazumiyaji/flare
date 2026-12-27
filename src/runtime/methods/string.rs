@@ -11,10 +11,12 @@ pub const STR_METHODS: &MethodTable = &[
     ("len", CallContract::exact(0)),
     ("empty?", CallContract::exact(0)),
     ("trim", CallContract::exact(0)),
+    ("strip", CallContract::exact(0)),
+    ("chars", CallContract::exact(0)),
     ("to_i", CallContract::exact(0)),
     ("upcase", CallContract::exact(0)),
     ("downcase", CallContract::exact(0)),
-    ("split", CallContract::exact(1)),
+    ("split", CallContract::range(0, 1)),
     ("starts_with", CallContract::exact(1)),
     ("start_with?", CallContract::exact(1)),
     ("ends_with", CallContract::exact(1)),
@@ -34,7 +36,7 @@ pub fn eval_string_method(
     match name {
         "len" => Ok(ExecFlow::Value(Value::Int(s.char_count() as i64))),
         "empty?" => Ok(ExecFlow::Value(Value::Bool(s.is_empty()))),
-        "trim" => Ok(ExecFlow::Value(Value::from(s.trim()))),
+        "trim" | "strip" => Ok(ExecFlow::Value(Value::from(s.trim()))),
         "upcase" => Ok(ExecFlow::Value(Value::from(s.to_uppercase()))),
         "downcase" => Ok(ExecFlow::Value(Value::from(s.to_lowercase()))),
         "replace" => {
@@ -58,33 +60,29 @@ pub fn eval_string_method(
             let (start, len) = slice_bounds(&args)?;
             Ok(ExecFlow::Value(Value::from(s.slice_chars(start, len))))
         }
-        "split" => {
+        "split" | "chars" => {
             let sep = match args.first() {
-                Some(Value::Str(sep)) => sep,
+                None if name == "chars" => Some(""),
+                None => None,
+                Some(Value::Str(sep)) => Some(sep.as_str()),
                 _ => return Err("split separator must be a string".into()),
             };
-            // The result is one array node plus one node per piece.  Count the
-            // pieces first so a large receiver cannot materialize an
-            // over-budget array before `check_value` sees it.
-            let piece_count = if sep.is_empty() {
-                s.char_count()
-            } else {
-                s.matches(sep.as_str()).count().saturating_add(1)
-            };
-            check_limit(
-                "value node",
-                piece_count.saturating_add(1),
-                rt.limits.max_value_nodes,
-            )?;
-            let mut parts = Vec::with_capacity(piece_count);
-            if sep.is_empty() {
-                // Empty separator keeps the historical `chars()` behaviour:
-                // one piece per character, without leading/trailing empties.
-                parts.extend(s.chars().map(|c| Value::from(c.to_string())));
-            } else {
-                parts.extend(s.split(sep.as_str()).map(Value::from));
+            match sep {
+                None => {
+                    let parts = s.split_whitespace();
+                    string_parts(rt, parts.clone().count(), parts.map(Value::from))
+                }
+                Some("") => string_parts(
+                    rt,
+                    s.char_count(),
+                    s.chars().map(|c| Value::from(c.to_string())),
+                ),
+                Some(sep) => string_parts(
+                    rt,
+                    s.matches(sep).count().saturating_add(1),
+                    s.split(sep).map(Value::from),
+                ),
             }
-            Ok(ExecFlow::Value(Value::from(parts)))
         }
         "starts_with" | "start_with?" => {
             let prefix = match args.first() {
@@ -109,4 +107,19 @@ pub fn eval_string_method(
         }
         _ => unreachable!("no contract for {name}"),
     }
+}
+
+fn string_parts(
+    rt: &Evaluator<'_>,
+    piece_count: usize,
+    parts: impl Iterator<Item = Value>,
+) -> Result<ExecFlow, Box<dyn Error>> {
+    check_limit(
+        "value node",
+        piece_count.saturating_add(1),
+        rt.limits.max_value_nodes,
+    )?;
+    let mut values = Vec::with_capacity(piece_count);
+    values.extend(parts);
+    Ok(ExecFlow::Value(Value::from(values)))
 }

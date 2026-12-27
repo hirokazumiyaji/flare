@@ -5607,6 +5607,70 @@ test_find_return()
 }
 
 #[test]
+fn string_words_chars_and_strip_preserve_unicode_and_literal_separators() {
+    for (source, expected) in [
+        (r#""".split"#, vec![]),
+        ("\" \\t\\r\\n\u{2003}\u{3000} \".split()", vec![]),
+        (
+            "\" \\t日本\\r\\n語\u{a0}\u{2003}e\u{301}\u{3000} \".strip.split",
+            vec!["日本", "語", "e\u{301}"],
+        ),
+        (r#"" a  b ".split(" ")"#, vec!["", "a", "", "b", ""]),
+        (r#""a::b::::".split("::")"#, vec!["a", "b", "", ""]),
+        (r#""".chars"#, vec![]),
+        (
+            "\"日本e\u{301}👩‍💻\".chars()",
+            vec!["日", "本", "e", "\u{301}", "👩", "‍", "💻"],
+        ),
+    ] {
+        assert_eq!(
+            run_script(source).unwrap(),
+            Value::from(expected.into_iter().map(Value::from).collect::<Vec<_>>()),
+            "{source}"
+        );
+    }
+    for source in [
+        "s = \"日本e\u{301}👩‍💻\"\ns.chars == s.split(\"\")",
+        "s = \"\u{2003}日本\\r\\n\u{3000}\"\ns.strip == s.trim",
+        r#""".strip() == """#,
+    ] {
+        assert_eq!(run_script(source).unwrap(), Value::Bool(true), "{source}");
+    }
+}
+
+#[test]
+fn string_word_methods_preserve_call_contracts() {
+    for (source, expected) in [
+        (r#""a".split(nil)"#, "split separator must be a string"),
+        (r#""a".split(1)"#, "split separator must be a string"),
+        (
+            r#""a".split(" ", missing)"#,
+            "too many positional arguments",
+        ),
+        (r#""a".chars(missing)"#, "too many positional arguments"),
+        (r#""a".strip(missing)"#, "too many positional arguments"),
+        (
+            r#""a".split(sep: missing)"#,
+            "unknown keyword arguments: sep",
+        ),
+        (
+            r#""a".chars(nope: missing)"#,
+            "unknown keyword arguments: nope",
+        ),
+        (
+            r#""a".strip(nope: missing)"#,
+            "unknown keyword arguments: nope",
+        ),
+        (r#""a".split { missing }"#, "does not take a block"),
+        (r#""a".chars { missing }"#, "does not take a block"),
+        (r#""a".strip { missing }"#, "does not take a block"),
+    ] {
+        let err = run_script(source).unwrap_err();
+        assert!(err.to_string().contains(expected), "{source}: {err}");
+    }
+}
+
+#[test]
 fn string_extended_methods_and_indexing_work() {
     // split
     for (script, expected) in [
@@ -8396,7 +8460,7 @@ rows = col("users").get
 fn issue_839_bare_methods_preserve_contract_errors_and_positions() {
     for source in [
         "[1].missing",
-        "\"hello\".split",
+        "\"hello\".contains",
         "[1].map",
         "col(\"users\").where",
         "[].first.name",

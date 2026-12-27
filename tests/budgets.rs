@@ -1334,6 +1334,29 @@ fn join_checks_result_size_before_allocating() {
 }
 
 #[test]
+fn string_words_and_chars_check_node_budget_boundaries() {
+    for source in [
+        "\" 日本\\t語\\r\\ne\u{301} \".split",
+        "\"日e\u{301}\".chars",
+        "\"日e\u{301}\".split(\"\")",
+        r#""a  b".split(" ")"#,
+    ] {
+        let mut rt = runtime_with(RuntimeLimits::default().with_max_value_nodes(3));
+        let err = rt.run(source).unwrap_err();
+        assert_budget_error(err, "value node limit exceeded (max 3)");
+        rt.set_limits(RuntimeLimits::default().with_max_value_nodes(4));
+        let Value::Array(parts) = rt.run(source).unwrap() else {
+            panic!("expected array: {source}");
+        };
+        assert_eq!(parts.len(), 3, "{source}");
+    }
+    for source in [r#""".split"#, r#"" \t\r\n".split"#, r#""".chars"#] {
+        let mut rt = runtime_with(RuntimeLimits::default().with_max_value_nodes(1));
+        assert_eq!(rt.run(source).unwrap(), Value::from(vec![]), "{source}");
+    }
+}
+
+#[test]
 fn split_checks_node_budget_before_allocating() {
     // `split("")` makes one `Value` per character; before this check the whole
     // over-budget array was materialized before `check_value` saw it.
