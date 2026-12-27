@@ -8,7 +8,7 @@ use crate::error::check_limit;
 use crate::runtime::contract::CallContract;
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::value::{LimitedText, Value};
+use crate::value::{LimitedText, Shared, Value};
 
 use super::{slice_bounds, MethodTable};
 
@@ -75,6 +75,8 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("compact", CallContract::exact(0)),
     ("contains", CallContract::exact(1)),
     ("include?", CallContract::exact(1)),
+    ("take", CallContract::exact(1)),
+    ("drop", CallContract::exact(1)),
     ("slice", CallContract::exact(2)),
     ("join", CallContract::range(0, 1)),
     ("to_h", CallContract::exact(0)),
@@ -352,7 +354,7 @@ pub fn eval_array_block_method(
 /// The methods that take no block.
 pub fn eval_array_method(
     rt: &mut Evaluator<'_>,
-    items: &[Value],
+    items: &Shared<Vec<Value>>,
     name: &str,
     args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
@@ -429,6 +431,20 @@ pub fn eval_array_method(
             items.first().cloned().unwrap_or(Value::Nil),
         )),
         "last" => Ok(ExecFlow::Value(items.last().cloned().unwrap_or(Value::Nil))),
+        "take" | "drop" => {
+            let count = match args[0] {
+                Value::Int(n) if n >= 0 => usize::try_from(n).unwrap_or(usize::MAX),
+                _ => return Err(format!("{name} count must be a non-negative int").into()),
+            };
+            let (head, tail) = items.split_at(count.min(items.len()));
+            let kept = if name == "take" { head } else { tail };
+            let result = if kept.len() == items.len() {
+                items.clone()
+            } else {
+                kept.to_vec().into()
+            };
+            Ok(ExecFlow::Value(Value::Array(result)))
+        }
         "slice" => {
             let (start, len) = slice_bounds(&args)?;
             let start = start.min(items.len());
