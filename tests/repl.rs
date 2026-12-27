@@ -3,6 +3,20 @@ use flare::runtime::Runtime;
 use flare::{InMemoryFirestore, Value};
 
 #[test]
+fn receiver_args_repl_matches_scripts_and_keeps_statement_boundaries() {
+    let input = b"m = {n: 3}\nm.n -1\n\"abc\".split \"b\"\nnil&.unknown raise(\"skipped\")\nCSV.parse \"a;b\\n\", delimiter: \";\"\nexit\n";
+    assert!(is_complete_input(r#""abc".split "b""#));
+    let mut runtime = Runtime::new(InMemoryFirestore::default());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    run_stream(&mut runtime, &input[..], &mut stdout, &mut stderr, false).unwrap();
+    assert!(stderr.is_empty(), "{stderr:?}");
+    assert_eq!(
+        String::from_utf8(stdout).unwrap(),
+        "=> {\"n\" => 3}\n=> 2\n=> [\"a\", \"c\"]\n=> nil\n=> [[\"a\", \"b\"]]\n"
+    );
+}
+
+#[test]
 fn is_complete_input_detects_delimiters_and_strings() {
     // Complete inputs
     assert!(is_complete_input("1 + 1"));

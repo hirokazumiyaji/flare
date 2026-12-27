@@ -3134,6 +3134,17 @@ fn fl_quiet_leaves_errors_and_exit_codes_alone() {
 }
 
 #[test]
+fn receiver_args_io_print_runs_without_parentheses() {
+    let out = Command::new(FL_EXE)
+        .args(["--quiet", "-e", r#"IO.print "text", 1; IO&.print "!""#])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"text1!");
+    assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
 fn fl_io_print_preserves_output_bytes_and_puts_behavior() {
     for (script, expected) in [
         ("IO.print()", &b""[..]),
