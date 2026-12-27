@@ -183,7 +183,21 @@ rows[0]["__name__"]  # => "users/1" (query-result Map indexing; __name__ is acce
 - The `m.key` form without parentheses is field access on Maps (and AuthSession). It accesses the map key directly, even when the key matches a Map method name (`keys`, `values`, `len`, `has_key`, `entries`, `delete`, `merge`, `dig`). A missing key returns **nil**.
 - Calling `m.method(...)` with parentheses or a block is a method call. Map methods are `.keys()`, `.values()`, `.len()`, `.has_key(k)`, `.entries()`, `.delete(k)`, `.merge(other)`, and `.dig(key, ...)`. Calling an unknown method with parentheses on a Map reports an error (`unknown map method: ...`).
 - On a module, the form without parentheses calls the function without arguments: `Auth.current_user` is `Auth.current_user()`. A function that needs an argument or a block says so.
-- Other receivers (such as Array, Str, Bytes) do not support field access; unparenthesized `a.len` is an error (`field access is only supported on map`). Use `a.len()` or `len(a)` instead.
+- On other values, `receiver.method` calls the method without arguments or a block. It uses the same contracts, service checks, and execution budgets as an explicit method call. Required arguments or blocks and unknown methods produce the usual positioned errors. The receiver is evaluated once, before the implicit dispatch enters the call-depth budget. Map and AuthSession field reads consume no calls, including missing fields.
+
+```ruby
+set("users/alice", {name: "alice"})
+rows = col("users").get
+rows.first.name           # => "alice"
+col("users").first.name   # => "alice"
+" hi ".trim.upcase        # => "HI"
+bytes([1, 2]).len          # => 2
+[].first                  # => nil
+[].len                    # => 0
+{}.len                    # => nil (Map field; use {}.len() for size)
+```
+
+`"hi".split` fails at the receiver's position with `string method split is missing positional arguments: expected 1, got 0`; `[1].map` requires a block. With `max_call_depth: 0`, `[1].len` fails with a positioned call-depth budget error while `{len: 1}.len` still returns `1`. Inside a user function, the implicit dispatch consumes another call-depth slot. Query methods such as `col("users").get` also retain service availability, staging, and query-result budget checks.
 
 ### Operators and Precedence (Low to High)
 
@@ -862,6 +876,7 @@ There are currently no unresolved limitations in §7 `where` comparisons across 
 
 | Item | Current behavior | Planned |
 |------|-----------|------|
+| Bare method access | Map and AuthSession always read fields, including missing fields; other values call methods with zero arguments and no block. Methods needing arguments or a block still require them. | — |
 | Auth session persistence | Sessions are held only in process memory and are not persisted between script runs. | backlog |
 
 ## 16. Cloud Storage API

@@ -7498,22 +7498,9 @@ fn issue_184_map_dot_access_does_not_shadow_methods_and_distinguishes_syntax() {
         "{err}"
     );
 
-    // 5. Unparenthesized field access on non-map types is an error
-    let err = run_script("[1, 2].len").unwrap_err();
-    assert!(
-        format!("{err}").contains("field access is only supported on map"),
-        "{err}"
-    );
-    let err = run_script("\"hello\".len").unwrap_err();
-    assert!(
-        format!("{err}").contains("field access is only supported on map"),
-        "{err}"
-    );
-    let err = run_script("bytes([1, 2]).len").unwrap_err();
-    assert!(
-        format!("{err}").contains("field access is only supported on map"),
-        "{err}"
-    );
+    assert_eq!(run_script("[1, 2].len").unwrap(), Value::Int(2));
+    assert_eq!(run_script("\"hello\".len").unwrap(), Value::Int(5));
+    assert_eq!(run_script("bytes([1, 2]).len").unwrap(), Value::Int(2));
 
     // 6. Parenthesized method calls on array, string, bytes work as expected
     assert_eq!(run_script("[1, 2].len()").unwrap(), Value::Int(2));
@@ -7525,6 +7512,161 @@ fn issue_184_map_dot_access_does_not_shadow_methods_and_distinguishes_syntax() {
         run_script("m = {a: {keys: 42}}\n[m.a.keys, m.a.keys()]").unwrap(),
         Value::from(vec![Value::Int(42), Value::from(vec![Value::from("keys")])])
     );
+}
+
+#[test]
+fn issue_839_bare_methods_chain_on_values_and_query_results() {
+    let out = run_script(
+        r#"set("users/alice", {name: "alice"})
+rows = col("users").get
+[rows.first.name.upcase, col("users").first.name, col("users").count,
+ " hi ".trim.upcase, bytes([1, 2]).len, [].first, [].last, [].len,
+ ["a", "b"].join, 42.to_s, nil.type_of, timestamp(0).to_unix]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::from("ALICE"),
+            Value::from("alice"),
+            Value::Int(1),
+            Value::from("HI"),
+            Value::Int(2),
+            Value::Nil,
+            Value::Nil,
+            Value::Int(0),
+            Value::from("ab"),
+            Value::from("42"),
+            Value::from("Nil"),
+            Value::Int(0),
+        ])
+    );
+}
+
+#[test]
+fn issue_839_bare_methods_preserve_contract_errors_and_positions() {
+    for source in [
+        "[1].missing",
+        "\"hello\".split",
+        "[1].map",
+        "col(\"users\").where",
+        "[].first.name",
+        "nil.missing",
+    ] {
+        let bare = run_script(&format!("\n  {source}")).unwrap_err();
+        let explicit = run_script(&format!("\n  {source}()")).unwrap_err();
+        assert_eq!(bare.to_string(), explicit.to_string(), "{source}");
+        assert!(bare.to_string().starts_with("2:3:"), "{bare}");
+    }
+}
+
+#[test]
+fn issue_839_bare_methods_evaluate_the_receiver_once_and_propagate_return() {
+    let out = run_script(
+        r#"set("effects/receiver", {calls: 0})
+fn receiver() {
+  update("effects/receiver", {calls: increment(1)})
+  ["alice"]
+}
+fn early() { (if true { return "returned" }).len }
+[receiver().first.upcase, get("effects/receiver").calls, early()]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::from("ALICE"),
+            Value::Int(1),
+            Value::from("returned")
+        ])
+    );
+}
+
+#[test]
+fn issue_839_bare_methods_charge_dispatch_but_fields_do_not() {
+    let mut runtime = Runtime::new(InMemoryFirestore::default());
+    runtime.set_repl_mode(true);
+    runtime
+        .run("session = Auth.sign_up(\"bare@example.com\", \"password\")")
+        .unwrap();
+    runtime.set_limits(RuntimeLimits::default().with_max_call_depth(0));
+    let fields = runtime
+        .run("[{len: 7}.len, {}.len, session.user.email, session.len, session.type_of]")
+        .unwrap();
+    assert_eq!(
+        fields,
+        Value::from(vec![
+            Value::Int(7),
+            Value::Nil,
+            Value::from("bare@example.com"),
+            Value::Nil,
+            Value::Nil,
+        ])
+    );
+    assert_eq!(runtime.usage().max_call_depth, 0);
+    for source in ["[1].len", "\"hello\".upcase", "Auth.current_user"] {
+        let err = runtime.run(source).unwrap_err();
+        let error = err.downcast_ref::<flare::FlareError>().unwrap();
+        assert_eq!(error.kind, flare::ErrorKind::Budget, "{err}");
+        assert!(err
+            .to_string()
+            .starts_with("1:1: call depth limit exceeded"));
+    }
+
+    runtime.set_limits(RuntimeLimits::default().with_max_call_depth(1));
+    assert_eq!(runtime.run("[1].len").unwrap(), Value::Int(1));
+    assert_eq!(runtime.usage().max_call_depth, 1);
+    assert_eq!(
+        runtime
+            .run("try { [1].missing } rescue { [1].len }")
+            .unwrap(),
+        Value::Int(1)
+    );
+    let err = runtime.run("fn bare() { [1].len }\nbare()").unwrap_err();
+    assert!(
+        err.to_string().contains("call depth limit exceeded"),
+        "{err}"
+    );
+}
+
+#[test]
+fn issue_839_bare_methods_require_services_and_respect_query_budgets() {
+    for source in [
+        "col(\"users\").get",
+        "col(\"users\").first",
+        "col(\"users\").count",
+        "Auth.current_user",
+    ] {
+        let err = flare::run_script_with_services(
+            source,
+            flare::Services::empty(flare::ProjectConfig::default()),
+        )
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<flare::CapabilityError>().is_some(),
+            "{err}"
+        );
+    }
+    for method in ["get", "first", "count"] {
+        let err = run_script_with_limits(
+            &format!("set(\"users/a\", {{name: \"alice\"}})\ncol(\"users\").{method}"),
+            RuntimeLimits::default().with_max_query_results(0),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<flare::FlareError>().unwrap().kind,
+            flare::ErrorKind::Budget
+        );
+        assert!(err.to_string().starts_with("2:1:"), "{err}");
+
+        for block in ["batch", "transaction"] {
+            let err = run_script(&format!("{block} {{ col(\"users\").{method} }}")).unwrap_err();
+            assert!(
+                err.to_string().contains("queries are not allowed inside"),
+                "{err}"
+            );
+        }
+    }
 }
 
 #[test]
