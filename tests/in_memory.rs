@@ -1263,6 +1263,211 @@ fn supports_map_and_array_index_access() {
 }
 
 #[test]
+fn dig_traverses_mixed_json_containers_and_preserves_terminal_values() {
+    let out = run_script(
+        r#"m = JSON.parse("{\"rows\":[{\"tags\":[false,null,\"日\"]}],\"a.b\":0,\"dig\":7}")
+[m.dig("rows", 0, "tags", 0), m.dig("rows", 0, "tags", 1),
+ m.dig("rows", 0, "tags", 2), m.dig("a.b"), m.dig, m.dig("rows") == m.rows,
+ m.rows.dig(0, "tags", 2), [[{a: 3}]].dig(0, 0, "a")]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::Bool(false),
+            Value::Nil,
+            Value::from("日"),
+            Value::Int(0),
+            Value::Int(7),
+            Value::Bool(true),
+            Value::from("日"),
+            Value::Int(3),
+        ])
+    );
+}
+
+#[test]
+fn dig_returns_nil_for_missing_paths_and_existing_index_boundaries() {
+    for script in [
+        r#"{}.dig("missing", false)"#,
+        r#"{a: nil}.dig("a", 0)"#,
+        r#"[].dig(0, "missing")"#,
+        r#"[nil].dig(0, "missing")"#,
+        r#"[1].dig(-1, "missing")"#,
+        "[1].dig(-9223372036854775807 - 1)",
+        "[1].dig(9223372036854775807)",
+        "[1].dig(4294967297)",
+    ] {
+        assert_eq!(run_script(script).unwrap(), Value::Nil, "{script}");
+    }
+}
+
+#[test]
+fn dig_reuses_index_errors_and_rejects_traversal_through_scalars() {
+    for (script, expected) in [
+        ("{}.dig(0)", "map index must be a string"),
+        (r#"[].dig("0")"#, "array index must be an int"),
+        (r#"{a: []}.dig("a", nil)"#, "array index must be an int"),
+        ("[{}].dig(0, false)", "map index must be a string"),
+        (r#""abc".dig(0)"#, "unknown string method: dig"),
+        (
+            r#"[auth_sign_up("dig@example.com", "password1")].dig(0, "email")"#,
+            "cannot dig into AuthSession",
+        ),
+    ] {
+        let err = run_script(script).unwrap_err();
+        assert!(err.to_string().contains(expected), "{script}: {err}");
+    }
+    for scalar in [
+        "1",
+        "false",
+        r#""abc""#,
+        "bytes(\"a\")",
+        "timestamp(0)",
+        "doc(\"c/d\")",
+        "Firestore",
+        "server_timestamp()",
+    ] {
+        let script = format!("[{{a: {scalar}}}].dig(0, \"a\", 0)");
+        let err = run_script(&script).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot dig into"),
+            "{script}: {err}"
+        );
+        assert_eq!(
+            run_script(&format!("[{{a: {scalar}}}].dig(0, \"a\") == {scalar}")).unwrap(),
+            Value::Bool(true)
+        );
+    }
+}
+
+#[test]
+fn dig_call_contracts_reject_arguments_and_blocks_before_side_effects() {
+    for receiver in ["{}", "[]"] {
+        for (call, expected) in [
+            ("dig()", "missing positional arguments"),
+            (
+                "dig(touch(), key: touch())",
+                "unknown keyword arguments: key",
+            ),
+            ("dig(touch()) { touch() }", "does not take a block"),
+        ] {
+            let mut rt = Runtime::new(InMemoryFirestore::default());
+            let script = format!(
+                r#"fn touch() {{ set("c/effect", {{n: 1}}) }}
+{receiver}.{call}"#
+            );
+            let err = rt.run(&script).unwrap_err();
+            assert!(err.to_string().contains(expected), "{script}: {err}");
+            assert_eq!(rt.run(r#"get("c/effect")"#).unwrap(), Value::Nil);
+        }
+    }
+}
+
+#[test]
+fn dig_evaluates_receiver_and_all_arguments_in_order_before_traversal() {
+    for (call, expected, count) in [
+        (
+            r#"receiver().dig(key(0, "missing"), key(1, false))"#,
+            Ok(Value::Nil),
+            2,
+        ),
+        (
+            "receiver().dig(key(0, 0), key(1, 0))",
+            Err("map index must be a string"),
+            2,
+        ),
+        (
+            "receiver().dig(key(0, 0), raise(\"argument failed\"))",
+            Err("argument failed"),
+            1,
+        ),
+    ] {
+        let mut rt = Runtime::new(InMemoryFirestore::default());
+        let script = format!(
+            r#"
+fn receiver() {{ set("c/order", {{n: 0}})
+{{}} }}
+fn key(n, value) {{
+    if get("c/order").n != n {{ raise("wrong argument order") }}
+    update("c/order", {{n: increment(1)}})
+    value
+}}
+{call}"#
+        );
+        match expected {
+            Ok(value) => assert_eq!(rt.run(&script).unwrap(), value),
+            Err(message) => assert!(rt.run(&script).unwrap_err().to_string().contains(message)),
+        }
+        assert_eq!(rt.run(r#"get("c/order").n"#).unwrap(), Value::Int(count));
+    }
+    assert_eq!(
+        run_script(
+            r#"fn f() { {}.dig("missing", if true { return 9 })
+0 }
+f()"#
+        )
+        .unwrap(),
+        Value::Int(9)
+    );
+}
+
+#[test]
+fn dig_obeys_execution_and_argument_budgets_without_consuming_loop_iterations() {
+    let script = r#"{a: [{b: false}]}.dig("a", 0, "b")"#;
+    assert_eq!(
+        run_script_with_limits(script, RuntimeLimits::default().with_max_loop_iterations(0))
+            .unwrap(),
+        Value::Bool(false)
+    );
+    for (script, limits, expected) in [
+        (
+            r#"{}.dig("missing", if true { "later" })"#,
+            RuntimeLimits::default().with_max_steps(1),
+            "step limit exceeded",
+        ),
+        (
+            r#"{}.dig("a", "b", "c")"#,
+            RuntimeLimits::default().with_max_value_nodes(2),
+            "value node limit exceeded",
+        ),
+        (
+            r#"{}.dig("ab", "cd")"#,
+            RuntimeLimits::default().with_max_value_bytes(3),
+            "value byte limit exceeded",
+        ),
+    ] {
+        let err = run_script_with_limits(script, limits).unwrap_err();
+        assert!(err.to_string().contains(expected), "{script}: {err}");
+    }
+}
+
+#[test]
+fn dig_reads_nested_firestore_documents_and_query_rows() {
+    let out = run_script(
+        r#"set("users/dig", {profile: {tags: ["a", false, nil]}})
+r = get("users/dig")
+rows = col("users").get()
+[r.dig("profile", "tags", 0), r.dig("profile", "tags", 1),
+ r.dig("profile", "missing", 0), rows.dig(0, "profile", "tags", 2),
+ rows.dig(0, "__name__"), rows.dig(1, "profile") ]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::from("a"),
+            Value::Bool(false),
+            Value::Nil,
+            Value::Nil,
+            Value::from("users/dig"),
+            Value::Nil
+        ])
+    );
+}
+
+#[test]
 fn map_dot_access_returns_key_value() {
     let out = run_script("m = {name: \"alice\"}\nm.name").unwrap();
     assert_eq!(out, Value::from("alice"));
@@ -1366,6 +1571,8 @@ data = bytes("data")
             format!("first_of({name})"),
             format!("first_of(y: 1, x: {name})"),
             format!("[{name}][0]"),
+            format!("[{{a: {name}}}].dig(0, \"a\")"),
+            format!("{{a: [{name}]}}.dig(\"a\", 0)"),
             format!("[{name}].last()"),
             format!("{{a: {name}}}.a"),
             format!("[{name}].map {{ |x| x }}[0]"),
