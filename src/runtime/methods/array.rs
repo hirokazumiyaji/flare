@@ -47,6 +47,7 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("filter", CallContract::exact(0).with_block(1, 1)),
     ("select", CallContract::exact(0).with_block(1, 1)),
     ("reject", CallContract::exact(0).with_block(1, 1)),
+    ("partition", CallContract::exact(0).with_block(1, 1)),
     ("find", CallContract::exact(0).with_block(1, 1)),
     ("each_with_index", CallContract::exact(0).with_block(2, 2)),
     ("map_with_index", CallContract::exact(0).with_block(2, 2)),
@@ -271,6 +272,22 @@ pub fn eval_array_block_method(
                 }
             }
             Ok(ExecFlow::Value(Value::from(out)))
+        }
+        "partition" => {
+            let mut matches = Vec::new();
+            let mut rest = Vec::new();
+            for item in items {
+                rt.consume_loop_iteration()?;
+                match rt.call_block(block, [item.clone()])? {
+                    ExecFlow::Value(v) if v.truthy() => matches.push(item.clone()),
+                    ExecFlow::Value(_) => rest.push(item.clone()),
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            Ok(ExecFlow::Value(Value::from(vec![
+                Value::from(matches),
+                Value::from(rest),
+            ])))
         }
         "find" => {
             for item in items {

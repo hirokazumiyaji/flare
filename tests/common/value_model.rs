@@ -227,6 +227,13 @@ pub const EXPRESSIONS: &[Expression] = &[
     ("a.flat_map { |item| [item, item] }", |x| {
         array(x.a.iter().flat_map(|v| [v.clone(), v.clone()]))
     }),
+    ("a.partition { |item| item }", |x| {
+        let (yes, no): (Vec<_>, Vec<_>) = x.a.iter().partition(truthy);
+        array([
+            array(yes.into_iter().cloned()),
+            array(no.into_iter().cloned()),
+        ])
+    }),
     ("a.filter_map { |item| item }", |x| {
         array(x.a.iter().filter(truthy).cloned())
     }),
