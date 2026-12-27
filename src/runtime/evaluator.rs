@@ -687,10 +687,12 @@ impl Evaluator<'_> {
         };
         match field(&receiver, name) {
             Some(value) => Ok(ExecFlow::Value(value)),
-            None if matches!(receiver, Value::Module(_)) => {
-                self.eval_call(Some(receiver), name, &[], None, expr.span)
+            None => {
+                self.enter_call()?;
+                let outcome = self.eval_call(Some(receiver), name, &[], None, expr.span);
+                self.leave_call();
+                outcome
             }
-            None => Err(RuntimeError::UnsupportedFieldAccess.into()),
         }
     }
 

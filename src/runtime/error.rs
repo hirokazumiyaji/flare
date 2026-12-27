@@ -50,7 +50,6 @@ pub enum RuntimeError {
         module: String,
         name: String,
     },
-    UnsupportedFieldAccess,
     IntegerOverflow,
 }
 
@@ -126,7 +125,6 @@ impl fmt::Display for RuntimeError {
             Self::UnknownModuleMethod { module, name } => {
                 write!(f, "unknown module method: {module}.{name}")
             }
-            Self::UnsupportedFieldAccess => write!(f, "field access is only supported on map"),
             Self::IntegerOverflow => write!(f, "integer overflow"),
         }
     }
