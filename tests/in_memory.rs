@@ -6917,3 +6917,44 @@ fn a_run_sees_the_services_but_not_the_names_of_earlier_runs() {
     let out = runtime.run("x = 2\nx + get(\"c/a\")[\"v\"]").unwrap();
     assert_eq!(out, Value::Int(3));
 }
+
+#[test]
+fn create_contract_is_reserved_and_checked_before_arguments() {
+    for (script, expected) in [
+        ("fn create() {}", "cannot redefine builtin: create"),
+        (
+            "create(raise(\"argument evaluated\"))",
+            "missing positional arguments",
+        ),
+        (
+            "Firestore.create(raise(\"argument evaluated\"), {}, true)",
+            "too many positional arguments",
+        ),
+        (
+            "create(raise(\"argument evaluated\"), {}, merge: true)",
+            "unknown keyword arguments: merge",
+        ),
+        (
+            "Firestore.create(raise(\"argument evaluated\"), {}) {}",
+            "does not take a block",
+        ),
+    ] {
+        let error = run_script(script).unwrap_err().to_string();
+        assert!(error.contains(expected), "{script}: {error}");
+    }
+}
+
+#[test]
+fn create_rejects_delete_field_without_writing() {
+    let actual = run_script(
+        r#"message = try { create("users/invalid_create", {gone: delete_field()}) } rescue |e| { e.message }
+[message, get("users/invalid_create")]"#,
+    ).unwrap();
+    assert_eq!(
+        actual,
+        Value::from(vec![
+            Value::from("delete_field() cannot be used with create()"),
+            Value::Nil,
+        ])
+    );
+}

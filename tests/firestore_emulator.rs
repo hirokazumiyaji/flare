@@ -101,6 +101,7 @@ fn arb_write(paths: Vec<DocumentPath>) -> impl Strategy<Value = WriteOp> {
     prop_oneof![
         1 => select(paths.clone()).prop_map(WriteOp::delete),
         3 => write(WriteOp::set, data("[xy]|x\\.y|é`")),
+        3 => write(WriteOp::create, data("[xy]|x\\.y|é`")),
         3 => write(WriteOp::merge, data("[xy](\\.[xy]){0,2}")),
         3 => write(WriteOp::update, data("[xy](\\.[xy]){0,2}")),
     ]
@@ -133,10 +134,15 @@ fn emulator_writes_agree_with_in_memory() {
                     backend.apply(writes)
                 };
                 let refused = committed.err().map(|error| error.to_string());
-                // The server does not say which document it did not find.
-                let refused = refused.map(|text| match text.starts_with("cannot update") {
-                    true => text,
-                    false => "not found".to_string(),
+                // The server can omit the path of the document that failed a precondition.
+                let refused = refused.map(|text| {
+                    if text.starts_with("document not found:") {
+                        "not found".to_string()
+                    } else if text.starts_with("document already exists:") {
+                        "already exists".to_string()
+                    } else {
+                        text
+                    }
                 });
                 let documents = paths.each_ref().map(|path| backend.get(path).unwrap());
                 (refused, documents)
