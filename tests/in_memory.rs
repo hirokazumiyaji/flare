@@ -5307,6 +5307,86 @@ test_ewi_return()
 }
 
 #[test]
+fn filter_map_keeps_only_truthy_results_in_query_order() {
+    let actual = run_script(
+        r#"
+set("orders/a", {id: 1, amount: 0})
+set("orders/b", {id: 2})
+set("orders/c", {id: 3, amount: 7})
+rows = col("orders").order_by("id").get()
+rows.filter_map { |row| row.amount }
+"#,
+    )
+    .unwrap();
+    assert_eq!(actual, Value::from(vec![Value::Int(0), Value::Int(7)]));
+    let out = run_script(r#"[false, "", 2, nil, 2].filter_map { |x| x }"#).unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![Value::from(""), Value::Int(2), Value::Int(2)])
+    );
+    assert_eq!(
+        run_script(r#"[].filter_map { |x| raise("no rows") }"#).unwrap(),
+        Value::from(Vec::<Value>::new())
+    );
+}
+
+#[test]
+fn filter_map_checks_its_block_and_preserves_control_flow() {
+    for (script, expected) in [
+        ("[].filter_map()", "requires"),
+        ("[].filter_map { true }", "block expects"),
+        ("[].filter_map { |a, b| true }", "block expects"),
+        (
+            "[].filter_map(1) { |x| x }",
+            "too many positional arguments",
+        ),
+        (r#"[1].filter_map { |x| raise("bad row") }"#, "bad row"),
+    ] {
+        let err = run_script(script).unwrap_err();
+        assert!(err.to_string().contains(expected), "{script}: {err}");
+    }
+    let out = run_script(
+        r#"
+fn stop() {
+  [1, 2].filter_map { |n|
+    if n == 1 { return 42 }
+    raise("too late")
+  }
+  0
+}
+stop()
+"#,
+    )
+    .unwrap();
+    assert_eq!(out, Value::Int(42));
+}
+
+#[test]
+fn filter_map_counts_input_rows_and_charges_transformed_values() {
+    let source = "[1, 2].filter_map { |n| if n > 1 { n * 10 } }";
+    let limits = RuntimeLimits::default().with_max_loop_iterations(2);
+    assert_eq!(
+        run_script_with_limits(source, limits).unwrap(),
+        Value::from(vec![Value::Int(20)])
+    );
+    let err = run_script_with_limits(source, RuntimeLimits::default().with_max_loop_iterations(1))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("loop iteration limit exceeded"),
+        "{err}"
+    );
+    let err = run_script_with_limits(
+        r#"[1, 2, 3].filter_map { |n| if n == 3 { raise("too late") }; "ab" }"#,
+        RuntimeLimits::default().with_max_value_bytes(3),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("value byte limit exceeded"),
+        "{err}"
+    );
+}
+
+#[test]
 fn array_group_by_preserves_query_rows_and_evaluates_once_per_row() {
     let out = run_script(
         r#"
