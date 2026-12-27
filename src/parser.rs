@@ -113,8 +113,10 @@ impl Parser {
     }
     fn parse_stmt(&mut self) -> Result<Stmt, Box<dyn Error>> {
         let span = self.peek_span().unwrap_or(Span::new(1, 1));
-        match self.peek() {
-            Token::Fn if matches!(self.peek_n(1), Some(Token::Ident(_))) => self.parse_def(span),
+        let stmt = match self.peek() {
+            Token::Fn if matches!(self.peek_n(1), Some(Token::Ident(_))) => {
+                return self.parse_def(span);
+            }
             Token::Return => self.parse_return(span),
             Token::Ident(name) if self.peek_n(1) == Some(&Token::Eq) => {
                 let name = name.clone();
@@ -127,6 +129,20 @@ impl Parser {
                 })
             }
             _ => Ok(Stmt::Expr(self.parse_expr()?)),
+        }?;
+        if self.at(&Token::If) {
+            self.bump();
+            let cond = self.with_nesting(|parser| parser.parse_expr())?;
+            Ok(Stmt::Expr(Expr::new(
+                ExprKind::If {
+                    cond: Box::new(cond),
+                    then_body: vec![stmt],
+                    else_body: vec![],
+                },
+                span,
+            )))
+        } else {
+            Ok(stmt)
         }
     }
     fn parse_def(&mut self, span: Span) -> Result<Stmt, Box<dyn Error>> {

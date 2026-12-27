@@ -523,7 +523,20 @@ try { ... } rescue |err| { ... }                    # err binding is optional; r
 
 Blocks always use `{ ... }`. `if`, `while`, and `try / rescue` are expressions that return the last evaluated value (`while` returns nil if it never runs). An `else`, `else if`, or `rescue` clause may start on the line after the preceding block (§2). The rescue body may start on a new line after `rescue`, `rescue |err|`, or `rescue ||`. Line breaks are also allowed inside the parameter pipes.
 
-A method call inside an `if` / `while` **condition cannot have a block**, to distinguish it from the body `{ ... }`. Conditions such as `if m.active { ... }` and `if f() { ... }` are valid, but calls with blocks such as `rows.each { ... }` must be written as statements. The restriction does not apply inside parentheses, argument lists, index expressions, or array / map literals: a `{ ... }` there can never be the body of the enclosing `if` / `while`, so `if ([1].any { |x| x > 0 }) { 1 }` and `if f([1].map { |x| x }) { 1 }` parse.
+An expression statement, assignment, or value-carrying `return` can have one same-line modifier `if`. It evaluates the condition once, before the statement; a false or nil condition skips the statement and yields nil. It uses the same scope, return propagation, and budgets as prefix `if`. Its condition accepts ordinary calls, including calls with blocks, because no body follows:
+
+```ruby
+fn total(rows) { return 0 if rows.empty?; rows.sum }
+puts "ready" if [1, 2].any { |n| n > 0 }
+answer = 42 if true
+answer                                             # 42; no new scope
+fn stop(done) { return nil if done; 7 }             # explicit nil for a guarded empty return
+return if true { 7 } else { 0 }                    # prefix if remains the return value: 7
+```
+
+Newlines and semicolons end the statement before a following `if`. Modifier `if` cannot be repeated, attached to named function definitions, or placed inside arbitrary expressions such as `len(7 if true)`; use prefix `if` for an expression value.
+
+A method call inside a prefix `if` / `while` **condition cannot have a block**, to distinguish it from the body `{ ... }`. Conditions such as `if m.active { ... }` and `if f() { ... }` are valid, but calls with blocks such as `rows.each { ... }` must be written as statements. The restriction does not apply inside parentheses, argument lists, index expressions, or array / map literals: a `{ ... }` there can never be the body of the enclosing `if` / `while`, so `if ([1].any { |x| x > 0 }) { 1 }` and `if f([1].map { |x| x }) { 1 }` parse.
 
 `try { ... } rescue |err| { ... }` evaluates the `try` body. If an error occurs (such as from `raise(message)` or a backend failure like updating a missing document), the error is caught and `err` is bound to a Map with three keys:
 
