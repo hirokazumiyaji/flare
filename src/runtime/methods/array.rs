@@ -5,6 +5,7 @@ use std::error::Error;
 use crate::ast::Block;
 use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::runtime::contract::CallContract;
+use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::{LimitedText, Value};
 
@@ -48,6 +49,7 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("sort_by", CallContract::exact(0).with_block(1, 1)),
     ("any", CallContract::exact(0).with_block(1, 1)),
     ("all", CallContract::exact(0).with_block(1, 1)),
+    ("sum", CallContract::range(0, 1).with_optional_block(1, 1)),
     ("reduce", CallContract::range(0, 1).with_block(2, 2)),
     ("inject", CallContract::range(0, 1).with_block(2, 2)),
     ("len", CallContract::exact(0)),
@@ -62,6 +64,34 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("join", CallContract::range(0, 1)),
     ("to_h", CallContract::exact(0)),
 ];
+
+fn eval_array_sum(
+    rt: &mut Evaluator<'_>,
+    items: &[Value],
+    args: Vec<Value>,
+    block: Option<&Block>,
+) -> Result<ExecFlow, Box<dyn Error>> {
+    let Value::Int(mut total) = args.into_iter().next().unwrap_or(Value::Int(0)) else {
+        return Err("sum expects integers".into());
+    };
+    for item in items {
+        rt.consume_loop_iteration()?;
+        let value = match block {
+            Some(block) => match rt.call_block(block, [item.clone()])? {
+                ExecFlow::Value(value) => value,
+                flow @ ExecFlow::Return(_) => return Ok(flow),
+            },
+            None => item.clone(),
+        };
+        let Value::Int(value) = value else {
+            return Err("sum expects integers".into());
+        };
+        total = total
+            .checked_add(value)
+            .ok_or(RuntimeError::IntegerOverflow)?;
+    }
+    Ok(ExecFlow::Value(Value::Int(total)))
+}
 
 /// The methods that call a block for the items.
 pub fn eval_array_block_method(
@@ -164,6 +194,7 @@ pub fn eval_array_block_method(
             }
             Ok(ExecFlow::Value(Value::Bool(!decisive)))
         }
+        "sum" => eval_array_sum(rt, items, args, Some(block)),
         "reduce" | "inject" => {
             let mut items = items.iter();
             let Some(mut acc) = args.into_iter().next().or_else(|| items.next().cloned()) else {
@@ -209,6 +240,7 @@ pub fn eval_array_method(
     args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
+        "sum" => eval_array_sum(rt, items, args, None),
         "contains" => {
             let found = items.contains(&args[0]);
             Ok(ExecFlow::Value(Value::Bool(found)))

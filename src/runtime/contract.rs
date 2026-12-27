@@ -11,6 +11,12 @@ pub struct Arity {
     pub max: usize,
 }
 
+#[derive(Clone, Copy)]
+pub struct BlockContract {
+    pub arity: Arity,
+    pub required: bool,
+}
+
 /// What a call of a builtin function or of a method may pass.
 #[derive(Clone, Copy)]
 pub struct CallContract {
@@ -18,8 +24,7 @@ pub struct CallContract {
     /// The name of the last positional argument, if it can also be named.
     pub keyword: Option<&'static str>,
     pub keyword_only: Option<(&'static str, &'static str)>,
-    /// The parameters of the block, if the call needs one.
-    pub block: Option<Arity>,
+    pub block: Option<BlockContract>,
 }
 
 impl CallContract {
@@ -53,7 +58,18 @@ impl CallContract {
     }
 
     pub const fn with_block(mut self, min: usize, max: usize) -> Self {
-        self.block = Some(Arity { min, max });
+        self.block = Some(BlockContract {
+            arity: Arity { min, max },
+            required: true,
+        });
+        self
+    }
+
+    pub const fn with_optional_block(mut self, min: usize, max: usize) -> Self {
+        self.block = Some(BlockContract {
+            arity: Arity { min, max },
+            required: false,
+        });
         self
     }
 }
@@ -193,8 +209,17 @@ pub fn validate_call_contract(
     match (contract.block, block) {
         (None, None) => Ok(()),
         (None, Some(_)) => Err(RuntimeError::BlockNotAllowed(label()).into()),
-        (Some(_), None) => Err(RuntimeError::RequiresBlock(label()).into()),
-        (Some(Arity { min, max }), Some(block)) => {
+        (Some(BlockContract { required: true, .. }), None) => {
+            Err(RuntimeError::RequiresBlock(label()).into())
+        }
+        (Some(_), None) => Ok(()),
+        (
+            Some(BlockContract {
+                arity: Arity { min, max },
+                ..
+            }),
+            Some(block),
+        ) => {
             let expected = block.params.len();
             if max == 0 && expected > 0 {
                 return Err(RuntimeError::BlockTakesNoParameters(label()).into());

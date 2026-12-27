@@ -201,13 +201,29 @@ mod tests {
         ] {
             for (name, contract) in table {
                 let args = vec!["0"; contract.positional.min].join(", ");
-                let block = contract.block.map_or(String::new(), |params| {
-                    format!(" {{ |{}| 0 }}", ["a", "b"][..params.max].join(", "))
-                });
-                let script = format!("({receiver}).{name}({args}){block}");
-                if let Err(error) = run_script(&script) {
-                    let error = error.to_string();
-                    assert!(!error.contains("unknown"), "{script}: {error}");
+                let mut blocks = vec![String::new()];
+                if let Some(block) = contract.block {
+                    if block.required {
+                        blocks.clear();
+                    }
+                    blocks.push(format!(
+                        " {{ |{}| 0 }}",
+                        ["a", "b"][..block.arity.max].join(", ")
+                    ));
+                }
+                for block in blocks {
+                    let script = format!("({receiver}).{name}({args}){block}");
+                    if let Err(error) = run_script(&script) {
+                        let error = error.to_string();
+                        for rejected in [
+                            "unknown",
+                            "requires {",
+                            "block expects",
+                            "does not take a block",
+                        ] {
+                            assert!(!error.contains(rejected), "{script}: {error}");
+                        }
+                    }
                 }
             }
         }
