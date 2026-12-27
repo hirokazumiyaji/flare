@@ -20,10 +20,9 @@ concurrency:
   # reuses this workflow via `workflow_call`.  Without it the caller and the
   # reusable workflow resolve to the same group, which GitHub Actions treats
   # as a deadlock and cancels the whole run.
-  group: "ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
-  # Only cancel in-flight runs when newer PR commits arrive.  Pushes to `main`
-  # must not cancel each other, so every merge commit has a bisect-able
-  # completed run.
+  # Main pushes need separate groups. Even with cancellation disabled,
+  # a shared group can drop a pending merge before any of its jobs start.
+  group: "ci-${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.run_id) || github.ref }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Keep the Firebase version in sync with docs/release-checklist.md.  The jobs
