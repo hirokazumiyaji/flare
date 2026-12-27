@@ -77,6 +77,7 @@ fn unknown_method(receiver: &Value, name: &str) -> RuntimeError {
 pub type MethodTable = [(&'static str, CallContract)];
 
 const UNIVERSAL_METHODS: &MethodTable = &[
+    ("nil?", CallContract::exact(0)),
     ("to_s", CallContract::exact(0)),
     ("inspect", CallContract::exact(0)),
     ("type_of", CallContract::exact(0)),
@@ -135,6 +136,9 @@ pub fn eval_method_call(
     args: Vec<Value>,
     block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
+    if name == "nil?" {
+        return Ok(ExecFlow::Value(Value::Bool(matches!(receiver, Value::Nil))));
+    }
     if let Some(handler) = universal_value_builtin(name) {
         return handler(rt, vec![receiver], None);
     }

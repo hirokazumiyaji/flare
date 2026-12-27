@@ -51,6 +51,7 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("reduce", CallContract::range(0, 1).with_block(2, 2)),
     ("inject", CallContract::range(0, 1).with_block(2, 2)),
     ("len", CallContract::exact(0)),
+    ("empty?", CallContract::exact(0)),
     ("sort", CallContract::exact(0)),
     ("reverse", CallContract::exact(0)),
     ("first", CallContract::exact(0)),
@@ -58,6 +59,7 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("uniq", CallContract::exact(0)),
     ("flatten", CallContract::exact(0)),
     ("contains", CallContract::exact(1)),
+    ("include?", CallContract::exact(1)),
     ("slice", CallContract::exact(2)),
     ("join", CallContract::range(0, 1)),
     ("to_h", CallContract::exact(0)),
@@ -209,7 +211,7 @@ pub fn eval_array_method(
     args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
-        "contains" => {
+        "contains" | "include?" => {
             let found = items.contains(&args[0]);
             Ok(ExecFlow::Value(Value::Bool(found)))
         }
@@ -244,6 +246,7 @@ pub fn eval_array_method(
             Ok(ExecFlow::Value(Value::from(text.into_string())))
         }
         "len" => Ok(ExecFlow::Value(Value::Int(items.len() as i64))),
+        "empty?" => Ok(ExecFlow::Value(Value::Bool(items.is_empty()))),
         "sort" => {
             let mut sorted = items.to_vec();
             sort_in_time(rt, &mut sorted, Value::cmp_for_order)?;

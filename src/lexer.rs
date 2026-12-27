@@ -346,6 +346,10 @@ impl<'a> Lexer<'a> {
                             break;
                         }
                     }
+                    if self.peek() == Some('?') {
+                        self.bump();
+                        s.push('?');
+                    }
                     let t = match s.as_str() {
                         "fn" => Token::Fn,
                         "return" => Token::Return,

@@ -374,6 +374,27 @@ by_team.keys()   # Team names in sorted order
 by_team["west"].map { |row| row.amount }   # Sales amounts in sold_at order
 ```
 
+### Predicates
+
+An identifier may end in a single `?`. After a dot, that suffix always means a method call, even on a Map. Write `m["empty?"]` to read a key with that name. Ordinary field names such as `m.empty` still read a key.
+
+```ruby
+fn active?(row) {
+  if row.nil? { return false }
+  row.key?("enabled") && row.enabled == true
+}
+rows = [{enabled: true}, {enabled: false}, nil]
+rows.select { |row| active?(row) }   # => [{enabled: true}]
+```
+
+| Predicate | Result |
+| --- | --- |
+| `value.nil?` | True only for `nil`, including a missing field. |
+| `value.empty?` | True for an empty Array, Map, Str, or Bytes. A space is a character. |
+| `map.key?(key)` | Same as `has_key(key)`. A key with a `nil` value is present. |
+| `array.include?(item)`, `str.include?(substring)` | Same as `contains` on that receiver. |
+| `str.start_with?(prefix)`, `str.end_with?(suffix)` | Same as `starts_with` and `ends_with`, with one string argument. |
+
 ### Methods and Immutability
 
 Use `to_h()` to index query rows by a computed string. Values keep their original types, so `m.entries().to_h() == m` also works for Maps containing timestamps, document references, and bytes.
