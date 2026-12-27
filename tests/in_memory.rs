@@ -5770,6 +5770,84 @@ test_find_return()
 }
 
 #[test]
+fn string_lines_preserves_line_endings_and_blank_lines() {
+    for (text, expected) in [
+        ("", vec![]),
+        ("a", vec!["a"]),
+        ("a\n", vec!["a\n"]),
+        ("\n\n", vec!["\n", "\n"]),
+        ("a\n\nb", vec!["a\n", "\n", "b"]),
+        ("\r\n\r\n", vec!["\r\n", "\r\n"]),
+        ("a\rb\r", vec!["a\rb\r"]),
+        (
+            " 日本e\u{301}\r\n\n👩‍💻\r終",
+            vec![" 日本e\u{301}\r\n", "\n", "👩‍💻\r終"],
+        ),
+    ] {
+        for method in ["lines", "lines()"] {
+            let source = format!("{}.{method}", serde_json::to_string(text).unwrap());
+            assert_eq!(
+                run_script(&source).unwrap(),
+                Value::from(
+                    expected
+                        .iter()
+                        .copied()
+                        .map(Value::from)
+                        .collect::<Vec<_>>()
+                ),
+                "{source}"
+            );
+        }
+    }
+    assert_eq!(
+        run_script(r#"s = " a\r\n\nb\r"; s.lines.map { |line| line.chomp }.join("|") == " a||b" && s.chomp == " a\r\n\nb" && s == " a\r\n\nb\r""#).unwrap(),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn string_chomp_removes_only_one_trailing_line_ending() {
+    for (text, expected) in [
+        ("", ""),
+        ("\n", ""),
+        ("\r", ""),
+        ("\r\n", ""),
+        ("\r\r\n", "\r"),
+        ("a\n\n", "a\n"),
+        ("a\r\r", "a\r"),
+        ("a\r\n\r\n", "a\r\n"),
+        (" a\t \n", " a\t "),
+        (" a\n ", " a\n "),
+        ("日本e\u{301}👩‍💻\r\n", "日本e\u{301}👩‍💻"),
+        ("a\u{2028}", "a\u{2028}"),
+    ] {
+        for method in ["chomp", "chomp()"] {
+            let source = format!("{}.{method}", serde_json::to_string(text).unwrap());
+            assert_eq!(
+                run_script(&source).unwrap(),
+                Value::from(expected),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn string_line_methods_preserve_call_contracts() {
+    for method in ["lines", "chomp"] {
+        for (call, expected) in [
+            ("(missing)", "too many positional arguments"),
+            ("(sep: missing)", "unknown keyword arguments: sep"),
+            (" { missing }", "does not take a block"),
+        ] {
+            let source = format!(r#""a".{method}{call}"#);
+            let err = run_script(&source).unwrap_err();
+            assert!(err.to_string().contains(expected), "{source}: {err}");
+        }
+    }
+}
+
+#[test]
 fn string_words_chars_and_strip_preserve_unicode_and_literal_separators() {
     for (source, expected) in [
         (r#""".split"#, vec![]),

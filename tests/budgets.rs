@@ -1381,6 +1381,52 @@ fn join_checks_result_size_before_allocating() {
 }
 
 #[test]
+fn string_line_methods_check_value_budget_boundaries() {
+    for source in [r#""a\n\nb".lines"#, r#""a\r\n\r\nb\r\n".lines()"#] {
+        let mut rt = runtime_with(RuntimeLimits::default().with_max_value_nodes(3));
+        assert_budget_error(
+            rt.run(source).unwrap_err(),
+            "value node limit exceeded (max 3)",
+        );
+        rt.set_limits(RuntimeLimits::default().with_max_value_nodes(4));
+        let Value::Array(lines) = rt.run(source).unwrap() else {
+            panic!("expected array: {source}");
+        };
+        assert_eq!(lines.len(), 3);
+    }
+    let mut rt = runtime_with(RuntimeLimits::default().with_max_value_nodes(1));
+    assert_eq!(rt.run(r#""".lines"#).unwrap(), Value::from(vec![]));
+    assert_eq!(rt.run(r#""a\r\n".chomp"#).unwrap(), Value::from("a"));
+    for (limits, error) in [
+        (
+            RuntimeLimits::default().with_max_value_depth(0),
+            "value nesting",
+        ),
+        (
+            RuntimeLimits::default().with_max_string_bytes(4),
+            "string size",
+        ),
+        (
+            RuntimeLimits::default().with_max_value_bytes(4),
+            "value byte",
+        ),
+    ] {
+        let mut rt = runtime_with(limits);
+        assert_budget_error(rt.run(r#""日\r\n".lines"#).unwrap_err(), error);
+    }
+    let mut rt = runtime_with(
+        RuntimeLimits::default()
+            .with_max_string_bytes(5)
+            .with_max_value_bytes(5),
+    );
+    assert_eq!(
+        rt.run(r#""日\r\n".lines"#).unwrap(),
+        Value::from(vec![Value::from("日\r\n")])
+    );
+    assert_eq!(rt.run(r#""日\r\n".chomp"#).unwrap(), Value::from("日"));
+}
+
+#[test]
 fn string_words_and_chars_check_node_budget_boundaries() {
     for source in [
         "\" 日本\\t語\\r\\ne\u{301} \".split",
