@@ -76,7 +76,7 @@ pub trait Firestore {
         if query.limit == Some(0) {
             return Ok(Vec::new());
         }
-        query.page_of(self.run_query(query)?, max_results)
+        query.page_of(self.run_query(query)?.into_iter().map(Ok), max_results)
     }
 
     /// Counts the documents of a query: [`count_query_bounded`] without a
@@ -101,8 +101,7 @@ pub trait Firestore {
         query: &QueryRef,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        let matches = self.run_query(query)?;
-        query.count_in(matches.iter().map(|(_, fields)| fields), max_results)
+        query.count_in(self.run_query(query)?.into_iter().map(Ok), max_results)
     }
 
     /// Configure a per-call timeout for backends that support one.

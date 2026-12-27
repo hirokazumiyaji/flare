@@ -64,6 +64,15 @@ impl QueryFilter {
         Ok(Self { field, op, value })
     }
 
+    fn selects(&self, path: &DocumentPath, fields: &BTreeMap<String, Value>) -> bool {
+        if self.field.is_document_id() {
+            return self.accepts(&Value::Str(path.clone().into()));
+        }
+        self.field
+            .lookup(fields)
+            .is_some_and(|value| self.accepts(value))
+    }
+
     pub fn field(&self) -> &QueryFieldPath {
         &self.field
     }
@@ -155,6 +164,8 @@ fn check_length(field: &str, bytes: usize) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+pub(crate) type QueryMatch<P, D> = Result<(P, D), Box<dyn Error>>;
+
 impl QueryRef {
     /// Whether a document with this path is in the collection, or in one of
     /// the collection group.
@@ -176,14 +187,11 @@ impl QueryRef {
     }
 
     /// Whether the filters select a document.
+    #[inline]
     pub(crate) fn selects(&self, path: &DocumentPath, fields: &BTreeMap<String, Value>) -> bool {
-        self.filters.iter().all(|filter| {
-            if filter.field.is_document_id() {
-                return filter.accepts(&Value::Str(path.clone().into()));
-            }
-            let value = filter.field.lookup(fields);
-            value.is_some_and(|value| filter.accepts(value))
-        })
+        self.filters
+            .iter()
+            .all(|filter| filter.selects(path, fields))
     }
 
     /// `order_by` also selects: a document without one of its fields has no
@@ -196,6 +204,7 @@ impl QueryRef {
 
     /// Documents that are equal in every field of `order_by` are in the order
     /// of their paths.
+    #[inline]
     fn compare<P, D>(&self, (left_path, left): &(P, D), (right_path, right): &(P, D)) -> Ordering
     where
         P: Borrow<DocumentPath>,
@@ -224,20 +233,21 @@ impl QueryRef {
 
     /// How many of `matches` the script would get without `offset` and
     /// `limit`.
-    pub(crate) fn count_in<'f>(
+    pub(crate) fn count_in<P, D: Borrow<BTreeMap<String, Value>>>(
         &self,
-        matches: impl IntoIterator<Item = &'f BTreeMap<String, Value>>,
+        matches: impl IntoIterator<Item = QueryMatch<P, D>>,
         max_results: usize,
     ) -> Result<i64, Box<dyn Error>> {
-        within_budget(matches, max_results).try_fold(0, |count, fields| {
-            Ok(count + i64::from(self.has_order_fields(fields?)))
+        within_budget(matches, max_results).try_fold(0, |count, matched| {
+            let (_, fields) = matched?;
+            Ok(count + i64::from(self.has_order_fields(fields.borrow())))
         })
     }
 
     /// The documents of `matches` that the script gets.
     pub(crate) fn page_of<P, D>(
         &self,
-        matches: impl IntoIterator<Item = (P, D)>,
+        matches: impl IntoIterator<Item = QueryMatch<P, D>>,
         max_results: usize,
     ) -> Result<Vec<(P, D)>, Box<dyn Error>>
     where
@@ -332,15 +342,18 @@ impl Error for QueryResultLimitExceeded {}
 /// All of `matches`, unless there are more than `max_results`: the first one
 /// too many is an error, and none is asked for after it.
 fn within_budget<T>(
-    matches: impl IntoIterator<Item = T>,
+    matches: impl IntoIterator<Item = Result<T, Box<dyn Error>>>,
     max_results: usize,
 ) -> impl Iterator<Item = Result<T, Box<dyn Error>>> {
     matches
         .into_iter()
         .enumerate()
-        .map(move |(index, matched)| match index < max_results {
-            true => Ok(matched),
-            false => Err(QueryResultLimitExceeded { max_results }.into()),
+        .map(move |(index, matched)| {
+            let row = matched?;
+            if index >= max_results {
+                return Err(QueryResultLimitExceeded { max_results }.into());
+            }
+            Ok(row)
         })
 }
 
@@ -541,7 +554,7 @@ mod tests {
                 offset: Some(start),
                 limit: count,
             };
-            let inputs = || candidates.iter().map(|(path, fields)| (path, fields));
+            let inputs = || candidates.iter().map(|(path, fields)| Ok((path, fields)));
             let page = query.page_of(inputs(), candidates.len()).unwrap();
             let paths = page.into_iter().map(|(path, _)| path.to_string());
             let wanted = expected
