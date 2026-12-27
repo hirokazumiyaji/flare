@@ -8,6 +8,7 @@ use crate::value::Value;
 use super::MethodTable;
 
 pub const MAP_METHODS: &MethodTable = &[
+    ("dig", CallContract::range(1, usize::MAX)),
     ("keys", CallContract::exact(0)),
     ("values", CallContract::exact(0)),
     ("len", CallContract::exact(0)),

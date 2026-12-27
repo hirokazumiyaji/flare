@@ -34,6 +34,7 @@ fn sort_in_time<T>(
 }
 
 pub const ARRAY_METHODS: &MethodTable = &[
+    ("dig", CallContract::range(1, usize::MAX)),
     ("each", CallContract::exact(0).with_block(1, 1)),
     ("map", CallContract::exact(0).with_block(1, 1)),
     ("group_by", CallContract::exact(0).with_block(1, 1)),
