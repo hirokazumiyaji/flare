@@ -1,0 +1,18 @@
+source = if IO.args.empty? {
+  'team,amount,status
+西,700,paid
+東,1200,paid
+西,500,pending
+ 東 ,800,paid
+'
+} else {
+  File.read(IO.args.first)
+}
+
+orders = CSV.parse(source, headers: true)
+totals = orders.select { |row| row.fetch("status") == "paid" }
+  .group_by { |row| row.fetch("team").strip }
+  .transform_values { |group| group.sum { |row| row.fetch("amount").to_i } }
+
+report = totals.keys().map { |team| {team: team, total: totals[team]} }
+IO.print CSV.generate(report, headers: ["team", "total"])
