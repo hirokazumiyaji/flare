@@ -1041,11 +1041,15 @@ impl Evaluator<'_> {
     }
 
     pub(super) fn set_var(&mut self, name: &str, value: Value) -> Result<(), Box<dyn Error>> {
-        if self.bindings.in_innermost(name) && !self.at_repl_top_level() {
-            return Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into());
-        }
+        let allow_rebind = self.at_repl_top_level();
         let limits = self.limits.live_binding_cost();
-        self.bindings.bind(name, value, limits)
+        self.bindings.bind(name, value, limits, || {
+            if allow_rebind {
+                Ok(())
+            } else {
+                Err(RuntimeError::ReassignmentNotAllowed(name.to_string()).into())
+            }
+        })
     }
 
     // The REPL lets the user rebind names at the prompt, so its top-level scope
