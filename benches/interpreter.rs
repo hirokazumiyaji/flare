@@ -103,4 +103,27 @@ fn fib(n) {
     println!("  index scan (big[i] x10000):       {index_scan_elapsed:?}");
     println!("  large value reads (3 x10000):     {large_reads_elapsed:?}");
     println!("  string scan (text[i] x10000):     {string_scan_elapsed:?}");
+
+    for (label, text, iterations) in [
+        ("ASCII 16000", "abcde".repeat(3200), 5),
+        ("short Unicode", "日本🙂e\u{301}".to_owned(), 1000),
+        ("Unicode 4000", "日本🙂e\u{301}".repeat(800), 5),
+        ("Unicode 8000", "日本🙂e\u{301}".repeat(1600), 5),
+        ("Unicode 16000", "日本🙂e\u{301}".repeat(3200), 5),
+    ] {
+        rt.run(&format!("text = \"{text}\"")).unwrap();
+        let expected = flare::value::Value::from(text);
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let actual = black_box(
+                rt.run("range(0, text.len()).map { |i| text[i] }.join()")
+                    .unwrap(),
+            );
+            assert_eq!(actual, expected);
+        }
+        println!(
+            "  verified scan ({label} x{iterations}): {:?}",
+            start.elapsed()
+        );
+    }
 }
