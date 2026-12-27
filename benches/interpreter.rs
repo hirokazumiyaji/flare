@@ -183,6 +183,20 @@ fn fib(n) {
     black_box(rt.run(scan).unwrap());
     let string_scan_elapsed = start.elapsed();
 
+    for (expression, count) in [("i", 25000), ("if i % 2 == 1 { i }", 12500)] {
+        rt.run(&format!(
+            "values = range(0, 25000).map {{ |i| {expression} }}"
+        ))
+        .unwrap();
+        let start = Instant::now();
+        let result = black_box(
+            rt.run("range(0, 100).sum { |i| values.compact.size }")
+                .unwrap(),
+        );
+        assert_eq!(result, flare::value::Value::Int(count * 100));
+        println!("  compact ({count} kept) x100: {:?}", start.elapsed());
+    }
+
     println!("Interpreter Benchmarks:");
     println!("  recursion (fib(20) x5):           {recursion_elapsed:?}");
     println!("  loop (items.each x100):           {loop_elapsed:?}");
