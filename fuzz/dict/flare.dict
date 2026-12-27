@@ -101,6 +101,8 @@ mod_yaml="YAML"
 # REPL commands
 repl_exit="exit"
 repl_quit="quit"
+repl_help=":help"
+repl_vars=":vars"
 
 # Global builtins
 b_array="array"
