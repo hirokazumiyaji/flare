@@ -6394,6 +6394,53 @@ fn str_extended_methods_issue_182() {
 }
 
 #[test]
+fn array_to_h_indexes_rows_and_round_trips_typed_entries() {
+    let result = run_script(
+        r#"set("orders/a", {score: 3})
+set("orders/b", {score: 5})
+pairs = col("orders").get().map { |row| [row["__name__"], row.score] }
+index = pairs.to_h()
+typed = {time: timestamp(100), contents: bytes([255]), ref: doc("orders/a")}
+[index["orders/b"], pairs[0][0], typed.entries().to_h() == typed,
+ [].to_h() == {}, [["x", 1], ["x", 2]].to_h().x]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Value::from(vec![
+            Value::Int(5),
+            Value::from("orders/a"),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Int(2)
+        ])
+    );
+}
+
+#[test]
+fn array_to_h_rejects_malformed_entries_and_extra_arguments() {
+    for row in ["3", "[]", r#"["a"]"#, r#"["a", 1, 2]"#, "[1, 2]"] {
+        let script = format!(r#"[["ok", nil], {row}].to_h()"#);
+        let err = run_script(&script).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("to_h expects [string, value] pairs"),
+            "{err}"
+        );
+    }
+    for call in ["[].to_h(1)", "[].to_h { |a| a }"] {
+        assert!(run_script(call).is_err(), "{call}");
+    }
+}
+
+#[test]
+fn array_to_h_is_a_data_conversion_without_block_iterations() {
+    let limits = RuntimeLimits::default().with_max_loop_iterations(0);
+    let value = run_script_with_limits(r#"[["日本", 8]].to_h()["日本"]"#, limits).unwrap();
+    assert_eq!(value, Value::Int(8));
+}
+
+#[test]
 fn map_extended_methods_issue_182() {
     // merge
     let out = run_script(

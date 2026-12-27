@@ -300,6 +300,7 @@ total = len(rows)                                            # Number of items
 | `array.find { \|item\| expr }` | Returns the first item for which the block evaluates to a truthy value, or nil if none matches |
 | `array.contains(val)` | Returns Bool indicating whether the array contains `val` |
 | `array.join(sep = "")` | Joins array elements as a string using the separator |
+| `array.to_h()` | Builds a Map from two-element `[Str, value]` pairs. For duplicate keys the last value wins. An empty Array returns `{}`. Malformed pairs raise an error. |
 | `array.len()` / `len(array)` | Number of items (Int) |
 | `array.sort()` | Returns a new Array with elements sorted using the total ordering (same order as `order_by`) |
 | `array.sort_by { \|item\| expr }` | Returns a new Array stably sorted by the keys evaluated by the block |
@@ -344,12 +345,20 @@ total = len(rows)                                            # Number of items
 | `array.reject { \|item\| expr }` | Returns a new Array of items for which the block evaluates to a falsey value |
 - `contains`, `has_key`, `split`, `starts_with`, `ends_with`, `str.contains`, `map.delete`, `map.merge`, `to_s(val)`, `inspect(val)`, `type_of(val)`, `to_i(val)` take exactly 1 argument. `array.slice`, `str.slice`, `str.replace` take exactly 2 arguments. `array.join` and `array.reduce` take 0 or 1 argument. `range` takes 1 to 3 arguments.
 - A block is required for `each`, `map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `reduce`, `inject`, `sort_by`, `any`, `all`, and `int.times`. The number of block parameters must match the number supplied by the caller (`[1].each { \|a, b\| ... }` errors; **this is checked even for empty arrays**).
-- `each`, `map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
+- `each`, `map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `array.to_h()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
 - Assigning to an outer-scope name inside a block errors, consistent with variable immutability.
 - A `return` inside a block exits the block and becomes the return value of the **enclosing function**. Iteration in `each` / `map` / `reduce` / `times` / `find` / `filter` / `sort_by` / `any` / `all` stops there, so later items are not processed. This propagation applies only when returning from a block to an outer function. A `Return` within the function itself (the body or a block in that body) is consumed as that function’s result. A nested block’s `return` belongs to the innermost **function**.
 - There is no `for` statement. For bounded loops and iteration without reassignment, use `range(...)`, `n.times { ... }`, `each`, `each_with_index`, `map`, `map_with_index`, `reduce`, and `select`. `while` remains for special cases such as waiting on external side effects.
 
 ### Methods and Immutability
+
+Use `to_h()` to index query rows by a computed string. Values keep their original types, so `m.entries().to_h() == m` also works for Maps containing timestamps, document references, and bytes.
+
+```ruby
+rows = col("orders").get()
+by_path = rows.map { |row| [row["__name__"], row] }.to_h()
+by_path["orders/a"]
+```
 
 Object methods return a **modified copy**. The receiver is unchanged.
 
