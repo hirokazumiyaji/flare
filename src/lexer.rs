@@ -46,6 +46,7 @@ pub enum Token {
     RParen,
     Comma,
     Dot,
+    SafeDot,
     LBrace,
     RBrace,
     LBracket,
@@ -96,6 +97,7 @@ impl fmt::Display for Token {
             Self::RParen => f.write_str("`)`"),
             Self::Comma => f.write_str("`,`"),
             Self::Dot => f.write_str("`.`"),
+            Self::SafeDot => f.write_str("`&.`"),
             Self::LBrace => f.write_str("`{`"),
             Self::RBrace => f.write_str("`}`"),
             Self::LBracket => f.write_str("`[`"),
@@ -321,11 +323,17 @@ impl<'a> Lexer<'a> {
                 '&' => {
                     let span = self.span();
                     self.bump();
-                    if self.peek() == Some('&') {
-                        self.bump();
-                        return Ok(Some(self.spanned(Token::AndAnd, span)));
-                    }
-                    return Err(FlareError::lex("unexpected char: &", span.line, span.col).into());
+                    let token = match self.peek() {
+                        Some('&') => Token::AndAnd,
+                        Some('.') => Token::SafeDot,
+                        _ => {
+                            return Err(
+                                FlareError::lex("unexpected char: &", span.line, span.col).into()
+                            )
+                        }
+                    };
+                    self.bump();
+                    return Ok(Some(self.spanned(token, span)));
                 }
                 '|' => {
                     let span = self.span();

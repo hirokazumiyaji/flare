@@ -420,41 +420,50 @@ impl Parser {
         let mut chain = 0usize;
         loop {
             self.skip_newlines_inside_delimiter();
-            self.skip_newlines_if_followed_by(&[Token::Dot]);
-            if self.at(&Token::Dot) {
+            self.skip_newlines_if_followed_by(&[Token::Dot, Token::SafeDot]);
+            let safe = self.at(&Token::SafeDot);
+            if self.at(&Token::Dot) || safe {
                 self.enter_nesting()?;
                 chain += 1;
                 let span = expr.span;
                 self.bump();
                 self.skip_newlines();
-                if matches!(expr.kind, ExprKind::Int(_)) && matches!(self.peek(), Token::Int(_)) {
+                if !safe
+                    && matches!(expr.kind, ExprKind::Int(_))
+                    && matches!(self.peek(), Token::Int(_))
+                {
                     return Err(self.parse_err("floating-point literals are not supported"));
                 }
                 let name = self.expect_ident()?;
                 self.skip_newlines_inside_delimiter();
-                if self.at(&Token::LParen)
+                let receiver = Box::new(expr);
+                let kind = if self.at(&Token::LParen)
                     || name.ends_with('?')
                     || (self.at(&Token::LBrace) && self.suppress_block_calls == 0)
                 {
                     let args = self.parse_args()?;
-                    expr = Expr::new(
-                        ExprKind::Call {
-                            receiver: Some(Box::new(expr)),
+                    let block = self.parse_optional_brace_block()?;
+                    if safe {
+                        ExprKind::SafeCall {
+                            receiver,
                             name,
                             args,
-                            block: self.parse_optional_brace_block()?,
-                        },
-                        span,
-                    );
-                } else {
-                    expr = Expr::new(
-                        ExprKind::FieldAccess {
-                            receiver: Box::new(expr),
+                            block,
+                        }
+                    } else {
+                        ExprKind::Call {
+                            receiver: Some(receiver),
                             name,
-                        },
-                        span,
-                    );
-                }
+                            args,
+                            block,
+                        }
+                    }
+                } else if safe {
+                    ExprKind::SafeFieldAccess { receiver, name }
+                } else {
+                    ExprKind::FieldAccess { receiver, name }
+                };
+                expr = Expr::new(kind, span);
             } else if self.at(&Token::LBracket) {
                 self.enter_nesting()?;
                 chain += 1;
@@ -1052,6 +1061,9 @@ impl Parser {
                         }))
                     }
                     ExprKind::Unary { expr: child, .. }
+                    | ExprKind::SafeFieldAccess {
+                        receiver: child, ..
+                    }
                     | ExprKind::FieldAccess {
                         receiver: child, ..
                     } => stack.push(expr(child)),
@@ -1078,6 +1090,12 @@ impl Parser {
                         callee,
                         args,
                         block,
+                    }
+                    | ExprKind::SafeCall {
+                        receiver: callee,
+                        args,
+                        block,
+                        ..
                     } => {
                         stack.push(expr(callee));
                         stack.extend(args.iter().map(CallArg::value).map(expr));

@@ -1459,6 +1459,132 @@ fn predicates_check_call_shape_before_evaluating_arguments() {
 }
 
 #[test]
+fn safe_navigation_chains_document_fields_and_methods() {
+    let out = run_script(
+        r##"
+set("users/a", {profile: {name: " Alice "}, keys: "field"})
+a = get("users/a")
+missing = get("users/missing")
+names = [a, missing].map { |user|
+  user
+    &.profile&.
+      name&.trim&.upcase()
+}
+[names, missing&.keys, a&.keys, a&.keys().len, a&.other&.name,
+ false&.nil?, nil&.nil?, false&.to_s(), "#{a&.profile&.name}",
+ [1, 2]&.map { |i| i * 2 }, true && a&.profile&.key?("name")]
+"##,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::from(vec![Value::from("ALICE"), Value::Nil]),
+            Value::Nil,
+            Value::from("field"),
+            Value::Int(2),
+            Value::Nil,
+            Value::Bool(false),
+            Value::Nil,
+            Value::from("false"),
+            Value::from(" Alice "),
+            Value::from(vec![Value::Int(2), Value::Int(4)]),
+            Value::Bool(true),
+        ])
+    );
+}
+
+#[test]
+fn safe_navigation_evaluates_the_receiver_once_and_skips_arguments_and_blocks_on_nil() {
+    let out = run_script(
+        r#"set("effects/one", {calls: 0})
+fn receiver(value) {
+  update("effects/one", {calls: increment(1)})
+  value
+}
+fn early() { (if true { return 7 })&.unknown(raise("argument")) }
+fn stop() { [1]&.map { |n| return n }; 0 }
+[receiver(nil)&.unknown(receiver(2), key: raise("keyword")),
+ receiver(nil)&.each { |x| raise("block") },
+ receiver("ok")&.upcase, receiver("abc")&.include?("b"),
+ early(), stop(), get("effects/one").calls]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::Nil,
+            Value::Nil,
+            Value::from("OK"),
+            Value::Bool(true),
+            Value::Int(7),
+            Value::Int(1),
+            Value::Int(4),
+        ])
+    );
+    assert_eq!(
+        flare::run_script_with_services(
+            "nil&.get(Firestore.get('things/a'))",
+            flare::Services::empty(flare::ProjectConfig::default()),
+        )
+        .unwrap(),
+        Value::Nil
+    );
+}
+
+#[test]
+fn safe_navigation_protects_only_the_nil_receiver_at_that_step() {
+    for (source, plain) in [
+        ("nil&.a.b", "nil.b"),
+        ("false&.missing", "false.missing"),
+        ("[1]&.map()", "[1].map()"),
+        (
+            "1&.missing(raise('skipped'))",
+            "1.missing(raise('skipped'))",
+        ),
+        ("{}.missing&.a.b()", "nil.b()"),
+    ] {
+        let safe = run_script(source).unwrap_err().to_string();
+        assert_eq!(safe, run_script(plain).unwrap_err().to_string(), "{source}");
+    }
+    for invalid in ["nil & .x", "nil&x", "nil&.", "nil&.[0]", "nil&.1"] {
+        assert!(run_script(invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(
+        run_script("1 == 1 && nil&.name == nil").unwrap(),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn safe_navigation_respects_expression_call_and_token_budgets() {
+    let limits = RuntimeLimits::default();
+    for (source, budget) in [
+        ("nil&.f()", limits.with_max_call_depth(0)),
+        ("'x'&.upcase", limits.with_max_call_depth(0)),
+        ("nil&.a&.b", limits.with_max_parser_depth(1)),
+        ("nil&.a&.b", limits.with_max_eval_depth(1)),
+        ("nil&.a", limits.with_max_tokens(2)),
+    ] {
+        let err = run_script_with_limits(source, budget).unwrap_err();
+        let plain = run_script_with_limits(&source.replace("&.", "."), budget).unwrap_err();
+        let actual = err.downcast_ref::<flare::FlareError>().unwrap();
+        let expected = plain.downcast_ref::<flare::FlareError>().unwrap();
+        assert!(actual.message.contains("limit exceeded"), "{err}");
+        assert_eq!(actual.kind, expected.kind);
+        assert_eq!(actual.message, expected.message);
+    }
+    assert_eq!(
+        run_script_with_limits("nil&.a", limits.with_max_tokens(3)).unwrap(),
+        Value::Nil
+    );
+    assert_eq!(
+        run_script_with_limits("nil&.f()\n[4].first()", limits.with_max_call_depth(1)).unwrap(),
+        Value::Int(4)
+    );
+}
+
+#[test]
 fn supports_map_and_array_index_access() {
     let out = run_script(
         "m = {name: \"alice\", nested: {a: [1, 2]}}\n[m[\"name\"], m[\"nested\"][\"a\"][1]]",

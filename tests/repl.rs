@@ -35,6 +35,9 @@ fn is_complete_input_detects_delimiters_and_strings() {
     // line can continue the expression, and completed forms go through.
     assert!(!is_complete_input("m.")); // trailing dot waits for the method name
     assert!(is_complete_input("m = {a: 1}\nm.\na"));
+    assert!(!is_complete_input("m&."));
+    assert!(is_complete_input("m = nil\nm&.\nname"));
+    assert!(is_complete_input("a & b"));
     assert!(is_complete_input("col(\"a\")\n  .limit(1)"));
     assert!(!is_complete_input("1 +"));
     assert!(!is_complete_input("true &&"));
