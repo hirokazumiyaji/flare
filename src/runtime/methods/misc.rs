@@ -17,6 +17,8 @@ pub const TIMESTAMP_METHODS: &MethodTable = &[
 
 pub const BYTES_METHODS: &MethodTable = &[
     ("len", CallContract::exact(0)),
+    ("size", CallContract::exact(0)),
+    ("length", CallContract::exact(0)),
     ("empty?", CallContract::exact(0)),
     ("to_str", CallContract::exact(0)),
     ("to_array", CallContract::exact(0)),
@@ -48,7 +50,7 @@ pub fn eval_bytes_method(
     name: &str,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
-        "len" => Ok(ExecFlow::Value(Value::Int(bytes.len() as i64))),
+        "len" | "size" | "length" => Ok(ExecFlow::Value(Value::Int(bytes.len() as i64))),
         "empty?" => Ok(ExecFlow::Value(Value::Bool(bytes.is_empty()))),
         "to_str" => {
             let s = std::str::from_utf8(bytes)

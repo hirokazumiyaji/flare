@@ -56,6 +56,8 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("reduce", CallContract::range(0, 1).with_block(2, 2)),
     ("inject", CallContract::range(0, 1).with_block(2, 2)),
     ("len", CallContract::exact(0)),
+    ("size", CallContract::exact(0)),
+    ("length", CallContract::exact(0)),
     ("empty?", CallContract::exact(0)),
     ("sort", CallContract::exact(0)),
     ("reverse", CallContract::exact(0)),
@@ -294,7 +296,7 @@ pub fn eval_array_method(
             }
             Ok(ExecFlow::Value(Value::from(text.into_string())))
         }
-        "len" => Ok(ExecFlow::Value(Value::Int(items.len() as i64))),
+        "len" | "size" | "length" => Ok(ExecFlow::Value(Value::Int(items.len() as i64))),
         "empty?" => Ok(ExecFlow::Value(Value::Bool(items.is_empty()))),
         "sort" => {
             let mut sorted = items.to_vec();
