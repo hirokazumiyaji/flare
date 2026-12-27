@@ -37,6 +37,7 @@ fn sort_in_time<T>(
 pub const ARRAY_METHODS: &MethodTable = &[
     ("dig", CallContract::range(1, usize::MAX)),
     ("each", CallContract::exact(0).with_block(1, 1)),
+    ("each_slice", CallContract::exact(1).with_block(1, 1)),
     ("map", CallContract::exact(0).with_block(1, 1)),
     ("filter_map", CallContract::exact(0).with_block(1, 1)),
     ("group_by", CallContract::exact(0).with_block(1, 1)),
@@ -132,6 +133,20 @@ pub fn eval_array_block_method(
     block: &Block,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
+        "each_slice" => {
+            let size = match args[0] {
+                Value::Int(size) if size > 0 => usize::try_from(size).unwrap_or(usize::MAX),
+                _ => return Err("each_slice size must be a positive int".into()),
+            };
+            for chunk in items.chunks(size) {
+                rt.consume_loop_iteration()?;
+                match rt.call_block(block, [Value::from(chunk.to_vec())])? {
+                    ExecFlow::Value(_) => {}
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            Ok(ExecFlow::Value(Value::Nil))
+        }
         "each" | "each_with_index" => {
             for (item, index) in items.iter().zip(0..) {
                 rt.consume_loop_iteration()?;

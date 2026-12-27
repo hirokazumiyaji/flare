@@ -399,6 +399,7 @@ total = len(rows)                                            # Number of items
 | `n.times { \|i\| ... }` | Evaluates the block `n` times with index `0..n-1` (or 0 block parameters); returns `n` |
 | `array.reduce(init) { \|acc, item\| expr }` | Accumulates elements with initial accumulator `init` (or first item if omitted). Alias: `inject`. |
 | `array.sum([initial]) { \|item\| expr }` | Sums integers, optionally transforming each item with a one-parameter block. `initial` defaults to 0; an empty Array returns it. The initial value and each added value must be integers; overflow errors as for `+`. Each source item consumes one loop iteration. |
+| `array.each_slice(n) { \|chunk\| ... }` | Requires a positive Int and a one-parameter block, including for empty Arrays. Yields consecutive Arrays of at most `n` items in order, including the final remainder, without changing the source. Empty Arrays never call the block; normal completion returns nil. Allocates only the current slice and consumes one loop iteration per yielded slice. A block `return` exits the enclosing function immediately; errors stop iteration. Slices use the usual value and live binding limits (§13). |
 | `array.each_with_index { \|item, i\| ... }` | Evaluates the block with each item and its 0-based index (Int); returns nil |
 | `array.map_with_index { \|item, i\| expr }` | Returns a new Array of block results for each item and its 0-based index (Int) |
 | `array.select { \|item\| expr }` | Alias for `filter` |
@@ -620,6 +621,20 @@ Staged writes wait in memory until the block ends. Meanwhile they count towards 
 - **Writes only:** stages `set` / `create` / `update` / `delete`. `get` and query execution error.
 - On success, applies all writes **atomically**.
 - On runtime or backend failure, **no writes are applied**; partial writes are not possible.
+
+Use `each_slice` to commit writes in separate batches:
+
+```ruby
+rows = [{id: "a", n: 1}, {id: "b", n: 2}, {id: "c", n: 3}]
+rows.each_slice(2) { |chunk|
+  batch {
+    chunk.each { |row| set("items/#{row.id}", {n: row.n}) }
+  }
+}
+col("items").order_by("n").get().map { |row| row.n }  # => [1, 2, 3]
+```
+
+Each batch commits independently. If a later slice fails inside its batch, that batch rolls back and iteration stops; already committed batches remain. The inner `each` also consumes one loop iteration per row.
 
 ### `transaction`
 
