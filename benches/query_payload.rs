@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use flare::firestore::{Firestore, InMemoryFirestore, WriteOp};
 use flare::limits::DEFAULT_MAX_QUERY_RESULTS;
-use flare::value::{QueryRef, QuerySource, Value};
+use flare::value::{Direction, QueryRef, QuerySource, Value};
 
 const DOCUMENT_COUNT: usize = 1_000;
 const PAYLOAD_BYTES: usize = 4 * 1024;
@@ -63,6 +63,45 @@ fn main() {
     measure("get limit(1), over the limit", || {
         assert!(firestore.run_query_bounded(&first, TIGHT_LIMIT).is_err());
     });
+    ordered_pages();
+}
+
+fn ordered_pages() {
+    const ROWS: usize = 10_000;
+    let mut firestore = InMemoryFirestore::default();
+    let writes = (0..ROWS)
+        .map(|i| {
+            let path = format!("ranks/{i:05}").parse().unwrap();
+            let rank = (i * 617 % ROWS) as i64;
+            WriteOp::set(path, BTreeMap::from([("rank".into(), Value::Int(rank))])).unwrap()
+        })
+        .collect();
+    firestore.apply(writes).unwrap();
+    println!("{ROWS} documents ordered by rank");
+    for (offset, limit) in [
+        (0, 10),
+        (5_000, 10),
+        (9_000, 10),
+        (9_990, 1),
+        (ROWS, 10),
+        (0, ROWS),
+    ] {
+        let query = QueryRef {
+            source: QuerySource::Collection("ranks".parse().unwrap()),
+            filters: vec![],
+            order_by: vec![("rank".parse().unwrap(), Direction::Asc)],
+            offset: Some(offset),
+            limit: Some(limit),
+        };
+        let rows = firestore.run_query_page(&query).unwrap();
+        let ranks = rows.iter().map(|(_, fields)| fields["rank"].clone());
+        let expected = (offset..(offset + limit).min(ROWS)).map(|i| Value::Int(i as i64));
+        assert!(ranks.eq(expected));
+        measure(&format!("offset {offset} limit {limit}"), || {
+            let page = firestore.run_query_page(&query).unwrap();
+            assert_eq!(page.len(), rows.len());
+        });
+    }
 }
 
 fn measure(label: &str, mut run: impl FnMut()) {
