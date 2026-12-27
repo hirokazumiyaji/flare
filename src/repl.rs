@@ -16,6 +16,7 @@ use crate::error::{is_output_closed, FlareError, Span};
 use crate::firestore::Firestore;
 use crate::lexer::{lex_spanned_with_limits, Token};
 use crate::limits::ParserLimits;
+use crate::parser::Parser;
 use crate::runtime::Runtime;
 use crate::storage::Storage;
 use crate::value::{BuiltinModule, Value};
@@ -178,12 +179,14 @@ pub fn is_complete_input_with_limits(source: &str, limits: ParserLimits) -> bool
     };
 
     let mut open = Vec::new();
+    let mut has_try = false;
     for token in &spanned {
         match token.token {
             Token::LBrace | Token::LParen | Token::LBracket => open.push(&token.token),
             Token::RBrace if !matches!(open.pop(), Some(Token::LBrace)) => return true,
             Token::RParen if !matches!(open.pop(), Some(Token::LParen)) => return true,
             Token::RBracket if !matches!(open.pop(), Some(Token::LBracket)) => return true,
+            Token::Try => has_try = true,
             _ => {}
         }
     }
@@ -196,7 +199,7 @@ pub fn is_complete_input_with_limits(source: &str, limits: ParserLimits) -> bool
     // Spec §2: a line ending with `.` or a binary operator continues the
     // expression. Keep this list in sync with the parser's continuation
     // tokens (`Token::Dot` in the postfix chain, each binary-level entry).
-    if matches!(
+    let expression_continues = matches!(
         last_meaningful,
         Some(
             Token::Dot
@@ -214,11 +217,16 @@ pub fn is_complete_input_with_limits(source: &str, limits: ParserLimits) -> bool
                 | Token::AndAnd
                 | Token::OrOr,
         )
-    ) {
+    );
+    if !open.is_empty() {
         return false;
     }
-
-    open.is_empty()
+    if has_try {
+        !Parser::from_spanned_with_limits(spanned, limits)
+            .needs_rescue_continuation(expression_continues)
+    } else {
+        !expression_continues
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -465,8 +473,7 @@ pub fn prepare_history_file<W: Write>(options: &ReplOptions, mut warn: W) -> Opt
 ///
 /// Each REPL submission is evaluated on its own. A buffer starting with `.`
 /// is a stray method-chain tail; one starting with `else` / `rescue` is a
-/// stray control-flow clause. The previous line has already run, so spell
-/// out how to keep the construct on one line (spec §10).
+/// stray control-flow clause (spec §10).
 fn follow_up_hint(input: &str) -> Option<&'static str> {
     let trimmed = input.trim_start();
     if trimmed.starts_with('.') {
@@ -480,7 +487,7 @@ fn follow_up_hint(input: &str) -> Option<&'static str> {
         );
     }
     if starts_with_keyword(trimmed, "rescue") {
-        return Some("hint: the previous line has already run; keep `} rescue |e| {` on one line");
+        return Some("hint: `rescue` must follow a `try { ... }` body in the same input");
     }
     None
 }

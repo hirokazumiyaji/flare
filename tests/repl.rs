@@ -235,6 +235,139 @@ fn repl_commands_complete_at_the_start_of_input() {
 }
 
 #[test]
+fn repl_try_rescue_completeness_follows_the_parser() {
+    for source in [
+        "try { 1 }",
+        "answer = try { 1 }\n\n# rescue { 2 }",
+        "try { 1 } rescue",
+        "try { 1 } rescue |",
+        "try { 1 } rescue |\nerror\n",
+        "try { 1 } rescue ||",
+        "try { 1 } rescue |error|",
+        "try { 1 } rescue { 2 } +",
+        "try { 1 } rescue {\n",
+    ] {
+        assert!(!is_complete_input(source), "{source}");
+    }
+    for source in [
+        "1 + 1",
+        "if false { 1 }",
+        "try { 1 } rescue { 2 }",
+        "try { 1 + ; }",
+        "try { 1 + ; } +",
+        "try { 1 } wrong",
+        "try { 1 } wrong +",
+        "try { 1 } rescue +",
+        "try { 1 } rescue |one, two",
+        "try\n",
+        "\"try { 1 }\"",
+    ] {
+        assert!(is_complete_input(source), "{source}");
+    }
+}
+
+#[test]
+fn repl_try_rescue_stream_matches_scripts() {
+    for source in [
+        "try { 1 / 0 }\nrescue { 42 }",
+        "answer = try { 1 / 0 }\n\n# comment\nrescue\n{\n42\n}",
+        "try { 1 / 0 }\nrescue |\nerror\n| { 42 }",
+        "try { 1 / 0 }\nrescue |error|\n{ 42 }",
+        "try { 1 / 0 }\nrescue ||\n{ 42 }",
+        "try { 1 / 0 }\nrescue |\n|\n{ 42 }",
+        "try { try { 1 / 0 }\nrescue { 1 / 0 } }\nrescue { 42 }",
+        "[try { 1 / 0 }\nrescue { 42 }][0]",
+        "fn answer() { try { 1 / 0 }\nrescue { 42 } }\nanswer()",
+    ] {
+        let mut script_rt = Runtime::new(InMemoryFirestore::default());
+        assert_eq!(script_rt.run(source).unwrap(), Value::Int(42));
+        let mut rt = Runtime::new(InMemoryFirestore::default());
+        let input = format!("{source}\n7\n");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_stream(&mut rt, input.as_bytes(), &mut out, &mut err, false).unwrap();
+        assert!(
+            err.is_empty(),
+            "{source}: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(out.ends_with(b"=> 42\n=> 7\n"), "{source}: {out:?}");
+    }
+}
+
+#[test]
+fn repl_try_rescue_eof_and_interrupt_recover() {
+    use flare::repl::run_repl_loop;
+    use rustyline::error::ReadlineError;
+
+    for source in ["try { 1 }\n", "try { 1 }\nrescue\n", "try { 1 } rescue |\n"] {
+        let mut rt = Runtime::new(InMemoryFirestore::default());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let error = run_stream(&mut rt, source.as_bytes(), &mut out, &mut err, false).unwrap_err();
+        assert_eq!(error.to_string(), "incomplete input at end of stream");
+        assert!(out.is_empty() && err.is_empty());
+    }
+    for interrupt in [ReadlineError::Eof, ReadlineError::Interrupted] {
+        let mut rt = Runtime::new(InMemoryFirestore::default());
+        let mut lines = [Ok("try { 1 }".into()), Err(interrupt), Ok("7".into())].into_iter();
+        let (mut prompts, mut history, mut out, mut err) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        run_repl_loop(
+            &mut rt,
+            |_, prompt| {
+                prompts.push(prompt.to_string());
+                lines.next().unwrap_or(Err(ReadlineError::Eof))
+            },
+            |entry| history.push(entry.to_string()),
+            &mut out,
+            &mut err,
+            false,
+        )
+        .unwrap();
+        assert_eq!(prompts, ["fl> ", "fl* ", "fl> ", "fl> "]);
+        assert_eq!(history, ["7"]);
+        assert!(out.ends_with(b"=> 7\n") && err.is_empty());
+    }
+}
+
+#[test]
+fn repl_try_rescue_errors_and_limits_recover() {
+    for (source, limits, message) in [
+        (
+            "try { 1 + ; }",
+            flare::RuntimeLimits::default(),
+            "unexpected token",
+        ),
+        (
+            "try { 1 }\nwrong",
+            flare::RuntimeLimits::default(),
+            "expected `rescue`",
+        ),
+        (
+            "try { 1 }\n# a long comment",
+            flare::RuntimeLimits::default().with_max_source_bytes(20),
+            "source size limit exceeded",
+        ),
+        (
+            "try { 1 }",
+            flare::RuntimeLimits::default().with_max_tokens(3),
+            "token limit exceeded",
+        ),
+        (
+            "try { if true { 1 } }",
+            flare::RuntimeLimits::default().with_max_parser_depth(1),
+            "parser nesting limit exceeded",
+        ),
+    ] {
+        let mut rt = Runtime::with_limits(InMemoryFirestore::default(), limits);
+        let input = format!("{source}\n7\n");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_stream(&mut rt, input.as_bytes(), &mut out, &mut err, false).unwrap();
+        assert_eq!(out, b"=> 7\n");
+        assert!(String::from_utf8(err).unwrap().contains(message));
+    }
+}
+
+#[test]
 fn repl_stream_hints_at_stray_continuations_without_waiting() {
     // Each REPL submission is evaluated on its own (spec §10): a line that
     // starts with `.`, `else`, or `rescue` cannot continue the one before it.
@@ -276,8 +409,8 @@ fn repl_stream_hints_at_stray_continuations_without_waiting() {
         "{err_lines:?}"
     );
     assert!(
-        err_lines[5].starts_with("hint: the previous line has already run")
-            && err_lines[5].contains("`} rescue |e| {`"),
+        err_lines[5].starts_with("hint:")
+            && err_lines[5].contains("must follow a `try { ... }` body"),
         "{err_lines:?}"
     );
 }
