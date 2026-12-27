@@ -5,7 +5,7 @@ use crate::runtime::builtins::universal_value_builtin;
 use crate::runtime::contract::CallContract;
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
-use crate::runtime::{checked_array_index, expect_string};
+use crate::runtime::{checked_array_index, eval_index, expect_string};
 use crate::value::{DocRef, Value};
 
 pub mod array;
@@ -137,6 +137,21 @@ pub fn eval_method_call(
 ) -> Result<ExecFlow, Box<dyn Error>> {
     if let Some(handler) = universal_value_builtin(name) {
         return handler(rt, vec![receiver], None);
+    }
+
+    if name == "dig" {
+        let mut value = receiver;
+        for key in args {
+            match &value {
+                Value::Nil => return Ok(ExecFlow::Value(Value::Nil)),
+                Value::Array(_) | Value::Map(_) => {
+                    rt.poll_wall_clock()?;
+                    value = eval_index(&value, key)?;
+                }
+                _ => return Err(format!("cannot dig into {}", value.type_name()).into()),
+            }
+        }
+        return Ok(ExecFlow::Value(value));
     }
 
     match receiver {

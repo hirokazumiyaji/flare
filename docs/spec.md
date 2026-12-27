@@ -157,6 +157,7 @@ Maps and Arrays support indexing. Indexing is a postfix operation like a method 
 m = {name: "alice", nested: {a: [1, 2]}}
 m["name"]          # => "alice"
 m["nested"]["a"][1]  # => 2
+m.dig("nested", "a", 1)  # => 2
 m.name             # => "alice" (syntactic sugar for m["name"] on Maps only)
 
 s = "hello"
@@ -171,8 +172,8 @@ rows[0]["__name__"]  # => "users/1" (query-result Map indexing; __name__ is acce
 - Map indices must be **Str**; Array and Str indices must be **Int**. A type mismatch is an error.
 - Missing keys and out-of-range indices return **nil**, as in Ruby. Negative indices also return nil.
 - Indexing a receiver other than Map, Array, or Str is an error (`unsupported index receiver`).
-- The `m.key` form without parentheses is field access on Maps (and AuthSession). It accesses the map key directly, even when the key matches a Map method name (`keys`, `values`, `len`, `has_key`, `entries`, `delete`, `merge`). A missing key returns **nil**.
-- Calling `m.method(...)` with parentheses or a block is a method call. Map methods are `.keys()`, `.values()`, `.len()`, `.has_key(k)`, `.entries()`, `.delete(k)`, and `.merge(other)`. Calling an unknown method with parentheses on a Map reports an error (`unknown map method: ...`).
+- The `m.key` form without parentheses is field access on Maps (and AuthSession). It accesses the map key directly, even when the key matches a Map method name (`keys`, `values`, `len`, `has_key`, `entries`, `delete`, `merge`, `dig`). A missing key returns **nil**.
+- Calling `m.method(...)` with parentheses or a block is a method call. Map methods are `.keys()`, `.values()`, `.len()`, `.has_key(k)`, `.entries()`, `.delete(k)`, `.merge(other)`, and `.dig(key, ...)`. Calling an unknown method with parentheses on a Map reports an error (`unknown map method: ...`).
 - On a module, the form without parentheses calls the function without arguments: `Auth.current_user` is `Auth.current_user()`. A function that needs an argument or a block says so.
 - Other receivers (such as Array, Str, Bytes) do not support field access; unparenthesized `a.len` is an error (`field access is only supported on map`). Use `a.len()` or `len(a)` instead.
 
@@ -313,6 +314,7 @@ total = len(rows)                                            # Number of items
 | `array.contains(val)` | Returns Bool indicating whether the array contains `val` |
 | `array.join(sep = "")` | Joins array elements as a string using the separator |
 | `array.to_h()` | Builds a Map from two-element `[Str, value]` pairs. For duplicate keys the last value wins. An empty Array returns `{}`. Malformed pairs raise an error. |
+| `array.dig(index, ...)` / `map.dig(key, ...)` | Traverses nested Arrays and Maps with the indexing rules in §4. Missing keys, out-of-range indices (including negatives), and intermediate nil return nil. Terminal values, including false and nil, are preserved. |
 | `array.len()` / `len(array)` | Number of items (Int) |
 | `array.sort()` | Returns a new Array with elements sorted using the total ordering (same order as `order_by`) |
 | `array.sort_by { \|item\| expr }` | Returns a new Array stably sorted by the keys evaluated by the block |
@@ -356,6 +358,7 @@ total = len(rows)                                            # Number of items
 | `array.select { \|item\| expr }` | Alias for `filter` |
 | `array.reject { \|item\| expr }` | Returns a new Array of items for which the block evaluates to a falsey value |
 - `contains`, `has_key`, `split`, `starts_with`, `ends_with`, `str.contains`, `map.delete`, `map.merge`, `to_s(val)`, `inspect(val)`, `type_of(val)`, `to_i(val)` take exactly 1 argument. `array.slice`, `str.slice`, `str.replace` take exactly 2 arguments. `array.join` and `array.reduce` take 0 or 1 argument. `range` takes 1 to 3 arguments.
+- `dig` accepts one or more positional keys. Each Map needs a Str key and each Array needs an Int index. `"a.b"` names a single key. Traversing a scalar raises an error. All arguments are evaluated before traversal, even if a key is missing. Like indexing, `dig` uses no loop iterations.
 - A block is required for `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `reduce`, `inject`, `sort_by`, `any`, `all`, and `int.times`. The number of block parameters must match the number supplied by the caller (`[1].each { \|a, b\| ... }` errors; **this is checked even for empty arrays**).
 - `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `array.to_h()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
 - Assigning to an outer-scope name inside a block errors, consistent with variable immutability.
