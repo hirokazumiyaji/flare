@@ -38,7 +38,7 @@ pub(crate) enum Change {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WriteValues {
     pub(crate) deletes: Vec<UpdateFieldPath>,
-    pub(crate) plain: BTreeMap<UpdateFieldPath, Value>,
+    pub(crate) plain: Vec<(UpdateFieldPath, Value)>,
     pub(crate) transforms: Vec<(UpdateFieldPath, Transform)>,
 }
 
@@ -145,7 +145,7 @@ impl WriteOp {
             }
             Transform::ServerTimestamp | Transform::Increment(_) => sentinel,
         });
-        let plain = values.plain.values().map(value_bytes);
+        let plain = values.plain.iter().map(|(_, value)| value_bytes(value));
         let paths = values.paths().map(|path| path.names().join(".").len());
         let record = record_bytes(paths.chain([path]));
         let values = deletes.chain(transforms).chain(plain);
@@ -212,7 +212,7 @@ fn add_leaves(
 }
 
 impl WriteValues {
-    fn new(fields: BTreeMap<UpdateFieldPath, Value>) -> Self {
+    fn new(fields: impl IntoIterator<Item = (UpdateFieldPath, Value)>) -> Self {
         let mut values = Self::default();
         for (path, value) in fields {
             let transform = match value {
@@ -225,7 +225,7 @@ impl WriteValues {
                     continue;
                 }
                 value => {
-                    values.plain.insert(path, value);
+                    values.plain.push((path, value));
                     continue;
                 }
             };
@@ -236,9 +236,11 @@ impl WriteValues {
 
     /// Firestore refuses a write to a field and to one in it. A computed value
     /// is not in the same list there, so it may be in a field that is written.
-    fn without_overlaps(fields: BTreeMap<UpdateFieldPath, Value>) -> Result<Self, Box<dyn Error>> {
+    fn without_overlaps(
+        fields: impl IntoIterator<Item = (UpdateFieldPath, Value)>,
+    ) -> Result<Self, Box<dyn Error>> {
         let values = Self::new(fields);
-        let written = values.deletes.iter().chain(values.plain.keys());
+        let written = values.written_paths();
         let computed = values.transforms.iter().map(|(path, _)| path);
         for mut paths in [Vec::from_iter(written), Vec::from_iter(computed)] {
             paths.sort();
@@ -249,9 +251,13 @@ impl WriteValues {
         Ok(values)
     }
 
+    pub(crate) fn written_paths(&self) -> impl Iterator<Item = &UpdateFieldPath> {
+        self.plain.iter().map(|(path, _)| path).chain(&self.deletes)
+    }
+
     pub(crate) fn paths(&self) -> impl Iterator<Item = &UpdateFieldPath> {
         let computed = self.transforms.iter().map(|(path, _)| path);
-        self.plain.keys().chain(&self.deletes).chain(computed)
+        self.written_paths().chain(computed)
     }
 }
 
