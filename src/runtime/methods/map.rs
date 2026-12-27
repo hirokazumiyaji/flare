@@ -19,6 +19,7 @@ pub const MAP_METHODS: &MethodTable = &[
     ("fetch", CallContract::range(1, 2).with_optional_block(0, 1)),
     ("keys", CallContract::exact(0)),
     ("values", CallContract::exact(0)),
+    ("values_at", CallContract::any()),
     ("len", CallContract::exact(0)),
     ("size", CallContract::exact(0)),
     ("length", CallContract::exact(0)),
@@ -117,6 +118,20 @@ pub fn eval_map_method(
         "values" => Ok(ExecFlow::Value(Value::Array(
             map.values().cloned().collect(),
         ))),
+        "values_at" => {
+            let mut values = args;
+            let mut budget = TreeBudget::container(rt.limits.value_cost());
+            for slot in &mut values {
+                rt.poll_wall_clock()?;
+                let Value::Str(key) = slot else {
+                    return Err("values_at key must be a string".into());
+                };
+                let value = map.get(key.as_str()).unwrap_or(&Value::Nil);
+                budget.charge_value(value)?;
+                *slot = value.clone();
+            }
+            Ok(ExecFlow::Value(Value::from(values)))
+        }
         "len" | "size" | "length" => Ok(ExecFlow::Value(Value::Int(map.len() as i64))),
         "empty?" => Ok(ExecFlow::Value(Value::Bool(map.is_empty()))),
         "has_key" | "key?" => {
