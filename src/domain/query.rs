@@ -275,11 +275,19 @@ impl<'a, P: Borrow<DocumentPath>, D: Borrow<BTreeMap<String, Value>>> Page<'a, P
         }
     }
 
+    #[inline]
     pub(crate) fn push(&mut self, path: P, fields: D) {
         if !self.query.has_order_fields(fields.borrow()) {
             return;
         }
-        self.rows.push((path, fields));
+        let row = (path, fields);
+        if let (1, [best]) = (self.end, self.rows.as_mut_slice()) {
+            if self.query.compare(&row, best).is_lt() {
+                *best = row;
+            }
+            return;
+        }
+        self.rows.push(row);
         if self.rows.len() >= self.end.saturating_mul(2) {
             let query = self.query;
             self.rows
