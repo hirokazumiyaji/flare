@@ -30,10 +30,12 @@ impl Scope {
         value: Value,
         live: ValueCost,
         limits: CostLimits,
+        check_rebind: impl FnOnce() -> Result<(), Box<dyn Error>>,
     ) -> Result<ValueCost, Box<dyn Error>> {
         match self {
             Self::Inline(slots) => {
                 if let Some((_, bound)) = slots.iter_mut().flatten().find(|(key, _)| key == name) {
+                    check_rebind()?;
                     let live = limits.resize(live, cost_of(bound), cost_of(&value))?;
                     *bound = value;
                     return Ok(live);
@@ -54,7 +56,10 @@ impl Scope {
             Self::Hashed(values) => {
                 let slot = values.entry(name.to_string());
                 let previous = match &slot {
-                    Entry::Occupied(bound) => cost_of(bound.get()),
+                    Entry::Occupied(bound) => {
+                        check_rebind()?;
+                        cost_of(bound.get())
+                    }
                     Entry::Vacant(_) => ValueCost::default(),
                 };
                 let live = limits.resize(live, previous, cost_of(&value))?;
@@ -136,23 +141,19 @@ impl Bindings {
             .or_else(|| self.scopes[0].get(name))
     }
 
-    /// Bind `name` in the innermost scope, replacing any binding it has there.
+    /// Bind `name` in the innermost scope. The right-hand side may have
+    /// introduced the name since the initial check, so verify replacements.
     /// A refusal leaves every binding as it was.
     pub(crate) fn bind(
         &mut self,
         name: &str,
         value: Value,
         limits: CostLimits,
+        check_rebind: impl FnOnce() -> Result<(), Box<dyn Error>>,
     ) -> Result<(), Box<dyn Error>> {
         let scope = self.scopes.last_mut().expect("the global scope never ends");
-        self.live = scope.bind(name, value, self.live, limits)?;
+        self.live = scope.bind(name, value, self.live, limits, check_rebind)?;
         Ok(())
-    }
-
-    pub(crate) fn in_innermost(&self, name: &str) -> bool {
-        self.scopes
-            .last()
-            .is_some_and(|scope| scope.get(name).is_some())
     }
 
     pub(crate) fn only_global(&self) -> bool {
@@ -183,7 +184,7 @@ mod tests {
         EnterFunction,
         /// Leave this many scopes at once, as an unwinding panic does.
         Leave(usize),
-        Bind(String, Value),
+        Bind(String, Value, bool),
     }
 
     fn arb_step() -> impl Strategy<Value = Step> {
@@ -197,7 +198,8 @@ mod tests {
             1 => Just(Step::EnterBlock),
             1 => Just(Step::EnterFunction),
             1 => (1..4usize).prop_map(Step::Leave),
-            4 => ("[a-d]", value).prop_map(|(name, value)| Step::Bind(name, value)),
+            4 => ("[a-d]", value, any::<bool>())
+                .prop_map(|(name, value, rebind)| Step::Bind(name, value, rebind)),
         ]
     }
 
@@ -254,16 +256,20 @@ mod tests {
                             model.truncate(kept + 1);
                         }
                     }
-                    Step::Bind(name, value) => {
+                    Step::Bind(name, value, rebind) => {
                         let mut bound = model.clone();
-                        bound.last_mut().unwrap().1.insert(name.clone(), value.clone());
+                        let previous = bound.last_mut().unwrap().1.insert(name.clone(), value.clone());
                         let (before, after) = (total(&model), total(&bound));
                         let fits = |before: usize, after: usize, max: Option<usize>| {
                             after <= before || max.is_none_or(|max| after <= max)
                         };
-                        let accepted = fits(before.nodes, after.nodes, nodes)
+                        let accepted = (rebind || previous.is_none())
+                            && fits(before.nodes, after.nodes, nodes)
                             && fits(before.bytes, after.bytes, bytes);
-                        prop_assert_eq!(bindings.bind(&name, value, limits).is_ok(), accepted);
+                        let result = bindings.bind(&name, value, limits, || {
+                            if rebind { Ok(()) } else { Err("duplicate".into()) }
+                        });
+                        prop_assert_eq!(result.is_ok(), accepted);
                         if accepted {
                             model = bound;
                         }
@@ -276,10 +282,6 @@ mod tests {
                 prop_assert_eq!(globals, model[0].1.keys().cloned().collect::<Vec<_>>());
                 for name in ["a", "b", "c", "d"] {
                     prop_assert_eq!(bindings.get(name), lookup(&model, name));
-                    prop_assert_eq!(
-                        bindings.in_innermost(name),
-                        model.last().unwrap().1.contains_key(name)
-                    );
                 }
             }
         }
@@ -293,18 +295,24 @@ mod tests {
             bytes: None,
         };
         let mut bindings = Bindings::new();
-        bindings.bind("a", Value::from("global"), limits).unwrap();
+        bindings
+            .bind("a", Value::from("global"), limits, || Ok(()))
+            .unwrap();
         let global_cost = bindings.live;
         let mark = bindings.enter_block();
         for (i, name) in ["a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
-            bindings.bind(name, Value::Int(i as i64), limits).unwrap();
+            bindings
+                .bind(name, Value::Int(i as i64), limits, || Ok(()))
+                .unwrap();
             assert_eq!(bindings.live.nodes, global_cost.nodes + i + 1);
         }
         for (i, name) in ["a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
             assert_eq!(bindings.get(name), Some(&Value::Int(i as i64)));
         }
         let inner = bindings.enter_function();
-        bindings.bind("b", Value::from("function"), limits).unwrap();
+        bindings
+            .bind("b", Value::from("function"), limits, || Ok(()))
+            .unwrap();
         assert_eq!(bindings.get("a"), Some(&Value::from("global")));
         assert_eq!(bindings.get("b"), Some(&Value::from("function")));
         assert_eq!(bindings.get("c"), None);
@@ -327,12 +335,16 @@ mod tests {
             let mut bindings = Bindings::new();
             let mark = bindings.enter_block();
             for name in ["a", "b", "c"].into_iter().take(count) {
-                bindings.bind(name, Value::from("xx"), limits).unwrap();
+                bindings
+                    .bind(name, Value::from("xx"), limits, || Ok(()))
+                    .unwrap();
             }
-            bindings.bind("a", Value::from("yy"), limits).unwrap();
+            bindings
+                .bind("a", Value::from("yy"), limits, || Ok(()))
+                .unwrap();
             let live = bindings.live;
             for (name, value) in [("a", Value::from("zzz")), ("d", Value::Int(0))] {
-                assert!(bindings.bind(name, value, limits).is_err());
+                assert!(bindings.bind(name, value, limits, || Ok(())).is_err());
                 assert_eq!(bindings.live, live);
                 assert_eq!(bindings.get("a"), Some(&Value::from("yy")));
                 assert_eq!(bindings.get("d"), None);
