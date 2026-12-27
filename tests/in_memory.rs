@@ -7420,6 +7420,162 @@ test_sort_by_return()
 }
 
 #[test]
+fn array_quantifiers_use_element_or_block_truthiness() {
+    for (items, any, all, none) in [
+        ("[]", false, true, true),
+        ("[false, nil]", false, false, true),
+        ("[nil, 0, false]", true, false, false),
+        (r#"[0, "", [], {}]"#, true, true, false),
+    ] {
+        for (name, expected) in [("any?", any), ("all?", all), ("none?", none)] {
+            for suffix in ["", "()", " { |x| x }"] {
+                let source = format!("{items}.{name}{suffix}");
+                assert_eq!(
+                    run_script(&source).unwrap(),
+                    Value::Bool(expected),
+                    "{source}"
+                );
+            }
+        }
+        for (name, expected) in [("any", any), ("all", all)] {
+            let source = format!("{items}.{name} {{ |x| x }}");
+            assert_eq!(
+                run_script(&source).unwrap(),
+                Value::Bool(expected),
+                "{source}"
+            );
+        }
+    }
+    for source in [
+        "[{paid: false}, {paid: true}].any? { |row| row.paid }",
+        "[1, 2, 3].all? { |x| x > 0 }",
+        "[1, 2, 3].none? { |x| x > 3 }",
+        "if [nil].none? { true } else { false }",
+    ] {
+        assert_eq!(run_script(source).unwrap(), Value::Bool(true), "{source}");
+    }
+}
+
+#[test]
+fn array_quantifiers_validate_contracts_before_arguments_and_blocks() {
+    for name in ["any?", "all?", "none?", "any", "all"] {
+        for (suffix, expected) in [
+            (r#"(raise("evaluated")) { |x| x }"#, "too many positional"),
+            (r#"(key: raise("evaluated")) { |x| x }"#, "unknown keyword"),
+            (
+                r#" { || raise("evaluated") }"#,
+                "block expects 0 argument(s), got 1",
+            ),
+            (" { |x, y| x }", "block expects 2 argument(s), got 1"),
+        ] {
+            let source = format!("[].{name}{suffix}");
+            let error = run_script(&source).unwrap_err();
+            assert!(error.to_string().contains(expected), "{source}: {error}");
+        }
+    }
+    for name in ["any", "all"] {
+        for suffix in ["", "()"] {
+            let error = run_script(&format!("[].{name}{suffix}")).unwrap_err();
+            assert!(
+                error.to_string().contains("requires { ... } block"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn array_quantifiers_short_circuit_and_propagate_return_and_errors() {
+    for (name, first, expected) in [
+        ("any?", "true", true),
+        ("all?", "false", false),
+        ("none?", "true", false),
+        ("any", "true", true),
+        ("all", "false", false),
+    ] {
+        let source = format!(
+            r#"[{first}, nil].{name} {{ |x| if x == nil {{ raise("late") }}
+x }}"#
+        );
+        assert_eq!(
+            run_script(&source).unwrap(),
+            Value::Bool(expected),
+            "{source}"
+        );
+        let source = format!("fn check() {{ [1, 2].{name} {{ |x| return x + 9 }}\n0 }}\ncheck()");
+        assert_eq!(run_script(&source).unwrap(), Value::Int(10), "{source}");
+        let error = run_script(&format!(r#"[1].{name} {{ |x| raise("visited") }}"#)).unwrap_err();
+        assert!(error.to_string().contains("visited"), "{name}: {error}");
+    }
+    for name in ["any?", "all?", "none?"] {
+        let source = format!(r#"[true, raise("receiver evaluated")].{name}"#);
+        let error = run_script(&source).unwrap_err();
+        assert!(error.to_string().contains("receiver evaluated"), "{error}");
+    }
+    let source = r#"set("calls/quantifier", {count: 0})
+fn rows() {
+    set("calls/quantifier", {count: get("calls/quantifier").count + 1})
+    [{paid: true}, {paid: false}]
+}
+answer = rows().any? { |row| row.paid }
+[answer, get("calls/quantifier").count]"#;
+    assert_eq!(
+        run_script(source).unwrap(),
+        Value::from(vec![Value::Bool(true), Value::Int(1)])
+    );
+}
+
+#[test]
+fn array_quantifiers_charge_only_visited_elements() {
+    for (name, decisive, exhausted) in [
+        ("any?", "true", "false"),
+        ("all?", "false", "true"),
+        ("none?", "true", "false"),
+        ("any", "true", "false"),
+        ("all", "false", "true"),
+    ] {
+        let suffixes: &[&str] = if name.ends_with('?') {
+            &["", " { |x| x }"]
+        } else {
+            &[" { |x| x }"]
+        };
+        for suffix in suffixes {
+            let limits = || RuntimeLimits::default().with_max_loop_iterations(1);
+            let source = format!("[{decisive}, {exhausted}].{name}{suffix}");
+            assert!(
+                run_script_with_limits(&source, limits()).is_ok(),
+                "{source}"
+            );
+            let source = format!("[{exhausted}, {decisive}].{name}{suffix}");
+            let error = run_script_with_limits(&source, limits()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("loop iteration limit exceeded (max 1)"),
+                "{source}: {error}"
+            );
+            assert!(
+                run_script_with_limits(
+                    &source,
+                    RuntimeLimits::default().with_max_loop_iterations(2)
+                )
+                .is_ok(),
+                "{source}"
+            );
+            let source = format!("[].{name}{suffix}");
+            assert!(
+                run_script_with_limits(
+                    &source,
+                    RuntimeLimits::default().with_max_loop_iterations(0)
+                )
+                .is_ok(),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn str_extended_methods_issue_182() {
     // upcase and downcase
     assert_eq!(
