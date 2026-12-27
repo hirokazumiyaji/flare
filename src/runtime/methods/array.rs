@@ -1,9 +1,9 @@
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 
 use crate::ast::Block;
-use crate::domain::accounting::TreeBudget;
+use crate::domain::accounting::{TreeBudget, ValueCost};
 use crate::runtime::contract::CallContract;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::{LimitedText, Value};
@@ -36,6 +36,7 @@ fn sort_in_time<T>(
 pub const ARRAY_METHODS: &MethodTable = &[
     ("each", CallContract::exact(0).with_block(1, 1)),
     ("map", CallContract::exact(0).with_block(1, 1)),
+    ("group_by", CallContract::exact(0).with_block(1, 1)),
     ("filter", CallContract::exact(0).with_block(1, 1)),
     ("select", CallContract::exact(0).with_block(1, 1)),
     ("reject", CallContract::exact(0).with_block(1, 1)),
@@ -92,6 +93,33 @@ pub fn eval_array_block_method(
                 }
             }
             Ok(ExecFlow::Value(Value::from(out)))
+        }
+        "group_by" => {
+            let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            let mut budget = TreeBudget::container(rt.limits.value_cost());
+            for item in items {
+                rt.consume_loop_iteration()?;
+                let key = match rt.call_block(block, [item.clone()])? {
+                    ExecFlow::Value(Value::Str(key)) => key,
+                    ExecFlow::Value(_) => return Err("group_by key must be a string".into()),
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                };
+                budget.charge_value(item)?;
+                if let Some(group) = groups.get_mut(key.as_str()) {
+                    group.push(item.clone());
+                } else {
+                    budget.charge(ValueCost {
+                        nodes: 1,
+                        bytes: key.len(),
+                    })?;
+                    groups.insert(key.to_string(), vec![item.clone()]);
+                }
+            }
+            let groups = groups
+                .into_iter()
+                .map(|(key, items)| (key, Value::from(items)))
+                .collect::<BTreeMap<_, _>>();
+            Ok(ExecFlow::Value(Value::from(groups)))
         }
         "filter" | "select" | "reject" => {
             let kept = name != "reject";
