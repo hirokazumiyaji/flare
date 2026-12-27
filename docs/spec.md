@@ -224,12 +224,12 @@ The following 11 names are registered as global built-ins. They are reserved nam
 | `file_write(path, content)` | 2 | `File.write(path, content)` (alias of `IO.File.write`) |
 | `json_parse(str)` | 1 | `JSON.parse(str)` |
 | `json_generate(value, pretty: false)` | 1–2 | `JSON.generate(value, pretty: false)` |
-| `csv_parse(str, headers: false)` | 1–2 | `CSV.parse(str, headers: false)` |
-| `csv_generate(rows, headers: columns)` | 1–2 | `CSV.generate(rows, headers: columns)` |
+| `csv_parse(str, headers: false, delimiter: ",")` | 1–3 | `CSV.parse(str, headers: false, delimiter: ",")` |
+| `csv_generate(rows, headers: columns, delimiter: ",")` | 1–3 | `CSV.generate(rows, headers: columns, delimiter: ",")` |
 | `yaml_parse(str)` | 1 | `YAML.parse(str)` |
 | `yaml_generate(value)` | 1 | `YAML.generate(value)` |
 
-`io_read`, `file_read`, `json_generate`, `csv_parse`, and `csv_generate` accept their option either positionally or as a keyword, but not both. The corresponding module methods use the same contract. `csv_generate` can omit `headers` to include all Map keys in their existing order. `io_file()` returns the `File` module value and does not read a file.
+`io_read`, `file_read`, `json_generate`, `csv_parse`, and `csv_generate` accept their first option either positionally or as a keyword, but not both. The optional CSV `delimiter` must be named. The corresponding module methods use the same contract. `csv_generate` can omit `headers` to include all Map keys in their existing order. `io_file()` returns the `File` module value and does not read a file.
 
 ### Scope Rules (Static Scope)
 
@@ -887,8 +887,8 @@ Data codecs operate purely in memory and remain available even when `Unavailable
 |------|--------|--------|------|
 | `JSON` | `JSON.parse(str)` | Map / Array / Scalar | Parses a JSON string into corresponding flare `Value`s. |
 | `JSON` | `JSON.generate(value, pretty: false)` | Str | Serializes a value to JSON string. Set `pretty: true` for indented formatting. |
-| `CSV` | `CSV.parse(str, headers: false)` | Array | Parses CSV string. When `headers: true`, returns an Array of Maps keyed by header columns; otherwise returns an Array of Arrays of strings. |
-| `CSV` | `CSV.generate(rows, headers: columns)` | Str | Serializes an Array of Maps (with headers) or Array of Arrays to a CSV string. Optional `headers` selects Map columns in the given order. |
+| `CSV` | `CSV.parse(str, headers: false, delimiter: ",")` | Array | Parses CSV string. When `headers: true`, returns an Array of Maps keyed by header columns; otherwise returns an Array of Arrays of strings. |
+| `CSV` | `CSV.generate(rows, headers: columns, delimiter: ",")` | Str | Serializes an Array of Maps (with headers) or Array of Arrays to a CSV string. Optional `headers` selects Map columns in the given order. |
 | `YAML` | `YAML.parse(str)` | Map / Array / Scalar | Parses a YAML string into corresponding flare `Value`s. |
 | `YAML` | `YAML.generate(value)` | Str | Serializes a value to YAML string. |
 
@@ -919,6 +919,13 @@ Keys that collide after conversion, such as the number `1` and the string `"1"`,
 `YAML.parse` applies the YAML 1.1 merge key (`<<`): the value is either a single mapping or a sequence of mappings, whose entries are merged into the containing mapping with "first source wins" inside the sequence, and with any explicit key on the containing mapping overriding every merged value regardless of its position relative to `<<`. Only a plain `<<` merges; in quotes, or with the tag `!!str`, it is a key like any other. Using `<<` with a value that is not a mapping or a sequence of mappings fails with `YAML.parse error: merge key << value must be a mapping or sequence of mappings, got <Type>`.
 
 `CSV.generate` writes each cell through the same scalar conversion for Map-row and Array-row inputs. `Str` passes through unchanged; `Nil` is the empty string; `Int` and `Bool` use their `to_string` form; `Timestamp` emits the RFC 3339 spelling that `JSON.generate` uses; and `DocRef`, `CollectionRef`, and `CollectionGroupRef` emit their path or id. Composite or binary cells (`Array`, `Map`, `Bytes`, and any other non-scalar value) fail with `cannot convert <Type> to CSV` instead of writing a flare `inspect` representation into the output.
+
+Both `CSV.parse` and `CSV.generate` accept the keyword `delimiter:`. The default is a comma. Use a single ASCII character other than CR, LF, NUL or double quote. Fields containing the delimiter are quoted on output. For example, to convert semicolon-separated data to TSV and reorder the columns, use the following script.
+
+```ruby
+rows = CSV.parse("name;age\nAda;37\n", headers: true, delimiter: ";")
+CSV.generate(rows, delimiter: "\t", headers: ["age", "name"])
+```
 
 For Map rows, `CSV.generate` accepts `headers` as a nonempty Array of distinct strings. Only those keys are emitted, in the given order. Missing keys become empty cells. Unselected values are skipped. Empty input still emits the explicit header row. Array rows cannot use this option. Invalid headers, duplicate names, or supplying the option both positionally and by keyword are errors. By default, the writer collects Map keys in first-seen order and emits Array rows without a header. Empty input then produces an empty string. Explicit headers and cells use the same CSV quoting and output size limit.
 

@@ -879,14 +879,18 @@ impl Evaluator<'_> {
             self.staging.check(operation)?;
         }
 
-        let (mut args, kwargs) = match self.eval_call_args(args)? {
+        let (mut args, mut kwargs) = match self.eval_call_args(args)? {
             ControlFlow::Continue(values) => values,
             ControlFlow::Break(flow) => return Ok(flow),
         };
         match callee {
             Callee::Builtin(spec) => {
-                // The only argument of a builtin with a name is its last one.
-                args.extend(kwargs.into_values());
+                if let Some(name) = spec.contract.keyword {
+                    args.extend(kwargs.remove(name));
+                }
+                if let Some((name, default)) = spec.contract.keyword_only {
+                    args.push(kwargs.remove(name).unwrap_or_else(|| Value::from(default)));
+                }
                 (spec.handler)(self, args, block)
             }
             Callee::Method(receiver) => eval_method_call(self, receiver, name, args, block),

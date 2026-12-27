@@ -406,7 +406,9 @@ pub static BUILTIN_SPECS: [BuiltinSpec; 46] = {
             Some(CSV),
             "parse",
             "csv_parse",
-            CallContract::exact(1).with_optional("headers"),
+            CallContract::exact(1)
+                .with_optional("headers")
+                .with_keyword_only("delimiter", ","),
             None,
             codecs::builtin_csv_parse,
         ),
@@ -414,7 +416,9 @@ pub static BUILTIN_SPECS: [BuiltinSpec; 46] = {
             Some(CSV),
             "generate",
             "csv_generate",
-            CallContract::exact(1).with_optional("headers"),
+            CallContract::exact(1)
+                .with_optional("headers")
+                .with_keyword_only("delimiter", ","),
             None,
             codecs::builtin_csv_generate,
         ),
