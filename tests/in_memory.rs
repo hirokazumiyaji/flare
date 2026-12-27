@@ -6412,6 +6412,205 @@ test_ewi_return()
 }
 
 #[test]
+fn array_each_slice_preserves_order_remainder_and_input() {
+    for size in [1, 2, 5, 6, i64::MAX] {
+        let script = format!(
+            r#"rows = [1, 2, 2, 4, 5]
+set("state/count", {{n: 0}})
+result = rows.each_slice({size}) {{ |chunk|
+    index = get("state/count").n
+    set("chunks/#{{index}}", {{items: chunk, index: index}})
+    update("state/count", {{n: increment(1)}})
+}}
+[result, rows, col("chunks").order_by("index").get().map {{ |row| row.items }}]"#
+        );
+        let source = vec![1, 2, 2, 4, 5];
+        let chunks: Vec<Value> = source
+            .chunks(usize::try_from(size).unwrap_or(usize::MAX))
+            .map(|chunk| Value::from(chunk.iter().copied().map(Value::Int).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(
+            run_script(&script).unwrap(),
+            Value::from(vec![
+                Value::Nil,
+                Value::from(source.into_iter().map(Value::Int).collect::<Vec<_>>()),
+                Value::from(chunks)
+            ])
+        );
+    }
+    assert_eq!(
+        run_script_with_limits(
+            r#"[].each_slice(1) { |chunk| raise("not called") }"#,
+            RuntimeLimits::default().with_max_loop_iterations(0),
+        )
+        .unwrap(),
+        Value::Nil
+    );
+}
+
+#[test]
+fn array_each_slice_validates_size_and_call_contract_on_empty_input() {
+    for size in [
+        "0",
+        "-1",
+        "timestamp(0)",
+        "true",
+        "nil",
+        "\"2\"",
+        "[]",
+        "{}",
+    ] {
+        let script = format!("[].each_slice({size}) {{ |chunk| chunk }}");
+        let err = run_script(&script).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("each_slice size must be a positive int"),
+            "{script}: {err}"
+        );
+    }
+    for (script, expected) in [
+        ("[].each_slice(2)", "requires { ... } block"),
+        ("[].each_slice(2) { 1 }", "block expects"),
+        ("[].each_slice(2) { |a, b| a }", "block expects"),
+        ("[].each_slice() { |a| a }", "missing positional arguments"),
+        (
+            "[].each_slice(1, 2) { |a| a }",
+            "too many positional arguments",
+        ),
+        ("[].each_slice(1, size: 2) { |a| a }", "unknown keyword"),
+    ] {
+        let err = run_script(script).unwrap_err();
+        assert!(err.to_string().contains(expected), "{script}: {err}");
+    }
+}
+
+#[test]
+fn array_each_slice_propagates_return_and_errors() {
+    let script = r#"fn first_chunk() {
+  [1, 2, 3].each_slice(2) { |chunk|
+    if chunk[0] == 1 { return chunk }
+    raise("not reached")
+  }
+  nil
+}
+first_chunk()"#;
+    assert_eq!(
+        run_script_with_limits(script, RuntimeLimits::default().with_max_loop_iterations(1))
+            .unwrap(),
+        run_script("[1, 2]").unwrap()
+    );
+    let err = run_script(r#"[1].each_slice(1) { |chunk| raise("bad slice") }"#).unwrap_err();
+    assert!(err.to_string().contains("bad slice"), "{err}");
+}
+
+#[test]
+fn array_each_slice_charges_per_yield_and_releases_chunk_bindings() {
+    let script = "[1, 2, 3, 4, 5].each_slice(2) { |chunk| nil }";
+    assert_eq!(
+        run_script_with_limits(
+            script,
+            RuntimeLimits::default()
+                .with_max_loop_iterations(3)
+                .with_max_live_binding_nodes(3)
+        )
+        .unwrap(),
+        Value::Nil
+    );
+    for (limits, expected) in [
+        (
+            RuntimeLimits::default().with_max_loop_iterations(2),
+            "loop iteration limit exceeded",
+        ),
+        (
+            RuntimeLimits::default().with_max_live_binding_nodes(2),
+            "live binding node limit exceeded",
+        ),
+    ] {
+        let err = run_script_with_limits(script, limits).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+    assert_eq!(
+        run_script_with_limits(
+            r#"["ab", "cd"].each_slice(1) { |chunk| nil }"#,
+            RuntimeLimits::default()
+                .with_max_value_nodes(3)
+                .with_max_value_depth(1)
+                .with_max_value_bytes(4)
+                .with_max_live_binding_bytes(2),
+        )
+        .unwrap(),
+        Value::Nil
+    );
+    for (limits, expected) in [
+        (
+            RuntimeLimits::default().with_max_value_nodes(2),
+            "value node limit exceeded",
+        ),
+        (
+            RuntimeLimits::default().with_max_value_depth(0),
+            "value nesting limit exceeded",
+        ),
+        (
+            RuntimeLimits::default().with_max_value_bytes(3),
+            "value byte limit exceeded",
+        ),
+        (
+            RuntimeLimits::default().with_max_live_binding_bytes(1),
+            "live binding byte limit exceeded",
+        ),
+    ] {
+        let err = run_script_with_limits(r#"["ab", "cd"].each_slice(1) { |chunk| nil }"#, limits)
+            .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
+#[test]
+fn array_each_slice_batches_commit_independently_and_roll_back_failed_chunks() {
+    for (failure, limit, expected) in [
+        (r#"if n == 4 { raise("bad chunk") }"#, 100, "bad chunk"),
+        (
+            r#"if n == 4 { update("items/missing", {n: n}) }"#,
+            100,
+            "document not found",
+        ),
+        ("nil", 5, "loop iteration limit exceeded"),
+    ] {
+        let mut runtime = Runtime::with_limits(
+            InMemoryFirestore::default(),
+            RuntimeLimits::default().with_max_loop_iterations(limit),
+        );
+        let script = format!(
+            r#"[1, 2, 3, 4, 5].each_slice(2) {{ |chunk|
+  batch {{
+    chunk.each {{ |n|
+      set("items/#{{n}}", {{n: n}})
+      {failure}
+    }}
+  }}
+}}"#
+        );
+        let err = run_in(&mut runtime, &script).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+        assert_eq!(
+            run_in(&mut runtime, r#"[get("items/1").n, get("items/2").n, get("items/3"), get("items/4"), get("items/5")]"#).unwrap(),
+            run_script("[1, 2, nil, nil, nil]").unwrap()
+        );
+    }
+    let out = run_script(
+        r#"rows = [{id: "a", n: 1}, {id: "b", n: 2}, {id: "c", n: 3}]
+rows.each_slice(2) { |chunk|
+  batch {
+    chunk.each { |row| set("items/#{row.id}", {n: row.n}) }
+  }
+}
+col("items").order_by("n").get().map { |row| row.n }"#,
+    )
+    .unwrap();
+    assert_eq!(out, run_script("[1, 2, 3]").unwrap());
+}
+
+#[test]
 fn filter_map_keeps_only_truthy_results_in_query_order() {
     let actual = run_script(
         r#"
