@@ -1631,6 +1631,44 @@ fn csv_generate_explicit_headers_enforce_output_limits() {
 }
 
 #[test]
+fn csv_generate_starts_each_record_with_only_its_own_fields() {
+    let expected = "東京;\"a;b\";true;users/1;1\n;\"\"\"\";false;users;2\nx;;;events;3\n";
+    for (rows, header) in [
+        (
+            r#"[["東京","a;b",true,doc("users/1"),1],[nil,"\"",false,col("users"),2],["x","",nil,col_group("events"),3]]"#,
+            "",
+        ),
+        (
+            r#"[{a:"東京",b:"a;b",c:true,d:doc("users/1"),e:1},{b:"\"",c:false,d:col("users"),e:2},{a:"x",d:col_group("events"),e:3}]"#,
+            "a;b;c;d;e\n",
+        ),
+    ] {
+        let script = format!(r#"CSV.generate({rows}, delimiter: ";")"#);
+        assert_eq!(
+            run_script(&script).unwrap(),
+            Value::from(format!("{header}{expected}"))
+        );
+    }
+}
+
+#[test]
+fn csv_generate_reports_an_invalid_cell_before_writing_the_record() {
+    for row in ["[s, s, {}]", "{a: s, b: s, c: {}}"] {
+        let script = format!("s = \"{}\"\nCSV.generate([{row}])", "x".repeat(6000));
+        let err = run_script_with_services_and_limits(
+            &script,
+            Services::in_memory(),
+            RuntimeLimits::default().with_max_string_bytes(6000),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot convert Map to CSV"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn csv_generate_says_which_row_has_another_length() {
     for (rows, expected) in [
         (

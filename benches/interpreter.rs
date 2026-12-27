@@ -19,6 +19,24 @@ fn main() {
     }
     println!("  parse nested interpolation x10: {:?}", start.elapsed());
 
+    let mut csv = Runtime::new(InMemoryFirestore::default());
+    csv.set_repl_mode(true);
+    csv.run(
+        r#"row = ["東京","支払済み","青","製品,100","山田","2026-10-10"]
+rows = range(0, 12000).map { |i| row }"#,
+    )
+    .unwrap();
+    let generate = Parser::from_spanned(lex_spanned("CSV.generate(rows)").unwrap())
+        .parse_program()
+        .unwrap();
+    let expected =
+        flare::value::Value::from("東京,支払済み,青,\"製品,100\",山田,2026-10-10\n".repeat(12000));
+    let start = Instant::now();
+    for _ in 0..5 {
+        assert_eq!(black_box(csv.eval_program(&generate).unwrap()), expected);
+    }
+    println!("  CSV.generate 12000 rows x5: {:?}", start.elapsed());
+
     let mut runtime = Runtime::new(InMemoryFirestore::default());
     // The benchmarks define a function in one run and time it in the next.
     runtime.set_repl_mode(true);
