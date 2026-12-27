@@ -2,9 +2,23 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use flare::firestore::InMemoryFirestore;
+use flare::lexer::lex_spanned;
+use flare::parser::Parser;
 use flare::Runtime;
 
 fn main() {
+    let mut source = format!("[{}]", vec![r#""order-id""#; 2000].join(","));
+    for _ in 0..12 {
+        source = format!(r##""#{{{source}}}""##);
+    }
+    let start = Instant::now();
+    for _ in 0..10 {
+        let tokens = lex_spanned(black_box(&source)).unwrap();
+        let program = Parser::from_spanned(tokens).parse_program().unwrap();
+        assert_eq!(black_box(program).len(), 1);
+    }
+    println!("  parse nested interpolation x10: {:?}", start.elapsed());
+
     let mut runtime = Runtime::new(InMemoryFirestore::default());
     // The benchmarks define a function in one run and time it in the next.
     runtime.set_repl_mode(true);
