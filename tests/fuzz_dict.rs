@@ -37,8 +37,24 @@ fn section(out: &mut String, title: &str, prefix: &str, tokens: &[impl AsRef<str
     write!(out, "\n# {title}\n").unwrap();
     for token in tokens {
         let token = token.as_ref();
-        let name = token.to_lowercase().replace(['.', ':'], "_");
+        let name = token
+            .to_lowercase()
+            .replace(['.', ':'], "_")
+            .replace('?', "_p");
         writeln!(out, "{prefix}_{}=\"{token}\"", name.trim_matches('_')).unwrap();
+    }
+}
+
+#[test]
+fn generated_dictionary_names_are_unique_identifiers() {
+    let generated = generated_section();
+    let mut names = std::collections::BTreeSet::new();
+    for (name, _) in generated.lines().filter_map(|line| line.split_once('=')) {
+        assert!(
+            name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "{name}"
+        );
+        assert!(names.insert(name), "duplicate {name}");
     }
 }
 
