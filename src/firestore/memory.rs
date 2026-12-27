@@ -308,6 +308,47 @@ mod tests {
     }
 
     #[test]
+    fn expired_query_clock_interrupts_matching_and_rejected_documents() {
+        use std::time::{Duration, Instant};
+
+        let mut fs = seed_ordered_users();
+        fs.set_wall_clock(Some(WallClock {
+            started_at: Instant::now(),
+            limit: Duration::ZERO,
+        }));
+        let mut unrelated = adult_query();
+        unrelated.source = QuerySource::Collection("other".parse().unwrap());
+        let mut rejected = adult_query();
+        rejected.filters =
+            vec![QueryFilter::new("age".parse().unwrap(), QueryOp::Eq, Value::Int(80)).unwrap()];
+        let mut named = adult_query();
+        named.filters = vec![QueryFilter::new(
+            "__name__".parse().unwrap(),
+            QueryOp::Eq,
+            Value::from("users/a"),
+        )
+        .unwrap()];
+        for query in [unrelated, rejected, adult_query(), named] {
+            for err in [
+                fs.run_query(&query).unwrap_err(),
+                fs.run_query_bounded(&query, 0).unwrap_err(),
+                fs.run_query_page(&query).unwrap_err(),
+                fs.count_query(&query).unwrap_err(),
+            ] {
+                assert!(err.is::<crate::error::BudgetError>(), "{err}");
+                assert!(err.to_string().contains("wall-clock"), "{err}");
+            }
+        }
+        let mut empty = adult_query();
+        empty.limit = Some(0);
+        assert!(fs.run_query_bounded(&empty, 0).unwrap().is_empty());
+        fs.set_wall_clock(None);
+        assert_eq!(fs.run_query(&adult_query()).unwrap().len(), 3);
+        assert_eq!(fs.run_query_page(&adult_query()).unwrap().len(), 1);
+        assert_eq!(fs.count_query(&adult_query()).unwrap(), 3);
+    }
+
+    #[test]
     fn named_equality_matches_the_scan_for_candidates_pages_counts_and_budgets() {
         let mut fs = InMemoryFirestore::default();
         fs.apply(vec![
