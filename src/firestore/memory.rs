@@ -189,24 +189,38 @@ impl InMemoryFirestore {
         query: &'a QueryRef,
         mut check: impl FnMut() -> Result<(), BudgetError> + 'a,
     ) -> impl Iterator<Item = QueryMatch<&'a DocumentPath, &'a DocMap>> {
-        let named = query
+        let names = query
             .filters
             .iter()
-            .find(|filter| filter.field().is_document_id() && filter.op() == QueryOp::Eq);
-        let (mut document, mut scan) = match named {
-            Some(filter) => {
-                let Value::Str(path) = filter.value() else {
-                    unreachable!("a document-name equality operand is a checked path");
-                };
-                let path = DocumentPath::try_from(path.clone())
-                    .expect("a document-name filter has a valid path");
-                (self.docs.get_key_value(&path), Default::default())
-            }
-            None => (None, self.docs.iter()),
+            .filter(|filter| filter.field().is_document_id())
+            .filter_map(|filter| match (filter.op(), filter.value()) {
+                (QueryOp::Eq, path) => Some(std::slice::from_ref(path)),
+                (QueryOp::In, Value::Array(paths)) if paths.len() < self.docs.len() => {
+                    Some(paths.as_slice())
+                }
+                _ => None,
+            })
+            .min_by_key(|paths| paths.len());
+        let (paths, scan) = match names {
+            Some(paths) => (paths, Default::default()),
+            None => (&[][..], self.docs.iter()),
         };
+        let named = paths.iter().enumerate().filter_map(move |(index, value)| {
+            // The list has at most 30 paths. Repeated paths must cost only one result.
+            if paths[..index].contains(value) {
+                return None;
+            }
+            let Value::Str(path) = value else {
+                unreachable!("a document-name operand is a checked path");
+            };
+            let path = DocumentPath::try_from(path.clone())
+                .expect("a document-name filter has a valid path");
+            self.docs.get_key_value(&path)
+        });
+        let mut candidates = scan.chain(named);
         let mut visited = 0usize;
         std::iter::from_fn(move || loop {
-            let (path, doc) = scan.next().or_else(|| document.take())?;
+            let (path, doc) = candidates.next()?;
             // A filter can reject the whole store without yielding a match.
             if visited.is_multiple_of(128) {
                 if let Err(error) = check() {
@@ -426,6 +440,82 @@ mod tests {
         let rejected = fs.checked_matches(&query, expire_on_second_poll());
         let error = query.count_in(rejected, 0).unwrap_err();
         assert!(error.is::<BudgetError>());
+    }
+
+    #[test]
+    fn named_lists_visit_only_the_selected_paths_and_count_each_match_once() {
+        use crate::domain::query::QueryResultLimitExceeded;
+
+        let mut fs = InMemoryFirestore::default();
+        fs.apply(
+            (0..300)
+                .map(|i| set_doc(&format!("archive/{i}"), i))
+                .collect(),
+        )
+        .unwrap();
+        fs.apply(vec![
+            set_doc("users/a", 1),
+            set_doc("users/b", 2),
+            set_doc("teams/t/users/日", 3),
+            set("users/c", "other", Value::Bool(true)),
+        ])
+        .unwrap();
+        let names = |items: Vec<Value>| {
+            QueryFilter::new("__name__".parse().unwrap(), QueryOp::In, Value::from(items)).unwrap()
+        };
+        let mut query = QueryRef {
+            source: QuerySource::CollectionGroup("users".parse().unwrap()),
+            filters: vec![names(vec![
+                Value::from("users/b"),
+                Value::from("users/missing"),
+                Value::from("archive/1"),
+                Value::from("users/a"),
+                Value::from("teams/t/users/日"),
+                Value::from("users/c"),
+                Value::DocRef(crate::value::DocRef {
+                    path: doc("users/b"),
+                }),
+            ])],
+            order_by: vec![("n".parse().unwrap(), Direction::Desc)],
+            offset: Some(1),
+            limit: Some(1),
+        };
+        let mut polls = 0;
+        let rows = fs.checked_matches(&query, || {
+            polls += 1;
+            Ok(())
+        });
+        assert_eq!(query.count_in(rows, 4).unwrap(), 3);
+        assert_eq!(polls, 1);
+        assert_eq!(fs.run_query(&query).unwrap().len(), 4);
+        assert_eq!(
+            fs.run_query_bounded(&query, 4).unwrap()[0].0,
+            doc("users/b")
+        );
+        assert!(fs
+            .run_query_bounded(&query, 3)
+            .unwrap_err()
+            .is::<QueryResultLimitExceeded>());
+        assert!(fs
+            .count_query_bounded(&query, 3)
+            .unwrap_err()
+            .is::<QueryResultLimitExceeded>());
+        let expired = fs.checked_matches(&query, || Err(BudgetError::new("deadline")));
+        assert!(query.count_in(expired, 4).unwrap_err().is::<BudgetError>());
+
+        query.source = QuerySource::Collection("users".parse().unwrap());
+        assert_eq!(fs.count_query(&query).unwrap(), 2);
+        query.filters.push(names(vec![
+            Value::from("users/b"),
+            Value::from("users/other"),
+        ]));
+        assert_eq!(fs.count_query(&query).unwrap(), 1);
+        query
+            .filters
+            .push(QueryFilter::new("n".parse().unwrap(), QueryOp::Eq, Value::Int(1)).unwrap());
+        assert!(fs.run_query(&query).unwrap().is_empty());
+        query.filters = vec![names(vec![])];
+        assert_eq!(fs.count_query(&query).unwrap(), 0);
     }
 
     #[test]
