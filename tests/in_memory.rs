@@ -5465,6 +5465,64 @@ get("users/with_clock")["c"]
 }
 
 #[test]
+fn compact_drops_only_immediate_nil_values_and_preserves_the_source() {
+    for script in [
+        "xs = [nil, false, nil, 0, '', [nil], {}, nil]\nxs.compact == [false, 0, '', [nil], {}] && xs.len == 8",
+        "xs = [1, 2]\nxs.compact() == xs && [].compact == [] && [nil, nil].compact == []",
+        "m = {x: nil, active: false, n: 0, name: '', nested: {x: nil}, compact: 7}\nm.compact() == {active: false, n: 0, name: '', nested: {x: nil}, compact: 7} && m.compact == 7 && m.key?('x')",
+        "{}.compact() == {} && {x: nil}.compact() == {}",
+        "rows = [{value: false}, {}, {value: 3}]\nrows.map { |r| r.value }.compact == [false, 3] && rows.filter_map { |r| r.value } == [3]",
+    ] {
+        assert_eq!(run_script(script).unwrap(), Value::Bool(true), "{script}");
+    }
+}
+
+#[test]
+fn compact_preserves_false_in_partial_document_updates() {
+    let result = run_script(
+        r#"set("items/a", {name: "original", active: true})
+input = {active: false}
+update("items/a", {name: input.name, active: input.active}.compact())
+row = get("items/a")
+[row.name, row.active]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Value::from(vec![Value::from("original"), Value::Bool(false)])
+    );
+}
+
+#[test]
+fn compact_keeps_output_limits_and_rejects_arguments_before_side_effects() {
+    let limits = RuntimeLimits::default()
+        .with_max_value_nodes(4)
+        .with_max_loop_iterations(0);
+    for source in [
+        "[[nil, false, nil].compact, 1]",
+        "[{x: nil, y: 1, z: nil}.compact(), 1]",
+    ] {
+        run_script_with_limits(source, limits).unwrap();
+    }
+    for source in [
+        "[[1, 2, nil].compact, 1]",
+        "[{x: nil, y: 1, z: 2}.compact(), 1]",
+    ] {
+        let error = run_script_with_limits(source, limits).unwrap_err();
+        assert!(error.to_string().contains("value node limit"), "{error}");
+    }
+    for receiver in ["[]", "{}"] {
+        let error = run_script(&format!("{receiver}.compact(raise('evaluated'))")).unwrap_err();
+        assert!(error.to_string().contains("too many positional"), "{error}");
+        let error = run_script(&format!("{receiver}.compact {{ |x| x }}")).unwrap_err();
+        assert!(
+            error.to_string().contains("does not take a block"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn array_extended_methods_work() {
     // filter
     let out = run_script("[1, 2, 3, 4, 5].filter { |x| x > 2 }").unwrap();
