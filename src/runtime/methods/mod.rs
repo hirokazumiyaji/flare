@@ -211,7 +211,7 @@ pub fn eval_method_call(
         },
         Value::Timestamp(ts) => misc::eval_timestamp_method(ts, name, args),
         Value::Bytes(bytes) => misc::eval_bytes_method(rt, &bytes, name),
-        Value::Map(map) => map::eval_map_method(rt, &map, name, args, block),
+        Value::Map(map) => map::eval_map_method(rt, map, name, args, block),
         Value::Str(s) => string::eval_string_method(rt, &s, name, args, block),
         Value::Int(n) => int::eval_int_method(rt, n, name, block),
         _ => unreachable!("no contract for {name}"),
