@@ -5583,6 +5583,166 @@ test_reduce_return()
 }
 
 #[test]
+fn array_sum_accumulates_integers_with_optional_initial_and_block() {
+    for (source, expected) in [
+        ("[1, 2, 3].sum()", 6),
+        ("[1, 2, 3].sum(10)", 16),
+        ("[].sum()", 0),
+        ("[].sum(42)", 42),
+        ("[].sum(42) { |x| 1 / 0 }", 42),
+        ("[1, -2, 3].sum(-4)", -2),
+        ("[1, 2, 3].sum { |x| x * 2 }", 12),
+        ("[nil, false, \"3\"].sum { |x| 2 }", 6),
+        ("[1, 2, 3].sum(10) { |x| x * 2 }", 22),
+        ("[9223372036854775807].sum()", i64::MAX),
+        ("[-9223372036854775807 - 1].sum()", i64::MIN),
+    ] {
+        assert_eq!(
+            run_script(source).unwrap(),
+            Value::Int(expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn array_sum_transforms_query_rows_once_in_source_order() {
+    let out = run_script(
+        r#"
+set("sales/one", {amount: 120, position: 1})
+set("sales/two", {amount: 80, position: 2})
+set("sales/three", {amount: 50, position: 3})
+set("calls/sum", {order: 0})
+fn initial() {
+    set("calls/sum", {order: 9})
+    10
+}
+rows = col("sales").order_by("position").get()
+total = rows.sum(initial()) { |row|
+    set("calls/sum", {order: get("calls/sum").order * 10 + row.position})
+    row.amount
+}
+[total, get("calls/sum").order, rows.map { |row| row.amount }]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::Int(260),
+            Value::Int(9123),
+            Value::from(vec![Value::Int(120), Value::Int(80), Value::Int(50)]),
+        ])
+    );
+}
+
+#[test]
+fn array_sum_rejects_non_integers_and_overflow() {
+    for source in [
+        "[].sum(nil)",
+        "[].sum(\"0\") { |x| x }",
+        "[nil].sum()",
+        "[true].sum()",
+        "[\"1\"].sum()",
+        "[[1]].sum()",
+        "[{amount: 1}].sum()",
+        "[1].sum { |x| false }",
+        "[1].sum { |x| nil }",
+    ] {
+        let err = run_script(source).unwrap_err();
+        assert!(
+            err.to_string().contains("sum expects integers"),
+            "{source}: {err}"
+        );
+    }
+    for source in [
+        "[9223372036854775807, 1, -1].sum()",
+        "[-9223372036854775807 - 1, -1].sum()",
+        "[1].sum(9223372036854775807)",
+        "[1].sum(9223372036854775807) { |x| x }",
+    ] {
+        let err = run_script(source).unwrap_err();
+        assert!(
+            err.to_string().contains("integer overflow"),
+            "{source}: {err}"
+        );
+    }
+}
+
+#[test]
+fn array_sum_validates_contract_before_evaluating_arguments() {
+    for (source, expected) in [
+        ("[].sum(effect(), 0)", "too many positional arguments"),
+        (
+            "[].sum(initial: effect())",
+            "unknown keyword arguments: initial",
+        ),
+        (
+            "[].sum(effect()) { || 1 }",
+            "block expects 0 argument(s), got 1",
+        ),
+        (
+            "[].sum(effect()) { |a, b| a }",
+            "block expects 2 argument(s), got 1",
+        ),
+    ] {
+        let mut runtime = Runtime::new(InMemoryFirestore::default());
+        let prefix = "fn effect() { set(\"calls/invalid-sum\", {called: true})\n0 }\n";
+        let err = run_in(&mut runtime, &format!("{prefix}{source}")).unwrap_err();
+        assert!(err.to_string().contains(expected), "{source}: {err}");
+        assert_eq!(
+            run_in(&mut runtime, "get(\"calls/invalid-sum\")").unwrap(),
+            Value::Nil
+        );
+    }
+    let err = run_script("[].sum { |x, x| x }").unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate block parameter: x"),
+        "{err}"
+    );
+}
+
+#[test]
+fn array_sum_propagates_return_without_visiting_later_items() {
+    let out = run_script(
+        r#"
+fn total() {
+    [1, nil].sum { |x|
+        return "done"
+    }
+    100
+}
+total()
+"#,
+    )
+    .unwrap();
+    assert_eq!(out, Value::from("done"));
+}
+
+#[test]
+fn array_sum_charges_one_loop_iteration_per_source_element() {
+    for source in ["[1, 2, 3].sum()", "[1, 2, 3].sum { |x| x }"] {
+        let limits = RuntimeLimits::default().with_max_loop_iterations(3);
+        assert_eq!(
+            run_script_with_limits(source, limits).unwrap(),
+            Value::Int(6)
+        );
+        let limits = RuntimeLimits::default().with_max_loop_iterations(2);
+        let err = run_script_with_limits(source, limits).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("loop iteration limit exceeded (max 2)"),
+            "{source}: {err}"
+        );
+    }
+    let limits = RuntimeLimits::default().with_max_loop_iterations(0);
+    assert_eq!(
+        run_script_with_limits("[].sum()", limits).unwrap(),
+        Value::Int(0)
+    );
+}
+
+#[test]
 fn array_each_with_index_and_map_with_index_work() {
     // each_with_index returns nil
     let out = run_script("[10, 20, 30].each_with_index { |x, i| x + i }").unwrap();
