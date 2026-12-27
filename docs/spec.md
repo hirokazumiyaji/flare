@@ -550,7 +550,7 @@ Values allowed in `data_map`: Int / Str / Bool / Nil / Array / Map / Timestamp /
 - **Value size:** a single `Str` / `Bytes` value may be at most **1,048,487 UTF-8 bytes**. Longer values fail before either backend runs: `The value of property "<field path>" is longer than 1048487 bytes.`
 - **Document size:** one entity/document may be at most **1,048,576 bytes** (1 MiB). The validator counts the UTF-8 bytes of field names plus the recursive byte size of values: `Str` / `Bytes` use their length, `Int` / `Timestamp` / `Increment` / `ServerTimestamp` count as 8, `Bool` as 1, `Nil` as 0, `Map` as its children's names and values, `Array` as its elements, and `DocRef` as its path length. Exceeding it fails with `maximum entity size is 1048576 bytes`. Firestore's server-side check additionally counts document-name and encoding overhead, so an input at this documented boundary can still be rejected by the emulator; the shared validator applies the documented name-plus-value budget identically on both backends. The in-memory backend also checks the merged document after `update` / merge `set`, so an update cannot grow a stored document past the limit.
 - **Map nesting:** nested `Map`s may be at most **20 levels** deep. A `Map` directly under a top-level field is level 1 and `Array`s do not add a level; the 21st level fails with `Property <top-level field> contains an invalid nested entity.` Keys of `update` / merge `set` are field paths, so a value at `"p.q"` starts at level 2 (the number of path segments) rather than level 1; a dotted key cannot be used to bypass the limit. In-memory additionally re-checks the whole merged document after `update` / merge `set` as defense in depth. This matches the emulator's `invalid nested entity` boundary: a local emulator probe accepts 20 levels and rejects 21 and 25 with exactly this message.
-- **Timestamp range:** a `Timestamp` must be between `0001-01-01T00:00:00Z` and `9999-12-31T23:59:59Z` (Unix seconds `-62,135,596,800` through `253,402,300,799`). Out-of-range timestamps (`timestamp(9223372036854775807)`, etc.) are rejected by the shared validator on write and in `where` filter values with `Timestamp seconds exceeds limit for field "<field path>".` `timestamp()`, `now()`, and `add_seconds` may still construct any `i64`; the range is enforced at the Firestore boundary.
+- **Timestamp range:** a `Timestamp` must be between `0001-01-01T00:00:00Z` and `9999-12-31T23:59:59Z` (Unix seconds `-62,135,596,800` through `253,402,300,799`). `timestamp()` and `add_seconds` reject values outside this range with `timestamp out of range` (§9). The shared validator also rejects out-of-range timestamps supplied by a host application on write and in `where` filter values with `Timestamp seconds exceeds limit for field "<field path>".`
 - **Query field paths:** a `where` / `order_by` field path must be **under 1,500 UTF-8 bytes** in its canonical wire spelling (including backticks for quoted segments), i.e. at most 1,499 bytes. The emulator rejects exactly 1,500 bytes even though its message says "longer than 1500 bytes"; the shared validator matches that boundary and reports `property path is longer than 1500 bytes.` `update` / merge `set` field paths share the same total-length limit (1,499 bytes maximum).
 
 The five sentinels (ServerTimestamp / ArrayUnion / ArrayRemove / DeleteField / Increment) are valid only as **direct field values** in the `data_map` of `set` / `create` / `update`. They are invalid inside nested Maps / Arrays (error: `field transforms cannot be nested`). `delete_field()` is valid only with `update` and merge `set`. Both `create` and replacement `set` reject it.
@@ -649,9 +649,27 @@ A Timestamp holds whole seconds. Firestore stores fractions of a second, for exa
 | `timestamp("2026-02-01T00:00:00+09:00")` | Creates a Timestamp from an RFC3339 string. Offsets may be `Z` or `±HH:MM`; fractional seconds are unsupported. The second field `60` (leap seconds) is rejected with `invalid RFC3339 timestamp`; Timestamp has no representation for leap seconds. An instant outside year 0001..=9999 in UTC errors with `timestamp out of range`, like the Int form. |
 | `ts.to_unix()` | Returns an Int (Unix seconds) |
 | `ts.to_rfc3339()` | Returns an RFC3339 string in UTC (`+00:00`) |
+| `ts.iso8601()` | Alias for `to_rfc3339()`; returns the same UTC string, including `+00:00` |
+| `ts.year()` | Returns the UTC calendar year as an Int (`1..=9999`) |
+| `ts.month()` | Returns the UTC calendar month as an Int (`1..=12`) |
+| `ts.day()` | Returns the UTC day of the month as an Int (`1..=31`) |
 | `ts.add_seconds(n)` | Returns a **new** Timestamp `n` seconds later. The i64 addition errors with `integer overflow`; a result outside year 0001..=9999 errors with `timestamp out of range`. |
 | `t1 > t2` / `<` / `>=` / `<=` / `==` / `!=` | Compares Timestamps by seconds |
 | `t2 - t1` | Returns the difference in seconds as an Int. Out-of-range values error with `integer overflow`. |
+
+`to_unix`, `to_rfc3339`, `iso8601`, `year`, `month`, and `day` take no arguments or blocks. `add_seconds` takes exactly one positional Int and no block. None accepts keyword arguments. Empty parentheses may be omitted. Calendar fields always use UTC, regardless of the input offset.
+
+```ruby
+t = timestamp("2026-02-01T00:00:00+09:00")
+[t.year, t.month, t.day]   # => [2026, 1, 31]
+t.iso8601()               # => "2026-01-31T15:00:00+00:00"
+
+rows = [{created_at: t, amount: 20}, {created_at: t.add_seconds(60), amount: 30}]
+by_day = rows.group_by { |row| "#{row.created_at.year}-#{row.created_at.month}-#{row.created_at.day}" }
+by_day["2026-1-31"].sum { |row| row.amount }   # => 50
+by_month = rows.group_by { |row| "#{row.created_at.year}-#{row.created_at.month}" }
+by_month["2026-1"].len()   # => 2
+```
 
 ## 10. CLI (`fl`)
 

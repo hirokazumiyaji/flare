@@ -229,12 +229,16 @@ impl Timestamp {
         Ok(Self { seconds })
     }
 
-    /// Unix 秒を RFC3339 (UTC, `+00:00`) に整形する。範囲外はエラー。
-    pub fn to_rfc3339(&self) -> Result<String, Box<dyn Error>> {
-        let dt = time::OffsetDateTime::from_unix_timestamp(self.seconds)
+    pub(crate) fn to_utc(&self) -> Result<time::OffsetDateTime, Box<dyn Error>> {
+        time::OffsetDateTime::from_unix_timestamp(self.seconds)
             .ok()
             .filter(|dt| (1..=9999).contains(&dt.year()))
-            .ok_or("timestamp out of range")?;
+            .ok_or_else(|| "timestamp out of range".into())
+    }
+
+    /// Unix 秒を RFC3339 (UTC, `+00:00`) に整形する。範囲外はエラー。
+    pub fn to_rfc3339(&self) -> Result<String, Box<dyn Error>> {
+        let dt = self.to_utc()?;
         Ok(format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
             dt.year(),
