@@ -2980,6 +2980,88 @@ fn fl_unlimited_and_max_steps_are_order_independent() {
 }
 
 #[test]
+fn fl_stats_reports_runtime_counters_only_on_stderr() {
+    let script = r#"set("x/a", {n: 2})
+set("x/b", {n: 3})
+rows = col("x").get()
+puts(rows.map { |r| r.n }.join(","))
+rows.len()"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stats.fl");
+    std::fs::write(&path, script).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(FL_EXE)
+            .args(["--storage-backend", "in-memory", "--stats"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for result in [
+        run(&["-e", script]),
+        run(&[path.to_str().unwrap()]),
+        run_fl_with_piped_stdin(&["--storage-backend", "in-memory", "--stats", "-"], script),
+    ] {
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, b"2,3\n=> 2\n");
+        let stats = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(stats.lines().count(), 1);
+        assert!(stats.starts_with("stats "), "{stats}");
+        let counters: std::collections::BTreeMap<_, _> = stats
+            .split_whitespace()
+            .skip(1)
+            .map(|field| {
+                let (key, value) = field.split_once('=').unwrap();
+                (key, value.parse::<u64>().unwrap())
+            })
+            .collect();
+        assert_eq!(counters["query_results"], 2);
+        assert_eq!(counters["max_query_results"], 2);
+        assert_eq!(counters["loop_iterations"], 2);
+        for key in ["steps", "max_eval_depth", "max_value_depth"] {
+            assert!(counters[key] > 0, "{key} in {stats}");
+        }
+        assert!(counters.contains_key("max_call_depth"));
+        assert!(counters.contains_key("elapsed_us"));
+    }
+    let quiet = run(&["-q", "-e", script]);
+    assert!(quiet.status.success());
+    assert_eq!(quiet.stdout, b"2,3\n");
+    assert!(quiet.stderr.starts_with(b"stats "));
+}
+
+#[test]
+fn fl_stats_keeps_failures_and_rejects_modes_without_one_run() {
+    let result = Command::new(FL_EXE)
+        .args([
+            "--storage-backend",
+            "in-memory",
+            "--stats",
+            "--max-steps",
+            "1",
+            "-e",
+            "1; 2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let err = String::from_utf8(result.stderr).unwrap();
+    assert!(err.contains("stats steps=1 "), "{err}");
+    assert!(
+        err.contains("error: ") && err.contains("step limit exceeded"),
+        "{err}"
+    );
+    for flag in ["--repl", "--check"] {
+        let result = run_fl_with_piped_stdin(&["--stats", flag], "");
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("--stats cannot be combined"),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
 fn fl_quiet_suppresses_only_the_result_line() {
     for arg in ["--quiet", "-q"] {
         let out = Command::new(FL_EXE)

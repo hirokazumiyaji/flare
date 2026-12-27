@@ -537,7 +537,7 @@ A Timestamp holds whole seconds. Firestore stores fractions of a second, for exa
 ## 10. CLI (`fl`)
 
 ```
-usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [budget options] [--check] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]
+usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [budget options] [--check] [--stats] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]
 ```
 
 - Builds with the `emulator` feature accept `--emulator-timeout-ms <ms>` (alias `--timeout-ms`) after `--auth-backend`, and their usage line shows it. Builds without the feature omit it from the usage line.
@@ -583,6 +583,7 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
 - Firestore and Auth backends can be selected independently. If both use `emulator`, both emulators are connected to.
 - Backend configuration is validated before reading stdin or a file, so an invalid configuration will not leave the CLI waiting for stdin.
 - The result is printed as `=> <inspect representation>`.
+- `--stats` prints a single line to stderr after a script runs, including runs that fail and runs with `--quiet`. The line starts with `stats` followed by space-separated `key=value` counters from `Runtime::usage()`. These include `steps`, `loop_iterations`, `max_call_depth`, `max_eval_depth`, `query_results`, `max_query_results`, `max_value_depth`, and `elapsed_us` (microseconds in the runtime, including parsing). The CLI rejects this option with `--check` or the REPL. Errors before the runtime starts produce no statistics.
 - Errors print `error: <line>:<col>: <message>` to stderr and exit with status 1. Lex / parse errors use the offending token position. Runtime / backend / budget errors are positioned at the failing expression (for a budget limit detected between statements, the nearest enclosing expression; see §13); statement-level errors that are not attached to an expression (such as `cannot redefine builtin` or `reassignment is not allowed`) point at the start of that statement. When an error propagates out of one or more user function calls, each call adds an indented trace line `  in <fn> at <line>:<col>`, innermost first, whose position is the call expression. For example:
   ```
   $ fl -e 'fn f() { update("missing/x", {a: 1}) }
