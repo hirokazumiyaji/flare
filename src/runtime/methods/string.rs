@@ -1,5 +1,6 @@
 use std::error::Error;
 
+use crate::ast::Block;
 use crate::error::check_limit;
 use crate::runtime::contract::CallContract;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
@@ -16,6 +17,7 @@ pub const STR_METHODS: &MethodTable = &[
     ("strip", CallContract::exact(0)),
     ("chars", CallContract::exact(0)),
     ("lines", CallContract::exact(0)),
+    ("each_line", CallContract::exact(0).with_block(1, 1)),
     ("chomp", CallContract::exact(0)),
     ("to_i", CallContract::exact(0)),
     ("upcase", CallContract::exact(0)),
@@ -38,6 +40,7 @@ pub fn eval_string_method(
     s: &Text,
     name: &str,
     args: Vec<Value>,
+    block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
         "len" | "size" | "length" => Ok(ExecFlow::Value(Value::Int(s.char_count() as i64))),
@@ -51,6 +54,17 @@ pub fn eval_string_method(
         "lines" => {
             let parts = s.split_inclusive('\n');
             string_parts(rt, parts.clone().count(), parts.map(Value::from))
+        }
+        "each_line" => {
+            let block = block.expect("validated required block");
+            for line in s.split_inclusive('\n') {
+                rt.consume_loop_iteration()?;
+                match rt.call_block(block, [Value::from(line)])? {
+                    ExecFlow::Value(_) => {}
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            Ok(ExecFlow::Value(Value::Str(s.clone())))
         }
         "upcase" => Ok(ExecFlow::Value(Value::from(s.to_uppercase()))),
         "downcase" => Ok(ExecFlow::Value(Value::from(s.to_lowercase()))),
