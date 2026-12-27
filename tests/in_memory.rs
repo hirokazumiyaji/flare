@@ -5690,6 +5690,40 @@ fn compact_drops_only_immediate_nil_values_and_preserves_the_source() {
 }
 
 #[test]
+fn compact_keeps_unchanged_values_independent_across_chains() {
+    let out = run_script(
+        r#"
+        pairs = [[nil], false, 0]
+        items = pairs.compact
+        row = {a: false, b: [nil]}
+        kept = row.compact()
+        changed = kept.merge({a: nil}).compact()
+        [pairs, items, (items + [nil]).compact, row, kept, changed]
+        "#,
+    )
+    .unwrap();
+    let expected = run_script(
+        "xs = [[nil], false, 0]; m = {a: false, b: [nil]}; [xs, xs, xs, m, m, {b: [nil]}]",
+    )
+    .unwrap();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn compact_sharing_does_not_change_value_or_live_binding_costs() {
+    for (original, expression) in [("[false]", "x.compact"), ("{a: false}", "x.compact()")] {
+        let script = format!("x = {original}; y = {expression}");
+        let limits = RuntimeLimits::default().with_max_live_binding_nodes(3);
+        let err = run_script_with_limits(&script, limits).unwrap_err();
+        assert!(err.to_string().contains("live binding node"), "{err}");
+        let limits = RuntimeLimits::default()
+            .with_max_live_binding_nodes(4)
+            .with_max_loop_iterations(0);
+        run_script_with_limits(&script, limits).unwrap();
+    }
+}
+
+#[test]
 fn compact_preserves_false_in_partial_document_updates() {
     let result = run_script(
         r#"set("items/a", {name: "original", active: true})
