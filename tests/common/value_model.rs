@@ -268,6 +268,12 @@ pub const EXPRESSIONS: &[Expression] = &[
         let entries = x.m.clone().into_iter();
         array(entries.map(|(key, value)| array([key.into(), value])))
     }),
+    ("m.map { |key, value| [value, key] }", |x| {
+        array(
+            x.m.iter()
+                .map(|(k, v)| array([v.clone(), k.clone().into()])),
+        )
+    }),
     ("m.fetch(t) { |key| key }", |x| {
         x.m.get(&x.t).cloned().unwrap_or_else(|| x.t.clone().into())
     }),

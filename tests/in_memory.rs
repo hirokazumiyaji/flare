@@ -6291,9 +6291,31 @@ result = totals.each { |key, value|
 }
 
 #[test]
+fn map_blocks_collect_results_in_key_order_without_dropping_false_or_nil() {
+    let results = run_script(
+        r#"
+m = {z: false, x: 2, a: nil, map: "field"}
+projected = m.map { |key, value| {key:, value:} }
+[projected, m.map { |key, value| value }, m.map, m.z, {}.map { |k, v| raise("unused") }]
+"#,
+    )
+    .unwrap();
+    let expected = run_script(
+        r#"[
+            [{key: "a", value: nil}, {key: "map", value: "field"},
+             {key: "x", value: 2}, {key: "z", value: false}],
+            [nil, "field", 2, false], "field", false, []
+        ]"#,
+    )
+    .unwrap();
+    assert_eq!(results, expected);
+}
+
+#[test]
 fn map_blocks_validate_calls_even_when_empty() {
     for (method, params, wrong) in [
         ("each", "key, value", "key"),
+        ("map", "key, value", "key"),
         ("transform_values", "value", "key, value"),
     ] {
         for (suffix, expected) in [
@@ -6320,7 +6342,11 @@ fn map_blocks_validate_calls_even_when_empty() {
 
 #[test]
 fn map_blocks_propagate_returns_and_errors_before_later_entries() {
-    for (method, params) in [("each", "key, value"), ("transform_values", "value")] {
+    for (method, params) in [
+        ("each", "key, value"),
+        ("map", "key, value"),
+        ("transform_values", "value"),
+    ] {
         let script = format!(
             r#"
 fn stop() {{
@@ -6353,7 +6379,11 @@ set("c/a", {{n: 0}})
 
 #[test]
 fn map_blocks_enforce_shared_iteration_boundaries() {
-    for (method, params) in [("each", "key, value"), ("transform_values", "value")] {
+    for (method, params) in [
+        ("each", "key, value"),
+        ("map", "key, value"),
+        ("transform_values", "value"),
+    ] {
         let script =
             format!("[1].each {{ |n| n }}; {{a: 1, b: 2}}.{method} {{ |{params}| value }}");
         assert!(run_script_with_limits(
@@ -6379,8 +6409,20 @@ fn map_blocks_enforce_shared_iteration_boundaries() {
 }
 
 #[test]
-fn map_blocks_transform_values_enforces_output_budget_boundaries() {
+fn map_blocks_enforce_output_budget_boundaries() {
     for (script, accepted, rejected, expected) in [
+        (
+            r#"{a: 1, b: 2}.map { |key, value| "é" }"#,
+            RuntimeLimits::default().with_max_value_bytes(4),
+            RuntimeLimits::default().with_max_value_bytes(3),
+            "value byte limit exceeded",
+        ),
+        (
+            "{a: 1}.map { |key, value| [[value]] }",
+            RuntimeLimits::default().with_max_value_depth(3),
+            RuntimeLimits::default().with_max_value_depth(2),
+            "value nesting limit exceeded",
+        ),
         (
             r#"{aa: 1, bb: 2}.transform_values { |value| "é" }"#,
             RuntimeLimits::default().with_max_value_bytes(8),
@@ -6407,19 +6449,38 @@ fn map_blocks_transform_values_enforces_output_budget_boundaries() {
 }
 
 #[test]
-fn map_blocks_transform_values_stops_incrementally_at_output_limits() {
-    for (result, limits) in [
+fn map_blocks_stop_incrementally_at_output_limits() {
+    for (method, params, result, limits) in [
         (
+            "map",
+            "key, value",
             "[value, value]",
             RuntimeLimits::default().with_max_value_nodes(7),
         ),
-        (r#""zz""#, RuntimeLimits::default().with_max_value_bytes(8)),
+        (
+            "map",
+            "key, value",
+            r#""zzzz""#,
+            RuntimeLimits::default().with_max_value_bytes(8),
+        ),
+        (
+            "transform_values",
+            "value",
+            "[value, value]",
+            RuntimeLimits::default().with_max_value_nodes(7),
+        ),
+        (
+            "transform_values",
+            "value",
+            r#""zz""#,
+            RuntimeLimits::default().with_max_value_bytes(8),
+        ),
     ] {
         let mut runtime = Runtime::with_limits(InMemoryFirestore::default(), limits);
         let script = format!(
             r#"
 set("c/a", {{n: 0}})
-{{aa: 1, bb: 2, cc: 3, dd: 4}}.transform_values {{ |value|
+{{aa: 1, bb: 2, cc: 3, dd: 4}}.{method} {{ |{params}|
     update("c/a", {{n: increment(1)}})
     {result}
 }}
