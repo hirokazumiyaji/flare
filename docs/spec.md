@@ -375,17 +375,25 @@ total = len(rows)                                            # Number of items
 | `range(end)` / `range(start, end[, step])` | Returns an Array of Int from start to end (exclusive), bounded by `max_value_nodes` |
 | `n.times { \|i\| ... }` | Evaluates the block `n` times with index `0..n-1` (or 0 block parameters); returns `n` |
 | `array.reduce(init) { \|acc, item\| expr }` | Accumulates elements with initial accumulator `init` (or first item if omitted). Alias: `inject`. |
+| `array.sum([initial]) { \|item\| expr }` | Sums integers, optionally transforming each item with a one-parameter block. `initial` defaults to 0; an empty Array returns it. The initial value and each added value must be integers; overflow errors as for `+`. Each source item consumes one loop iteration. |
 | `array.each_with_index { \|item, i\| ... }` | Evaluates the block with each item and its 0-based index (Int); returns nil |
 | `array.map_with_index { \|item, i\| expr }` | Returns a new Array of block results for each item and its 0-based index (Int) |
 | `array.select { \|item\| expr }` | Alias for `filter` |
 | `array.reject { \|item\| expr }` | Returns a new Array of items for which the block evaluates to a falsey value |
-- `contains`, `has_key`, `split`, `starts_with`, `ends_with`, `str.contains`, `map.delete`, `map.merge`, `to_s(val)`, `inspect(val)`, `type_of(val)`, `to_i(val)` take exactly 1 argument. `array.slice`, `str.slice`, `str.replace` take exactly 2 arguments. `array.join` and `array.reduce` take 0 or 1 argument. `range` takes 1 to 3 arguments.
+- `contains`, `has_key`, `split`, `starts_with`, `ends_with`, `str.contains`, `map.delete`, `map.merge`, `to_s(val)`, `inspect(val)`, `type_of(val)`, `to_i(val)` take exactly 1 argument. `array.slice`, `str.slice`, `str.replace` take exactly 2 arguments. `array.join`, `array.reduce`, and `array.sum` take 0 or 1 argument. `range` takes 1 to 3 arguments.
 - `dig` accepts one or more positional keys. Each Map needs a Str key and each Array needs an Int index. `"a.b"` names a single key. Traversing a scalar raises an error. All arguments are evaluated before traversal, even if a key is missing. Like indexing, `dig` uses no loop iterations.
 - A block is required for `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `reduce`, `inject`, `sort_by`, `any`, `all`, and `int.times`. The number of block parameters must match the number supplied by the caller (`[1].each { \|a, b\| ... }` errors; **this is checked even for empty arrays**).
 - `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `array.to_h()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
+- `array.sum` accepts an optional block with exactly one parameter, checked even for empty arrays. It evaluates the initial argument before the block and visits items once in source order without an intermediate Array. A block `return` exits the enclosing function and stops summation.
 - Assigning to an outer-scope name inside a block errors, consistent with variable immutability.
 - A `return` inside a block exits the block and becomes the return value of the **enclosing function**. Iteration in `each` / `map` / `reduce` / `times` / `find` / `filter` / `filter_map` / `group_by` / `sort_by` / `any` / `all` stops there, so later items are not processed. This propagation applies only when returning from a block to an outer function. A `Return` within the function itself (the body or a block in that body) is consumed as that function’s result. A nested block’s `return` belongs to the innermost **function**.
 - There is no `for` statement. For bounded loops and iteration without reassignment, use `range(...)`, `n.times { ... }`, `each`, `each_with_index`, `map`, `map_with_index`, `reduce`, and `select`. `while` remains for special cases such as waiting on external side effects.
+
+```ruby
+rows = col("sales").where("paid", "==", true).order_by("sold_at").get()
+rows.sum { |row| row.amount }   # Total sales amount
+rows.sum(100) { |row| row.amount }   # Include an opening balance
+```
 
 `group_by` evaluates its required one-parameter block once per item. The key must be a string. Other types raise an error. An empty Array returns an empty Map without calling the block. The source Array is unchanged. Each item consumes one loop iteration, and the resulting Map, including group keys and nested Arrays, is subject to the usual value size and depth limits (§13).
 
