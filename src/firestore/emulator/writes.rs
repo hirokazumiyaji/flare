@@ -120,8 +120,7 @@ pub(super) fn build_write(codec: &Codec, write: &WriteOp) -> Result<Write, Box<d
         Change::Replace { values, .. } => (values, None),
         Change::Merge { values, .. } => {
             // The server deletes a field that only the mask has.
-            let written = values.plain.keys().chain(&values.deletes);
-            let field_paths = written.map(ToString::to_string).collect();
+            let field_paths = values.written_paths().map(ToString::to_string).collect();
             (values, Some(DocumentMask { field_paths }))
         }
     };
@@ -251,6 +250,25 @@ mod tests {
                 true,
             ),
             // The server deletes what only the mask has.
+            (
+                update([
+                    ("z.child", one()),
+                    ("c", Value::Increment(42)),
+                    ("b", Value::DeleteField),
+                    ("a.n", one()),
+                    ("a0", one()),
+                    ("m", Value::ServerTimestamp),
+                    ("x", Value::DeleteField),
+                ]),
+                fields([
+                    ("a", fields([("n", one())]).into()),
+                    ("a0", one()),
+                    ("z", fields([("child", one())]).into()),
+                ]),
+                Some(vec!["a.n", "a0", "z.child", "b", "x"]),
+                vec!["c", "m"],
+                true,
+            ),
             (
                 merge([("a", Value::DeleteField), ("b.c", Value::Increment(1))]),
                 Fields::new(),

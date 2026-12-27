@@ -14,9 +14,9 @@ use crate::value::{Timestamp, Value};
 pub(super) fn check_fields(
     data: BTreeMap<String, Value>,
     parse: fn(&str) -> Result<UpdateFieldPath, InvalidPath>,
-) -> Result<BTreeMap<UpdateFieldPath, Value>, Box<dyn Error>> {
+) -> Result<Vec<(UpdateFieldPath, Value)>, Box<dyn Error>> {
     let size = check_document_size(&data);
-    let mut fields = BTreeMap::new();
+    let mut fields = Vec::with_capacity(data.len());
     for (mut key, value) in data {
         let path = parse(&key)?;
         let (root, map_depth) = (&path.names()[0], path.names().len() - 1);
@@ -27,9 +27,10 @@ pub(super) fn check_fields(
             }
             value => check_value(value, false, map_depth, root, &mut key)?,
         }
-        fields.insert(path, value);
+        fields.push((path, value));
     }
     size?;
+    fields.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(fields)
 }
 
