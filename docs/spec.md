@@ -396,6 +396,7 @@ On Array, Str, Bytes, and Map, `.size()` and `.length()` are aliases for `.len()
 | `array.all?` / `array.all? { \|item\| expr }` | Returns Bool indicating whether all elements (or results of an optional one-parameter block) are truthy; true for an empty Array |
 | `array.none?` / `array.none? { \|item\| expr }` | Returns Bool indicating whether no element (or result of an optional one-parameter block) is truthy; true for an empty Array. For example, `[false, nil].none?` returns true |
 | `map.each { \|key, value\| ... }` | Visits each entry in sorted key order; returns nil |
+| `map.map { \|key, value\| expr }` | Returns an Array of block results in sorted key order, including `nil` and `false` |
 | `map.transform_values { \|value\| expr }` | Returns a new Map with the same keys and transformed values, including `nil` and `false` |
 | `map.keys()` | Returns an Array of all keys in the Map |
 | `map.values()` | Returns an Array of all values in the Map |
@@ -480,7 +481,7 @@ statuses = ["paid", "new", "paid"]
 statuses.tally   # {new: 1, paid: 2}
 ```
 
-`map.each` requires exactly two block parameters and `map.transform_values` requires exactly one. Neither accepts positional or keyword arguments. Both require a block and validate its parameters even for an empty Map. They visit entries in sorted key order without an intermediate entries Array. Each visited entry consumes one loop iteration. A block error or `return` stops iteration immediately. `transform_values` leaves the source unchanged and charges output keys and values incrementally against the value node and byte budgets (§13); value depth limits also apply. Bare fields such as `m.each` and `m.transform_values` still read Map keys.
+`map.each` and `map.map` take a two-parameter block. `map.transform_values` takes a one-parameter block. All three require a block, check its parameters even on an empty Map, and accept no positional or keyword arguments. They visit each entry in sorted key order without building a separate Array of keys or pairs. Each visit consumes one loop iteration. An error or `return` stops iteration immediately. `map` and `transform_values` charge each result against the value node and byte budgets, including output keys for `transform_values`. Value depth limits also apply (§13). Bare `m.map`, `m.each`, and `m.transform_values` read Map fields.
 
 ```ruby
 rows = col("sales").where("paid", "==", true).get()
@@ -488,6 +489,7 @@ totals = rows.group_by { |row| row.team }.transform_values { |group|
     group.sum { |row| row.amount }
 }
 totals.each { |team, total| puts("#{team}: #{total}") }
+report = totals.map { |team, total| {team:, total:} }
 ```
 
 ### Predicates

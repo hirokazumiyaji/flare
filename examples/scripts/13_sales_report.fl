@@ -14,5 +14,5 @@ totals = orders.select { |row| row.fetch("status") == "paid" }
   .group_by { |row| row.fetch("team").strip }
   .transform_values { |group| group.sum { |row| row.fetch("amount").to_i } }
 
-report = totals.keys().map { |team| {team: team, total: totals[team]} }
+report = totals.map { |team, total| {team:, total:} }
 IO.print CSV.generate(report, headers: ["team", "total"])
