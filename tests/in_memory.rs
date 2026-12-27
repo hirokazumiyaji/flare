@@ -2637,10 +2637,10 @@ fn unknown_method_is_reported_before_block_or_kwarg_error() {
     // issue #424: 存在しないメソッドは、ブロックやキーワード引数より先に
     // unknown-method として報告する。
     for (source, expected) in [
-        ("{a: 1}.each { |k, v| k }", "unknown map method: each"),
+        ("{a: 1}.nope { |k, v| k }", "unknown map method: nope"),
         ("col(\"a\").each { |x| x }", "unknown query method: each"),
         ("[1].nope { |x| x }", "unknown array method: nope"),
-        ("{a: 1}.each(foo: 1)", "unknown map method: each"),
+        ("{a: 1}.nope(foo: 1)", "unknown map method: nope"),
         ("timestamp(1).nope()", "unknown timestamp method: nope"),
         ("bytes([1]).nope()", "unknown bytes method: nope"),
         (
@@ -6111,6 +6111,197 @@ fn map_fetch_propagates_returns_from_arguments_and_missing_block() {
     ] {
         let source = format!("fn stop() {{ {expression}; 0 }}\nstop()");
         assert_eq!(run_script(&source).unwrap(), Value::Int(42), "{source}");
+    }
+}
+
+#[test]
+fn map_blocks_preserve_keys_values_and_field_access() {
+    let out = run_script(
+        r#"
+m = {each: nil, transform_values: false, z: [1, 2]}
+copy = m.transform_values { |value| value }
+[m.each, m.transform_values, copy == m, copy.type_of(),
+ {}.each { |key, value| raise("not called") },
+ {}.transform_values { |value| raise("not called") },
+ m.transform_values { |value| nil }.values(),
+ m.transform_values { |value| false }.values(), m.z]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        run_script(
+            r#"[nil, false, true, "Map", nil, {}, [nil, nil, nil], [false, false, false], [1, 2]]"#
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn map_blocks_aggregate_query_rows_and_visit_in_key_order() {
+    let out = run_script(
+        r#"
+set("sales/a", {team: "west", amount: 120})
+set("sales/b", {team: "east", amount: 80})
+set("sales/c", {team: "west", amount: 50})
+set("calls/a", {order: ""})
+groups = col("sales").get().group_by { |row| row.team }
+totals = groups.transform_values { |rows|
+    update("calls/a", {order: get("calls/a").order + rows[0].team})
+    rows.sum { |row| row.amount }
+}
+result = totals.each { |key, value|
+    update("calls/a", {order: get("calls/a").order + key + value.to_s()})
+}
+[totals, groups.west.len(), result, get("calls/a").order]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        run_script(r#"[{east: 80, west: 170}, 2, nil, "eastwesteast80west170"]"#).unwrap()
+    );
+}
+
+#[test]
+fn map_blocks_validate_calls_even_when_empty() {
+    for (method, params, wrong) in [
+        ("each", "key, value", "key"),
+        ("transform_values", "value", "key, value"),
+    ] {
+        for (suffix, expected) in [
+            ("()".to_string(), "requires { ... } block"),
+            (" { 1 }".to_string(), "block expects 0 argument(s)"),
+            (format!(" {{ |{wrong}| 1 }}"), "block expects"),
+            (
+                format!("(raise(\"not called\")) {{ |{params}| 1 }}"),
+                "too many positional arguments",
+            ),
+            (
+                format!("(extra: raise(\"not called\")) {{ |{params}| 1 }}"),
+                "unknown keyword",
+            ),
+        ] {
+            let script = format!("{{}}.{method}{suffix}");
+            let err = run_script(&script).unwrap_err();
+            assert!(err.to_string().contains(expected), "{script}: {err}");
+        }
+    }
+    let err = run_script("{}.each { |key, key| 1 }").unwrap_err();
+    assert!(err.to_string().contains("duplicate"), "{err}");
+}
+
+#[test]
+fn map_blocks_propagate_returns_and_errors_before_later_entries() {
+    for (method, params) in [("each", "key, value"), ("transform_values", "value")] {
+        let script = format!(
+            r#"
+fn stop() {{
+    {{a: 1, b: 2, c: 3}}.{method} {{ |{params}|
+        if value == 2 {{ return 42 }}
+        if value == 3 {{ raise("not reached") }}
+        value
+    }}
+    0
+}}
+stop()
+"#
+        );
+        assert_eq!(run_script(&script).unwrap(), Value::Int(42));
+        let script = format!(
+            r#"
+set("c/a", {{n: 0}})
+{{a: 1, b: 2, c: 3}}.{method} {{ |{params}|
+    update("c/a", {{n: increment(1)}})
+    if value == 2 {{ raise("stop here") }}
+}}
+"#
+        );
+        let mut runtime = Runtime::new(InMemoryFirestore::default());
+        let err = runtime.run(&script).unwrap_err();
+        assert!(err.to_string().contains("stop here"), "{err}");
+        assert_eq!(runtime.run(r#"get("c/a").n"#).unwrap(), Value::Int(2));
+    }
+}
+
+#[test]
+fn map_blocks_enforce_shared_iteration_boundaries() {
+    for (method, params) in [("each", "key, value"), ("transform_values", "value")] {
+        let script =
+            format!("[1].each {{ |n| n }}; {{a: 1, b: 2}}.{method} {{ |{params}| value }}");
+        assert!(run_script_with_limits(
+            &script,
+            RuntimeLimits::default().with_max_loop_iterations(3)
+        )
+        .is_ok());
+        let err = run_script_with_limits(
+            &script,
+            RuntimeLimits::default().with_max_loop_iterations(2),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("loop iteration limit exceeded"),
+            "{err}"
+        );
+        assert!(run_script_with_limits(
+            &format!("{{}}.{method} {{ |{params}| value }}"),
+            RuntimeLimits::default().with_max_loop_iterations(0)
+        )
+        .is_ok());
+    }
+}
+
+#[test]
+fn map_blocks_transform_values_enforces_output_budget_boundaries() {
+    for (script, accepted, rejected, expected) in [
+        (
+            r#"{aa: 1, bb: 2}.transform_values { |value| "é" }"#,
+            RuntimeLimits::default().with_max_value_bytes(8),
+            RuntimeLimits::default().with_max_value_bytes(7),
+            "value byte limit exceeded",
+        ),
+        (
+            "{a: 1, b: 2}.transform_values { |value| [value, value] }",
+            RuntimeLimits::default().with_max_value_nodes(7),
+            RuntimeLimits::default().with_max_value_nodes(6),
+            "value node limit exceeded",
+        ),
+        (
+            "{a: 1}.transform_values { |value| [[value]] }",
+            RuntimeLimits::default().with_max_value_depth(3),
+            RuntimeLimits::default().with_max_value_depth(2),
+            "value nesting limit exceeded",
+        ),
+    ] {
+        assert!(run_script_with_limits(script, accepted).is_ok(), "{script}");
+        let err = run_script_with_limits(script, rejected).unwrap_err();
+        assert!(err.to_string().contains(expected), "{script}: {err}");
+    }
+}
+
+#[test]
+fn map_blocks_transform_values_stops_incrementally_at_output_limits() {
+    for (result, limits) in [
+        (
+            "[value, value]",
+            RuntimeLimits::default().with_max_value_nodes(7),
+        ),
+        (r#""zz""#, RuntimeLimits::default().with_max_value_bytes(8)),
+    ] {
+        let mut runtime = Runtime::with_limits(InMemoryFirestore::default(), limits);
+        let script = format!(
+            r#"
+set("c/a", {{n: 0}})
+{{aa: 1, bb: 2, cc: 3, dd: 4}}.transform_values {{ |value|
+    update("c/a", {{n: increment(1)}})
+    {result}
+}}
+"#
+        );
+        let err = runtime.run(&script).unwrap_err();
+        assert!(err.to_string().contains("value "), "{err}");
+        runtime.set_limits(RuntimeLimits::default());
+        assert_eq!(runtime.run(r#"get("c/a").n"#).unwrap(), Value::Int(3));
     }
 }
 
