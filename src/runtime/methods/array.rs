@@ -43,6 +43,7 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("filter_map", CallContract::exact(0).with_block(1, 1)),
     ("flat_map", CallContract::exact(0).with_block(1, 1)),
     ("group_by", CallContract::exact(0).with_block(1, 1)),
+    ("tally", CallContract::exact(0)),
     ("filter", CallContract::exact(0).with_block(1, 1)),
     ("select", CallContract::exact(0).with_block(1, 1)),
     ("reject", CallContract::exact(0).with_block(1, 1)),
@@ -359,6 +360,26 @@ pub fn eval_array_method(
         "any?" | "all?" | "none?" => eval_array_quantifier(rt, items, name, None),
         "count" => eval_array_count(rt, items, args.first(), None),
         "sum" => eval_array_sum(rt, items, args, None),
+        "tally" => {
+            let mut counts = BTreeMap::new();
+            let mut budget = TreeBudget::container(rt.limits.value_cost());
+            for item in items {
+                rt.consume_loop_iteration()?;
+                let Value::Str(key) = item else {
+                    return Err("tally expects strings".into());
+                };
+                if let Some(Value::Int(count)) = counts.get_mut(key.as_str()) {
+                    *count += 1;
+                } else {
+                    budget.charge(ValueCost {
+                        nodes: 1,
+                        bytes: key.len(),
+                    })?;
+                    counts.insert(key.to_string(), Value::Int(1));
+                }
+            }
+            Ok(ExecFlow::Value(Value::from(counts)))
+        }
         "contains" | "include?" => {
             let found = items.contains(&args[0]);
             Ok(ExecFlow::Value(Value::Bool(found)))
