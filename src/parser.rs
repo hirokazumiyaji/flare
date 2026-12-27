@@ -554,9 +554,8 @@ impl Parser {
                 let out = self.parse_expr();
                 self.skip_newlines();
                 self.leave_delimiter(saved);
-                let mut out = out?;
+                let out = out?;
                 self.expect(Token::RParen)?;
-                out.span = span;
                 Ok(out)
             }
             Token::LBrace => self.parse_map_literal(span),
