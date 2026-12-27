@@ -363,6 +363,7 @@ total = len(rows)                                            # Number of items
 | `array.slice(start, len)` | Returns a subarray of up to `len` elements starting at index `start`; truncated to the available range when `start` or `start + len` is past the end. Neither may be negative |
 | `array.uniq()` | Returns a new Array with duplicate elements removed, preserving first-seen order |
 | `array.flatten()` | Returns a new Array with one level of nested arrays flattened |
+| `array.compact()` / `map.compact()` | Removes only top-level `nil` elements or values. Preserves `false`, zero, empty strings, nested containers, and the original input. |
 | `array.any { \|item\| expr }` | Requires a one-parameter block. Returns Bool indicating whether any result is truthy; false for an empty Array |
 | `array.all { \|item\| expr }` | Requires a one-parameter block. Returns Bool indicating whether all results are truthy; true for an empty Array |
 | `array.any?` / `array.any? { \|item\| expr }` | Returns Bool indicating whether any element (or result of an optional one-parameter block) is truthy; false for an empty Array. For example, `rows.any? { \|row\| row.paid }` |
@@ -450,6 +451,15 @@ rows.select { |row| active?(row) }   # => [{enabled: true}]
 | `str.start_with?(prefix)`, `str.end_with?(suffix)` | Same as `starts_with` and `ends_with`, with one string argument. |
 
 ### Methods and Immutability
+
+Use `compact` when `false` is data. For instance, `[false, nil, 0].compact` returns `[false, 0]`. A `filter_map` block returning those same values keeps only `0`. On a Map, use parentheses because `m.compact` reads the field named `compact`.
+
+```ruby
+set("items/a", {name: "Original", active: true})
+input = {active: false}
+changes = {name: input.name, active: input.active}.compact()
+update("items/a", changes)  # Keeps the name and sets active to false
+```
 
 Use `to_h()` to index query rows by a computed string. Values keep their original types, so `m.entries().to_h() == m` also works for Maps containing timestamps, document references, and bytes.
 
