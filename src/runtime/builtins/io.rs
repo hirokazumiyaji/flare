@@ -51,6 +51,11 @@ pub fn builtin_file_read(
     _block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     let path_str = expect_string(args.first())?;
+    let binary = match args.get(1) {
+        Some(Value::Bool(binary)) => *binary,
+        None => false,
+        Some(_) => return Err("File.read binary must be bool".into()),
+    };
     let path = std::path::Path::new(path_str);
     let max_bytes = rt.state.limits.max_file_io_bytes;
     let data = rt
@@ -58,6 +63,9 @@ pub fn builtin_file_read(
         .io
         .read(path, max_bytes)
         .map_err(promote_resource_limit)?;
+    if binary {
+        return Ok(ExecFlow::Value(Value::Bytes(data.into())));
+    }
     Ok(ExecFlow::Value(match String::from_utf8(data) {
         Ok(text) => Value::from(text),
         Err(error) => Value::Bytes(error.into_bytes().into()),
