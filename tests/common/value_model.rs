@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use super::query_model::Key;
 use flare::Value;
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
@@ -29,7 +30,7 @@ pub struct Input {
 /// escapes or that take several bytes. Some read like a limit.
 pub fn arb_text() -> impl Strategy<Value = String> {
     prop_oneof![
-        8 => "[ab \n\"\\\\\u{df}\u{3042}]{0,4}",
+        8 => "[ab \n\r\t\"\\\\\u{df}\u{3042}]{0,4}",
         1 => Just("value node limit exceeded (max 1)".to_string()),
     ]
 }
@@ -169,6 +170,35 @@ pub const EXPRESSIONS: &[Expression] = &[
         array([a.clone(), x.s.clone().into(), a])
     }),
     ("a + b", |x| array([x.a.clone(), x.b.clone()].concat())),
+    ("a.count(b.first)", |x| {
+        let target = x.b.first().unwrap_or(&Value::Nil);
+        int(x.a.iter().filter(|item| *item == target).count())
+    }),
+    ("a.count { |item| item }", |x| {
+        int(x.a.iter().filter(truthy).count())
+    }),
+    ("z.sum(i) { |item| item + 1 }", |x| {
+        int(x.i + x.z.iter().map(|v| usize::from(*v) + 1).sum::<usize>())
+    }),
+    ("a.min_by { |item| item }", |x| {
+        x.a.iter()
+            .min_by_key(|v| Key::of(v))
+            .cloned()
+            .unwrap_or(Value::Nil)
+    }),
+    ("z.max_by { |item| item % 2 }", |x| {
+        x.z.iter()
+            .rev()
+            .max_by_key(|v| **v % 2)
+            .map_or(Value::Nil, |v| int((*v).into()))
+    }),
+    ("a.compact", |x| {
+        array(x.a.iter().filter(|v| !matches!(v, Value::Nil)).cloned())
+    }),
+    ("a.dig(i)&.nil?", |x| match x.a.get(x.i) {
+        Some(Value::Nil) | None => Value::Nil,
+        Some(_) => Value::Bool(false),
+    }),
     ("a.len()", |x| int(x.a.len())),
     ("a.first()", |x| x.a.first().cloned().unwrap_or(Value::Nil)),
     ("a.last()", |x| x.a.last().cloned().unwrap_or(Value::Nil)),
@@ -194,6 +224,12 @@ pub const EXPRESSIONS: &[Expression] = &[
             other => vec![other.clone()],
         }))
     }),
+    ("a.flat_map { |item| [item, item] }", |x| {
+        array(x.a.iter().flat_map(|v| [v.clone(), v.clone()]))
+    }),
+    ("a.filter_map { |item| item }", |x| {
+        array(x.a.iter().filter(truthy).cloned())
+    }),
     ("a.map { |x| [x, x] }", |x| {
         array(x.a.iter().map(|item| array([item.clone(), item.clone()])))
     }),
@@ -213,6 +249,9 @@ pub const EXPRESSIONS: &[Expression] = &[
     ("a.find { |x| x }", |x| {
         x.a.iter().find(truthy).cloned().unwrap_or(Value::Nil)
     }),
+    ("a.any?", |x| Value::Bool(x.a.iter().any(|v| truthy(&v)))),
+    ("a.all?", |x| Value::Bool(x.a.iter().all(|v| truthy(&v)))),
+    ("a.none?", |x| Value::Bool(!x.a.iter().any(|v| truthy(&v)))),
     ("a.any { |x| x }", |x| {
         Value::Bool(x.a.iter().any(|v| truthy(&v)))
     }),
@@ -228,6 +267,21 @@ pub const EXPRESSIONS: &[Expression] = &[
     ("m.entries()", |x| {
         let entries = x.m.clone().into_iter();
         array(entries.map(|(key, value)| array([key.into(), value])))
+    }),
+    ("m.fetch(t) { |key| key }", |x| {
+        x.m.get(&x.t).cloned().unwrap_or_else(|| x.t.clone().into())
+    }),
+    ("m.compact()", |x| {
+        let mut entries = x.m.clone();
+        entries.retain(|_, v| !matches!(v, Value::Nil));
+        entries.into()
+    }),
+    ("m.transform_values { |item| [item, p] }", |x| {
+        let mut entries = x.m.clone();
+        for v in entries.values_mut() {
+            *v = array([v.clone(), Value::Bool(x.p)]);
+        }
+        entries.into()
     }),
     ("m.has_key(t)", |x| Value::Bool(x.m.contains_key(&x.t))),
     ("m.delete(t)", |x| {
@@ -251,6 +305,31 @@ pub const EXPRESSIONS: &[Expression] = &[
     ("s.split(t)", |x| match x.t.as_str() {
         "" => array(x.s.chars().map(|c| c.to_string().into())),
         t => array(x.s.split(t).map(Value::from)),
+    }),
+    ("s.chars", |x| {
+        array(x.s.chars().map(|c| c.to_string().into()))
+    }),
+    ("s.split", |x| {
+        array(x.s.split_whitespace().map(Value::from))
+    }),
+    ("s.lines", |x| {
+        array(x.s.split_inclusive('\n').map(Value::from))
+    }),
+    ("s.chomp", |x| {
+        let mut text = x.s.clone();
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        if text.ends_with('\r') {
+            text.pop();
+        }
+        text.into()
+    }),
+    ("s.delete_prefix(t)", |x| {
+        x.s.strip_prefix(&x.t).unwrap_or(&x.s).into()
+    }),
+    ("s.delete_suffix(t)", |x| {
+        x.s.strip_suffix(&x.t).unwrap_or(&x.s).into()
     }),
     ("s.replace(t, s)", |x| x.s.replace(&x.t, &x.s).into()),
     ("s.trim()", |x| x.s.trim().into()),
