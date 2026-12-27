@@ -180,9 +180,9 @@ rows[0]["__name__"]  # => "users/1" (query-result Map indexing; __name__ is acce
 - Map indices must be **Str**; Array and Str indices must be **Int**. A type mismatch is an error.
 - Missing keys and out-of-range indices return **nil**, as in Ruby. Negative indices also return nil.
 - Indexing a receiver other than Map, Array, or Str is an error (`unsupported index receiver`).
-- The `m.key` form without parentheses is field access on Maps (and AuthSession). It accesses the map key directly, even when the key matches a Map method name (`keys`, `values`, `len`, `has_key`, `entries`, `delete`, `merge`, `dig`). A missing key returns **nil**.
-- Calling `m.method(...)` with parentheses or a block is a method call. Map methods are `.keys()`, `.values()`, `.len()`, `.has_key(k)`, `.entries()`, `.delete(k)`, `.merge(other)`, and `.dig(key, ...)`. Calling an unknown method with parentheses on a Map reports an error (`unknown map method: ...`).
-- On a module, the form without parentheses calls the function without arguments: `Auth.current_user` is `Auth.current_user()`. A function that needs an argument or a block says so.
+- A bare `m.key` reads a field on a Map or AuthSession, even when the field shares a name with a method such as `keys` or `fetch`. A missing field returns **nil**.
+- Parentheses, arguments, a block, or a trailing `?` select a method. For example, `m.keys()` lists the keys and `m.fetch "id"` looks up `"id"`. An unknown Map method reports `unknown map method: ...`.
+- On a module, the bare form calls the function without arguments: `Auth.current_user` is `Auth.current_user()`. A function that needs an argument or a block says so.
 - On other values, `receiver.method` calls the method without arguments or a block. It uses the same contracts, service checks, and execution budgets as an explicit method call. Required arguments or blocks and unknown methods produce the usual positioned errors. The receiver is evaluated once, before the implicit dispatch enters the call-depth budget. Map and AuthSession field reads consume no calls, including missing fields.
 
 ```ruby
@@ -328,6 +328,9 @@ f(10)                              # 11
 - **Default arguments**: Parameters can define defaults using `param = expr` (e.g. `fn f(a, b = 2)`). Default expressions are evaluated at call time only when the argument is omitted. They are evaluated in the function scope where only globals are visible (they cannot access other parameters or caller locals). Parameters without defaults cannot follow parameters with defaults.
 - **Anonymous functions**: `fn(params) { body }` expressions create anonymous functions as first-class `Func` values. They follow Flare's static scope rules (only global variables and function parameters are accessible; caller locals are not captured).
 - Built-in module calls accept the same keyword arguments as their global aliases. Other receiver methods keep their documented contracts; query and collection methods do not accept keywords.
+- Both `.` and `&.` accept arguments without parentheses using the same rules as function calls. Examples include `IO.print "text"`, `CSV.parse text, delimiter: ";"`, and `q = col("orders").where "paid", "==", true`. A nil receiver with `&.` skips all arguments and its block.
+- Use parentheses for a negative number, Array or Map as the first argument, as in `[1].contains(-1)`, `[[1]].contains([1])`, and `m.merge({a: 1})`. `m.n -1` remains subtraction and `m.arr [0]` remains indexing. A condition still ends at its body, and a new statement starts on the next line outside delimiters.
+- Calls without parentheses consume following comma-separated arguments. A chain after the final argument applies to that argument. Use `pair(m.fetch("a"), 9)` to separate outer arguments and `"a,b".split(",").len` to chain on a call result. Use parentheses to make nested block binding explicit, as in `m.fetch(identity("missing")) { |key| key }`.
 - The parameter list may be omitted, as in `fn name { ... }`.
 - An array literal cannot be the **first argument of a call without parentheses**. `puts [1, 2]` is parsed as indexing `puts[1, 2]`; pass arrays with parentheses, as `puts([1, 2])`.
 

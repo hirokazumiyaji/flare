@@ -437,7 +437,7 @@ impl Parser {
                 let name = self.expect_ident()?;
                 self.skip_newlines_inside_delimiter();
                 let receiver = Box::new(expr);
-                let kind = if self.at(&Token::LParen)
+                let kind = if self.is_arg_start()
                     || name.ends_with('?')
                     || (self.at(&Token::LBrace) && self.suppress_block_calls == 0)
                 {
