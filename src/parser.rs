@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::error::Error;
+use std::mem;
 
 use crate::ast::{BinOp, Block, CallArg, Expr, ExprKind, FuncParam, Stmt, StrPiece, UnOp};
 use crate::error::{FlareError, Span};
@@ -31,6 +32,8 @@ pub struct Parser {
     tokens: Vec<Token>,
     spans: Vec<Option<Span>>,
     pos: usize,
+    // Reapplying limits must still count interpolation tokens moved into the AST.
+    source_token_count: Option<usize>,
     /// if / while の条件式パース中に 1 以上。条件式内ではメソッド呼び出しの
     /// 省略可能ブロック(`obj.method { ... }`)を消費しない(制御構文の本体
     /// `{ ... }` と区別するため)。
@@ -57,6 +60,7 @@ impl Parser {
             tokens,
             spans,
             pos: 0,
+            source_token_count: None,
             suppress_block_calls: 0,
             depth: 0,
             nesting: 0,
@@ -86,6 +90,7 @@ impl Parser {
             tokens,
             spans,
             pos: 0,
+            source_token_count: None,
             suppress_block_calls: 0,
             depth: 0,
             nesting: 0,
@@ -118,9 +123,8 @@ impl Parser {
                 return self.parse_def(span);
             }
             Token::Return => self.parse_return(span),
-            Token::Ident(name) if self.peek_n(1) == Some(&Token::Eq) => {
-                let name = name.clone();
-                self.bump();
+            Token::Ident(_) if self.peek_n(1) == Some(&Token::Eq) => {
+                let name = self.expect_ident()?;
                 self.bump();
                 Ok(Stmt::Assign {
                     name,
@@ -525,13 +529,14 @@ impl Parser {
     }
     fn parse_primary(&mut self) -> Result<Expr, Box<dyn Error>> {
         let span = self.peek_span().unwrap_or(Span::new(1, 1));
-        match self.peek().clone() {
+        match self.peek() {
             Token::Int(v) => {
+                let v = *v;
                 self.bump();
                 Ok(Expr::new(ExprKind::Int(v), span))
             }
-            Token::Str(parts) => {
-                self.bump();
+            Token::Str(_) => {
+                let parts = self.take_string_parts();
                 self.expr_from_string_parts(parts, span)
             }
             Token::True => {
@@ -563,8 +568,8 @@ impl Parser {
                     span,
                 ))
             }
-            Token::Ident(name) => {
-                self.bump();
+            Token::Ident(_) => {
+                let name = self.expect_ident()?;
                 self.skip_newlines_inside_delimiter();
                 // `(` 付き・引数開始トークン・`{` ブロックのいずれかが続けば
                 // 呼び出し。`parse_args` は空の引数列を返すので `LBrace` の
@@ -620,24 +625,18 @@ impl Parser {
         self.parse_comma_separated(Token::RBrace, |p| {
             let span = p.peek_span();
             let identifier_key = matches!(p.peek(), Token::Ident(_));
-            let key = match p.peek().clone() {
-                Token::Str(parts) => {
-                    p.bump();
-                    match parts.as_slice() {
-                        [StrPart::Lit(s)] => s.clone(),
-                        _ => {
-                            return Err(FlareError::parse(
-                                "interpolation is not allowed in map keys",
-                                span,
-                            )
-                            .into())
-                        }
+            let key = match p.peek() {
+                Token::Str(_) => match p.take_string_parts().as_mut_slice() {
+                    [StrPart::Lit(s)] => mem::take(s),
+                    _ => {
+                        return Err(FlareError::parse(
+                            "interpolation is not allowed in map keys",
+                            span,
+                        )
+                        .into())
                     }
-                }
-                Token::Ident(s) => {
-                    p.bump();
-                    s
-                }
+                },
+                Token::Ident(_) => p.expect_ident()?,
                 t => {
                     return Err(
                         p.parse_err(format!("object key must be string or identifier, got {t}"))
@@ -759,11 +758,11 @@ impl Parser {
     }
     fn expr_from_string_parts(
         &self,
-        parts: Vec<StrPart>,
+        mut parts: Vec<StrPart>,
         span: Span,
     ) -> Result<Expr, Box<dyn Error>> {
-        if let [StrPart::Lit(s)] = parts.as_slice() {
-            return Ok(Expr::new(ExprKind::Str(s.clone()), span));
+        if let [StrPart::Lit(s)] = parts.as_mut_slice() {
+            return Ok(Expr::new(ExprKind::Str(mem::take(s)), span));
         }
         let mut pieces = vec![];
         for part in parts {
@@ -801,19 +800,21 @@ impl Parser {
     }
 
     fn parse_kwarg(&mut self) -> Result<Option<(String, Expr)>, Box<dyn Error>> {
-        if let Token::Ident(name) = self.peek().clone() {
-            let start = self.pos;
-            let span = self.peek_span();
-            self.bump();
-            self.skip_newlines_inside_delimiter();
-            if self.at(&Token::Colon) {
-                self.bump();
-                let value = self.parse_label_value(&name, span)?;
-                return Ok(Some((name, value)));
-            }
-            self.pos = start;
+        if !matches!(self.peek(), Token::Ident(_)) {
+            return Ok(None);
         }
-        Ok(None)
+        let mut colon = 1;
+        while self.depth > 0 && self.peek_n(colon) == Some(&Token::Newline) {
+            colon += 1;
+        }
+        if self.peek_n(colon) != Some(&Token::Colon) {
+            return Ok(None);
+        }
+        let span = self.peek_span();
+        let name = self.expect_ident()?;
+        self.pos += colon;
+        let value = self.parse_label_value(&name, span)?;
+        Ok(Some((name, value)))
     }
     fn parse_optional_brace_block(&mut self) -> Result<Option<Block>, Box<dyn Error>> {
         if !self.at(&Token::LBrace) || self.suppress_block_calls > 0 {
@@ -865,13 +866,8 @@ impl Parser {
             self.require_statement_separator(&Token::RBrace)?;
         }
         self.expect(Token::RBrace)?;
-        Ok((
-            Block {
-                params: params.clone(),
-                body,
-            },
-            params_span.filter(|_| !params.is_empty()),
-        ))
+        let params_span = params_span.filter(|_| !params.is_empty());
+        Ok((Block { params, body }, params_span))
     }
     fn parse_block_params(&mut self) -> Result<Vec<String>, Box<dyn Error>> {
         // 空パラメータ `||` は lexer が OrOr 1 トークンにまとめるため、ここで吸収する。
@@ -982,13 +978,15 @@ impl Parser {
     /// lexer はそれらを `tokens_emitted` に数えるが、`Parser::new` /
     /// `from_spanned` を直接使う呼び出し側では lexer の budget を通らない
     /// ため、Parser 側でも同じ数え方を強制する。
-    fn check_token_budget(&self) -> Result<(), Box<dyn Error>> {
+    fn check_token_budget(&mut self) -> Result<(), Box<dyn Error>> {
+        // `count_source_tokens` skips synthetic EOF the same way the lexer
+        // omits it from `tokens_emitted`, so exact-at-limit decisions match.
+        let count = *self
+            .source_token_count
+            .get_or_insert_with(|| count_source_tokens(&self.tokens));
         let Some(max) = self.limits.max_tokens else {
             return Ok(());
         };
-        // `count_source_tokens` skips synthetic EOF the same way the lexer
-        // omits it from `tokens_emitted`, so exact-at-limit decisions match.
-        let count = count_source_tokens(self.tokens.as_slice());
         if count > max {
             return Err(self.parse_err(format!("token limit exceeded (max {max})")));
         }
@@ -1204,13 +1202,20 @@ impl Parser {
         }
     }
     fn expect_ident(&mut self) -> Result<String, Box<dyn Error>> {
-        match self.peek().clone() {
-            Token::Ident(s) => {
-                self.bump();
-                Ok(s)
-            }
-            t => Err(self.parse_err(format!("expected ident, got {t}"))),
-        }
+        let Some(Token::Ident(name)) = self.tokens.get_mut(self.pos) else {
+            return Err(self.parse_err(format!("expected ident, got {}", self.peek())));
+        };
+        let name = mem::take(name);
+        self.bump();
+        Ok(name)
+    }
+    fn take_string_parts(&mut self) -> Vec<StrPart> {
+        let Token::Str(parts) = &mut self.tokens[self.pos] else {
+            unreachable!()
+        };
+        let parts = mem::take(parts);
+        self.bump();
+        parts
     }
 }
 
