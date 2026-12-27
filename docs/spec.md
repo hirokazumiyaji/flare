@@ -218,9 +218,9 @@ The following 11 names are registered as global built-ins. They are reserved nam
 | Global alias | Arguments | Module-function equivalent |
 |------|------|------|
 | `io_file()` | 0 | `IO.File` (module value; equivalent to evaluating the module path) |
-| `io_read(path)` | 1 | `IO.read(path)` (alias of `IO.File.read`) |
+| `io_read(path, binary: false)` | 1–2 | `IO.read(path, binary: false)` (alias of `IO.File.read`) |
 | `io_write(path, content)` | 2 | `IO.write(path, content)` (alias of `IO.File.write`) |
-| `file_read(path)` | 1 | `File.read(path)` (alias of `IO.File.read`) |
+| `file_read(path, binary: false)` | 1–2 | `File.read(path, binary: false)` (alias of `IO.File.read`) |
 | `file_write(path, content)` | 2 | `File.write(path, content)` (alias of `IO.File.write`) |
 | `json_parse(str)` | 1 | `JSON.parse(str)` |
 | `json_generate(value, pretty: false)` | 1–2 | `JSON.generate(value, pretty: false)` |
@@ -229,7 +229,7 @@ The following 11 names are registered as global built-ins. They are reserved nam
 | `yaml_parse(str)` | 1 | `YAML.parse(str)` |
 | `yaml_generate(value)` | 1 | `YAML.generate(value)` |
 
-`json_generate`, `csv_parse`, and `csv_generate` accept their option either positionally or as a keyword, but not both. The corresponding module methods use the same contract. `csv_generate` can omit `headers` to include all Map keys in their existing order. `io_file()` returns the `File` module value and does not read a file.
+`io_read`, `file_read`, `json_generate`, `csv_parse`, and `csv_generate` accept their option either positionally or as a keyword, but not both. The corresponding module methods use the same contract. `csv_generate` can omit `headers` to include all Map keys in their existing order. `io_file()` returns the `File` module value and does not read a file.
 
 ### Scope Rules (Static Scope)
 
@@ -841,13 +841,26 @@ The hierarchical submodule structure `IO.File` is implemented through runtime mo
 
 | Function | Return value | Description |
 |------|--------|------|
-| `IO.File.read(path)` | Str or Bytes | Reads a local file. Returns UTF-8 `Str` if valid text, or `Bytes` if binary content. |
+| `IO.File.read(path, binary: false)` | Str or Bytes | Reads a local file. Returns UTF-8 `Str` if valid text, or `Bytes` if invalid UTF-8. With `binary: true`, always returns the original `Bytes`. |
 | `IO.File.write(path, content)` | Int | Writes `Str` or `Bytes` to a local file, overwriting existing files and automatically creating parent directories. Returns the number of bytes written. |
-| `File.read(path)` / `IO.read(path)` | Str or Bytes | Shorthand aliases for `IO.File.read(path)`. |
+| `File.read(path, binary: false)` / `IO.read(path, binary: false)` | Str or Bytes | Shorthand aliases for `IO.File.read` with the same optional argument. |
 | `File.write(path, content)` / `IO.write(path, content)` | Int | Shorthand aliases for `IO.File.write(path, content)`. |
+
+`binary` must be a Bool and is checked before reading the file. Omitting it or passing `false` keeps UTF-8 detection, including returning `Str` for empty files and valid UTF-8 containing NUL. Passing `true` preserves every byte for empty files, UTF-8 text, NUL-containing data, and invalid UTF-8 alike. All read forms accept the option positionally or by keyword, but not both, and reject unknown or repeated keywords, extra arguments, and blocks.
+
+```ruby
+Storage.upload("backups/report.txt", File.read("report.txt", binary: true))
+File.write("restored.txt", Storage.download("backups/report.txt"))
+
+IO.read("report.txt", binary: true)
+IO.File.read("report.txt", true)
+file_read("report.txt", binary: true)
+io_read("report.txt", true)
+```
 
 #### Security and Resource Limits
 - `RuntimeLimits.max_file_io_bytes` (default 10 MiB, CLI `--max-file-io-bytes`) bounds file reads and writes. Beyond it they fail with `file size limit exceeded (max N)`, which `rescue` cannot catch, before a large file is read into memory or anything is written.
+- `RuntimeLimits.max_bytes_size` also applies to `Bytes` returned by a read, including `binary: true`. Exceeding it reports `bytes size limit exceeded (max N)` and bypasses `rescue`.
 - `Services` provides `UnavailableIO` for sandboxed or embedded environments where local file access is forbidden. Invoking any file IO function returns `CapabilityError(ServiceId::IO)` before evaluating argument side effects.
 
 #### Atomic Writes and Special Files
