@@ -342,6 +342,8 @@ doubled = [1, 2, 3].map { |n| n * 2 }                       # New Array with eac
 total = len(rows)                                            # Number of items
 ```
 
+On Array, Str, Bytes, and Map, `.size()` and `.length()` are aliases for `.len()`: they return an Int and accept no arguments, keywords, or blocks. Strings count Unicode scalar values (so `"é".length()` is `2`), Bytes count bytes, Arrays count items, and Maps count entries. Parentheses may be omitted for Array, Str, and Bytes. Map `.size` and `.length` remain field reads, including when those fields exist; use `.size()` or `.length()` to count entries. There are no global `size` or `length` builtins.
+
 | Expression | Description |
 |----|------|
 | `array.each { \|item\| ... }` | Evaluates the block with each item bound to its parameter; returns nil. **Can be used directly on query results (`.get()`).** |

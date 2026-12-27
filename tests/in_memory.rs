@@ -2285,6 +2285,84 @@ fn len_supports_array_map_and_string() {
 }
 
 #[test]
+fn length_aliases_share_len_counts() {
+    for (receiver, count) in [
+        ("[1, 2, 3]", 3),
+        ("[]", 0),
+        ("{a: 1, b: 2}", 2),
+        ("{}", 0),
+        (r#""é🦀""#, 3),
+        (r#""""#, 0),
+        (r#"bytes("é🦀")"#, 7),
+        ("bytes([0, 255])", 2),
+        ("bytes([])", 0),
+    ] {
+        for method in ["len", "size", "length"] {
+            let source = format!("[({receiver}).{method}(), len({receiver})]");
+            assert_eq!(
+                run_script(&source).unwrap(),
+                Value::from(vec![Value::Int(count); 2]),
+                "{source}"
+            );
+            if !receiver.starts_with('{') {
+                let source = format!("({receiver}).{method}");
+                assert_eq!(run_script(&source).unwrap(), Value::Int(count), "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn length_aliases_preserve_map_field_access() {
+    let source = "m = {size: 7, length: 9, len: 11}\n\
+        [m.size, m.length, m.len, m.size(), m.length(), m.len(), {}.size, {}.length]";
+    assert_eq!(
+        run_script(source).unwrap(),
+        Value::from(vec![
+            Value::Int(7),
+            Value::Int(9),
+            Value::Int(11),
+            Value::Int(3),
+            Value::Int(3),
+            Value::Int(3),
+            Value::Nil,
+            Value::Nil,
+        ])
+    );
+}
+
+#[test]
+fn length_aliases_share_len_call_contracts() {
+    for receiver in ["[1]", r#""é""#, "bytes([1])", "{a: 1}"] {
+        for method in ["size", "length"] {
+            for call in ["(1)", "(nope: true)", "() {}", " {}"] {
+                let expected = run_script(&format!("({receiver}).len{call}"))
+                    .unwrap_err()
+                    .to_string()
+                    .replace("method len", &format!("method {method}"));
+                let source = format!("({receiver}).{method}{call}");
+                let actual = run_script(&source).unwrap_err().to_string();
+                assert_eq!(actual, expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn length_aliases_are_value_methods_only() {
+    let methods = flare::value_method_names();
+    let globals = flare::builtin_names();
+    for name in ["size", "length"] {
+        assert!(methods.contains(&name), "{name}");
+        assert!(!globals.contains(&name), "{name}");
+        let error = run_script(&format!("{name}([])")).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains(&format!("undefined function: {name}")));
+    }
+}
+
+#[test]
 fn block_param_must_match_yielded_argument_count() {
     let err = run_script("[1].each { |a, b| a }").unwrap_err();
     assert!(

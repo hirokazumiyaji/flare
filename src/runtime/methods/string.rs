@@ -9,6 +9,8 @@ use super::{slice_bounds, MethodTable};
 
 pub const STR_METHODS: &MethodTable = &[
     ("len", CallContract::exact(0)),
+    ("size", CallContract::exact(0)),
+    ("length", CallContract::exact(0)),
     ("empty?", CallContract::exact(0)),
     ("trim", CallContract::exact(0)),
     ("strip", CallContract::exact(0)),
@@ -34,7 +36,7 @@ pub fn eval_string_method(
     args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
-        "len" => Ok(ExecFlow::Value(Value::Int(s.char_count() as i64))),
+        "len" | "size" | "length" => Ok(ExecFlow::Value(Value::Int(s.char_count() as i64))),
         "empty?" => Ok(ExecFlow::Value(Value::Bool(s.is_empty()))),
         "trim" | "strip" => Ok(ExecFlow::Value(Value::from(s.trim()))),
         "upcase" => Ok(ExecFlow::Value(Value::from(s.to_uppercase()))),

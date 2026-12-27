@@ -14,6 +14,8 @@ pub const MAP_METHODS: &MethodTable = &[
     ("keys", CallContract::exact(0)),
     ("values", CallContract::exact(0)),
     ("len", CallContract::exact(0)),
+    ("size", CallContract::exact(0)),
+    ("length", CallContract::exact(0)),
     ("empty?", CallContract::exact(0)),
     ("entries", CallContract::exact(0)),
     ("compact", CallContract::exact(0)),
@@ -53,7 +55,7 @@ pub fn eval_map_method(
         "values" => Ok(ExecFlow::Value(Value::Array(
             map.values().cloned().collect(),
         ))),
-        "len" => Ok(ExecFlow::Value(Value::Int(map.len() as i64))),
+        "len" | "size" | "length" => Ok(ExecFlow::Value(Value::Int(map.len() as i64))),
         "empty?" => Ok(ExecFlow::Value(Value::Bool(map.is_empty()))),
         "has_key" | "key?" => {
             let key = match args.first() {
