@@ -68,6 +68,26 @@ Pass strings explicitly with repeated `--arg <text>` flags; `IO.args()` returns 
 fl --arg users --arg '日本語' -e 'puts(IO.args())'
 ```
 
+The [sales report](examples/scripts/13_sales_report.fl) reads a CSV with `team`, `amount`, and `status` columns. It totals integer amounts for paid orders and writes one row per team in key order. Run it without arguments to try the built-in sample.
+
+```bash
+fl --quiet examples/scripts/13_sales_report.fl
+```
+
+```csv
+team,total
+東,2000
+西,700
+```
+
+Pass a file as the first argument to use your own data. `--quiet` keeps the CLI's result line out of the CSV.
+
+```bash
+fl --quiet --arg orders.csv examples/scripts/13_sales_report.fl > totals.csv
+```
+
+See the [Ruby porting notes](docs/spec.md#porting-ruby-scripts) for common expressions and their results in Flare.
+
 Check syntax without executing expressions or initializing backends. Successful checks are silent and exit 0. Syntax errors include line and column positions on stderr and exit 1. Parser limits still apply. `--check` rejects the REPL and does not check variable resolution or runtime errors.
 
 ```bash

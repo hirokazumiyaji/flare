@@ -61,10 +61,24 @@ puts "found #{rows}"
     .order_by("age")
     .get()
   ```
-  The continuation applies only to `.`; a line that begins with `-`, `[`, or `(` is a new statement, so `x = 5` followed by `(1)` is two statements, and `x` followed by `[0]` is two statements.
+  Both `.` and `&.` can start a continuation line. A line beginning with `-`, `[`, or `(` starts a new statement after a complete expression. For example, `x` followed by `[0]` on the next line is two statements.
 - `#` starts a comment that continues to the end of the line, except inside string literals.
 - The program result is the value of the last evaluated statement. If `return` executes at the top level, its value is the result. A `return` propagated out of a block also stops the remaining top-level statements and becomes the program result.
-- The `fl` CLI prints the evaluation result to stdout as `=> <inspect representation>`.
+- The `fl` CLI prints the evaluation result to stdout as `=> <inspect representation>` unless `--quiet` is set.
+
+### Porting Ruby scripts
+
+Flare supports a subset of Ruby syntax with immutable bindings and brace-delimited blocks. These expressions show some rules to keep in mind when porting a script.
+
+| Expression | Flare result | Rule |
+|---|---|---|
+| `[1, 2][-1]` | `nil` | Indices start at zero. Use `[1, 2].last` for the final element. |
+| `[-7 / 2, -7 % 2]` | `[-3, -1]` | Integer division truncates toward zero. |
+| `"a,,".split(",")` | `["a", "", ""]` | An explicit separator preserves trailing empty fields. |
+| `{size: 9}.size` | `9` | A bare name on a Map reads the field. Use `{size: 9}.size()` for the entry count. |
+| `"  a  b ".split` | `["a", "b"]` | Omitting the separator splits on runs of Unicode whitespace. |
+
+`puts("a\n")` writes two newlines after `a`. Use `IO.print` to preserve the exact text, as in the [sales report](../examples/scripts/13_sales_report.fl).
 
 ## 3. Values and Types
 
