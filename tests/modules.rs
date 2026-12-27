@@ -4,6 +4,32 @@ use flare::{
 };
 
 #[test]
+fn io_print_is_module_only_and_available_without_file_io() {
+    assert!(flare::builtin_module_methods().contains(&(BuiltinModule::IO, "print")));
+    for name in ["print", "io_print"] {
+        assert!(!flare::builtin_names().contains(&name));
+    }
+    assert_eq!(
+        run_script_with_services(
+            "fn print() { 1 }\nfn io_print() { 2 }\n[print(), io_print(), IO.print(), IO.print(\"\")]",
+            Services::empty(ProjectConfig::default()),
+        )
+        .unwrap(),
+        Value::from(vec![Value::Int(1), Value::Int(2), Value::Nil, Value::Nil])
+    );
+    for (source, error) in [
+        (
+            "IO.print(nope: missing())",
+            "unknown keyword arguments: nope",
+        ),
+        ("IO.print(missing()) { 1 }", "does not take a block"),
+    ] {
+        let err = run_script_with_services(source, Services::in_memory()).unwrap_err();
+        assert!(err.to_string().contains(error), "{err}");
+    }
+}
+
+#[test]
 fn firestore_auth_and_storage_modules_share_one_script_runtime() {
     let result = run_script_with_services(
         r#"
