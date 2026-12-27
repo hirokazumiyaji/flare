@@ -68,6 +68,9 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("length", CallContract::exact(0)),
     ("empty?", CallContract::exact(0)),
     ("sort", CallContract::exact(0)),
+    ("min", CallContract::exact(0)),
+    ("max", CallContract::exact(0)),
+    ("minmax", CallContract::exact(0)),
     ("reverse", CallContract::exact(0)),
     ("first", CallContract::exact(0)),
     ("last", CallContract::exact(0)),
@@ -368,6 +371,24 @@ pub fn eval_array_block_method(
     }
 }
 
+fn eval_array_extreme(
+    rt: &mut Evaluator<'_>,
+    items: &[Value],
+    order: Ordering,
+) -> Result<ExecFlow, Box<dyn Error>> {
+    let Some((first, rest)) = items.split_first() else {
+        return Ok(ExecFlow::Value(Value::Nil));
+    };
+    let mut best = first;
+    for item in rest {
+        rt.poll_wall_clock()?;
+        if item.cmp_for_order(best) == order {
+            best = item;
+        }
+    }
+    Ok(ExecFlow::Value(best.clone()))
+}
+
 /// The methods that take no block.
 pub fn eval_array_method(
     rt: &mut Evaluator<'_>,
@@ -439,6 +460,24 @@ pub fn eval_array_method(
             let mut sorted = items.to_vec();
             sort_in_time(rt, &mut sorted, Value::cmp_for_order)?;
             Ok(ExecFlow::Value(Value::from(sorted)))
+        }
+        "min" => eval_array_extreme(rt, items, Ordering::Less),
+        "max" => eval_array_extreme(rt, items, Ordering::Greater),
+        "minmax" => {
+            let Some((first, rest)) = items.split_first() else {
+                return Ok(ExecFlow::Value(Value::from(vec![Value::Nil, Value::Nil])));
+            };
+            let mut min = first;
+            let mut max = first;
+            for item in rest {
+                rt.poll_wall_clock()?;
+                if item.cmp_for_order(min).is_lt() {
+                    min = item;
+                } else if item.cmp_for_order(max).is_gt() {
+                    max = item;
+                }
+            }
+            Ok(ExecFlow::Value(Value::from(vec![min.clone(), max.clone()])))
         }
         "reverse" => {
             let rev = items.iter().rev().cloned().collect();
@@ -575,6 +614,14 @@ mod tests {
     #[test]
     fn uniq_and_flatten_stop_at_the_wall_clock_without_charging_loop_iterations() {
         for name in ["uniq", "flatten"] {
+            let items = (0..10_000).map(Value::Int).collect();
+            assert_wall_clock_error(&work_error(name, items, None));
+        }
+    }
+
+    #[test]
+    fn extrema_stop_at_the_wall_clock_without_charging_loop_iterations() {
+        for name in ["min", "max", "minmax"] {
             let items = (0..10_000).map(Value::Int).collect();
             assert_wall_clock_error(&work_error(name, items, None));
         }

@@ -381,6 +381,7 @@ On Array, Str, Bytes, and Map, `.size()` and `.length()` are aliases for `.len()
 | `array.dig(index, ...)` / `map.dig(key, ...)` | Traverses nested Arrays and Maps with the indexing rules in §4. Missing keys, out-of-range indices (including negatives), and intermediate nil return nil. Terminal values, including false and nil, are preserved. |
 | `array.len()` / `len(array)` | Number of items (Int) |
 | `array.sort()` | Returns a new Array with elements sorted using the total ordering (same order as `order_by`) |
+| `array.min` / `array.max` / `array.minmax` | Returns the minimum, maximum, or `[minimum, maximum]` using the same total ordering as `sort`. Empty Arrays return `nil`, `nil`, or `[nil, nil]`. Ties keep the first item. Each method scans once without sorting or changing the input, accepts no arguments, keywords, or blocks, and supports optional parentheses. Wall-clock and result size limits apply; no loop iterations are consumed. For example, `[3, 1, 2].minmax` returns `[1, 3]`. |
 | `array.sort_by { \|item\| expr }` | Returns a new Array stably sorted by the keys evaluated by the block |
 | `array.min_by { \|item\| expr }` | Returns the original item with the smallest key in `sort_by` order. Returns nil for an empty Array and keeps the first item on ties. |
 | `array.max_by { \|item\| expr }` | Returns the original item with the largest key in `sort_by` order. Returns nil for an empty Array and keeps the first item on ties. |
