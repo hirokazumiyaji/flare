@@ -603,6 +603,7 @@ impl Parser {
         let mut seen = HashSet::new();
         self.parse_comma_separated(Token::RBrace, |p| {
             let span = p.peek_span();
+            let identifier_key = matches!(p.peek(), Token::Ident(_));
             let key = match p.peek().clone() {
                 Token::Str(parts) => {
                     p.bump();
@@ -630,10 +631,40 @@ impl Parser {
             let key = require_unique(&mut seen, key, span, "map key")?;
             p.skip_newlines_inside_delimiter();
             p.expect(Token::Colon)?;
-            let value = p.parse_expr()?;
+            let value = if identifier_key {
+                p.parse_label_value(&key, span)?
+            } else {
+                p.parse_expr()?
+            };
             Ok((key, value))
         })
     }
+
+    fn parse_label_value(
+        &mut self,
+        name: &str,
+        span: Option<Span>,
+    ) -> Result<Expr, Box<dyn Error>> {
+        self.skip_newlines_inside_delimiter();
+        if matches!(
+            self.peek(),
+            Token::Comma
+                | Token::RParen
+                | Token::RBracket
+                | Token::RBrace
+                | Token::Newline
+                | Token::Semicolon
+                | Token::Eof
+        ) {
+            Ok(Expr::new(
+                ExprKind::Var(name.to_owned()),
+                span.unwrap_or(Span::new(1, 1)),
+            ))
+        } else {
+            self.parse_expr()
+        }
+    }
+
     fn parse_array_literal(&mut self, span: Span) -> Result<Expr, Box<dyn Error>> {
         self.expect(Token::LBracket)?;
         let saved = self.enter_delimiter()?;
@@ -756,11 +787,12 @@ impl Parser {
     fn parse_kwarg(&mut self) -> Result<Option<(String, Expr)>, Box<dyn Error>> {
         if let Token::Ident(name) = self.peek().clone() {
             let start = self.pos;
+            let span = self.peek_span();
             self.bump();
             self.skip_newlines_inside_delimiter();
             if self.at(&Token::Colon) {
                 self.bump();
-                let value = self.parse_expr()?;
+                let value = self.parse_label_value(&name, span)?;
                 return Ok(Some((name, value)));
             }
             self.pos = start;
