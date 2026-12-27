@@ -255,7 +255,10 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
 
 /// Return the list of all global builtin function names.
 pub fn builtin_names() -> Vec<&'static str> {
-    BUILTIN_SPECS.iter().map(|spec| spec.global_name).collect()
+    BUILTIN_SPECS
+        .iter()
+        .filter_map(|spec| spec.global_name)
+        .collect()
 }
 
 /// Return the module and method name of every builtin that has one.
@@ -507,9 +510,19 @@ mod tests {
     #[test]
     fn builtin_table_matches_name_list() {
         let specs = &BUILTIN_SPECS;
-        let names: HashSet<_> = specs.iter().map(|spec| spec.global_name).collect();
-        assert_eq!(names.len(), specs.len(), "duplicate builtin names");
-        assert!(specs.iter().all(|spec| is_builtin_name(spec.global_name)));
+        let globals: Vec<_> = specs.iter().filter_map(|spec| spec.global_name).collect();
+        let names: HashSet<_> = globals.iter().copied().collect();
+        assert_eq!(names.len(), globals.len(), "duplicate builtin names");
+        assert_eq!(names, builtin_names().into_iter().collect());
+        assert!(globals.iter().all(|name| is_builtin_name(name)));
+        let methods: HashSet<_> = specs
+            .iter()
+            .filter_map(|spec| Some((spec.module?, spec.method)))
+            .collect();
+        assert_eq!(methods.len(), builtin_module_methods().len());
+        assert!(specs
+            .iter()
+            .all(|spec| spec.global_name.is_some() || spec.module.is_some()));
         assert!(!is_builtin_name("undefined_fn"));
     }
 

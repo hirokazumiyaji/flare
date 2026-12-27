@@ -22,7 +22,7 @@ pub type Builtin =
 pub struct BuiltinSpec {
     pub module: Option<BuiltinModule>,
     pub method: &'static str,
-    pub global_name: &'static str,
+    pub global_name: Option<&'static str>,
     pub contract: CallContract,
     pub required_service: Option<ServiceId>,
     pub handler: Builtin,
@@ -39,7 +39,7 @@ const fn spec(
     BuiltinSpec {
         module,
         method,
-        global_name,
+        global_name: Some(global_name),
         contract,
         required_service,
         handler,
@@ -58,7 +58,7 @@ pub fn universal_value_builtin(name: &str) -> Option<Builtin> {
     }
 }
 
-pub static BUILTIN_SPECS: [BuiltinSpec; 47] = {
+pub static BUILTIN_SPECS: [BuiltinSpec; 48] = {
     use BuiltinModule::{Auth, File, Firestore, Storage, CSV, IO, JSON, YAML};
     use ServiceId::{
         Auth as AuthService, Firestore as FirestoreService, Storage as StorageService,
@@ -354,6 +354,14 @@ pub static BUILTIN_SPECS: [BuiltinSpec; 47] = {
             Some(AuthService),
             auth::builtin_auth_sign_out,
         ),
+        BuiltinSpec {
+            module: Some(IO),
+            method: "print",
+            global_name: None,
+            contract: CallContract::any(),
+            required_service: None,
+            handler: io::builtin_io_print,
+        },
         spec(
             Some(IO),
             "File",
@@ -455,7 +463,7 @@ type ModuleBuiltins = HashMap<(BuiltinModule, &'static str), &'static BuiltinSpe
 static GLOBAL_BUILTINS: LazyLock<GlobalBuiltins> = LazyLock::new(|| {
     BUILTIN_SPECS
         .iter()
-        .map(|spec| (spec.global_name, spec))
+        .filter_map(|spec| Some((spec.global_name?, spec)))
         .collect()
 });
 

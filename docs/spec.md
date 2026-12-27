@@ -940,8 +940,11 @@ Flare provides local file system IO and structured data format codecs (`JSON`, `
 
 The hierarchical submodule structure `IO.File` is implemented through runtime module dispatch without modifying parser syntax: evaluating `IO.File` returns the submodule `Value::Module(BuiltinModule::File)`.
 
+`IO.print` preserves all existing line endings, including a CSV string's final newline. `puts` still adds one newline after every argument, even when that argument already ends in a newline; `puts()` writes nothing. For example, `fl --quiet -e 'IO.print(CSV.generate([["a", "b"]]))'` emits exactly `a,b\n`, while `puts` emits `a,b\n\n`. `IO.print` has no global alias: user-defined `print` and `io_print` functions remain available. It rejects keywords and blocks, uses the same per-value `max_string_bytes` display limit as `puts`, and leaves preceding values written if a later value exceeds the limit. Like `puts`, it writes stdout even when file IO is unavailable; write and flush errors propagate and can be rescued.
+
 | Function | Return value | Description |
 |------|--------|------|
+| `IO.print(v, ...)` | nil | Writes each value's `to_s` representation to process stdout in order, without adding separators or newlines, then flushes stdout. No arguments writes nothing. |
 | `IO.File.read(path, binary: false)` | Str or Bytes | Reads a local file. Returns UTF-8 `Str` if valid text, or `Bytes` if invalid UTF-8. With `binary: true`, always returns the original `Bytes`. |
 | `IO.File.write(path, content)` | Int | Writes `Str` or `Bytes` to a local file, overwriting existing files and automatically creating parent directories. Returns the number of bytes written. |
 | `File.read(path, binary: false)` / `IO.read(path, binary: false)` | Str or Bytes | Shorthand aliases for `IO.File.read` with the same optional argument. |

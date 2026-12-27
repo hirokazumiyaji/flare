@@ -180,7 +180,7 @@ fn a_mismatched_closer_does_not_consume_the_next_input() {
 #[test]
 fn repl_commands_list_modules_and_bindings_without_evaluating_values() {
     let mut rt = Runtime::new(InMemoryFirestore::default());
-    let input = b":vars\n:help\nz = \"private value\"\na = 3\nfn add(n) { n + a }\n  :vars  \n:help Storage\n:help IO.File\n";
+    let input = b":vars\n:help\nz = \"private value\"\na = 3\nfn add(n) { n + a }\n  :vars  \n:help Storage\n:help IO.File\n:help IO\n";
     let (mut out, mut err) = (Vec::new(), Vec::new());
     run_stream(&mut rt, &input[..], &mut out, &mut err, true).unwrap();
     let out = String::from_utf8(out).unwrap();
@@ -201,6 +201,10 @@ fn repl_commands_list_modules_and_bindings_without_evaluating_values() {
         "{out}"
     );
     assert!(out.lines().any(|line| line == "read write"), "{out}");
+    assert!(
+        out.lines().any(|line| line == "File print read write"),
+        "{out}"
+    );
     assert_eq!(rt.run("add(2)").unwrap(), Value::Int(5));
 }
 
@@ -566,6 +570,7 @@ fn repl_module_completion_filters_and_replaces_only_cursor_suffix() {
         ("JSON&.g", "g", "generate"),
         ("IO.File&.re", "re", "read"),
         ("IO.File.re", "re", "read"),
+        ("IO.pr", "pr", "print"),
         ("puts(Storage.up)", "up", "upload"),
         ("x = [JSON.g]", "g", "generate"),
         ("x = \"こんにちは\" + Storage.up", "up", "upload"),
