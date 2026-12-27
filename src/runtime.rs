@@ -222,6 +222,11 @@ impl<F: Firestore, S: Storage> Runtime<F, S> {
         self.state.repl_mode = enabled;
     }
 
+    /// Supply the strings exposed by `IO.args()` without exposing host process arguments.
+    pub fn set_args(&mut self, args: Vec<String>) {
+        self.state.script_args = args.into_iter().map(Value::from).collect();
+    }
+
     /// Whether the last `run` called a function or method that takes a password,
     /// going by its name. The REPL then leaves its input out of the history,
     /// because a function can hide such a call.

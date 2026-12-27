@@ -7,6 +7,14 @@ use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::expect_string;
 use crate::value::{BuiltinModule, Value};
 
+pub fn builtin_io_args(
+    rt: &mut Evaluator<'_>,
+    _args: Vec<Value>,
+    _block: Option<&Block>,
+) -> Result<ExecFlow, Box<dyn Error>> {
+    Ok(ExecFlow::Value(Value::Array(rt.script_args.clone())))
+}
+
 pub fn builtin_io_print(
     rt: &mut Evaluator<'_>,
     args: Vec<Value>,

@@ -62,6 +62,12 @@ cargo install --git https://github.com/hirokazumiyaji/flare --locked --features 
 cargo run --locked --bin fl -- path/to/script.fl
 ```
 
+Pass strings explicitly with repeated `--arg <text>` flags; `IO.args()` returns them in order and defaults to `[]`. Values remain strings, including empty text and leading hyphens.
+
+```bash
+fl --arg users --arg '日本語' -e 'puts(IO.args())'
+```
+
 Check syntax without executing expressions or initializing backends. Successful checks are silent and exit 0. Syntax errors include line and column positions on stderr and exit 1. Parser limits still apply. `--check` rejects the REPL and does not check variable resolution or runtime errors.
 
 ```bash

@@ -693,10 +693,11 @@ by_month["2026-1"].len()   # => 2
 ## 10. CLI (`fl`)
 
 ```
-usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [budget options] [--check] [--stats] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]
+usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [budget options] [--check] [--stats] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [--arg <text>]... [-e <script>]... [--] [<script-file> | -]
 ```
 
 - Builds with the `emulator` feature accept `--emulator-timeout-ms <ms>` (alias `--timeout-ms`) after `--auth-backend`, and their usage line shows it. Builds without the feature omit it from the usage line.
+- Repeat `--arg <text>` to supply `IO.args()` with strings in input order, in file, stdin, inline, or REPL mode. Empty text, whitespace, numeric-looking text, Unicode, and leading hyphens are preserved. The next word is always its value, even `--` or `--help`; a missing value or invalid UTF-8 is a CLI error. After a standalone `--`, every word remains a script operand, including `--arg`. Script-source selection and rejection of multiple sources are unchanged. `--check` accepts these flags without evaluating `IO.args()`.
 - Specify a script source: a file path, `-` (stdin), `-e <script>` (inline script; repeated values are joined with newlines), or `--repl` / `-i` (interactive REPL). `--` ends option parsing: every following word is a script operand, so a dash-prefixed file name can be passed as `fl -- -dash.fl`; a lone `-` after `--` still means stdin. When run without arguments, `fl` launches the REPL if connected to an interactive terminal (TTY), or reads from stdin if piped. Combining `--repl` / `-i` with a file, stdin, or `-e` is an error. `--help` / `-h` prints usage to stdout and exits 0. `--version` / `-V` prints `fl <version>` (with the suffix ` (emulator)` when built with the `emulator` feature) to stdout and exits 0. `--quiet` / `-q` suppresses every `=> <inspect>` result line so `puts` output can be consumed by downstream tools; this applies to script runs as well as to both REPL modes (piped stdin via `--repl` and the interactive TTY REPL). The flag order relative to `--repl` / `-i` does not matter. `puts` output, error messages, the interactive prompt, and exit codes are unchanged. Unknown options and unknown backends for either `--backend` or `--auth-backend` exit with an error.
   ```sh
   fl script.fl
@@ -1013,10 +1014,13 @@ The hierarchical submodule structure `IO.File` is implemented through runtime mo
 | Function | Return value | Description |
 |------|--------|------|
 | `IO.print(v, ...)` | nil | Writes each value's `to_s` representation to process stdout in order, without adding separators or newlines, then flushes stdout. No arguments writes nothing. |
+| `IO.args()` | Array of Str | Returns explicitly supplied script arguments in order, or `[]` by default. Available without file IO; rejects positional arguments, keywords, and blocks. |
 | `IO.File.read(path, binary: false)` | Str or Bytes | Reads a local file. Returns UTF-8 `Str` if valid text, or `Bytes` if invalid UTF-8. With `binary: true`, always returns the original `Bytes`. |
 | `IO.File.write(path, content)` | Int | Writes `Str` or `Bytes` to a local file, overwriting existing files and automatically creating parent directories. Returns the number of bytes written. |
 | `File.read(path, binary: false)` / `IO.read(path, binary: false)` | Str or Bytes | Shorthand aliases for `IO.File.read` with the same optional argument. |
 | `File.write(path, content)` / `IO.write(path, content)` | Int | Shorthand aliases for `IO.File.write(path, content)`. |
+
+`IO.args()` has no global alias and reserves neither `args` nor `io_args`. Embedded runtimes receive only strings supplied with `Runtime::set_args(Vec<String>)`; process arguments are never read. Supplied arguments persist across runs until replaced, including REPL inputs. The returned array uses the ordinary value node, depth, byte, and per-string limits, including after runtime limits change; budget errors cannot be rescued. Assigning the result also uses the ordinary live-binding limits.
 
 `binary` must be a Bool and is checked before reading the file. Omitting it or passing `false` keeps UTF-8 detection, including returning `Str` for empty files and valid UTF-8 containing NUL. Passing `true` preserves every byte for empty files, UTF-8 text, NUL-containing data, and invalid UTF-8 alike. All read forms accept the option positionally or by keyword, but not both, and reject unknown or repeated keywords, extra arguments, and blocks.
 
