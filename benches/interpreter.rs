@@ -66,6 +66,15 @@ fn fib(n) {
     }
     let method_chain_elapsed = start.elapsed();
 
+    runtime.run(r#"row = {tags: ["first", "second"]}"#).unwrap();
+    let source = "range(0, 10000).map { |i| row.tags.first.upcase.size }.last()";
+    let start = Instant::now();
+    for _ in 0..5 {
+        let value = black_box(runtime.run(source).unwrap());
+        assert_eq!(value, flare::value::Value::Int(5));
+    }
+    let lookup_elapsed = start.elapsed();
+
     let start = Instant::now();
     for _ in 0..5 {
         let val = black_box(
@@ -123,6 +132,7 @@ fn fib(n) {
     println!("  recursion (fib(20) x5):           {recursion_elapsed:?}");
     println!("  loop (items.each x100):           {loop_elapsed:?}");
     println!("  method chain (map/filter/len x100): {method_chain_elapsed:?}");
+    println!("  first/upcase/size x50000:         {lookup_elapsed:?}");
     println!("  aggregate (map/reduce 48000 x5):  {aggregate_elapsed:?}");
     println!("  range iteration (100 steps x50):  {while_elapsed:?}");
     println!("  index scan (big[i] x10000):       {index_scan_elapsed:?}");
