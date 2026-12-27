@@ -24,6 +24,24 @@ fn run_in(
 }
 
 #[test]
+fn writes_distinguish_literal_names_from_paths_across_sorted_fields() {
+    for insert in ["set", "create"] {
+        let input = format!(
+            r#"
+            {insert}("rows/a", {{"a.b": 7, "a": {{b: 8}}, a0: 3, z: -1}})
+            batch {{
+                update("rows/a", {{z: delete_field(), "a.b": increment(2), a0: 6}})
+                set("rows/a", {{a: {{c: 9}}, last: false}}, true)
+            }}
+            get("rows/a")
+        "#
+        );
+        let expected = run_script(r#"{"a.b": 7, a: {b: 10, c: 9}, a0: 6, last: false}"#).unwrap();
+        assert_eq!(run_script(&input).unwrap(), expected);
+    }
+}
+
+#[test]
 fn firestore_parity_scripts_run_against_in_memory() {
     // Each shared parity script's in-memory side runs here so regressions in
     // the in-memory backend surface in the default-feature test job, not only
