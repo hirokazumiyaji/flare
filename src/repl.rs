@@ -81,12 +81,17 @@ pub fn default_candidates() -> Vec<String> {
 /// runtime builtins, and REPL commands).
 pub struct FlareHelper {
     candidates: RefCell<Vec<String>>,
+    value_methods: Vec<String>,
 }
 
 impl FlareHelper {
     pub fn new() -> Self {
         Self {
             candidates: RefCell::new(default_candidates()),
+            value_methods: crate::runtime::value_method_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
         }
     }
 
@@ -115,6 +120,8 @@ impl Completer for FlareHelper {
         }
         let sub = &line[..pos];
         let start = sub
+            .strip_suffix('?')
+            .unwrap_or(sub)
             .char_indices()
             .rfind(|(_, c)| !c.is_alphanumeric() && *c != '_')
             .map(|(i, c)| i + c.len_utf8())
@@ -125,17 +132,25 @@ impl Completer for FlareHelper {
             start
         };
         let prefix = &sub[start..];
-        let methods = sub[..start].strip_suffix('.').and_then(|receiver| {
+        let before = &sub[..start];
+        let receiver = before
+            .strip_suffix("&.")
+            .or_else(|| before.strip_suffix('.'));
+        let methods = receiver.and_then(|receiver| {
             let name = receiver
                 .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
                 .next()?;
             module_methods(name)
         });
-        if prefix.is_empty() && methods.is_none() {
+        if prefix.is_empty() && receiver.is_none() {
             return Ok((pos, Vec::new()));
         }
         let globals = self.candidates.borrow();
-        let candidates = methods.as_deref().unwrap_or(&globals);
+        let candidates = methods.as_deref().unwrap_or(if receiver.is_some() {
+            &self.value_methods
+        } else {
+            &globals
+        });
         let matches: Vec<Pair> = candidates
             .iter()
             .filter(|c| c.starts_with(prefix))
