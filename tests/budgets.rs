@@ -2203,6 +2203,44 @@ fn assert_ceiling_refuses(rt: &mut Runtime<InMemoryFirestore>, script: &str, lim
 }
 
 #[test]
+fn document_charges_follow_each_version_through_rollback_and_recreation() {
+    use flare::limits::SharedByteBudget;
+
+    let mut fs = InMemoryFirestore::default();
+    let path: DocumentPath = "users/a".parse().unwrap();
+    let write = |n| {
+        let data = BTreeMap::from([("name".to_string(), Value::from("x".repeat(n)))]);
+        WriteOp::set(path.clone(), data).unwrap()
+    };
+    let ledger = SharedByteBudget::new(None);
+    fs.set_shared_memory_budget(ledger.clone());
+    fs.apply(vec![write(10)]).unwrap();
+    let initial = ledger.used();
+    let before = fs.get(&path).unwrap();
+    let limited = SharedByteBudget::new(Some(initial + 10));
+    fs.set_shared_memory_budget(limited.clone());
+    assert_eq!(ledger.used(), 0);
+    fs.begin_transaction().unwrap();
+    fs.apply(vec![write(3), WriteOp::delete(path.clone()), write(20)])
+        .unwrap();
+    assert_eq!(limited.used(), initial + 10);
+    assert_eq!(fs.transaction_get(&path).unwrap(), before);
+
+    let current = fs.get(&path).unwrap();
+    assert!(fs
+        .commit_transaction(vec![write(1), write(5), write(21)])
+        .is_err());
+    assert_eq!(fs.get(&path).unwrap(), current);
+    assert_eq!(fs.transaction_get(&path).unwrap(), before);
+    assert_eq!(limited.used(), initial + 10);
+    fs.abort_transaction().unwrap();
+    fs.apply(vec![write(10)]).unwrap();
+    assert_eq!(limited.used(), initial);
+    fs.apply(vec![WriteOp::delete(path)]).unwrap();
+    assert_eq!(limited.used(), 0);
+}
+
+#[test]
 fn document_reads_check_current_limits_even_after_the_first_measurement() {
     let seed = r#"set("users/a", {n: 1})"#;
     let limit = memory_needed(seed);

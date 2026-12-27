@@ -24,15 +24,27 @@ use crate::value::{QueryOp, QueryRef, Shared, Timestamp, Value};
 pub type RequestClock = Arc<dyn Fn() -> Result<Timestamp, Box<dyn Error>> + Send + Sync + 'static>;
 
 type DocMap = BTreeMap<String, Value>;
-type DocStore = HashMap<DocumentPath, Shared<DocMap>>;
+type DocStore = HashMap<DocumentPath, StoredDocument>;
+
+struct StoredDocument {
+    fields: Shared<DocMap>,
+    bytes: usize,
+}
+
+impl StoredDocument {
+    fn value(&self) -> Value {
+        Value::Map(self.fields.clone())
+    }
+}
+
 /// Documents as they were before a write, `None` where there was none.
-type Replaced = Vec<(DocumentPath, Option<Shared<DocMap>>)>;
+type Replaced = Vec<(DocumentPath, Option<StoredDocument>)>;
 
 pub struct InMemoryFirestore {
     docs: DocStore,
     /// The documents that were replaced since the open transaction began, as
     /// it still has to see them.
-    transaction: Option<HashMap<DocumentPath, Option<Shared<DocMap>>>>,
+    transaction: Option<HashMap<DocumentPath, Option<StoredDocument>>>,
     request_clock: RequestClock,
     /// The aggregate `document_bytes` of `docs`.
     memory: MemoryShare,
@@ -82,7 +94,7 @@ impl Firestore for InMemoryFirestore {
     }
 
     fn get(&self, path: &DocumentPath) -> Result<Option<Value>, Box<dyn Error>> {
-        Ok(self.docs.get(path).cloned().map(Value::Map))
+        Ok(self.docs.get(path).map(StoredDocument::value))
     }
 
     fn apply(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -141,7 +153,7 @@ impl Firestore for InMemoryFirestore {
             Some(before) => before.as_ref(),
             None => self.docs.get(path),
         };
-        Ok(document.cloned().map(Value::Map))
+        Ok(document.map(StoredDocument::value))
     }
 
     fn commit_transaction(&mut self, writes: Vec<WriteOp>) -> Result<(), Box<dyn Error>> {
@@ -202,8 +214,8 @@ impl InMemoryFirestore {
                 }
             }
             visited += 1;
-            if query.covers(path) && query.selects(path, doc) {
-                return Some(Ok((path, &**doc)));
+            if query.covers(path) && query.selects(path, &doc.fields) {
+                return Some(Ok((path, &*doc.fields)));
             }
         })
     }
@@ -228,12 +240,15 @@ impl InMemoryFirestore {
             if let Some(clock) = self.wall_clock {
                 clock.check()?;
             }
-            let bytes =
-                |doc: Option<&DocMap>| doc.map_or(0, |doc| document_bytes(&write.path, doc));
-            let old = self.docs.get(&write.path).map(|doc| &**doc);
-            let new = write.apply(old, &mut request_time)?;
+            let old = self.docs.get(&write.path);
+            let fields = write.apply(old.map(|doc| &*doc.fields), &mut request_time)?;
+            let new = fields.map(|fields| StoredDocument {
+                bytes: document_bytes(&write.path, &fields),
+                fields: fields.into(),
+            });
+            let bytes = |doc: Option<&StoredDocument>| doc.map_or(0, |doc| doc.bytes);
             self.memory.resize(bytes(old), bytes(new.as_ref()))?;
-            let old = put(&mut self.docs, &write.path, new.map(Shared::from));
+            let old = put(&mut self.docs, &write.path, new);
             replaced.push((write.path, old));
             Ok(())
         });
@@ -252,8 +267,8 @@ impl InMemoryFirestore {
 fn put(
     docs: &mut DocStore,
     path: &DocumentPath,
-    doc: Option<Shared<DocMap>>,
-) -> Option<Shared<DocMap>> {
+    doc: Option<StoredDocument>,
+) -> Option<StoredDocument> {
     match doc {
         Some(doc) => docs.insert(path.clone(), doc),
         None => docs.remove(path),
@@ -470,10 +485,10 @@ mod tests {
                                 let scanned: QueryCandidates = fs
                                     .docs
                                     .iter()
-                                    .filter(|(path, fields)| {
-                                        query.covers(path) && query.selects(path, fields)
+                                    .filter(|(path, doc)| {
+                                        query.covers(path) && query.selects(path, &doc.fields)
                                     })
-                                    .map(|(path, fields)| (path.clone(), (**fields).clone()))
+                                    .map(|(path, doc)| (path.clone(), (*doc.fields).clone()))
                                     .collect();
                                 assert_eq!(fs.run_query(&query).unwrap(), scanned);
                                 for budget in [0, 1, usize::MAX] {
@@ -741,11 +756,14 @@ mod tests {
         ])
         .unwrap();
 
-        let untouched = fs.docs[&doc("users/a")].clone();
-        let updated_before = fs.docs[&doc("users/b")].clone();
+        let untouched = fs.docs[&doc("users/a")].fields.clone();
+        let updated_before = fs.docs[&doc("users/b")].fields.clone();
         fs.apply(vec![update_doc("users/b", 1)]).unwrap();
-        assert!(std::ptr::eq(&*fs.docs[&doc("users/a")], &*untouched));
-        assert!(!std::ptr::eq(&*fs.docs[&doc("users/b")], &*updated_before));
+        assert!(std::ptr::eq(&*fs.docs[&doc("users/a")].fields, &*untouched));
+        assert!(!std::ptr::eq(
+            &*fs.docs[&doc("users/b")].fields,
+            &*updated_before
+        ));
     }
 
     #[test]
@@ -753,13 +771,13 @@ mod tests {
         let mut fs = InMemoryFirestore::default();
         fs.apply(vec![set_doc("witness/a", 0)]).unwrap();
         let path = doc("witness/a");
-        let witness = fs.docs[&path].clone();
+        let witness = fs.docs[&path].fields.clone();
 
         for i in 0..2_000 {
             fs.apply(vec![set_doc(&format!("items/{i}"), i)]).unwrap();
         }
 
-        assert!(std::ptr::eq(&*fs.docs[&path], &*witness));
+        assert!(std::ptr::eq(&*fs.docs[&path].fields, &*witness));
         fs.docs.remove(&path);
         assert!(witness.try_into_inner().is_some());
     }
