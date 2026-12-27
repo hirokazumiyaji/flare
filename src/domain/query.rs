@@ -192,12 +192,17 @@ impl QueryRef {
         P: Borrow<DocumentPath>,
         D: Borrow<BTreeMap<String, Value>>,
     {
-        let by_path = left_path.borrow().cmp(right_path.borrow());
+        let by_path = || left_path.borrow().cmp(right_path.borrow());
         for (field, direction) in &self.order_by {
-            let ordering = match (field.lookup(left.borrow()), field.lookup(right.borrow())) {
-                _ if field.is_document_id() => by_path,
-                (Some(left), Some(right)) => left.cmp_for_order(right),
-                _ => unreachable!("a document without the field was not dropped"),
+            let ordering = if field.is_document_id() {
+                by_path()
+            } else {
+                let (Some(left), Some(right)) =
+                    (field.lookup(left.borrow()), field.lookup(right.borrow()))
+                else {
+                    unreachable!("a document without the field was not dropped")
+                };
+                left.cmp_for_order(right)
             };
             match direction {
                 _ if ordering.is_eq() => {}
@@ -205,7 +210,7 @@ impl QueryRef {
                 Direction::Desc => return ordering.reverse(),
             }
         }
-        by_path
+        by_path()
     }
 
     /// How many of `matches` the script would get without `offset` and
@@ -275,10 +280,19 @@ impl<'a, P: Borrow<DocumentPath>, D: Borrow<BTreeMap<String, Value>>> Page<'a, P
     }
 
     pub(crate) fn finish(mut self) -> Vec<(P, D)> {
-        let query = self.query;
-        self.rows.sort_by(|left, right| query.compare(left, right));
-        self.rows.truncate(self.end);
-        let offset = query.offset.unwrap_or(0);
+        let offset = self.query.offset.unwrap_or(0);
+        if offset >= self.rows.len() || offset == self.end {
+            return Vec::new();
+        }
+        let compare = |left: &(P, D), right: &(P, D)| self.query.compare(left, right);
+        if offset > 0 {
+            self.rows.select_nth_unstable_by(offset, compare);
+        }
+        if self.end < self.rows.len() {
+            self.rows[offset..].select_nth_unstable_by(self.end - offset, compare);
+            self.rows.truncate(self.end);
+        }
+        self.rows[offset..].sort_by(compare);
         self.rows.into_iter().skip(offset).collect()
     }
 }
@@ -468,6 +482,59 @@ mod tests {
         assert_eq!(name(QueryOp::Gt, reference(&path)), text);
         let both = list([reference(&path), text.clone()]);
         assert_eq!(name(QueryOp::In, both), list([text.clone(), text]));
+    }
+
+    #[test]
+    fn ordered_windows_match_full_order_across_offsets_and_ties() {
+        let candidates: Vec<_> = (0..1000)
+            .map(|i| {
+                let n = i * 617 % 1000;
+                let path: DocumentPath = format!("c/{n:04}").parse().unwrap();
+                let mut fields = BTreeMap::from([("group".into(), Value::Int(n % 3))]);
+                if n % 11 != 0 {
+                    let meta = BTreeMap::from([("rank".into(), Value::Int(n % 5))]);
+                    fields.insert("meta".into(), Value::from(meta));
+                }
+                (path, fields)
+            })
+            .collect();
+        let mut expected: Vec<_> = (0..1000).filter(|n| n % 11 != 0).collect();
+        expected.sort_by_key(|&n| (n % 3, std::cmp::Reverse(n % 5), n));
+        let order = vec![
+            ("group".parse().unwrap(), Direction::Asc),
+            ("meta.rank".parse().unwrap(), Direction::Desc),
+        ];
+        for (start, count) in [
+            (0, Some(0)),
+            (0, Some(1)),
+            (1, Some(10)),
+            (31, Some(30)),
+            (480, Some(11)),
+            (900, Some(1)),
+            (900, Some(20)),
+            (908, None),
+            (909, Some(1)),
+            (3, Some(usize::MAX)),
+            (usize::MAX, Some(1)),
+        ] {
+            let query = QueryRef {
+                source: QuerySource::Collection("c".parse().unwrap()),
+                filters: vec![],
+                order_by: order.clone(),
+                offset: Some(start),
+                limit: count,
+            };
+            let inputs = || candidates.iter().map(|(path, fields)| (path, fields));
+            let page = query.page_of(inputs(), candidates.len()).unwrap();
+            let paths = page.into_iter().map(|(path, _)| path.to_string());
+            let wanted = expected
+                .iter()
+                .skip(start)
+                .take(count.unwrap_or(usize::MAX))
+                .map(|n| format!("c/{n:04}"));
+            assert!(paths.eq(wanted), "offset {start}, limit {count:?}");
+            assert!(query.page_of(inputs(), candidates.len() - 1).is_err());
+        }
     }
 
     #[test]
