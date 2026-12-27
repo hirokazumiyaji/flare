@@ -26,6 +26,8 @@ pub const MAP_METHODS: &MethodTable = &[
     ("key?", CallContract::exact(1)),
     ("delete", CallContract::exact(1)),
     ("merge", CallContract::exact(1)),
+    ("slice", CallContract::any()),
+    ("except", CallContract::any()),
 ];
 
 pub fn eval_map_method(
@@ -104,6 +106,41 @@ pub fn eval_map_method(
                 .map(|(k, v)| Value::from(vec![Value::from(k.as_str()), v.clone()]))
                 .collect();
             Ok(ExecFlow::Value(Value::Array(entries)))
+        }
+        "slice" => {
+            let mut out = BTreeMap::new();
+            for key in &args {
+                rt.poll_wall_clock()?;
+                let Value::Str(key) = key else {
+                    return Err("slice key must be a string".into());
+                };
+                if out.contains_key(key.as_str()) {
+                    continue;
+                }
+                if let Some(value) = map.get(key.as_str()) {
+                    out.insert(key.to_string(), value.clone());
+                }
+            }
+            Ok(ExecFlow::Value(Value::from(out)))
+        }
+        "except" => {
+            let mut keys = Vec::with_capacity(args.len());
+            for key in &args {
+                rt.poll_wall_clock()?;
+                let Value::Str(key) = key else {
+                    return Err("except key must be a string".into());
+                };
+                keys.push(key.as_str());
+            }
+            keys.sort_unstable();
+            let mut out = BTreeMap::new();
+            for (key, value) in map {
+                rt.poll_wall_clock()?;
+                if keys.binary_search(&key.as_str()).is_err() {
+                    out.insert(key.clone(), value.clone());
+                }
+            }
+            Ok(ExecFlow::Value(Value::from(out)))
         }
         "delete" => {
             let key = match args.first() {
