@@ -1027,8 +1027,17 @@ The hierarchical submodule structure `IO.File` is implemented through runtime mo
 
 `IO.print` preserves all existing line endings, including a CSV string's final newline. `puts` still adds one newline after every argument, even when that argument already ends in a newline; `puts()` writes nothing. For example, `fl --quiet -e 'IO.print(CSV.generate([["a", "b"]]))'` emits exactly `a,b\n`, while `puts` emits `a,b\n\n`. `IO.print` has no global alias: user-defined `print` and `io_print` functions remain available. It rejects keywords and blocks, uses the same per-value `max_string_bytes` display limit as `puts`, and leaves preceding values written if a later value exceeds the limit. Like `puts`, it writes stdout even when file IO is unavailable; write and flush errors propagate and can be rescued.
 
+`IO.warn` writes to process stderr using the same per-value `to_s` formatting, added newline, and display limit as `puts`. A value over the limit is not partially printed; earlier values remain written. No arguments writes nothing. It returns nil, rejects keywords and blocks, and works without file IO. Write errors propagate and can be rescued. There is no global alias: `warn` and `io_warn` remain available for user-defined functions. `--quiet` leaves explicit `IO.warn` output visible while suppressing final results, so progress stays separate from exported data:
+
+```sh
+fl --quiet -e 'IO.print(CSV.generate([["a", "b"]])); IO.warn("exported 1 row")' > export.csv
+```
+
+The file contains exactly `a,b\n`; stderr contains `exported 1 row\n`.
+
 | Function | Return value | Description |
 |------|--------|------|
+| `IO.warn(v, ...)` | nil | Writes each value to process stderr on its own line, with the same display rules as `puts`. |
 | `IO.print(v, ...)` | nil | Writes each value's `to_s` representation to process stdout in order, without adding separators or newlines, then flushes stdout. No arguments writes nothing. |
 | `IO.args()` | Array of Str | Returns explicitly supplied script arguments in order, or `[]` by default. Available without file IO; rejects positional arguments, keywords, and blocks. |
 | `IO.File.read(path, binary: false)` | Str or Bytes | Reads a local file. Returns UTF-8 `Str` if valid text, or `Bytes` if invalid UTF-8. With `binary: true`, always returns the original `Bytes`. |

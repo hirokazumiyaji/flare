@@ -3271,6 +3271,98 @@ fn receiver_args_io_print_runs_without_parentheses() {
 }
 
 #[test]
+fn fl_io_warn_preserves_bytes_and_separates_streams() {
+    for (script, expected) in [
+        ("IO.warn()", &b""[..]),
+        (r#"IO.warn("")"#, &b"\n"[..]),
+        (
+            r#"IO.warn("日本語", "\r\n", "x\n\n")"#,
+            "日本語\n\r\n\nx\n\n\n".as_bytes(),
+        ),
+        (
+            r#"IO.warn("x", 1, nil, true, [1, "a"], bytes([0, 255]))"#,
+            &b"x\n1\nnil\ntrue\n[1, \"a\"]\nBytes(00ff)\n"[..],
+        ),
+        (
+            r#"IO.warn "ready", 2; IO&.warn "done""#,
+            &b"ready\n2\ndone\n"[..],
+        ),
+    ] {
+        let out = Command::new(FL_EXE)
+            .args(["--quiet", "-e", script])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{script}: {out:?}");
+        assert!(out.stdout.is_empty(), "{script}: {out:?}");
+        assert_eq!(out.stderr, expected, "{script}");
+    }
+    for quiet in [false, true] {
+        let mut command = Command::new(FL_EXE);
+        if quiet {
+            command.arg("--quiet");
+        }
+        let out = command
+            .args([
+                "-e",
+                r#"IO.print(CSV.generate([["a", "b"]])); puts("kept"); IO.warn("done")"#,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            out.stdout,
+            if quiet {
+                &b"a,b\nkept\n"[..]
+            } else {
+                &b"a,b\nkept\n=> nil\n"[..]
+            }
+        );
+        assert_eq!(out.stderr, b"done\n");
+    }
+}
+
+#[test]
+fn fl_io_warn_limits_each_value_without_partial_output() {
+    let expanding = format!("[\"{}\"]", "\u{0001}".repeat(8));
+    let combined = format!("{0}\n{0}\n", "a".repeat(67));
+    for (script, stderr, refused) in [
+        (
+            r#"IO.warn("hello", [1, nil])"#.to_owned(),
+            "hello\n[1, nil]\n".to_owned(),
+            false,
+        ),
+        ("IO.warn(range(30))".to_owned(), String::new(), true),
+        (
+            format!("IO.warn(1, {expanding}, 2)"),
+            "1\n".to_owned(),
+            true,
+        ),
+        (
+            format!(r#"IO.warn("{0}", "{0}")"#, "a".repeat(67)),
+            combined,
+            false,
+        ),
+    ] {
+        let out = Command::new(FL_EXE)
+            .args(["--quiet", "--max-string-bytes", "67", "-e", &script])
+            .output()
+            .unwrap();
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(out.status.success(), !refused, "{out:?}");
+        let error = if refused {
+            "error: 1:1: string size limit exceeded (max 67)\n"
+        } else {
+            ""
+        };
+        assert_eq!(
+            out.stderr,
+            format!("{stderr}{error}").as_bytes(),
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn fl_io_print_preserves_output_bytes_and_puts_behavior() {
     for (script, expected) in [
         ("IO.print()", &b""[..]),

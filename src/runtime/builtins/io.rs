@@ -28,6 +28,25 @@ pub fn builtin_io_print(
     Ok(ExecFlow::Value(Value::Nil))
 }
 
+pub fn builtin_io_warn(
+    rt: &mut Evaluator<'_>,
+    args: Vec<Value>,
+    _block: Option<&Block>,
+) -> Result<ExecFlow, Box<dyn Error>> {
+    write_lines(rt, &args, &mut std::io::stderr().lock())
+}
+
+pub(super) fn write_lines(
+    rt: &Evaluator<'_>,
+    args: &[Value],
+    out: &mut impl Write,
+) -> Result<ExecFlow, Box<dyn Error>> {
+    for value in args {
+        writeln!(out, "{}", rt.display(value)?)?;
+    }
+    Ok(ExecFlow::Value(Value::Nil))
+}
+
 pub fn builtin_io_file(
     _rt: &mut Evaluator<'_>,
     _args: Vec<Value>,
@@ -112,4 +131,38 @@ pub fn builtin_file_write(
         .write(path, bytes, max_bytes)
         .map_err(promote_resource_limit)?;
     Ok(ExecFlow::Value(Value::Int(bytes.len() as i64)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ProjectConfig, Runtime, Services};
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn line_writer_propagates_write_errors() {
+        let mut runtime = Runtime::from_services(Services::empty(ProjectConfig::default()));
+        let error = write_lines(&runtime.evaluator(), &[Value::Int(1)], &mut FailingWriter)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(error.to_string(), "closed");
+    }
 }
