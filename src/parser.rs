@@ -43,6 +43,7 @@ pub struct Parser {
     /// expressions, bare call arguments, and embedded newlines.
     nesting: usize,
     limits: ParserLimits,
+    rescue_continuation: bool,
 }
 
 impl Parser {
@@ -60,6 +61,7 @@ impl Parser {
             depth: 0,
             nesting: 0,
             limits,
+            rescue_continuation: false,
         }
     }
 
@@ -88,6 +90,7 @@ impl Parser {
             depth: 0,
             nesting: 0,
             limits,
+            rescue_continuation: false,
         }
     }
     pub fn parse_program(&mut self) -> Result<Vec<Stmt>, Box<dyn Error>> {
@@ -102,6 +105,11 @@ impl Parser {
             Self::validate_stmt_depth(&program, max)?;
         }
         Ok(program)
+    }
+    #[cfg(feature = "cli")]
+    pub(crate) fn needs_rescue_continuation(mut self, expression_continues: bool) -> bool {
+        self.parse_program().is_err()
+            && (self.rescue_continuation || expression_continues && self.at(&Token::Eof))
     }
     fn parse_stmt(&mut self) -> Result<Stmt, Box<dyn Error>> {
         let span = self.peek_span().unwrap_or(Span::new(1, 1));
@@ -234,26 +242,31 @@ impl Parser {
             span,
         ))
     }
+    fn skip_rescue_newlines(&mut self) {
+        self.skip_newlines();
+        self.rescue_continuation = self.at(&Token::Eof);
+    }
+
     fn parse_try_rescue(&mut self) -> Result<Expr, Box<dyn Error>> {
         let span = self.peek_span().unwrap_or(Span::new(1, 1));
         self.expect(Token::Try)?;
         // 仕様 §2: delimiter の内側では `try` と本体 `{` の間の改行も無視する。
         self.skip_newlines_inside_delimiter();
         let try_body = self.parse_brace_block()?;
-        self.skip_newlines();
+        self.skip_rescue_newlines();
         self.expect(Token::Rescue)?;
-        self.skip_newlines();
+        self.skip_rescue_newlines();
         let err_param = if self.at(&Token::OrOr) {
             self.bump();
             None
         } else if self.at(&Token::Pipe) {
             self.bump();
-            self.skip_newlines();
+            self.skip_rescue_newlines();
             let param = if self.at(&Token::Pipe) {
                 None
             } else {
                 let name = self.expect_ident()?;
-                self.skip_newlines();
+                self.skip_rescue_newlines();
                 Some(name)
             };
             self.expect(Token::Pipe)?;
@@ -261,6 +274,7 @@ impl Parser {
         } else {
             None
         };
+        self.skip_rescue_newlines();
         let rescue_body = self.parse_brace_block()?;
         Ok(Expr::new(
             ExprKind::TryRescue {
