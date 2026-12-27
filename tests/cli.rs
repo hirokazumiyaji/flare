@@ -111,6 +111,41 @@ fn fl_check_reports_the_same_positioned_errors_and_parser_limits_as_execution() 
 }
 
 #[test]
+fn fl_script_line_endings_terminate_comments_and_statements() {
+    for newline in ["\r", "\n", "\r\n"] {
+        let source = ["# note", "n = 8 # amount", "puts(n)", "n + 1"].join(newline);
+        let result = run_fl_with_piped_stdin(&["--storage-backend", "in-memory", "-"], &source);
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, b"8\n=> 9\n");
+        let checked = run_fl_with_piped_stdin(&["--check", "-"], &source);
+        assert!(checked.status.success(), "{checked:?}");
+        assert!(checked.stdout.is_empty());
+    }
+}
+
+#[test]
+fn fl_script_line_endings_preserve_strings_and_error_positions() {
+    let source = "puts(\"a\rb\r\nc\")\r# note\r\n1\n  @";
+    for args in [
+        &["--check", "-"][..],
+        &["--storage-backend", "in-memory", "-"],
+    ] {
+        let result = run_fl_with_piped_stdin(args, source);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).starts_with("error: 6:3:"),
+            "{result:?}"
+        );
+    }
+    let result = run_fl_with_piped_stdin(
+        &["--storage-backend", "in-memory", "-q", "-"],
+        "puts(\"a\rb\r\nc\")\r",
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"a\rb\r\nc\n");
+}
+
+#[test]
 fn fl_check_rejects_explicit_repl() {
     for option in ["--repl", "-i"] {
         let out = Command::new(FL_EXE)
