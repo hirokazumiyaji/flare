@@ -387,6 +387,7 @@ On Array, Str, Bytes, and Map, `.size()` and `.length()` are aliases for `.len()
 | `array.reverse()` | Returns a new Array with elements in reverse order |
 | `array.first()` | Returns the first item in the Array, or nil if empty |
 | `array.last()` | Returns the last item in the Array, or nil if empty |
+| `array.take(n)` / `array.drop(n)` | Returns the first `n` items (`take`) or the remaining items (`drop`), in order. The count must be a non-negative Int. Counts past the end give the whole Array for `take` and `[]` for `drop`. For example, `rows.drop(1).take(5)` skips a header and returns up to five rows. |
 | `array.slice(start, len)` | Returns a subarray of up to `len` elements starting at index `start`; truncated to the available range when `start` or `start + len` is past the end. Neither may be negative |
 | `array.uniq()` | Returns a new Array with duplicate elements removed, preserving first-seen order |
 | `array.flatten()` | Returns a new Array with one level of nested arrays flattened |

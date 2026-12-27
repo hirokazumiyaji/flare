@@ -206,6 +206,8 @@ pub const EXPRESSIONS: &[Expression] = &[
         Value::Bool(x.a.contains(x.b.first().unwrap_or(&Value::Nil)))
     }),
     ("a.reverse()", |x| array(x.a.iter().rev().cloned())),
+    ("a.take(i)", |x| array(x.a.iter().take(x.i).cloned())),
+    ("a.drop(i)", |x| array(x.a.iter().skip(x.i).cloned())),
     ("a.slice(i, j)", |x| {
         array(x.a.iter().skip(x.i).take(x.j).cloned())
     }),
