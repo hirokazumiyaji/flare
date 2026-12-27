@@ -48,6 +48,8 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("each_with_index", CallContract::exact(0).with_block(2, 2)),
     ("map_with_index", CallContract::exact(0).with_block(2, 2)),
     ("sort_by", CallContract::exact(0).with_block(1, 1)),
+    ("min_by", CallContract::exact(0).with_block(1, 1)),
+    ("max_by", CallContract::exact(0).with_block(1, 1)),
     ("any", CallContract::exact(0).with_block(1, 1)),
     ("all", CallContract::exact(0).with_block(1, 1)),
     ("any?", CallContract::exact(0).with_optional_block(1, 1)),
@@ -243,6 +245,30 @@ pub fn eval_array_block_method(
                 }
             }
             Ok(ExecFlow::Value(acc))
+        }
+        "min_by" | "max_by" => {
+            let order = if name == "min_by" {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+            let mut best: Option<(&Value, Value)> = None;
+            for item in items {
+                rt.consume_loop_iteration()?;
+                let key = match rt.call_block(block, [item.clone()])? {
+                    ExecFlow::Value(key) => key,
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, best_key)| key.cmp_for_order(best_key) == order)
+                {
+                    best = Some((item, key));
+                }
+            }
+            Ok(ExecFlow::Value(
+                best.map(|(item, _)| item.clone()).unwrap_or(Value::Nil),
+            ))
         }
         "sort_by" => {
             let mut keyed = Vec::with_capacity(items.len());
