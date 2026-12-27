@@ -1,19 +1,22 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
+use crate::ast::Block;
 use crate::runtime::contract::CallContract;
-use crate::runtime::evaluator::ExecFlow;
+use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::value::Value;
 
 use super::MethodTable;
 
 pub const MAP_METHODS: &MethodTable = &[
     ("dig", CallContract::range(1, usize::MAX)),
+    ("fetch", CallContract::range(1, 2).with_optional_block(0, 1)),
     ("keys", CallContract::exact(0)),
     ("values", CallContract::exact(0)),
     ("len", CallContract::exact(0)),
     ("empty?", CallContract::exact(0)),
     ("entries", CallContract::exact(0)),
+    ("compact", CallContract::exact(0)),
     ("has_key", CallContract::exact(1)),
     ("key?", CallContract::exact(1)),
     ("delete", CallContract::exact(1)),
@@ -21,11 +24,29 @@ pub const MAP_METHODS: &MethodTable = &[
 ];
 
 pub fn eval_map_method(
+    rt: &mut Evaluator<'_>,
     map: &BTreeMap<String, Value>,
     name: &str,
     args: Vec<Value>,
+    block: Option<&Block>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
+        "fetch" => {
+            let key = match args.first() {
+                Some(Value::Str(key)) => key,
+                _ => return Err("fetch key must be a string".into()),
+            };
+            if let Some(value) = map.get(key.as_str()) {
+                return Ok(ExecFlow::Value(value.clone()));
+            }
+            if let Some(block) = block {
+                return rt.call_block(block, [Value::Str(key.clone())]);
+            }
+            match args.get(1) {
+                Some(default) => Ok(ExecFlow::Value(default.clone())),
+                None => Err(format!("key not found: {key}").into()),
+            }
+        }
         "keys" => Ok(ExecFlow::Value(Value::Array(
             map.keys().map(|key| Value::from(key.as_str())).collect(),
         ))),

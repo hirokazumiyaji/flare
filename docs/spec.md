@@ -363,6 +363,7 @@ total = len(rows)                                            # Number of items
 | `array.slice(start, len)` | Returns a subarray of up to `len` elements starting at index `start`; truncated to the available range when `start` or `start + len` is past the end. Neither may be negative |
 | `array.uniq()` | Returns a new Array with duplicate elements removed, preserving first-seen order |
 | `array.flatten()` | Returns a new Array with one level of nested arrays flattened |
+| `array.compact()` / `map.compact()` | Removes only top-level `nil` elements or values. Preserves `false`, zero, empty strings, nested containers, and the original input. |
 | `array.any { \|item\| expr }` | Requires a one-parameter block. Returns Bool indicating whether any result is truthy; false for an empty Array |
 | `array.all { \|item\| expr }` | Requires a one-parameter block. Returns Bool indicating whether all results are truthy; true for an empty Array |
 | `array.any?` / `array.any? { \|item\| expr }` | Returns Bool indicating whether any element (or result of an optional one-parameter block) is truthy; false for an empty Array. For example, `rows.any? { \|row\| row.paid }` |
@@ -371,6 +372,8 @@ total = len(rows)                                            # Number of items
 | `map.keys()` | Returns an Array of all keys in the Map |
 | `map.values()` | Returns an Array of all values in the Map |
 | `map.has_key(key)` | Returns Bool indicating whether the Map contains the string key |
+| `map.fetch(key)` / `map.fetch(key, default)` | Returns the value for a string key, preserving stored `nil` and `false`. A missing key returns `default`, or raises a positioned, rescuable runtime error `key not found: <key>` when no default or block is supplied. |
+| `map.fetch(key) { ... }` / `map.fetch(key) { \|key\| ... }` | Runs the block exactly once only for a missing key and returns its result. A single block parameter receives the missing key. If both a default argument and block are supplied, the block wins for a missing key. |
 | `map.entries()` | Returns an Array of `[key, value]` pairs, sorted by key |
 | `map.delete(key)` | Returns a copy of the Map with `key` removed |
 | `map.merge(other)` | Returns a new Map with entries from `other` merged into a copy of `self`; on key collision, the value in `other` wins |
@@ -404,6 +407,7 @@ total = len(rows)                                            # Number of items
 - `contains`, `has_key`, `starts_with`, `ends_with`, `str.contains`, `map.delete`, `map.merge`, `to_s(val)`, `inspect(val)`, `type_of(val)`, `to_i(val)` take exactly 1 argument. `array.slice`, `str.slice`, `str.replace` take exactly 2 arguments. `str.split`, `array.join`, `array.reduce`, and `array.sum` take 0 or 1 argument. `range` takes 1 to 3 arguments.
 - `dig` accepts one or more positional keys. Each Map needs a Str key and each Array needs an Int index. `"a.b"` names a single key. Traversing a scalar raises an error. All arguments are evaluated before traversal, even if a key is missing. Like indexing, `dig` uses no loop iterations.
 - A block is required for `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `reduce`, `inject`, `sort_by`, `any`, `all`, and `int.times`. The number of block parameters must match the number supplied by the caller (`[1].each { \|a, b\| ... }` errors; **this is checked even for empty arrays**).
+- `map.fetch` takes 1 or 2 positional arguments, no keywords, and an optional block with zero or one parameter. Call shape and block arity are checked before arguments run, even on a hit. Receiver, key, and default expressions use normal evaluation order; the default expression runs even on a hit or when a block is supplied. `return` from an argument or the fallback block propagates normally. Bare `m.fetch` reads a Map field, as with other Map field names; use parentheses to call the method.
 - `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `any?`, `all?`, `none?`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `array.to_h()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.strip()`, `str.chars()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
 - Array `any`, `all`, `any?`, `all?`, and `none?` visit items in source order and stop as soon as the answer is determined. Only `false` and `nil` are falsey. Each visited item consumes one loop iteration. A block error or `return` propagates immediately. The optional blocks of `any?`, `all?`, and `none?` must have exactly one parameter, checked even for empty Arrays.
 - `str.split` accepts only an optional positional Str separator; `str.chars` and `str.strip` accept no arguments. These string methods accept no keywords or blocks. Split results and `chars` check the array node plus one node per piece against `max_value_nodes` before allocating the result.
@@ -449,6 +453,15 @@ rows.select { |row| active?(row) }   # => [{enabled: true}]
 | `str.start_with?(prefix)`, `str.end_with?(suffix)` | Same as `starts_with` and `ends_with`, with one string argument. |
 
 ### Methods and Immutability
+
+Use `compact` when `false` is data. For instance, `[false, nil, 0].compact` returns `[false, 0]`. A `filter_map` block returning those same values keeps only `0`. On a Map, use parentheses because `m.compact` reads the field named `compact`.
+
+```ruby
+set("items/a", {name: "Original", active: true})
+input = {active: false}
+changes = {name: input.name, active: input.active}.compact()
+update("items/a", changes)  # Keeps the name and sets active to false
+```
 
 Use `to_h()` to index query rows by a computed string. Values keep their original types, so `m.entries().to_h() == m` also works for Maps containing timestamps, document references, and bytes.
 
