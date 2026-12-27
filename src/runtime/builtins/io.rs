@@ -1,10 +1,24 @@
 use std::error::Error;
+use std::io::Write;
 
 use crate::ast::Block;
 use crate::error::BudgetError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
 use crate::runtime::expect_string;
 use crate::value::{BuiltinModule, Value};
+
+pub fn builtin_io_print(
+    rt: &mut Evaluator<'_>,
+    args: Vec<Value>,
+    _block: Option<&Block>,
+) -> Result<ExecFlow, Box<dyn Error>> {
+    let mut out = std::io::stdout().lock();
+    for value in &args {
+        write!(out, "{}", rt.display(value)?)?;
+    }
+    out.flush()?;
+    Ok(ExecFlow::Value(Value::Nil))
+}
 
 pub fn builtin_io_file(
     _rt: &mut Evaluator<'_>,
