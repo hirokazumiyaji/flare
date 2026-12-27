@@ -8,6 +8,14 @@ use flare::{
 };
 use serde_json::json;
 
+const FILE_READ_ALIASES: [&str; 5] = [
+    "File.read",
+    "IO.read",
+    "IO.File.read",
+    "file_read",
+    "io_read",
+];
+
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -66,6 +74,167 @@ content3 = IO.read("{file3}")
             Value::Str("hello from IO".into()),
         ])
     );
+}
+
+#[test]
+fn file_read_binary_preserves_bytes_and_default_behavior_via_all_aliases() {
+    for (data, automatic) in [
+        (b"".as_slice(), Value::from("")),
+        ("héllo\n".as_bytes(), Value::from("héllo\n")),
+        (b"a\0b", Value::from("a\0b")),
+        (&[0xff, 0x80], Value::Bytes(vec![0xff, 0x80].into())),
+    ] {
+        let io = InMemoryIo::new();
+        io.insert("x", data);
+        for alias in FILE_READ_ALIASES {
+            for (option, expected) in [
+                ("", automatic.clone()),
+                (", false", automatic.clone()),
+                (", binary: false", automatic.clone()),
+                (", true", Value::Bytes(data.to_vec().into())),
+                (", binary: true", Value::Bytes(data.to_vec().into())),
+            ] {
+                let script = format!(r#"{alias}("x"{option})"#);
+                assert_eq!(
+                    run_script_with_services(&script, Services::in_memory().with_io(io.clone()))
+                        .unwrap(),
+                    expected,
+                    "{script}: {data:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn file_read_binary_round_trips_through_in_memory_storage() {
+    for data in [b"".as_slice(), "héllo\n".as_bytes(), b"a\0b", &[0xff, 0x80]] {
+        let io = InMemoryIo::new();
+        io.insert("input", data);
+        let result = run_script_with_services(
+            r#"
+Storage.upload("backup", File.read("input", binary: true))
+File.write("output", Storage.download("backup"))
+File.read("output", binary: true)
+"#,
+            Services::in_memory().with_io(io.clone()),
+        )
+        .unwrap();
+        assert_eq!(result, Value::Bytes(data.to_vec().into()));
+        assert_eq!(io.get("output").unwrap(), data);
+    }
+}
+
+#[test]
+fn file_read_binary_validates_boolean_before_reading() {
+    for alias in FILE_READ_ALIASES {
+        for option in ["nil", "1", r#""true""#, "[]", "{}", "bytes([])"] {
+            for argument in [format!(", {option}"), format!(", binary: {option}")] {
+                let script = format!(r#"{alias}("missing"{argument})"#);
+                let error = run_script_with_services(
+                    &script,
+                    Services::in_memory().with_io(InMemoryIo::new()),
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains("binary must be bool"), "{script}: {error}");
+            }
+        }
+        let error = run_script_with_services(
+            &format!("{alias}(1, binary: true)"),
+            Services::in_memory().with_io(InMemoryIo::new()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("expected string"), "{alias}: {error}");
+    }
+}
+
+#[test]
+fn file_read_binary_rejects_invalid_calls_before_argument_side_effects() {
+    for alias in FILE_READ_ALIASES {
+        for (arguments, block, message) in [
+            ("", "", "missing positional arguments"),
+            (r#""x", true, false"#, "", "expected at most 2, got 3"),
+            (
+                r#""x", other: true"#,
+                "",
+                "unknown keyword arguments: other",
+            ),
+            (
+                r#""x", true, binary: false"#,
+                "",
+                "duplicate argument binary",
+            ),
+            (
+                r#""x", binary: true, binary: false"#,
+                "",
+                "duplicate keyword argument: binary",
+            ),
+            (r#""x", binary: true"#, " { nil }", "does not take a block"),
+        ] {
+            let io = InMemoryIo::new();
+            let arguments = arguments.replace(r#""x""#, r#"File.write("side-effect", "x")"#);
+            let script = format!("{alias}({arguments}){block}");
+            let error =
+                run_script_with_services(&script, Services::in_memory().with_io(io.clone()))
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains(message), "{script}: {error}");
+            assert_eq!(io.get("side-effect"), None, "{script}");
+        }
+    }
+}
+
+#[test]
+fn file_read_binary_requires_io_before_evaluating_arguments() {
+    for alias in FILE_READ_ALIASES {
+        let script =
+            format!(r#"{alias}(raise("path evaluated"), binary: raise("option evaluated"))"#);
+        let error = run_script_with_services(&script, Services::sandboxed()).unwrap_err();
+        assert_eq!(
+            error.downcast::<CapabilityError>().unwrap().service,
+            ServiceId::IO
+        );
+    }
+}
+
+#[test]
+fn file_read_binary_enforces_file_and_bytes_limits() {
+    let io = InMemoryIo::new();
+    io.insert("x", b"abcd");
+    for alias in FILE_READ_ALIASES {
+        let call = format!(r#"{alias}("x", binary: true)"#);
+        assert_eq!(
+            run_script_with_services_and_limits(
+                &call,
+                Services::in_memory().with_io(io.clone()),
+                RuntimeLimits::default()
+                    .with_max_file_io_bytes(4)
+                    .with_max_bytes_size(4),
+            )
+            .unwrap(),
+            Value::Bytes(b"abcd".to_vec().into()),
+        );
+        for (limits, message) in [
+            (
+                RuntimeLimits::default().with_max_file_io_bytes(3),
+                "file size limit exceeded (max 3)",
+            ),
+            (
+                RuntimeLimits::default().with_max_bytes_size(3),
+                "bytes size limit exceeded (max 3)",
+            ),
+        ] {
+            let error = run_script_with_services_and_limits(
+                &format!("try {{ {call} }} rescue {{ \"rescued\" }}"),
+                Services::in_memory().with_io(io.clone()),
+                limits,
+            )
+            .unwrap_err();
+            assert_uncatchable_budget(error, message);
+        }
+    }
 }
 
 #[test]
