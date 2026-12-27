@@ -380,6 +380,9 @@ fn parse_csv(
             nodes: 1 + usize::from(row.is_empty()),
             bytes: names.get(row.len()).map_or(0, String::len) + field.len(),
         })?;
+        if !headers && row.is_empty() {
+            row.reserve_exact(width.unwrap_or_default());
+        }
         row.push(Value::from(field));
         if !last {
             continue;
@@ -394,11 +397,10 @@ fn parse_csv(
             )
             .into());
         }
-        let cells = std::mem::take(&mut row);
         rows.push(if headers {
-            Value::Map(names.iter().cloned().zip(cells).collect())
+            Value::Map(names.iter().cloned().zip(row.drain(..)).collect())
         } else {
-            Value::from(cells)
+            Value::from(std::mem::take(&mut row))
         });
         start = fields.position;
     }

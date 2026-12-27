@@ -37,6 +37,20 @@ rows = range(0, 12000).map { |i| row }"#,
     }
     println!("  CSV.generate 12000 rows x5: {:?}", start.elapsed());
 
+    csv.run("text = CSV.generate(rows)").unwrap();
+    let parse = Parser::from_spanned(lex_spanned("CSV.parse(text)").unwrap())
+        .parse_program()
+        .unwrap();
+    let rows = csv.run("rows").unwrap();
+    let mut elapsed = std::time::Duration::ZERO;
+    for _ in 0..5 {
+        let start = Instant::now();
+        let parsed = black_box(csv.eval_program(&parse).unwrap());
+        elapsed += start.elapsed();
+        assert_eq!(parsed, rows);
+    }
+    println!("  CSV.parse 12000 rows x5: {elapsed:?}");
+
     let mut runtime = Runtime::new(InMemoryFirestore::default());
     // The benchmarks define a function in one run and time it in the next.
     runtime.set_repl_mode(true);
