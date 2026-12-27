@@ -4,6 +4,52 @@ use flare::{
 };
 
 #[test]
+fn deletion_and_merge_chains_keep_each_input_immutable() {
+    let actual = run_script(
+        r#"
+        row = {a: nil, b: false, c: ["keep"]}
+        kept = row.except("missing").delete("absent").merge({})
+        copied = {}.merge(row)
+        updated = copied.delete("a").merge({b: 1}).delete("b").merge({d: 2})
+        [kept, copied, row.merge(row), row, updated]
+        "#,
+    )
+    .unwrap();
+    let expected =
+        run_script(r#"m = {a: nil, b: false, c: ["keep"]}; [m, m, m, m, {c: ["keep"], d: 2}]"#)
+            .unwrap();
+    assert_eq!(actual, expected);
+    for (call, message) in [
+        ("{}.delete(1)", "delete key must be a string"),
+        ("{}.merge(1)", "merge argument must be a map"),
+        (
+            r#"{a: 1}.except("missing", 1)"#,
+            "except key must be a string",
+        ),
+    ] {
+        let error = run_script(call).unwrap_err();
+        assert!(error.to_string().contains(message), "{call}: {error}");
+    }
+}
+
+#[test]
+fn changed_maps_update_their_measure_and_shared_bindings_still_cost_space() {
+    let three = RuntimeLimits::default().with_max_value_nodes(3);
+    run_script_with_limits(r#"[{a: 1, b: 2}.delete("b")]"#, three).unwrap();
+    let err = run_script_with_limits("{a: 1}.merge({b: 2}).merge({c: 3})", three).unwrap_err();
+    assert!(err.to_string().contains("value node limit"), "{err}");
+    let depth = RuntimeLimits::default().with_max_value_depth(2);
+    let err = run_script_with_limits("[{a: 1}.merge({b: 2}).merge({c: [1]})]", depth).unwrap_err();
+    assert!(err.to_string().contains("value nesting limit"), "{err}");
+    for expression in ["m.delete('b')", "m.merge({})", "{}.merge(m)", "m.except()"] {
+        let script = format!("m = {{a: 1}}; n = {expression}");
+        let limits = RuntimeLimits::default().with_max_live_binding_nodes(3);
+        let error = run_script_with_limits(&script, limits).unwrap_err();
+        assert!(error.to_string().contains("live binding node"), "{error}");
+    }
+}
+
+#[test]
 fn projections_preserve_existing_values_and_sorted_literal_keys() {
     let value = run_script(
         r#"
