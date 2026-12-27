@@ -153,6 +153,63 @@ fn a_mismatched_closer_does_not_consume_the_next_input() {
 }
 
 #[test]
+fn repl_commands_list_modules_and_bindings_without_evaluating_values() {
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    let input = b":vars\n:help\nz = \"private value\"\na = 3\nfn add(n) { n + a }\n  :vars  \n:help Storage\n:help IO.File\n";
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    run_stream(&mut rt, &input[..], &mut out, &mut err, true).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(err.is_empty(), "{err:?}");
+    assert!(
+        out.contains(":help") && out.contains(":vars") && out.contains("Firestore"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("private value") && !out.contains("=>"),
+        "{out}"
+    );
+    assert!(out.starts_with("(no bindings)\n"));
+    assert!(out.lines().any(|line| line == "a add z"), "{out}");
+    assert!(
+        out.lines()
+            .any(|line| line == "delete download exists metadata upload"),
+        "{out}"
+    );
+    assert!(out.lines().any(|line| line == "read write"), "{out}");
+    assert_eq!(rt.run("add(2)").unwrap(), Value::Int(5));
+}
+
+#[test]
+fn repl_commands_recover_and_do_not_intercept_multiline_strings() {
+    let mut rt = Runtime::new(InMemoryFirestore::default());
+    let input = b":help Missing\n:vars more\n:unknown\n\"line\n:vars\nend\"\n2 + 3\nexit\n";
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    run_stream(&mut rt, &input[..], &mut out, &mut err, false).unwrap();
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(err.lines().count(), 3, "{err}");
+    assert!(
+        err.contains("unknown module") && err.contains(":help"),
+        "{err}"
+    );
+    assert_eq!(out, b"=> \"line\\n:vars\\nend\"\n=> 5\n");
+}
+
+#[test]
+fn repl_commands_complete_at_the_start_of_input() {
+    use flare::repl::FlareHelper;
+    use rustyline::{completion::Completer, history::DefaultHistory, Context};
+    let helper = FlareHelper::new();
+    let history = DefaultHistory::new();
+    let ctx = Context::new(&history);
+    for (line, command) in [(":h", ":help"), ("  :v", ":vars")] {
+        let (start, matches) = helper.complete(line, line.len(), &ctx).unwrap();
+        assert_eq!(&line[..start], &line[..line.find(':').unwrap()]);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].replacement, command);
+    }
+}
+
+#[test]
 fn repl_stream_hints_at_stray_continuations_without_waiting() {
     // Each REPL submission is evaluated on its own (spec §10): a line that
     // starts with `.`, `else`, or `rescue` cannot continue the one before it.
