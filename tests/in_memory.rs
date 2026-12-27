@@ -1381,6 +1381,84 @@ fn unterminated_interpolation_fails_at_lex_time() {
 }
 
 #[test]
+fn predicates_distinguish_missing_fields_from_false_and_present_nil() {
+    let out = run_script(
+        r#"
+fn active?(row) {
+  if row.nil? { return false }
+  row.key?("active") && !row.active.nil? && row.active != false
+}
+m = {active: nil, "empty?": 3, empty: 4}
+[active?(nil), active?(m), active?({active: false}), active?({active: true}),
+ m.key?("active"), m.key?("name"), m.name.nil?, false.nil?, m.empty?,
+ m["empty?"], m.empty, JSON.nil?, nil.nil?()]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Int(3),
+            Value::Int(4),
+            Value::Bool(false),
+            Value::Bool(true),
+        ])
+    );
+}
+
+#[test]
+fn predicates_accept_empty_containers_and_match_existing_membership_methods() {
+    for script in [
+        r#"[[], {}, "", bytes([])].all { |x| x.empty? }"#,
+        r#"[[nil], {key: nil}, " ", bytes([0])].all { |x| !x.empty?() }"#,
+        r#"[nil, false].include?(false) && ![0].include?("0")"#,
+        r#""日本語".include?("本") && "日本語".start_with?("日") && "日本語".end_with?("本語")"#,
+        r#"!{}.key?("nothing") && ![].include?(1) && !"ab".end_with?("a")"#,
+        r#"fn positive?(n) { n > 0 }
+if positive?(1) { true } else { false }"#,
+    ] {
+        assert_eq!(run_script(script).unwrap(), Value::Bool(true), "{script}");
+    }
+}
+
+#[test]
+fn predicates_check_call_shape_before_evaluating_arguments() {
+    for (script, expected) in [
+        (r#"nil.nil?(raise("evaluated"))"#, "too many positional"),
+        ("[].empty? { |x| x }", "block"),
+        ("{}.key?()", "missing positional"),
+        ("{}.key?(0)", "key? key must be a string"),
+        (
+            r#""text".include?(1)"#,
+            "include? substring must be a string",
+        ),
+        (
+            r#""text".start_with?(1)"#,
+            "start_with? prefix must be a string",
+        ),
+        (
+            r#""text".end_with?(1)"#,
+            "end_with? suffix must be a string",
+        ),
+    ] {
+        let error = run_script(script).unwrap_err().to_string();
+        assert!(error.contains(expected), "{script}: {error}");
+    }
+    for source in ["?", "a??", "nil.?", "true ? 1"] {
+        assert!(flare::lexer::lex(source).is_err(), "{source}");
+    }
+}
+
+#[test]
 fn supports_map_and_array_index_access() {
     let out = run_script(
         "m = {name: \"alice\", nested: {a: [1, 2]}}\n[m[\"name\"], m[\"nested\"][\"a\"][1]]",

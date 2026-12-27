@@ -433,6 +433,7 @@ impl Parser {
                 let name = self.expect_ident()?;
                 self.skip_newlines_inside_delimiter();
                 if self.at(&Token::LParen)
+                    || name.ends_with('?')
                     || (self.at(&Token::LBrace) && self.suppress_block_calls == 0)
                 {
                     let args = self.parse_args()?;
