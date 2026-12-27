@@ -284,6 +284,16 @@ pub const EXPRESSIONS: &[Expression] = &[
     ("m.fetch(t) { |key| key }", |x| {
         x.m.get(&x.t).cloned().unwrap_or_else(|| x.t.clone().into())
     }),
+    ("m.select { |k, v| v }", |x| {
+        let mut entries = x.m.clone();
+        entries.retain(|_, v| truthy(&&*v));
+        entries.into()
+    }),
+    ("m.reject { |k, v| k == t }", |x| {
+        let mut entries = x.m.clone();
+        entries.remove(&x.t);
+        entries.into()
+    }),
     ("m.compact()", |x| {
         let mut entries = x.m.clone();
         entries.retain(|_, v| !matches!(v, Value::Nil));

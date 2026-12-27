@@ -12,6 +12,8 @@ use super::MethodTable;
 pub const MAP_METHODS: &MethodTable = &[
     ("each", CallContract::exact(0).with_block(2, 2)),
     ("map", CallContract::exact(0).with_block(2, 2)),
+    ("select", CallContract::exact(0).with_block(2, 2)),
+    ("reject", CallContract::exact(0).with_block(2, 2)),
     ("transform_values", CallContract::exact(0).with_block(1, 1)),
     ("dig", CallContract::range(1, usize::MAX)),
     ("fetch", CallContract::range(1, 2).with_optional_block(0, 1)),
@@ -56,6 +58,22 @@ pub fn eval_map_method(
                 }
             }
             Ok(ExecFlow::Value(results.map_or(Value::Nil, Value::from)))
+        }
+        "select" | "reject" => {
+            let block = block.expect("validated required block");
+            let keep = name == "select";
+            let mut kept = Vec::new();
+            for (key, value) in &map {
+                rt.consume_loop_iteration()?;
+                match rt.call_block(block, [Value::from(key.as_str()), value.clone()])? {
+                    ExecFlow::Value(v) if v.truthy() == keep => {
+                        kept.push((key.clone(), value.clone()));
+                    }
+                    ExecFlow::Value(_) => {}
+                    flow @ ExecFlow::Return(_) => return Ok(flow),
+                }
+            }
+            Ok(ExecFlow::Value(Value::Map(kept.into_iter().collect())))
         }
         "transform_values" => {
             let block = block.expect("validated required block");
