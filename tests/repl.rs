@@ -563,6 +563,8 @@ fn repl_module_completion_filters_and_replaces_only_cursor_suffix() {
     for (line, suffix, expected) in [
         ("Storage.up", "up", "upload"),
         ("JSON.g", "g", "generate"),
+        ("JSON&.g", "g", "generate"),
+        ("IO.File&.re", "re", "read"),
         ("IO.File.re", "re", "read"),
         ("puts(Storage.up)", "up", "upload"),
         ("x = [JSON.g]", "g", "generate"),
@@ -591,7 +593,7 @@ fn repl_module_completion_filters_and_replaces_only_cursor_suffix() {
 }
 
 #[test]
-fn repl_module_completion_preserves_other_receivers_and_globals() {
+fn repl_value_completion_uses_registry_and_preserves_globals() {
     use flare::repl::FlareHelper;
     use rustyline::{completion::Completer, history::DefaultHistory, Context};
 
@@ -599,27 +601,88 @@ fn repl_module_completion_preserves_other_receivers_and_globals() {
     helper.set_candidates(vec!["garden".into(), "project".into()]);
     let history = DefaultHistory::new();
     let ctx = Context::new(&history);
+    let methods = flare::value_method_names();
     for line in [
         "unknown.g",
         "obj.JSON.g",
         "obj.IO.File.g",
         "myJSON.g",
         "日本JSON.g",
-        "g",
     ] {
         let (_, matches) = helper.complete(line, line.len(), &ctx).unwrap();
         let names: Vec<_> = matches.iter().map(|m| m.replacement.as_str()).collect();
-        assert_eq!(names, ["garden"], "{line}");
+        let expected: Vec<_> = methods
+            .iter()
+            .copied()
+            .filter(|name| name.starts_with('g'))
+            .collect();
+        assert_eq!(names, expected, "{line}");
     }
-    for line in ["", "unknown.", "obj.JSON.", "obj.IO.File.", "JSON.parse()."] {
+    for line in [
+        "unknown.",
+        "q.",
+        "[1, 2].",
+        "obj.JSON.",
+        "obj.IO.File.",
+        "JSON.parse().",
+        "値&.",
+    ] {
+        let (start, matches) = helper.complete(line, line.len(), &ctx).unwrap();
+        assert_eq!(start, line.len());
+        let names: Vec<_> = matches.iter().map(|m| m.replacement.as_str()).collect();
+        assert_eq!(names, methods, "{line}");
+        assert!(matches.iter().all(|m| m.display == m.replacement));
+    }
+    assert!(helper.complete("", 0, &ctx).unwrap().1.is_empty());
+    let (_, matches) = helper.complete("g", 1, &ctx).unwrap();
+    assert_eq!(matches[0].replacement, "garden");
+    let (_, matches) = helper.complete("pr", 2, &ctx).unwrap();
+    assert_eq!(matches[0].replacement, "project");
+}
+
+#[test]
+fn repl_value_completion_filters_suffixes_and_cursor_boundaries() {
+    use flare::repl::FlareHelper;
+    use rustyline::{completion::Completer, history::DefaultHistory, Context};
+
+    let helper = FlareHelper::new();
+    let history = DefaultHistory::new();
+    let ctx = Context::new(&history);
+    for (line, suffix, expected) in [
+        ("q.wh", "wh", "where"),
+        ("q.co", "co", "count"),
+        ("col(\"users\").or", "or", "order_by"),
+        ("[1, 2].ma", "ma", "map"),
+        ("puts(値.wh)", "wh", "where"),
+        ("x = \"こんにちは\" + 値&.wh", "wh", "where"),
+        ("puts(\"must not run\").co", "co", "count"),
+        ("値.nil? + 1", "nil?", "nil?"),
+        ("[1].empty?", "empty?", "empty?"),
+        ("[1].include?", "include?", "include?"),
+    ] {
+        let pos = line.rfind(suffix).unwrap() + suffix.len();
+        let (start, matches) = helper.complete(line, pos, &ctx).unwrap();
+        assert_eq!(&line[start..pos], suffix);
+        let names: Vec<_> = matches.iter().map(|m| m.replacement.as_str()).collect();
+        assert!(names.contains(&expected), "{line}: {names:?}");
+        assert!(names.iter().all(|name| name.starts_with(suffix)));
+        assert!(!names
+            .iter()
+            .any(|name| ["while", "col", "col_group"].contains(name)));
+        let replaced = format!("{}{}{}", &line[..start], expected, &line[pos..]);
+        assert_eq!(replaced, line.replacen(suffix, expected, 1));
+    }
+    for line in ["q.unknown", "q.日本", "q.where日本", "q.nil??"] {
         assert!(helper
             .complete(line, line.len(), &ctx)
             .unwrap()
             .1
             .is_empty());
     }
-    let (_, matches) = helper.complete("pr", 2, &ctx).unwrap();
-    assert_eq!(matches[0].replacement, "project");
+    let line = "値.wh";
+    for pos in [1, 2, line.len() + 1] {
+        assert!(helper.complete(line, pos, &ctx).unwrap().1.is_empty());
+    }
 }
 
 #[test]
