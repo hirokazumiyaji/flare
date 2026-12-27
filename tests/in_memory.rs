@@ -24,6 +24,56 @@ fn run_in(
 }
 
 #[test]
+fn document_reads_share_only_the_version_seen_by_the_reader() {
+    use flare::firestore::{Firestore, WriteOp};
+
+    let mut fs = InMemoryFirestore::default();
+    let path: DocumentPath = "users/a".parse().unwrap();
+    let set =
+        |n| WriteOp::set(path.clone(), BTreeMap::from([("n".into(), Value::Int(n))])).unwrap();
+    let fields = |value| match value {
+        Some(Value::Map(fields)) => fields,
+        other => panic!("expected document, got {other:?}"),
+    };
+
+    fs.apply(vec![set(1)]).unwrap();
+    let before = fields(fs.get(&path).unwrap());
+    assert!(std::ptr::eq(&*before, &*fields(fs.get(&path).unwrap())));
+    fs.begin_transaction().unwrap();
+    fs.apply(vec![set(2)]).unwrap();
+    let after = fields(fs.get(&path).unwrap());
+    let missing = WriteOp::update("users/missing".parse().unwrap(), (*after).clone()).unwrap();
+    assert!(fs.apply(vec![set(3), missing]).is_err());
+    assert!(std::ptr::eq(&*after, &*fields(fs.get(&path).unwrap())));
+    fs.apply(vec![WriteOp::delete(path.clone())]).unwrap();
+    assert_eq!(fs.get(&path).unwrap(), None);
+    assert!(std::ptr::eq(
+        &*before,
+        &*fields(fs.transaction_get(&path).unwrap())
+    ));
+    fs.abort_transaction().unwrap();
+    assert_eq!(before["n"], Value::Int(1));
+    assert_eq!(after["n"], Value::Int(2));
+}
+
+#[test]
+fn document_reads_keep_derived_maps_independent() {
+    let result = run_script(
+        r#"
+        set("users/a", {n: 1, missing: nil})
+        changed = get("users/a").compact().merge({n: 2})
+        tx = transaction { get("users/a").delete("n") }
+        [changed, tx, get("users/a")]
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        run_script("[{n: 2}, {missing: nil}, {n: 1, missing: nil}]").unwrap()
+    );
+}
+
+#[test]
 fn firestore_parity_scripts_run_against_in_memory() {
     // Each shared parity script's in-memory side runs here so regressions in
     // the in-memory backend surface in the default-feature test job, not only

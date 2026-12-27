@@ -2203,6 +2203,23 @@ fn assert_ceiling_refuses(rt: &mut Runtime<InMemoryFirestore>, script: &str, lim
 }
 
 #[test]
+fn document_reads_check_current_limits_even_after_the_first_measurement() {
+    let seed = r#"set("users/a", {n: 1})"#;
+    let limit = memory_needed(seed);
+    let mut rt = runtime_with(with_memory_ceiling(limit));
+    rt.run(seed).unwrap();
+    let get = r#"get("users/a")"#;
+    rt.run(get).unwrap();
+    rt.run("transaction { get(\"users/a\") }").unwrap();
+    assert_ceiling_refuses(&mut rt, r#"set("users/b", {n: 2})"#, limit);
+    rt.set_limits(with_memory_ceiling(limit).with_max_value_nodes(1));
+    assert_budget_error(rt.run(get).unwrap_err(), "value node limit");
+    rt.set_limits(with_memory_ceiling(limit).with_max_live_binding_nodes(3));
+    let bindings = format!("a = {get}; b = {get}");
+    assert_budget_error(rt.run(&bindings).unwrap_err(), "live binding node");
+}
+
+#[test]
 fn stored_memory_is_content_plus_a_fixed_share_per_value() {
     const SLOT: usize = 64;
     const RECORD: usize = 512;
