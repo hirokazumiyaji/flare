@@ -65,6 +65,33 @@ fn missing_ident_and_invalid_keys_keep_their_positions() {
 }
 
 #[test]
+fn plain_and_spanned_inputs_report_only_the_positions_they_have() {
+    let source = "\n  row.1";
+    let mut plain = Parser::new(lex(source).unwrap());
+    let mut spanned = Parser::from_spanned(lex_spanned(source).unwrap());
+    let error = |parser: &mut Parser| {
+        parser
+            .parse_program()
+            .unwrap_err()
+            .downcast::<FlareError>()
+            .unwrap()
+    };
+    let plain = error(&mut plain);
+    let spanned = error(&mut spanned);
+    assert_eq!(plain.span, None);
+    assert_eq!(spanned.span, Some(Span::new(2, 7)));
+    assert_eq!(plain.message, spanned.message);
+
+    let source = r##""#{1 + }""##;
+    for mut parser in [
+        Parser::new(lex(source).unwrap()),
+        Parser::from_spanned(lex_spanned(source).unwrap()),
+    ] {
+        assert_eq!(error(&mut parser).span, Some(Span::new(1, 8)));
+    }
+}
+
+#[test]
 fn public_token_streams_need_no_explicit_eof() {
     let mut parser = Parser::new(vec![Token::Ident("value".into())]);
     let program = parser.parse_program().unwrap();
