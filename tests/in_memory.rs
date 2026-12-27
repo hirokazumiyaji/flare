@@ -1256,6 +1256,21 @@ fn disallows_variable_reassignment() {
 }
 
 #[test]
+fn assignments_check_the_name_before_and_after_the_right_hand_side() {
+    for body in [
+        r#"x = 1; x = raise("unexpected")"#,
+        "x = if true { x = 1; 2 }",
+        "a = 1; b = 2; x = if true { x = 1; 2 }",
+    ] {
+        let err = run_script(&format!("fn f() {{ {body} }}; f()")).unwrap_err();
+        assert!(
+            err.to_string().contains("reassignment is not allowed: x"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn methods_return_immutable_copies() {
     let out =
         run_script("t1 = timestamp(100)\nt2 = t1.add_seconds(10)\n[t1.to_unix(), t2.to_unix()]")

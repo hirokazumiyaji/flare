@@ -100,6 +100,15 @@ fn fib(n) {
     }
     let aggregate_elapsed = start.elapsed();
 
+    let locals: String = (0..31).map(|n| format!("v{n} = i + {n}\n")).collect();
+    let source = format!("range(0, 2500).map {{ |i|\n{locals}v30 + v0 }}.last()");
+    let start = Instant::now();
+    for _ in 0..5 {
+        let value = black_box(runtime.run(&source).unwrap());
+        assert_eq!(value, flare::value::Value::Int(5028));
+    }
+    println!("  32 bindings per block x12500: {:?}", start.elapsed());
+
     // 4. Range-driven iteration benchmark. Flare while bodies are
     // fresh block scopes per iteration (spec §5, #483), so counter
     // reassignment is not legal; `range(0, n).each { }` is the
