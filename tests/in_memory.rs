@@ -5651,6 +5651,185 @@ fn string_extended_methods_and_indexing_work() {
 }
 
 #[test]
+fn map_fetch_preserves_present_values_and_map_fields() {
+    let out = run_script(
+        r#"m = {active: false, absent: nil, count: 0, name: "", fetch: 42}
+[m.fetch("active", true), m.fetch("absent", 1), m.fetch("count"),
+ m.fetch("name"), m.fetch("missing", false), m.fetch("missing", nil),
+ m.fetch("missing", [1]), m.fetch, {}.fetch, m.fetch("fetch")]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::Bool(false),
+            Value::Nil,
+            Value::Int(0),
+            Value::from(""),
+            Value::Bool(false),
+            Value::Nil,
+            Value::from(vec![Value::Int(1)]),
+            Value::Int(42),
+            Value::Nil,
+            Value::Int(42),
+        ])
+    );
+}
+
+#[test]
+fn map_fetch_runs_only_the_missing_block_once_and_prefers_it_to_default() {
+    let out = run_script(
+        r#"set("effects/fetch", {calls: 0})
+m = {active: false, absent: nil}
+present = [m.fetch("active") { raise("hit") },
+           m.fetch("absent") { |key| raise(key) }]
+missing = {}.fetch("missing", 0) { |key|
+  update("effects/fetch", {calls: increment(1)})
+  key
+}
+zero = {}.fetch("zero") { 42 }
+[present, missing, zero, get("effects/fetch").calls]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::from(vec![Value::Bool(false), Value::Nil]),
+            Value::from("missing"),
+            Value::Int(42),
+            Value::Int(1),
+        ])
+    );
+}
+
+#[test]
+fn map_fetch_evaluates_receiver_key_and_default_in_order_even_on_hit() {
+    let out = run_script(
+        r#"set("effects/fetch", {order: ""})
+fn record(label, value) {
+  update("effects/fetch", {order: get("effects/fetch").order + label})
+  value
+}
+a = record("r", {a: 1}).fetch(record("k", "a"), record("d", 2)) { raise("hit") }
+b = {}.fetch(record("k", "b"), record("d", 3)) { |key| record("b", key) }
+[a, b, get("effects/fetch").order]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![Value::Int(1), Value::from("b"), Value::from("rkdkdb")])
+    );
+    for source in [
+        r#"{a: 1}.fetch("a", raise("default")) { 0 }"#,
+        r#"{}.fetch("a", raise("default")) { 0 }"#,
+        r#"{}.fetch("a") { raise("default") }"#,
+    ] {
+        let err = run_script(source).unwrap_err();
+        assert!(err.to_string().contains("default"), "{source}: {err}");
+    }
+}
+
+#[test]
+fn map_fetch_validates_shape_before_arguments_and_type_before_block() {
+    for (source, expected) in [
+        ("{}.fetch()", "missing positional arguments"),
+        (
+            r#"{}.fetch(raise("arg"), 1, 2)"#,
+            "too many positional arguments",
+        ),
+        (
+            r#"{}.fetch("a", default: raise("arg"))"#,
+            "unknown keyword arguments",
+        ),
+        (
+            r#"{a: 1}.fetch(raise("arg")) { |a, b| 0 }"#,
+            "block expects",
+        ),
+        (
+            r#"{}.fetch(raise("arg")) { |a, a| 0 }"#,
+            "duplicate block parameter",
+        ),
+        (
+            r#"{}.fetch(1, nil) { raise("block") }"#,
+            "fetch key must be a string",
+        ),
+        (r#"{}.fetch(nil)"#, "fetch key must be a string"),
+        (r#"[].fetch("a")"#, "unknown array method: fetch"),
+    ] {
+        let err = run_script(source).unwrap_err();
+        assert!(err.to_string().contains(expected), "{source}: {err}");
+    }
+    let mut runtime = Runtime::new(InMemoryFirestore::default());
+    runtime.run(r#"set("effects/fetch", {calls: 0})"#).unwrap();
+    runtime
+        .run(r#"try { {}.fetch("a", set("effects/fetch", {calls: 1}), 2) } rescue { nil }"#)
+        .unwrap();
+    assert_eq!(
+        runtime.run(r#"get("effects/fetch").calls"#).unwrap(),
+        Value::Int(0)
+    );
+}
+
+#[test]
+fn map_fetch_only_requires_services_when_their_expressions_run() {
+    use flare::{run_script_with_services, ProjectConfig, Services};
+
+    let out = run_script_with_services(
+        r#"[{a: nil}.fetch("a") { get("effects/fetch") },
+            {a: false}.fetch("a") { |key| get(key) }]"#,
+        Services::empty(ProjectConfig::default()),
+    )
+    .unwrap();
+    assert_eq!(out, Value::from(vec![Value::Nil, Value::Bool(false)]));
+    for expression in [
+        r#"{}.fetch("a") { get("effects/fetch") }"#,
+        r#"{a: 1}.fetch("a", get("effects/fetch"))"#,
+        r#"{}.fetch("a", get("effects/fetch")) { 0 }"#,
+        r#"{}.fetch(1, get("effects/fetch")) { 0 }"#,
+    ] {
+        let source = format!("try {{ {expression} }} rescue |err| {{ err.code }}");
+        let out =
+            run_script_with_services(&source, Services::empty(ProjectConfig::default())).unwrap();
+        assert_eq!(
+            out,
+            Value::from("capability/firestore-unavailable"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn map_fetch_missing_errors_are_positioned_and_rescuable() {
+    let err = run_script("\n  {}.fetch(\"required\")").unwrap_err();
+    assert!(err.to_string().starts_with("2:3:"), "{err}");
+    assert!(err.to_string().contains("key not found: required"), "{err}");
+    let out =
+        run_script(r#"try { {}.fetch("required") } rescue |err| { [err.kind, err.message] }"#)
+            .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::from("Runtime"),
+            Value::from("key not found: required")
+        ])
+    );
+}
+
+#[test]
+fn map_fetch_propagates_returns_from_arguments_and_missing_block() {
+    for expression in [
+        r#"(if true { return 42 }).fetch("a")"#,
+        r#"{}.fetch(if true { return 42 })"#,
+        r#"{a: 1}.fetch("a", if true { return 42 }) { raise("block") }"#,
+        r#"{}.fetch("a") { return 42 }"#,
+        r#"{}.fetch("a", 1) { |key| return 42 }"#,
+    ] {
+        let source = format!("fn stop() {{ {expression}; 0 }}\nstop()");
+        assert_eq!(run_script(&source).unwrap(), Value::Int(42), "{source}");
+    }
+}
+
+#[test]
 fn map_extended_methods_work() {
     let out = run_script(
         r#"
