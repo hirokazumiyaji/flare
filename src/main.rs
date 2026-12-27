@@ -43,6 +43,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut use_stdin = false;
     let mut repl = false;
     let mut check = false;
+    let mut stats = false;
     let mut quiet = false;
     let mut no_history = false;
     let mut history_file: Option<PathBuf> = None;
@@ -65,6 +66,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             Some("--version" | "-V") => return Ok(print_version()?),
             Some("--repl" | "-i") => repl = true,
             Some("--check") => check = true,
+            Some("--stats") => stats = true,
             Some("--quiet" | "-q") => quiet = true,
             Some("--no-history") => no_history = true,
             Some("--history-file") => history_file = Some(value("a path")?.into()),
@@ -105,6 +107,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     });
 
     let limits = if unlimited { no_limits } else { default_limits };
+
+    if stats && (check || matches!(source, ScriptSource::Repl)) {
+        return Err("--stats cannot be combined with --check or REPL".into());
+    }
 
     if check {
         let src = source
@@ -315,7 +321,23 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
 
-    let out = rt.run(&src)?;
+    let result = rt.run(&src);
+    if stats {
+        let usage = rt.usage();
+        eprintln!(
+            "stats steps={} loop_iterations={} max_call_depth={} max_eval_depth={} \
+             query_results={} max_query_results={} max_value_depth={} elapsed_us={}",
+            usage.steps,
+            usage.loop_iterations,
+            usage.max_call_depth,
+            usage.max_eval_depth,
+            usage.query_results,
+            usage.max_query_results,
+            usage.max_value_depth,
+            usage.elapsed.as_micros(),
+        );
+    }
+    let out = result?;
 
     if !quiet {
         let rendered = out
@@ -552,7 +574,7 @@ fn usage_text() -> String {
     #[cfg(not(feature = "emulator"))]
     let emulator_timeout_usage = "";
     line!(
-        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator]{} [budget options] [--check] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]",
+        "usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator]{} [budget options] [--check] [--stats] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]",
         emulator_timeout_usage
     );
     line!();
@@ -564,6 +586,7 @@ fn usage_text() -> String {
         "    --check       check script syntax without execution or backends (silent on success)"
     );
     line!("    --            end option parsing; remaining script operands (- still reads stdin)");
+    line!("    --stats       print execution counters and elapsed microseconds to stderr");
     line!("    --repl, -i    start interactive REPL");
     line!("    (no args)     start REPL when interactive (TTY), or read from stdin when piped");
     line!("    --help, -h    print this help message");

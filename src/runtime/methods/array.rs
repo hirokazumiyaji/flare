@@ -58,6 +58,7 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("contains", CallContract::exact(1)),
     ("slice", CallContract::exact(2)),
     ("join", CallContract::range(0, 1)),
+    ("to_h", CallContract::exact(0)),
 ];
 
 /// The methods that call a block for the items.
@@ -208,6 +209,21 @@ pub fn eval_array_method(
         "contains" => {
             let found = items.contains(&args[0]);
             Ok(ExecFlow::Value(Value::Bool(found)))
+        }
+        "to_h" => {
+            let mut map = BTreeMap::new();
+            for item in items {
+                rt.poll_wall_clock()?;
+                let error = "to_h expects [string, value] pairs";
+                let Value::Array(pair) = item else {
+                    return Err(error.into());
+                };
+                let [Value::Str(key), value] = pair.as_slice() else {
+                    return Err(error.into());
+                };
+                map.insert(key.to_string(), value.clone());
+            }
+            Ok(ExecFlow::Value(Value::from(map)))
         }
         "join" => {
             let sep = match args.first() {

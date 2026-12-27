@@ -35,7 +35,7 @@ puts "found #{rows}"
 ## 2. Script Structure
 
 - Source code is UTF-8 text. One leading UTF-8 BOM (`U+FEFF`) is stripped before lexing, so a file saved by a Windows editor behaves the same as one without. Only the first byte sequence is stripped; later BOM characters stay in the source as ordinary unexpected characters.
-- Statements are separated by a newline or `;`.
+- Statements are separated by a newline or `;`. LF, CRLF, and CR each count as one newline and end a line comment. String literals preserve their original line endings.
 - Newlines are ignored **inside** map literals `{ ... }`, array literals `[ ... ]`, argument lists `( ... )`, function and block parameter lists, grouping parentheses `( expr )`, and index brackets `[ ... ]`, as in Ruby. Newlines within an **expression** used as an element, value, or argument are also ignored, so literals and argument lists may span multiple lines. Newlines before or after a **binary operator or postfix** `.` / `[]` remain part of the same expression. Inside these delimiters, a newline before the arguments does not change which function or method is called. Newlines around `:` in maps and keyword arguments and `=` in parameter defaults are also ignored. **Trailing commas** are allowed (`{a: 1,}`, `[1, 2,]`, `f(a, b, )`):
   ```ruby
   set("users/1", {
@@ -218,9 +218,9 @@ The following 11 names are registered as global built-ins. They are reserved nam
 | Global alias | Arguments | Module-function equivalent |
 |------|------|------|
 | `io_file()` | 0 | `IO.File` (module value; equivalent to evaluating the module path) |
-| `io_read(path)` | 1 | `IO.read(path)` (alias of `IO.File.read`) |
+| `io_read(path, binary: false)` | 1–2 | `IO.read(path, binary: false)` (alias of `IO.File.read`) |
 | `io_write(path, content)` | 2 | `IO.write(path, content)` (alias of `IO.File.write`) |
-| `file_read(path)` | 1 | `File.read(path)` (alias of `IO.File.read`) |
+| `file_read(path, binary: false)` | 1–2 | `File.read(path, binary: false)` (alias of `IO.File.read`) |
 | `file_write(path, content)` | 2 | `File.write(path, content)` (alias of `IO.File.write`) |
 | `json_parse(str)` | 1 | `JSON.parse(str)` |
 | `json_generate(value, pretty: false)` | 1–2 | `JSON.generate(value, pretty: false)` |
@@ -229,7 +229,7 @@ The following 11 names are registered as global built-ins. They are reserved nam
 | `yaml_parse(str)` | 1 | `YAML.parse(str)` |
 | `yaml_generate(value)` | 1 | `YAML.generate(value)` |
 
-`json_generate`, `csv_parse`, and `csv_generate` accept their option either positionally or as a keyword, but not both. The corresponding module methods use the same contract. `csv_generate` can omit `headers` to include all Map keys in their existing order. `io_file()` returns the `File` module value and does not read a file.
+`io_read`, `file_read`, `json_generate`, `csv_parse`, and `csv_generate` accept their option either positionally or as a keyword, but not both. The corresponding module methods use the same contract. `csv_generate` can omit `headers` to include all Map keys in their existing order. `io_file()` returns the `File` module value and does not read a file.
 
 ### Scope Rules (Static Scope)
 
@@ -301,6 +301,7 @@ total = len(rows)                                            # Number of items
 | `array.find { \|item\| expr }` | Returns the first item for which the block evaluates to a truthy value, or nil if none matches |
 | `array.contains(val)` | Returns Bool indicating whether the array contains `val` |
 | `array.join(sep = "")` | Joins array elements as a string using the separator |
+| `array.to_h()` | Builds a Map from two-element `[Str, value]` pairs. For duplicate keys the last value wins. An empty Array returns `{}`. Malformed pairs raise an error. |
 | `array.len()` / `len(array)` | Number of items (Int) |
 | `array.sort()` | Returns a new Array with elements sorted using the total ordering (same order as `order_by`) |
 | `array.sort_by { \|item\| expr }` | Returns a new Array stably sorted by the keys evaluated by the block |
@@ -345,7 +346,7 @@ total = len(rows)                                            # Number of items
 | `array.reject { \|item\| expr }` | Returns a new Array of items for which the block evaluates to a falsey value |
 - `contains`, `has_key`, `split`, `starts_with`, `ends_with`, `str.contains`, `map.delete`, `map.merge`, `to_s(val)`, `inspect(val)`, `type_of(val)`, `to_i(val)` take exactly 1 argument. `array.slice`, `str.slice`, `str.replace` take exactly 2 arguments. `array.join` and `array.reduce` take 0 or 1 argument. `range` takes 1 to 3 arguments.
 - A block is required for `each`, `map`, `group_by`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `reduce`, `inject`, `sort_by`, `any`, `all`, and `int.times`. The number of block parameters must match the number supplied by the caller (`[1].each { \|a, b\| ... }` errors; **this is checked even for empty arrays**).
-- `each`, `map`, `group_by`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
+- `each`, `map`, `group_by`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `array.to_h()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
 - Assigning to an outer-scope name inside a block errors, consistent with variable immutability.
 - A `return` inside a block exits the block and becomes the return value of the **enclosing function**. Iteration in `each` / `map` / `reduce` / `times` / `find` / `filter` / `group_by` / `sort_by` / `any` / `all` stops there, so later items are not processed. This propagation applies only when returning from a block to an outer function. A `Return` within the function itself (the body or a block in that body) is consumed as that function’s result. A nested block’s `return` belongs to the innermost **function**.
 - There is no `for` statement. For bounded loops and iteration without reassignment, use `range(...)`, `n.times { ... }`, `each`, `each_with_index`, `map`, `map_with_index`, `reduce`, and `select`. `while` remains for special cases such as waiting on external side effects.
@@ -360,6 +361,14 @@ by_team["west"].map { |row| row.amount }   # Sales amounts in sold_at order
 ```
 
 ### Methods and Immutability
+
+Use `to_h()` to index query rows by a computed string. Values keep their original types, so `m.entries().to_h() == m` also works for Maps containing timestamps, document references, and bytes.
+
+```ruby
+rows = col("orders").get()
+by_path = rows.map { |row| [row["__name__"], row] }.to_h()
+by_path["orders/a"]
+```
 
 Object methods return a **modified copy**. The receiver is unchanged.
 
@@ -538,7 +547,7 @@ A Timestamp holds whole seconds. Firestore stores fractions of a second, for exa
 ## 10. CLI (`fl`)
 
 ```
-usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [budget options] [--check] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]
+usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emulator] [--auth-backend in-memory|emulator] [budget options] [--check] [--stats] [--quiet|-q] [--repl|-i] [--no-history] [--history-file <path>] [-e <script>]... [--] [<script-file> | -]
 ```
 
 - Builds with the `emulator` feature accept `--emulator-timeout-ms <ms>` (alias `--timeout-ms`) after `--auth-backend`, and their usage line shows it. Builds without the feature omit it from the usage line.
@@ -584,6 +593,7 @@ usage: fl [--backend in-memory|emulator] [--storage-backend auto|in-memory|emula
 - Firestore and Auth backends can be selected independently. If both use `emulator`, both emulators are connected to.
 - Backend configuration is validated before reading stdin or a file, so an invalid configuration will not leave the CLI waiting for stdin.
 - The result is printed as `=> <inspect representation>`.
+- `--stats` prints a single line to stderr after a script runs, including runs that fail and runs with `--quiet`. The line starts with `stats` followed by space-separated `key=value` counters from `Runtime::usage()`. These include `steps`, `loop_iterations`, `max_call_depth`, `max_eval_depth`, `query_results`, `max_query_results`, `max_value_depth`, and `elapsed_us` (microseconds in the runtime, including parsing). The CLI rejects this option with `--check` or the REPL. Errors before the runtime starts produce no statistics.
 - Errors print `error: <line>:<col>: <message>` to stderr and exit with status 1. Lex / parse errors use the offending token position. Runtime / backend / budget errors are positioned at the failing expression (for a budget limit detected between statements, the nearest enclosing expression; see §13); statement-level errors that are not attached to an expression (such as `cannot redefine builtin` or `reassignment is not allowed`) point at the start of that statement. When an error propagates out of one or more user function calls, each call adds an indented trace line `  in <fn> at <line>:<col>`, innermost first, whose position is the call expression. For example:
   ```
   $ fl -e 'fn f() { update("missing/x", {a: 1}) }
@@ -851,13 +861,26 @@ The hierarchical submodule structure `IO.File` is implemented through runtime mo
 
 | Function | Return value | Description |
 |------|--------|------|
-| `IO.File.read(path)` | Str or Bytes | Reads a local file. Returns UTF-8 `Str` if valid text, or `Bytes` if binary content. |
+| `IO.File.read(path, binary: false)` | Str or Bytes | Reads a local file. Returns UTF-8 `Str` if valid text, or `Bytes` if invalid UTF-8. With `binary: true`, always returns the original `Bytes`. |
 | `IO.File.write(path, content)` | Int | Writes `Str` or `Bytes` to a local file, overwriting existing files and automatically creating parent directories. Returns the number of bytes written. |
-| `File.read(path)` / `IO.read(path)` | Str or Bytes | Shorthand aliases for `IO.File.read(path)`. |
+| `File.read(path, binary: false)` / `IO.read(path, binary: false)` | Str or Bytes | Shorthand aliases for `IO.File.read` with the same optional argument. |
 | `File.write(path, content)` / `IO.write(path, content)` | Int | Shorthand aliases for `IO.File.write(path, content)`. |
+
+`binary` must be a Bool and is checked before reading the file. Omitting it or passing `false` keeps UTF-8 detection, including returning `Str` for empty files and valid UTF-8 containing NUL. Passing `true` preserves every byte for empty files, UTF-8 text, NUL-containing data, and invalid UTF-8 alike. All read forms accept the option positionally or by keyword, but not both, and reject unknown or repeated keywords, extra arguments, and blocks.
+
+```ruby
+Storage.upload("backups/report.txt", File.read("report.txt", binary: true))
+File.write("restored.txt", Storage.download("backups/report.txt"))
+
+IO.read("report.txt", binary: true)
+IO.File.read("report.txt", true)
+file_read("report.txt", binary: true)
+io_read("report.txt", true)
+```
 
 #### Security and Resource Limits
 - `RuntimeLimits.max_file_io_bytes` (default 10 MiB, CLI `--max-file-io-bytes`) bounds file reads and writes. Beyond it they fail with `file size limit exceeded (max N)`, which `rescue` cannot catch, before a large file is read into memory or anything is written.
+- `RuntimeLimits.max_bytes_size` also applies to `Bytes` returned by a read, including `binary: true`. Exceeding it reports `bytes size limit exceeded (max N)` and bypasses `rescue`.
 - `Services` provides `UnavailableIO` for sandboxed or embedded environments where local file access is forbidden. Invoking any file IO function returns `CapabilityError(ServiceId::IO)` before evaluating argument side effects.
 
 #### Atomic Writes and Special Files

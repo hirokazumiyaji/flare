@@ -111,6 +111,41 @@ fn fl_check_reports_the_same_positioned_errors_and_parser_limits_as_execution() 
 }
 
 #[test]
+fn fl_script_line_endings_terminate_comments_and_statements() {
+    for newline in ["\r", "\n", "\r\n"] {
+        let source = ["# note", "n = 8 # amount", "puts(n)", "n + 1"].join(newline);
+        let result = run_fl_with_piped_stdin(&["--storage-backend", "in-memory", "-"], &source);
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, b"8\n=> 9\n");
+        let checked = run_fl_with_piped_stdin(&["--check", "-"], &source);
+        assert!(checked.status.success(), "{checked:?}");
+        assert!(checked.stdout.is_empty());
+    }
+}
+
+#[test]
+fn fl_script_line_endings_preserve_strings_and_error_positions() {
+    let source = "puts(\"a\rb\r\nc\")\r# note\r\n1\n  @";
+    for args in [
+        &["--check", "-"][..],
+        &["--storage-backend", "in-memory", "-"],
+    ] {
+        let result = run_fl_with_piped_stdin(args, source);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).starts_with("error: 6:3:"),
+            "{result:?}"
+        );
+    }
+    let result = run_fl_with_piped_stdin(
+        &["--storage-backend", "in-memory", "-q", "-"],
+        "puts(\"a\rb\r\nc\")\r",
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"a\rb\r\nc\n");
+}
+
+#[test]
 fn fl_check_rejects_explicit_repl() {
     for option in ["--repl", "-i"] {
         let out = Command::new(FL_EXE)
@@ -2940,6 +2975,88 @@ fn fl_unlimited_and_max_steps_are_order_independent() {
         assert!(
             stderr.contains("step limit exceeded (max 1)"),
             "{order:?}: {stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn fl_stats_reports_runtime_counters_only_on_stderr() {
+    let script = r#"set("x/a", {n: 2})
+set("x/b", {n: 3})
+rows = col("x").get()
+puts(rows.map { |r| r.n }.join(","))
+rows.len()"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stats.fl");
+    std::fs::write(&path, script).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(FL_EXE)
+            .args(["--storage-backend", "in-memory", "--stats"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for result in [
+        run(&["-e", script]),
+        run(&[path.to_str().unwrap()]),
+        run_fl_with_piped_stdin(&["--storage-backend", "in-memory", "--stats", "-"], script),
+    ] {
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, b"2,3\n=> 2\n");
+        let stats = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(stats.lines().count(), 1);
+        assert!(stats.starts_with("stats "), "{stats}");
+        let counters: std::collections::BTreeMap<_, _> = stats
+            .split_whitespace()
+            .skip(1)
+            .map(|field| {
+                let (key, value) = field.split_once('=').unwrap();
+                (key, value.parse::<u64>().unwrap())
+            })
+            .collect();
+        assert_eq!(counters["query_results"], 2);
+        assert_eq!(counters["max_query_results"], 2);
+        assert_eq!(counters["loop_iterations"], 2);
+        for key in ["steps", "max_eval_depth", "max_value_depth"] {
+            assert!(counters[key] > 0, "{key} in {stats}");
+        }
+        assert!(counters.contains_key("max_call_depth"));
+        assert!(counters.contains_key("elapsed_us"));
+    }
+    let quiet = run(&["-q", "-e", script]);
+    assert!(quiet.status.success());
+    assert_eq!(quiet.stdout, b"2,3\n");
+    assert!(quiet.stderr.starts_with(b"stats "));
+}
+
+#[test]
+fn fl_stats_keeps_failures_and_rejects_modes_without_one_run() {
+    let result = Command::new(FL_EXE)
+        .args([
+            "--storage-backend",
+            "in-memory",
+            "--stats",
+            "--max-steps",
+            "1",
+            "-e",
+            "1; 2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let err = String::from_utf8(result.stderr).unwrap();
+    assert!(err.contains("stats steps=1 "), "{err}");
+    assert!(
+        err.contains("error: ") && err.contains("step limit exceeded"),
+        "{err}"
+    );
+    for flag in ["--repl", "--check"] {
+        let result = run_fl_with_piped_stdin(&["--stats", flag], "");
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("--stats cannot be combined"),
+            "{result:?}"
         );
     }
 }
