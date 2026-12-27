@@ -9,6 +9,10 @@ use flare::Value;
 
 #[allow(dead_code)]
 pub const PARITY_CASES: &[fn() -> (String, Value)] = &[
+    create_document,
+    create_conflicts_are_atomic,
+    update_after_delete,
+    create_reuses_replacement_validation,
     query_field_paths,
     where_compare,
     dotted_field_path_update,
@@ -276,4 +280,193 @@ get("{path}")"#
         ])
     };
     (script, expected)
+}
+
+fn create_document() -> (String, Value) {
+    let collection = test_collection("create_document");
+    let script = format!(
+        r#"result = create("{collection}/a", {{"a.b": increment(3), items: array_union([1, 1]), removed: array_remove([1]), nested: {{name: "Ada"}}, first: server_timestamp(), second: server_timestamp()}})
+first = get("{collection}/a")
+empty = Firestore.create(doc("{collection}/empty"), {{}})
+batch {{
+  delete("{collection}/empty")
+  create("{collection}/empty", {{}})
+  create("{collection}/b", {{profile: {{n: 1}}}})
+  update("{collection}/b", {{"profile.n": increment(2)}})
+}}
+transaction {{
+  delete("{collection}/a")
+  Firestore.create("{collection}/a", {{"a.b": increment(4)}})
+  set("{collection}/a", {{extra: true}}, merge: true)
+}}
+[result, empty, get("{collection}/empty"), get("{collection}/a"), get("{collection}/b"), first["a.b"], first.items, first.removed, first.nested.name, first.first == first.second]"#
+    );
+    (
+        script,
+        Value::from(vec![
+            Value::Nil,
+            Value::Nil,
+            map! {},
+            map! {"a.b" => Value::Int(4), "extra" => Value::Bool(true)},
+            map! {"profile" => map! {"n" => Value::Int(3)}},
+            Value::Int(3),
+            Value::from(vec![Value::Int(1)]),
+            Value::from(vec![]),
+            Value::from("Ada"),
+            Value::Bool(true),
+        ]),
+    )
+}
+
+fn create_conflicts_are_atomic() -> (String, Value) {
+    let collection = test_collection("create_conflicts");
+    let mut script = String::new();
+    let mut results = Vec::new();
+    let mut expected = Vec::new();
+    for (index, (block, setup, writes, original)) in [
+        ("", "set(TARGET, {})", "create(TARGET, {n: 2})", map! {}),
+        (
+            "batch",
+            "set(TARGET, {n: 0})",
+            "create(TARGET, {n: 2})",
+            map! {"n" => Value::Int(0)},
+        ),
+        (
+            "transaction",
+            "set(TARGET, {n: 0})",
+            "Firestore.create(doc(TARGET), {n: 2})",
+            map! {"n" => Value::Int(0)},
+        ),
+        (
+            "batch",
+            "",
+            "create(TARGET, {n: 1}); create(TARGET, {n: 2})",
+            Value::Nil,
+        ),
+        (
+            "transaction",
+            "",
+            "create(TARGET, {n: 1}); create(TARGET, {n: 2})",
+            Value::Nil,
+        ),
+        (
+            "batch",
+            "",
+            "set(TARGET, {n: 1}); create(TARGET, {n: 2})",
+            Value::Nil,
+        ),
+        (
+            "transaction",
+            "",
+            "set(TARGET, {n: 1}, merge: true); create(TARGET, {n: 2})",
+            Value::Nil,
+        ),
+        (
+            "batch",
+            "set(TARGET, {n: 0})",
+            "update(TARGET, {n: 1}); create(TARGET, {n: 2})",
+            map! {"n" => Value::Int(0)},
+        ),
+        (
+            "transaction",
+            "set(TARGET, {n: 0})",
+            "create(TARGET, {profile: {n: 1}}); update(TARGET, {\"profile.n\": 2})",
+            map! {"n" => Value::Int(0)},
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = format!("{collection}/target{index}");
+        let target = format!("\"{path}\"");
+        let setup = setup.replace("TARGET", &target);
+        let writes = writes.replace("TARGET", &target);
+        let body = if block.is_empty() {
+            writes
+        } else {
+            format!("{block} {{ set(\"{collection}/side{index}\", {{n: 1}}); {writes} }}")
+        };
+        script.push_str(&format!(
+            "{setup}\nr{index} = try {{ {body}; nil }} rescue |e| {{ e.message }}\n"
+        ));
+        results.push(format!(
+            "[r{index}, get({target}), get(\"{collection}/side{index}\")]"
+        ));
+        expected.push(Value::from(vec![
+            Value::from(format!("document already exists: {path}")),
+            original,
+            Value::Nil,
+        ]));
+    }
+    script.push_str(&format!("[{}]", results.join(",")));
+    (script, Value::from(expected))
+}
+
+fn update_after_delete() -> (String, Value) {
+    let collection = test_collection("update_after_delete");
+    let mut source = String::new();
+    for block in ["batch", "transaction"] {
+        let path = format!("{collection}/{block}");
+        source.push_str(&format!(
+            r#"set("{path}", {{n: 1}})
+error_{block} = try {{
+  {block} {{
+    delete("{path}")
+    update("{path}", {{n: 2}})
+  }}
+}} rescue |e| {{ e.message }}
+before_{block} = get("{path}").n
+{block} {{
+  delete("{path}")
+  create("{path}", {{n: 3}})
+  update("{path}", {{n: 4}})
+}}
+"#
+        ));
+    }
+    source.push_str(&format!(
+        r#"[error_batch, error_transaction, before_batch, before_transaction,
+get("{collection}/batch").n, get("{collection}/transaction").n]"#
+    ));
+    (
+        source,
+        Value::from(vec![
+            Value::from(format!("document not found: {collection}/batch")),
+            Value::from(format!("document not found: {collection}/transaction")),
+            Value::Int(1),
+            Value::Int(1),
+            Value::Int(4),
+            Value::Int(4),
+        ]),
+    )
+}
+
+fn create_reuses_replacement_validation() -> (String, Value) {
+    let collection = test_collection("create_validation");
+    let mut script = String::new();
+    let mut results = Vec::new();
+    let cases = [
+        ("\"bad\"", "{}"),
+        ("nil", "{}"),
+        ("doc(\"TARGET\")", "1"),
+        ("\"TARGET\"", "{nested: {n: increment(1)}}"),
+        ("\"TARGET\"", "{__reserved__: 1}"),
+        ("\"TARGET\"", "{n: fn() { 1 }}"),
+    ];
+    for (index, (target, data)) in cases.into_iter().enumerate() {
+        let path = format!("{collection}/invalid{index}");
+        let target = target.replace("TARGET", &path);
+        script.push_str(&format!(
+            "s{index} = try {{ set({target}, {data}) }} rescue |e| {{ e.message }}\nc{index} = try {{ Firestore.create({target}, {data}) }} rescue |e| {{ e.message }}\n"
+        ));
+        results.push(format!("[s{index} == c{index}, get(\"{path}\")]"));
+    }
+    script.push_str(&format!("[{}]", results.join(",")));
+    (
+        script,
+        Value::from(vec![
+            Value::from(vec![Value::Bool(true), Value::Nil]);
+            cases.len()
+        ]),
+    )
 }

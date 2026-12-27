@@ -23,7 +23,10 @@ pub struct WriteOp {
 #[derive(Debug, Clone)]
 pub(crate) enum Change {
     Delete,
-    Replace(WriteValues),
+    Replace {
+        values: WriteValues,
+        must_not_exist: bool,
+    },
     Merge {
         values: WriteValues,
         must_exist: bool,
@@ -50,11 +53,33 @@ pub(crate) enum Transform {
 impl WriteOp {
     /// Puts `data` in the place of the document. Its keys are names of fields.
     pub fn set(path: DocumentPath, data: BTreeMap<String, Value>) -> Result<Self, Box<dyn Error>> {
+        Self::replace(path, data, false)
+    }
+
+    pub fn create(
+        path: DocumentPath,
+        data: BTreeMap<String, Value>,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::replace(path, data, true)
+    }
+
+    fn replace(
+        path: DocumentPath,
+        data: BTreeMap<String, Value>,
+        must_not_exist: bool,
+    ) -> Result<Self, Box<dyn Error>> {
         let values = WriteValues::new(check_fields(data, UpdateFieldPath::from_name)?);
         if !values.deletes.is_empty() {
-            return Err("delete_field() cannot be used with set() without merge".into());
+            let operation = match must_not_exist {
+                true => "create()",
+                false => "set() without merge",
+            };
+            return Err(format!("delete_field() cannot be used with {operation}").into());
         }
-        let change = Change::Replace(values);
+        let change = Change::Replace {
+            values,
+            must_not_exist,
+        };
         Ok(Self { path, change })
     }
 
@@ -92,6 +117,14 @@ impl WriteOp {
         Self { path, change }
     }
 
+    pub(crate) fn required_existence(&self) -> Option<bool> {
+        match self.change {
+            Change::Replace { must_not_exist, .. } => must_not_exist.then_some(false),
+            Change::Merge { must_exist, .. } => must_exist.then_some(true),
+            Change::Delete => None,
+        }
+    }
+
     pub fn path(&self) -> &DocumentPath {
         &self.path
     }
@@ -100,7 +133,7 @@ impl WriteOp {
     /// document with what it carries.
     pub(crate) fn bytes(&self) -> usize {
         let path = self.path.len();
-        let (Change::Replace(values) | Change::Merge { values, .. }) = &self.change else {
+        let (Change::Replace { values, .. } | Change::Merge { values, .. }) = &self.change else {
             return record_bytes([path]);
         };
         let sentinel = value_bytes(&Value::Nil);
@@ -129,15 +162,17 @@ impl WriteOp {
         current: Option<&BTreeMap<String, Value>>,
         mut request_time: impl FnMut() -> Result<Timestamp, Box<dyn Error>>,
     ) -> Result<Option<BTreeMap<String, Value>>, Box<dyn Error>> {
+        match (self.required_existence(), current) {
+            (Some(false), Some(_)) => {
+                return Err(format!("document already exists: {}", self.path).into())
+            }
+            (Some(true), None) => return Err(format!("document not found: {}", self.path).into()),
+            _ => {}
+        }
         let (mut document, values) = match &self.change {
             Change::Delete => return Ok(None),
-            Change::Replace(values) => (BTreeMap::new(), values),
-            Change::Merge { values, must_exist } => match current {
-                None if *must_exist => {
-                    return Err(format!("document not found: {}", self.path).into())
-                }
-                current => (current.cloned().unwrap_or_default(), values),
-            },
+            Change::Replace { values, .. } => (BTreeMap::new(), values),
+            Change::Merge { values, .. } => (current.cloned().unwrap_or_default(), values),
         };
         for path in &values.deletes {
             path.write(&mut document, None)?;
