@@ -63,6 +63,7 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("last", CallContract::exact(0)),
     ("uniq", CallContract::exact(0)),
     ("flatten", CallContract::exact(0)),
+    ("compact", CallContract::exact(0)),
     ("contains", CallContract::exact(1)),
     ("include?", CallContract::exact(1)),
     ("slice", CallContract::exact(2)),

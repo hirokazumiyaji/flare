@@ -172,6 +172,16 @@ pub fn eval_method_call(
         Value::QueryRef(query) => {
             query::eval_query_method(rt, query.into_inner(), name, args).map(ExecFlow::Value)
         }
+        Value::Array(mut items) if name == "compact" => {
+            items.make_mut().retain(|item| !matches!(item, Value::Nil));
+            Ok(ExecFlow::Value(Value::Array(items)))
+        }
+        Value::Map(mut entries) if name == "compact" => {
+            entries
+                .make_mut()
+                .retain(|_, value| !matches!(value, Value::Nil));
+            Ok(ExecFlow::Value(Value::Map(entries)))
+        }
         Value::Array(items) => match block {
             Some(block) => array::eval_array_block_method(rt, &items, name, args, block),
             None => array::eval_array_method(rt, &items, name, args),

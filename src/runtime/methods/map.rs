@@ -14,6 +14,7 @@ pub const MAP_METHODS: &MethodTable = &[
     ("len", CallContract::exact(0)),
     ("empty?", CallContract::exact(0)),
     ("entries", CallContract::exact(0)),
+    ("compact", CallContract::exact(0)),
     ("has_key", CallContract::exact(1)),
     ("key?", CallContract::exact(1)),
     ("delete", CallContract::exact(1)),
