@@ -6,6 +6,28 @@ use flare::firestore::{Firestore, InMemoryFirestore, QueryCandidates, WriteOp};
 use flare::value::{QueryFilter, QueryOp, QueryRef, QuerySource, Value};
 
 fn main() {
+    for width in [8, 512, 6000] {
+        let path = "items/1".parse::<flare::DocumentPath>().unwrap();
+        let data = (0..width)
+            .map(|i| (format!("k{i}"), Value::Int(i)))
+            .collect();
+        let mut fs = InMemoryFirestore::default();
+        fs.apply(vec![WriteOp::set(path.clone(), data).unwrap()])
+            .unwrap();
+        let Some(Value::Map(fields)) = fs.get(&path).unwrap() else {
+            panic!("expected document");
+        };
+        assert_eq!(fields.len(), width as usize);
+        let started = Instant::now();
+        for _ in 0..10_000 {
+            black_box(fs.get(black_box(&path)).unwrap());
+        }
+        println!(
+            "fields={width} case=get ns/op={:.1}",
+            started.elapsed().as_nanos() as f64 / 10_000.0
+        );
+    }
+
     for (size, iterations) in [(1_000usize, 500u32), (10_000, 170), (100_000, 30)] {
         let mut fs = InMemoryFirestore::default();
         fs.apply(
