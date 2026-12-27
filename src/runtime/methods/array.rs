@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 
 use crate::ast::Block;
-use crate::domain::accounting::{TreeBudget, ValueCost};
+use crate::domain::accounting::{Measure, TreeBudget, ValueCost};
+use crate::error::check_limit;
 use crate::runtime::contract::CallContract;
 use crate::runtime::error::RuntimeError;
 use crate::runtime::evaluator::{Evaluator, ExecFlow};
@@ -40,6 +41,7 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("each_slice", CallContract::exact(1).with_block(1, 1)),
     ("map", CallContract::exact(0).with_block(1, 1)),
     ("filter_map", CallContract::exact(0).with_block(1, 1)),
+    ("flat_map", CallContract::exact(0).with_block(1, 1)),
     ("group_by", CallContract::exact(0).with_block(1, 1)),
     ("filter", CallContract::exact(0).with_block(1, 1)),
     ("select", CallContract::exact(0).with_block(1, 1)),
@@ -155,6 +157,28 @@ fn eval_array_sum(
     Ok(ExecFlow::Value(Value::Int(total)))
 }
 
+fn append_flattened(
+    out: &mut Vec<Value>,
+    budget: &mut TreeBudget,
+    value: Value,
+    max_depth: Option<usize>,
+) -> Result<(), Box<dyn Error>> {
+    let measure = Measure::of(&value);
+    if let Value::Array(items) = value {
+        // The nested array's root is replaced by the result's already charged root.
+        budget.charge(ValueCost {
+            nodes: measure.cost.nodes - 1,
+            ..measure.cost
+        })?;
+        out.extend(items.iter().cloned());
+    } else {
+        check_limit("value nesting", measure.depth + 1, max_depth)?;
+        budget.charge(measure.cost)?;
+        out.push(value);
+    }
+    Ok(())
+}
+
 /// The methods that call a block for the items.
 pub fn eval_array_block_method(
     rt: &mut Evaluator<'_>,
@@ -188,13 +212,16 @@ pub fn eval_array_block_method(
             }
             Ok(ExecFlow::Value(Value::Nil))
         }
-        "map" | "map_with_index" | "filter_map" => {
+        "map" | "map_with_index" | "filter_map" | "flat_map" => {
             let mut out = vec![];
             let mut budget = TreeBudget::container(rt.limits.value_cost());
             for (item, index) in items.iter().zip(0..) {
                 rt.consume_loop_iteration()?;
                 match rt.call_block(block, [item.clone(), Value::Int(index)])? {
                     ExecFlow::Value(v) if name == "filter_map" && !v.truthy() => continue,
+                    ExecFlow::Value(v) if name == "flat_map" => {
+                        append_flattened(&mut out, &mut budget, v, rt.limits.max_value_depth)?;
+                    }
                     ExecFlow::Value(v) => {
                         budget.charge_value(&v)?;
                         out.push(v);
