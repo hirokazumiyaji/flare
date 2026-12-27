@@ -54,7 +54,7 @@ puts "found #{rows}"
   ]
   ```
   In contrast, newlines remain statement separators inside `{ ... }` statement blocks for `fn`, `if`, `while`, and methods with blocks. Newlines outside delimiters also separate statements. Inside delimiters, `;` is not equivalent to a newline; elements are separated only by commas, so forms such as `[;1]` are errors.
-- Outside every delimiter, a newline also continues the expression when (a) the line ends with a binary operator (`+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`), (b) the line ends with `.`, or (c) the next line starts with `.`. Newlines before and after the keywords `else` and `rescue` are ignored too, so such a clause may start on the line after the preceding block. Method-chain and arithmetic continuations can therefore be written without wrapping parentheses:
+- Outside every delimiter, a newline also continues the expression when (a) the line ends with a binary operator (`+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`), (b) the line ends with `.` or `&.`, or (c) the next line starts with `.` or `&.`. Newlines before and after the keywords `else` and `rescue` are ignored too, so such a clause may start on the line after the preceding block. Method-chain and arithmetic continuations can therefore be written without wrapping parentheses:
   ```ruby
   col("users")
     .where("age", ">=", 20)
@@ -199,6 +199,20 @@ bytes([1, 2]).len          # => 2
 
 `"hi".split` fails at the receiver's position with `string method split is missing positional arguments: expected 1, got 0`; `[1].map` requires a block. With `max_call_depth: 0`, `[1].len` fails with a positioned call-depth budget error while `{len: 1}.len` still returns `1`. Inside a user function, the implicit dispatch consumes another call-depth slot. Query methods such as `col("users").get` also retain service availability, staging, and query-result budget checks.
 
+### Safe navigation
+
+`&.` evaluates the receiver once. If it is `nil`, the result of that step is `nil`. Arguments, the block and the method body do not run. Any other receiver, including `false`, follows the rules for `.`. A bare Map field still reads a key. Only the step written with `&.` is guarded.
+
+```ruby
+user = get("users/guest")
+user&.profile&.name&.trim    # nil if the document, profile or name is missing
+user&.tags&.map { |s| s.upcase }
+nil&.unknown(raise("unused"))  # => nil
+false&.nil?                    # => false
+```
+
+Each step uses the same parser and evaluation depth limits as its `.` counterpart. An explicit call still enters the call-depth guard and checks duplicate keyword names before evaluating the receiver. A line ending in `&.` continues at the REPL.
+
 ### Operators and Precedence (Low to High)
 
 | Precedence | Operator | Supported types |
@@ -210,7 +224,7 @@ bytes([1, 2]).len          # => 2
 | 4 | `+` `-` | `+`: Int pairs / Str pairs (concatenation) / Array pairs (concatenation). `-`: Int pairs / Timestamp − Timestamp → Int (difference in seconds). Other types are errors |
 | 5 | `*` `/` `%` | Int only. `/` and `%` **truncate toward zero**: `-7 / 2 == -3`, `-7 % 2 == -1` (Ruby and mruby return `-4` / `1`); this matters for shard arithmetic such as `hash % n` when `hash` can be negative. `/ 0` and `% 0` report `division by zero`. |
 | 6 | `!` `-` (unary) | `!v` accepts any value and returns `Bool(!truthy(v))`. `-v` accepts Int only (`integer overflow` on overflow). |
-| 7 (highest) | `.method(...)` / `expr[expr]` | Method calls and indexing (see §4, Indexing) |
+| 7 (highest) | `.method(...)` / `&.method(...)` / `expr[expr]` | Method calls and indexing (see §4, Indexing) |
 
 - `&&` returns its left operand if false (`false` / `nil`) without evaluating the right operand; otherwise it evaluates and returns the right operand.
 - `||` returns its left operand if truthy without evaluating the right operand; otherwise it evaluates and returns the right operand.
@@ -349,8 +363,11 @@ total = len(rows)                                            # Number of items
 | `array.slice(start, len)` | Returns a subarray of up to `len` elements starting at index `start`; truncated to the available range when `start` or `start + len` is past the end. Neither may be negative |
 | `array.uniq()` | Returns a new Array with duplicate elements removed, preserving first-seen order |
 | `array.flatten()` | Returns a new Array with one level of nested arrays flattened |
-| `array.any { \|item\| expr }` | Returns Bool indicating whether the block evaluates to truthy for any item |
-| `array.all { \|item\| expr }` | Returns Bool indicating whether the block evaluates to truthy for all items |
+| `array.any { \|item\| expr }` | Requires a one-parameter block. Returns Bool indicating whether any result is truthy; false for an empty Array |
+| `array.all { \|item\| expr }` | Requires a one-parameter block. Returns Bool indicating whether all results are truthy; true for an empty Array |
+| `array.any?` / `array.any? { \|item\| expr }` | Returns Bool indicating whether any element (or result of an optional one-parameter block) is truthy; false for an empty Array. For example, `rows.any? { \|row\| row.paid }` |
+| `array.all?` / `array.all? { \|item\| expr }` | Returns Bool indicating whether all elements (or results of an optional one-parameter block) are truthy; true for an empty Array |
+| `array.none?` / `array.none? { \|item\| expr }` | Returns Bool indicating whether no element (or result of an optional one-parameter block) is truthy; true for an empty Array. For example, `[false, nil].none?` returns true |
 | `map.keys()` | Returns an Array of all keys in the Map |
 | `map.values()` | Returns an Array of all values in the Map |
 | `map.has_key(key)` | Returns Bool indicating whether the Map contains the string key |
@@ -389,10 +406,11 @@ total = len(rows)                                            # Number of items
 - `dig` accepts one or more positional keys. Each Map needs a Str key and each Array needs an Int index. `"a.b"` names a single key. Traversing a scalar raises an error. All arguments are evaluated before traversal, even if a key is missing. Like indexing, `dig` uses no loop iterations.
 - A block is required for `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `reduce`, `inject`, `sort_by`, `any`, `all`, and `int.times`. The number of block parameters must match the number supplied by the caller (`[1].each { \|a, b\| ... }` errors; **this is checked even for empty arrays**).
 - `map.fetch` takes 1 or 2 positional arguments, no keywords, and an optional block with zero or one parameter. Call shape and block arity are checked before arguments run, even on a hit. Receiver, key, and default expressions use normal evaluation order; the default expression runs even on a hit or when a block is supplied. `return` from an argument or the fallback block propagates normally. Bare `m.fetch` reads a Map field, as with other Map field names; use parentheses to call the method.
-- `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `array.to_h()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
+- `each`, `map`, `group_by`, `filter_map`, `filter`, `select`, `reject`, `find`, `each_with_index`, `map_with_index`, `int.times`, `sort_by`, `any`, `all`, `any?`, `all?`, `none?`, `array.len()`, `array.sort()`, `array.reverse()`, `array.first()`, `array.last()`, `array.uniq()`, `array.flatten()`, `array.to_h()`, `map.keys()`, `map.values()`, `map.len()`, `map.entries()`, `str.trim()`, `str.len()`, `str.upcase()`, `str.downcase()`, `val.to_s()`, `val.inspect()`, `val.type_of()`, `str.to_i()`, `bytes.len()`, `bytes.to_str()`, `bytes.to_array()` take no positional arguments.
+- Array `any`, `all`, `any?`, `all?`, and `none?` visit items in source order and stop as soon as the answer is determined. Only `false` and `nil` are falsey. Each visited item consumes one loop iteration. A block error or `return` propagates immediately. The optional blocks of `any?`, `all?`, and `none?` must have exactly one parameter, checked even for empty Arrays.
 - `array.sum` accepts an optional block with exactly one parameter, checked even for empty arrays. It evaluates the initial argument before the block and visits items once in source order without an intermediate Array. A block `return` exits the enclosing function and stops summation.
 - Assigning to an outer-scope name inside a block errors, consistent with variable immutability.
-- A `return` inside a block exits the block and becomes the return value of the **enclosing function**. Iteration in `each` / `map` / `reduce` / `times` / `find` / `filter` / `filter_map` / `group_by` / `sort_by` / `any` / `all` stops there, so later items are not processed. This propagation applies only when returning from a block to an outer function. A `Return` within the function itself (the body or a block in that body) is consumed as that function’s result. A nested block’s `return` belongs to the innermost **function**.
+- A `return` inside a block exits the block and becomes the return value of the **enclosing function**. Iteration in `each` / `map` / `reduce` / `times` / `find` / `filter` / `filter_map` / `group_by` / `sort_by` / `any` / `all` / `any?` / `all?` / `none?` stops there, so later items are not processed. This propagation applies only when returning from a block to an outer function. A `Return` within the function itself (the body or a block in that body) is consumed as that function’s result. A nested block’s `return` belongs to the innermost **function**.
 - There is no `for` statement. For bounded loops and iteration without reassignment, use `range(...)`, `n.times { ... }`, `each`, `each_with_index`, `map`, `map_with_index`, `reduce`, and `select`. `while` remains for special cases such as waiting on external side effects.
 
 ```ruby

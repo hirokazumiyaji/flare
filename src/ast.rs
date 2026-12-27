@@ -44,6 +44,16 @@ pub enum ExprKind {
         receiver: Box<Expr>,
         name: String,
     },
+    SafeFieldAccess {
+        receiver: Box<Expr>,
+        name: String,
+    },
+    SafeCall {
+        receiver: Box<Expr>,
+        name: String,
+        args: Vec<CallArg>,
+        block: Option<Block>,
+    },
     Map(Vec<(String, Expr)>),
     Array(Vec<Expr>),
     Index {

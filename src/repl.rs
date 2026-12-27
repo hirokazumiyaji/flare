@@ -218,6 +218,7 @@ pub fn is_complete_input_with_limits(source: &str, limits: ParserLimits) -> bool
         last_meaningful,
         Some(
             Token::Dot
+                | Token::SafeDot
                 | Token::Plus
                 | Token::Minus
                 | Token::Star

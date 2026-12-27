@@ -158,11 +158,20 @@ fn check_length(field: &str, bytes: usize) -> Result<(), Box<dyn Error>> {
 impl QueryRef {
     /// Whether a document with this path is in the collection, or in one of
     /// the collection group.
+    #[inline]
     pub(crate) fn covers(&self, path: &DocumentPath) -> bool {
-        let (collection, _) = path.rsplit_once('/').expect("a document has a collection");
         match &self.source {
-            QuerySource::Collection(source) => collection == source.as_str(),
-            QuerySource::CollectionGroup(id) => collection.rsplit('/').next() == Some(id),
+            QuerySource::Collection(source) => path
+                .strip_prefix(source.as_str())
+                .and_then(|suffix| suffix.strip_prefix('/'))
+                .is_some_and(|name| !name.contains('/')),
+            QuerySource::CollectionGroup(id) => {
+                let (collection, _) = path.rsplit_once('/').expect("a document has a collection");
+                collection
+                    .rsplit_once('/')
+                    .map_or(collection, |(_, name)| name)
+                    == id.as_str()
+            }
         }
     }
 

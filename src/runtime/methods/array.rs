@@ -49,6 +49,9 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("sort_by", CallContract::exact(0).with_block(1, 1)),
     ("any", CallContract::exact(0).with_block(1, 1)),
     ("all", CallContract::exact(0).with_block(1, 1)),
+    ("any?", CallContract::exact(0).with_optional_block(1, 1)),
+    ("all?", CallContract::exact(0).with_optional_block(1, 1)),
+    ("none?", CallContract::exact(0).with_optional_block(1, 1)),
     ("sum", CallContract::range(0, 1).with_optional_block(1, 1)),
     ("reduce", CallContract::range(0, 1).with_block(2, 2)),
     ("inject", CallContract::range(0, 1).with_block(2, 2)),
@@ -66,6 +69,30 @@ pub const ARRAY_METHODS: &MethodTable = &[
     ("join", CallContract::range(0, 1)),
     ("to_h", CallContract::exact(0)),
 ];
+
+fn eval_array_quantifier(
+    rt: &mut Evaluator<'_>,
+    items: &[Value],
+    name: &str,
+    block: Option<&Block>,
+) -> Result<ExecFlow, Box<dyn Error>> {
+    let decisive = !matches!(name, "all" | "all?");
+    let result = matches!(name, "any" | "any?");
+    for item in items {
+        rt.consume_loop_iteration()?;
+        let truthy = match block {
+            Some(block) => match rt.call_block(block, [item.clone()])? {
+                ExecFlow::Value(value) => value.truthy(),
+                flow @ ExecFlow::Return(_) => return Ok(flow),
+            },
+            None => item.truthy(),
+        };
+        if truthy == decisive {
+            return Ok(ExecFlow::Value(Value::Bool(result)));
+        }
+    }
+    Ok(ExecFlow::Value(Value::Bool(!result)))
+}
 
 fn eval_array_sum(
     rt: &mut Evaluator<'_>,
@@ -181,20 +208,8 @@ pub fn eval_array_block_method(
             }
             Ok(ExecFlow::Value(Value::Nil))
         }
-        "any" | "all" => {
-            // The first item with this answer decides.
-            let decisive = name == "any";
-            for item in items {
-                rt.consume_loop_iteration()?;
-                match rt.call_block(block, [item.clone()])? {
-                    ExecFlow::Value(v) if v.truthy() == decisive => {
-                        return Ok(ExecFlow::Value(Value::Bool(decisive)))
-                    }
-                    ExecFlow::Value(_) => {}
-                    flow @ ExecFlow::Return(_) => return Ok(flow),
-                }
-            }
-            Ok(ExecFlow::Value(Value::Bool(!decisive)))
+        "any" | "all" | "any?" | "all?" | "none?" => {
+            eval_array_quantifier(rt, items, name, Some(block))
         }
         "sum" => eval_array_sum(rt, items, args, Some(block)),
         "reduce" | "inject" => {
@@ -242,6 +257,7 @@ pub fn eval_array_method(
     args: Vec<Value>,
 ) -> Result<ExecFlow, Box<dyn Error>> {
     match name {
+        "any?" | "all?" | "none?" => eval_array_quantifier(rt, items, name, None),
         "sum" => eval_array_sum(rt, items, args, None),
         "contains" | "include?" => {
             let found = items.contains(&args[0]);

@@ -506,8 +506,10 @@ impl Evaluator<'_> {
             ExprKind::Map(_) => self.eval_map_expr(expr),
             ExprKind::Array(_) => self.eval_array_expr(expr),
             ExprKind::Index { .. } => self.eval_index_expr(expr),
-            ExprKind::FieldAccess { .. } => self.eval_field_access_expr(expr),
-            ExprKind::Call { .. } => self.eval_call_expr(expr),
+            ExprKind::FieldAccess { .. } | ExprKind::SafeFieldAccess { .. } => {
+                self.eval_field_access_expr(expr)
+            }
+            ExprKind::Call { .. } | ExprKind::SafeCall { .. } => self.eval_call_expr(expr),
             ExprKind::If { .. } => self.eval_if_expr(expr),
             ExprKind::While { .. } => self.eval_while_expr(expr),
             ExprKind::TryRescue { .. } => self.eval_try_rescue_expr(expr),
@@ -672,8 +674,10 @@ impl Evaluator<'_> {
     }
 
     fn eval_field_access_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
-        let ExprKind::FieldAccess { receiver, name } = &expr.kind else {
-            unreachable!()
+        let (receiver, name, safe) = match &expr.kind {
+            ExprKind::FieldAccess { receiver, name } => (receiver, name, false),
+            ExprKind::SafeFieldAccess { receiver, name } => (receiver, name, true),
+            _ => unreachable!(),
         };
         // Most fields are those of a variable, which need not be copied for it.
         if let ExprKind::Var(variable) = &receiver.kind {
@@ -682,6 +686,7 @@ impl Evaluator<'_> {
             }
         }
         let receiver = match self.eval_expr(receiver)? {
+            ExecFlow::Value(Value::Nil) if safe => return Ok(ExecFlow::Value(Value::Nil)),
             ExecFlow::Value(value) => value,
             flow @ ExecFlow::Return(_) => return Ok(flow),
         };
@@ -697,21 +702,11 @@ impl Evaluator<'_> {
     }
 
     fn eval_call_expr(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
-        let ExprKind::Call {
-            receiver,
-            name,
-            args,
-            block,
-        } = &expr.kind
-        else {
-            unreachable!()
-        };
         // Count the call before evaluating its arguments. A deeply nested
         // call expression must consume depth as well, so the guard is
         // entered before the receiver runs.
         self.enter_call()?;
-        let outcome =
-            self.eval_call_body(receiver.as_deref(), name, args, block.as_ref(), expr.span);
+        let outcome = self.eval_call_body(expr);
         self.leave_call();
         outcome
     }
@@ -816,14 +811,22 @@ impl Evaluator<'_> {
 
     /// Evaluate one call expression. Separated from the `match` arm so the
     /// depth guard can pair `enter_call` with `leave_call` on every exit path.
-    pub(super) fn eval_call_body(
-        &mut self,
-        receiver: Option<&Expr>,
-        name: &str,
-        args: &[CallArg],
-        block: Option<&Block>,
-        call_span: Span,
-    ) -> Result<ExecFlow, Box<dyn Error>> {
+    fn eval_call_body(&mut self, expr: &Expr) -> Result<ExecFlow, Box<dyn Error>> {
+        let (receiver, name, args, block, safe) = match &expr.kind {
+            ExprKind::Call {
+                receiver,
+                name,
+                args,
+                block,
+            } => (receiver.as_deref(), name, args, block, false),
+            ExprKind::SafeCall {
+                receiver,
+                name,
+                args,
+                block,
+            } => (Some(receiver.as_ref()), name, args, block, true),
+            _ => unreachable!(),
+        };
         // Before anything can fail: the REPL must not keep a line with a password.
         self.sensitive_auth_called |= mentions_sign_in(name);
 
@@ -833,12 +836,13 @@ impl Evaluator<'_> {
         validate_unique_keywords(args)?;
         let receiver = match receiver {
             Some(expr) => match self.eval_expr(expr)? {
+                ExecFlow::Value(Value::Nil) if safe => return Ok(ExecFlow::Value(Value::Nil)),
                 ExecFlow::Value(value) => Some(value),
                 flow @ ExecFlow::Return(_) => return Ok(flow),
             },
             None => None,
         };
-        self.eval_call(receiver, name, args, block, call_span)
+        self.eval_call(receiver, name, args, block.as_ref(), expr.span)
     }
 
     fn eval_call(

@@ -162,6 +162,75 @@ set("a/3", {n: 3})"#;
 }
 
 #[test]
+fn collection_membership_requires_complete_path_components() {
+    let result = run_script(
+        r#"set("users/a", {n: 1})
+set("users2/b", {n: 2})
+set("users/a/posts/c", {n: 3})
+set("teams/a/endusers/d", {n: 4})
+set("teams/a/users/e", {n: 5})
+[col("users").count(), col_group("users").count(),
+ col("users").where("__name__", "==", "users2/b").count(),
+ col("users").where("__name__", "==", "users/a/posts/c").count(),
+ col_group("users").where("__name__", "==", "teams/a/endusers/d").count()]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Value::from(vec![
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+        ])
+    );
+}
+
+#[test]
+fn named_equality_preserves_get_first_count_and_page_results() {
+    let actual = run_script(
+        r#"
+set("users/a", {n: 1})
+set("users/b", {n: 2})
+set("teams/t/users/a", {n: 3})
+q = col("users").where("__name__", "==", doc("users/a"))
+missing = col("users").where("__name__", "==", "users/missing")
+[
+  q.get()[0]["n"], q.first()["n"], q.count(),
+  q.limit(0).get().len(), q.limit(0).first(), q.limit(0).count(),
+  q.offset(1).get().len(), q.offset(1).first(), q.offset(1).count(),
+  q.order_by("missing").get().len(), q.order_by("missing").first(), q.order_by("missing").count(),
+  missing.get().len(), missing.first(), missing.count(),
+  col_group("users").where("__name__", "==", "teams/t/users/a").first()["n"]
+]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        actual,
+        Value::from(vec![
+            Value::Int(1),
+            Value::Int(1),
+            Value::Int(1),
+            Value::Int(0),
+            Value::Nil,
+            Value::Int(1),
+            Value::Int(0),
+            Value::Nil,
+            Value::Int(1),
+            Value::Int(0),
+            Value::Nil,
+            Value::Int(0),
+            Value::Int(0),
+            Value::Nil,
+            Value::Int(0),
+            Value::Int(3),
+        ])
+    );
+}
+
+#[test]
 fn document_name_array_contains_filters_are_rejected() {
     // `__name__` holds a reference, not an array; Firestore rejects
     // `array_contains*` on it, so flare rejects it at query construction
@@ -1292,6 +1361,7 @@ fn a_block_refuses_every_storage_call_and_query() {
             "col_group(\"c\")",
             "Firestore.col(\"c\")",
             "col(\"c\").where(\"n\", \"==\", 1)",
+            "col(\"c\").where(\"__name__\", \"==\", \"c/d\")",
         ] {
             for run in ["get", "count", "first"] {
                 let err = run_script(&format!("{block} {{ {query}.{run}() }}")).unwrap_err();
@@ -1456,6 +1526,132 @@ fn predicates_check_call_shape_before_evaluating_arguments() {
     for source in ["?", "a??", "nil.?", "true ? 1"] {
         assert!(flare::lexer::lex(source).is_err(), "{source}");
     }
+}
+
+#[test]
+fn safe_navigation_chains_document_fields_and_methods() {
+    let out = run_script(
+        r##"
+set("users/a", {profile: {name: " Alice "}, keys: "field"})
+a = get("users/a")
+missing = get("users/missing")
+names = [a, missing].map { |user|
+  user
+    &.profile&.
+      name&.trim&.upcase()
+}
+[names, missing&.keys, a&.keys, a&.keys().len, a&.other&.name,
+ false&.nil?, nil&.nil?, false&.to_s(), "#{a&.profile&.name}",
+ [1, 2]&.map { |i| i * 2 }, true && a&.profile&.key?("name")]
+"##,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::from(vec![Value::from("ALICE"), Value::Nil]),
+            Value::Nil,
+            Value::from("field"),
+            Value::Int(2),
+            Value::Nil,
+            Value::Bool(false),
+            Value::Nil,
+            Value::from("false"),
+            Value::from(" Alice "),
+            Value::from(vec![Value::Int(2), Value::Int(4)]),
+            Value::Bool(true),
+        ])
+    );
+}
+
+#[test]
+fn safe_navigation_evaluates_the_receiver_once_and_skips_arguments_and_blocks_on_nil() {
+    let out = run_script(
+        r#"set("effects/one", {calls: 0})
+fn receiver(value) {
+  update("effects/one", {calls: increment(1)})
+  value
+}
+fn early() { (if true { return 7 })&.unknown(raise("argument")) }
+fn stop() { [1]&.map { |n| return n }; 0 }
+[receiver(nil)&.unknown(receiver(2), key: raise("keyword")),
+ receiver(nil)&.each { |x| raise("block") },
+ receiver("ok")&.upcase, receiver("abc")&.include?("b"),
+ early(), stop(), get("effects/one").calls]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        Value::from(vec![
+            Value::Nil,
+            Value::Nil,
+            Value::from("OK"),
+            Value::Bool(true),
+            Value::Int(7),
+            Value::Int(1),
+            Value::Int(4),
+        ])
+    );
+    assert_eq!(
+        flare::run_script_with_services(
+            "nil&.get(Firestore.get('things/a'))",
+            flare::Services::empty(flare::ProjectConfig::default()),
+        )
+        .unwrap(),
+        Value::Nil
+    );
+}
+
+#[test]
+fn safe_navigation_protects_only_the_nil_receiver_at_that_step() {
+    for (source, plain) in [
+        ("nil&.a.b", "nil.b"),
+        ("false&.missing", "false.missing"),
+        ("[1]&.map()", "[1].map()"),
+        (
+            "1&.missing(raise('skipped'))",
+            "1.missing(raise('skipped'))",
+        ),
+        ("{}.missing&.a.b()", "nil.b()"),
+    ] {
+        let safe = run_script(source).unwrap_err().to_string();
+        assert_eq!(safe, run_script(plain).unwrap_err().to_string(), "{source}");
+    }
+    for invalid in ["nil & .x", "nil&x", "nil&.", "nil&.[0]", "nil&.1"] {
+        assert!(run_script(invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(
+        run_script("1 == 1 && nil&.name == nil").unwrap(),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn safe_navigation_respects_expression_call_and_token_budgets() {
+    let limits = RuntimeLimits::default();
+    for (source, budget) in [
+        ("nil&.f()", limits.with_max_call_depth(0)),
+        ("'x'&.upcase", limits.with_max_call_depth(0)),
+        ("nil&.a&.b", limits.with_max_parser_depth(1)),
+        ("nil&.a&.b", limits.with_max_eval_depth(1)),
+        ("nil&.a", limits.with_max_tokens(2)),
+    ] {
+        let err = run_script_with_limits(source, budget).unwrap_err();
+        let plain = run_script_with_limits(&source.replace("&.", "."), budget).unwrap_err();
+        let actual = err.downcast_ref::<flare::FlareError>().unwrap();
+        let expected = plain.downcast_ref::<flare::FlareError>().unwrap();
+        assert!(actual.message.contains("limit exceeded"), "{err}");
+        assert_eq!(actual.kind, expected.kind);
+        assert_eq!(actual.message, expected.message);
+    }
+    assert_eq!(
+        run_script_with_limits("nil&.a", limits.with_max_tokens(3)).unwrap(),
+        Value::Nil
+    );
+    assert_eq!(
+        run_script_with_limits("nil&.f()\n[4].first()", limits.with_max_call_depth(1)).unwrap(),
+        Value::Int(4)
+    );
 }
 
 #[test]
@@ -7400,6 +7596,162 @@ test_sort_by_return()
         format!("{err}").contains("too many positional arguments"),
         "{err}"
     );
+}
+
+#[test]
+fn array_quantifiers_use_element_or_block_truthiness() {
+    for (items, any, all, none) in [
+        ("[]", false, true, true),
+        ("[false, nil]", false, false, true),
+        ("[nil, 0, false]", true, false, false),
+        (r#"[0, "", [], {}]"#, true, true, false),
+    ] {
+        for (name, expected) in [("any?", any), ("all?", all), ("none?", none)] {
+            for suffix in ["", "()", " { |x| x }"] {
+                let source = format!("{items}.{name}{suffix}");
+                assert_eq!(
+                    run_script(&source).unwrap(),
+                    Value::Bool(expected),
+                    "{source}"
+                );
+            }
+        }
+        for (name, expected) in [("any", any), ("all", all)] {
+            let source = format!("{items}.{name} {{ |x| x }}");
+            assert_eq!(
+                run_script(&source).unwrap(),
+                Value::Bool(expected),
+                "{source}"
+            );
+        }
+    }
+    for source in [
+        "[{paid: false}, {paid: true}].any? { |row| row.paid }",
+        "[1, 2, 3].all? { |x| x > 0 }",
+        "[1, 2, 3].none? { |x| x > 3 }",
+        "if [nil].none? { true } else { false }",
+    ] {
+        assert_eq!(run_script(source).unwrap(), Value::Bool(true), "{source}");
+    }
+}
+
+#[test]
+fn array_quantifiers_validate_contracts_before_arguments_and_blocks() {
+    for name in ["any?", "all?", "none?", "any", "all"] {
+        for (suffix, expected) in [
+            (r#"(raise("evaluated")) { |x| x }"#, "too many positional"),
+            (r#"(key: raise("evaluated")) { |x| x }"#, "unknown keyword"),
+            (
+                r#" { || raise("evaluated") }"#,
+                "block expects 0 argument(s), got 1",
+            ),
+            (" { |x, y| x }", "block expects 2 argument(s), got 1"),
+        ] {
+            let source = format!("[].{name}{suffix}");
+            let error = run_script(&source).unwrap_err();
+            assert!(error.to_string().contains(expected), "{source}: {error}");
+        }
+    }
+    for name in ["any", "all"] {
+        for suffix in ["", "()"] {
+            let error = run_script(&format!("[].{name}{suffix}")).unwrap_err();
+            assert!(
+                error.to_string().contains("requires { ... } block"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn array_quantifiers_short_circuit_and_propagate_return_and_errors() {
+    for (name, first, expected) in [
+        ("any?", "true", true),
+        ("all?", "false", false),
+        ("none?", "true", false),
+        ("any", "true", true),
+        ("all", "false", false),
+    ] {
+        let source = format!(
+            r#"[{first}, nil].{name} {{ |x| if x == nil {{ raise("late") }}
+x }}"#
+        );
+        assert_eq!(
+            run_script(&source).unwrap(),
+            Value::Bool(expected),
+            "{source}"
+        );
+        let source = format!("fn check() {{ [1, 2].{name} {{ |x| return x + 9 }}\n0 }}\ncheck()");
+        assert_eq!(run_script(&source).unwrap(), Value::Int(10), "{source}");
+        let error = run_script(&format!(r#"[1].{name} {{ |x| raise("visited") }}"#)).unwrap_err();
+        assert!(error.to_string().contains("visited"), "{name}: {error}");
+    }
+    for name in ["any?", "all?", "none?"] {
+        let source = format!(r#"[true, raise("receiver evaluated")].{name}"#);
+        let error = run_script(&source).unwrap_err();
+        assert!(error.to_string().contains("receiver evaluated"), "{error}");
+    }
+    let source = r#"set("calls/quantifier", {count: 0})
+fn rows() {
+    set("calls/quantifier", {count: get("calls/quantifier").count + 1})
+    [{paid: true}, {paid: false}]
+}
+answer = rows().any? { |row| row.paid }
+[answer, get("calls/quantifier").count]"#;
+    assert_eq!(
+        run_script(source).unwrap(),
+        Value::from(vec![Value::Bool(true), Value::Int(1)])
+    );
+}
+
+#[test]
+fn array_quantifiers_charge_only_visited_elements() {
+    for (name, decisive, exhausted) in [
+        ("any?", "true", "false"),
+        ("all?", "false", "true"),
+        ("none?", "true", "false"),
+        ("any", "true", "false"),
+        ("all", "false", "true"),
+    ] {
+        let suffixes: &[&str] = if name.ends_with('?') {
+            &["", " { |x| x }"]
+        } else {
+            &[" { |x| x }"]
+        };
+        for suffix in suffixes {
+            let limits = || RuntimeLimits::default().with_max_loop_iterations(1);
+            let source = format!("[{decisive}, {exhausted}].{name}{suffix}");
+            assert!(
+                run_script_with_limits(&source, limits()).is_ok(),
+                "{source}"
+            );
+            let source = format!("[{exhausted}, {decisive}].{name}{suffix}");
+            let error = run_script_with_limits(&source, limits()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("loop iteration limit exceeded (max 1)"),
+                "{source}: {error}"
+            );
+            assert!(
+                run_script_with_limits(
+                    &source,
+                    RuntimeLimits::default().with_max_loop_iterations(2)
+                )
+                .is_ok(),
+                "{source}"
+            );
+            let source = format!("[].{name}{suffix}");
+            assert!(
+                run_script_with_limits(
+                    &source,
+                    RuntimeLimits::default().with_max_loop_iterations(0)
+                )
+                .is_ok(),
+                "{source}"
+            );
+        }
+    }
 }
 
 #[test]

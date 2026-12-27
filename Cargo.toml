@@ -79,6 +79,10 @@ name = "memory_apply"
 harness = false
 
 [[bench]]
+name = "named_document"
+harness = false
+
+[[bench]]
 name = "interpreter"
 harness = false
 
