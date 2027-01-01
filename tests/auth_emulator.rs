@@ -337,7 +337,7 @@ fn auth_emulator_ignores_proxy_environment() {
     let proxy_url = format!("http://{proxy_address}");
 
     // Build the client in a freshly spawned copy of this test binary so the
-    // proxy environment is in place before reqwest reads it, without mutating
+    // proxy environment is in place before a client can read it, without mutating
     // this process's environment (which parallel tests also observe).
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -354,8 +354,6 @@ fn auth_emulator_ignores_proxy_environment() {
         .env("all_proxy", &proxy_url)
         .env_remove("NO_PROXY")
         .env_remove("no_proxy")
-        // hyper-util ignores the HTTP proxy variables in CGI mode.
-        .env_remove("REQUEST_METHOD")
         .output()
         .expect("could not spawn the Auth transport probe process");
 
