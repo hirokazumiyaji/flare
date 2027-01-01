@@ -2,12 +2,12 @@ use std::env;
 use std::time::Duration;
 
 use serde_json::{json, Value as JsonValue};
-use tokio::runtime::{Builder as RuntimeBuilder, Runtime as TokioRuntime};
 
 use super::{
     expires_at, validate_email, validate_password, Auth, AuthError, AuthSession, AuthToken,
     AuthUser, DEFAULT_PROJECT_ID,
 };
+use crate::http::{self, HttpError};
 
 const DEFAULT_API_KEY: &str = "fake-api-key";
 pub const DEFAULT_AUTH_OPERATION_TIMEOUT: Duration = Duration::from_millis(5_000);
@@ -16,9 +16,7 @@ pub const DEFAULT_AUTH_OPERATION_TIMEOUT: Duration = Duration::from_millis(5_000
 ///
 /// The Auth emulator is expected to run on loopback, but a local service (or
 /// a process that occupies the emulator port) can stream an arbitrarily large
-/// body.  The body is therefore read incrementally and the request is aborted
-/// as soon as this many bytes have been received, instead of buffering the
-/// whole body before validating it.
+/// body.
 const MAX_AUTH_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,11 +41,10 @@ impl Default for AuthEmulatorOptions {
 /// production Firebase SDK, so it cannot accidentally acquire production
 /// credentials or silently switch to the hosted service.
 pub struct AuthEmulator {
+    address: String,
     base_url: String,
     project_id: String,
     api_key: String,
-    client: reqwest::Client,
-    runtime: TokioRuntime,
     session: Option<AuthSession>,
     operation_timeout: Option<Duration>,
 }
@@ -93,12 +90,7 @@ impl AuthEmulator {
         project_id: impl Into<String>,
         options: AuthEmulatorOptions,
     ) -> Result<Self, AuthError> {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            return Err(AuthError::Configuration(
-                "Auth emulator construction cannot run inside an active Tokio runtime".into(),
-            ));
-        }
-        let base_url = normalize_base_url(&host.into())?;
+        let address = emulator_address(&host.into())?;
         let project_id = validate_project_id(&project_id.into())?;
         let api_key = options.api_key;
         if api_key.trim().is_empty() {
@@ -106,36 +98,17 @@ impl AuthEmulator {
                 "FIREBASE_API_KEY must not be empty when set".into(),
             ));
         }
-
-        let runtime = RuntimeBuilder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| {
-                AuthError::Configuration(format!("could not create Auth client runtime: {error}"))
-            })?;
-        // Pin the transport to the loopback emulator:
-        //
-        // * `no_proxy()` disables reqwest's system proxy detection, so
-        //   `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (and OS-level proxy
-        //   settings) cannot reroute a request, and therefore the email,
-        //   password, and API key it carries, to another host.
-        // * `Policy::none()` returns a redirect response to the caller
-        //   instead of following it, so a hijacked or misconfigured emulator
-        //   cannot forward the JSON request body to a third party.
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| {
-                AuthError::Configuration(format!("could not create Auth HTTP client: {error}"))
-            })?;
+        if api_key.contains(char::is_control) {
+            return Err(AuthError::Configuration(
+                "FIREBASE_API_KEY contains an invalid character".into(),
+            ));
+        }
 
         Ok(Self {
-            base_url,
+            base_url: format!("http://{address}"),
+            address,
             project_id,
             api_key,
-            client,
-            runtime,
             session: None,
             operation_timeout: options.operation_timeout,
         })
@@ -154,11 +127,6 @@ impl AuthEmulator {
     }
 
     fn post(&self, operation: &str, body: JsonValue) -> Result<JsonValue, AuthError> {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            return Err(AuthError::Network(
-                "Auth emulator calls cannot run inside an active Tokio runtime".into(),
-            ));
-        }
         // The public Identity Toolkit endpoints authenticate with the API key
         // query parameter (`?key=`). The `X-Goog-Api-Key` header is also sent for
         // compatibility. No OAuth2 `Authorization` header is sent on purpose:
@@ -168,39 +136,31 @@ impl AuthEmulator {
         //
         // The project header is still sent so multi-project setups have a
         // useful diagnostic hook for which project this client was built for.
-        let url = format!(
-            "{}/identitytoolkit.googleapis.com/v1/{operation}?key={}",
-            self.base_url, self.api_key
+        let target = format!(
+            "/identitytoolkit.googleapis.com/v1/{operation}?key={}",
+            http::percent_encode(&self.api_key)
         );
-        let (status, body) = self.runtime.block_on(async {
-            let request = async {
-                let mut response = self
-                    .client
-                    .post(url)
-                    .header("X-Firebase-Project-ID", &self.project_id)
-                    .header("X-Goog-Api-Key", &self.api_key)
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(network_error)?;
-                let status = response.status();
-                let body = read_response_body(&mut response).await?;
-                Ok::<_, AuthError>((status, body))
-            };
-            match self.operation_timeout {
-                Some(timeout) => tokio::time::timeout(timeout, request)
-                    .await
-                    .map_err(|_| AuthError::Network("Auth operation timed out".into()))?,
-                None => request.await,
-            }
-        })?;
-        if !status.is_success() {
-            return Err(map_http_error(
-                status.as_u16(),
-                &String::from_utf8_lossy(&body),
-            ));
+        let headers = [
+            ("Content-Type", "application/json"),
+            ("X-Firebase-Project-ID", &self.project_id),
+            ("X-Goog-Api-Key", &self.api_key),
+        ]
+        .map(|(name, value): (&str, &str)| (name.to_string(), value.to_string()));
+        let body = body.to_string().into_bytes();
+        let request = http::Request {
+            method: "POST",
+            target: &target,
+            headers: &headers,
+            body: &body,
+            body_limit: Some(MAX_AUTH_RESPONSE_BYTES),
+        };
+        let response =
+            http::send(&self.address, self.operation_timeout, &request).map_err(transport_error)?;
+        if !(200..300).contains(&response.status) {
+            let body = String::from_utf8_lossy(&response.body);
+            return Err(map_http_error(response.status, &body));
         }
-        serde_json::from_slice(&body).map_err(|error| {
+        serde_json::from_slice(&response.body).map_err(|error| {
             AuthError::InvalidResponse(format!("could not decode JSON response: {error}"))
         })
     }
@@ -230,10 +190,6 @@ impl AuthEmulator {
 impl Auth for AuthEmulator {
     fn set_timeout(&mut self, timeout: Option<Duration>) {
         self.operation_timeout = timeout;
-    }
-
-    fn supports_backend_timeout(&self) -> bool {
-        true
     }
 
     fn sign_up(&mut self, email: &str, password: &str) -> Result<AuthSession, AuthError> {
@@ -284,7 +240,8 @@ fn validate_project_id(project_id: &str) -> Result<String, AuthError> {
             "Firebase project ID must not be empty".into(),
         ));
     }
-    if project_id.chars().any(|ch| ch.is_whitespace() || ch == '/') {
+    let invalid = |ch: char| ch.is_whitespace() || ch.is_control() || ch == '/';
+    if project_id.contains(invalid) {
         return Err(AuthError::Configuration(
             "Firebase project ID contains an invalid character".into(),
         ));
@@ -292,99 +249,27 @@ fn validate_project_id(project_id: &str) -> Result<String, AuthError> {
     Ok(project_id.to_string())
 }
 
-fn normalize_base_url(host: &str) -> Result<String, AuthError> {
-    let host = host.trim();
-    if host.is_empty() {
-        return Err(AuthError::Configuration(
-            "FIREBASE_AUTH_EMULATOR_HOST must not be empty".into(),
-        ));
-    }
-    if host.chars().any(char::is_whitespace) {
-        return Err(AuthError::Configuration(
-            "FIREBASE_AUTH_EMULATOR_HOST contains whitespace".into(),
-        ));
-    }
-    crate::services::validate_emulator_host(host).map_err(|e| {
-        AuthError::Configuration(format!("FIREBASE_AUTH_EMULATOR_HOST is invalid: {e}"))
+fn emulator_address(host: &str) -> Result<String, AuthError> {
+    let address = http::emulator_address(host).map_err(|error| {
+        AuthError::Configuration(format!("FIREBASE_AUTH_EMULATOR_HOST is invalid: {error}"))
     })?;
-    let candidate = if host.contains("://") {
-        host.to_string()
-    } else {
-        format!("http://{host}")
-    };
-    let parsed = reqwest::Url::parse(&candidate).map_err(|_| {
-        AuthError::Configuration("FIREBASE_AUTH_EMULATOR_HOST is not a valid URL".into())
-    })?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(AuthError::Configuration(
-            "FIREBASE_AUTH_EMULATOR_HOST must not contain credentials".into(),
-        ));
-    }
-    if parsed.query().is_some() {
-        return Err(AuthError::Configuration(
-            "FIREBASE_AUTH_EMULATOR_HOST must not contain query parameters".into(),
-        ));
-    }
-    if parsed.path() != "" && parsed.path() != "/" {
-        return Err(AuthError::Configuration(
-            "FIREBASE_AUTH_EMULATOR_HOST must not contain path segments".into(),
-        ));
-    }
-    let host_str = parsed.host_str().ok_or_else(|| {
-        AuthError::Configuration("FIREBASE_AUTH_EMULATOR_HOST must include a host".into())
-    })?;
-    crate::services::validate_emulator_host(host_str).map_err(|e| {
-        AuthError::Configuration(format!("FIREBASE_AUTH_EMULATOR_HOST is invalid: {e}"))
-    })?;
-    Ok(candidate.trim_end_matches('/').to_string())
+    Ok(address.to_string())
 }
 
-fn network_error(error: reqwest::Error) -> AuthError {
-    // Do not format the request URL into the public error: a user may have
-    // configured a custom API key, and URLs are not useful script diagnostics.
-    if error.is_timeout() {
-        AuthError::Network("request to the Auth emulator timed out".into())
-    } else if error.is_connect() {
-        AuthError::Network("could not connect to the Auth emulator".into())
-    } else {
-        AuthError::Network("Auth emulator request failed".into())
-    }
-}
-
-/// Typed error for a response body that exceeds [`MAX_AUTH_RESPONSE_BYTES`].
-///
-/// The message deliberately names only the limit: the body itself must never
-/// be echoed into an error that scripts (or logs) can observe.
-fn response_body_too_large() -> AuthError {
-    AuthError::InvalidResponse(format!(
-        "Auth emulator response body exceeds the {MAX_AUTH_RESPONSE_BYTES} byte limit"
-    ))
-}
-
-/// Read an Auth emulator response body incrementally, enforcing the cap.
-///
-/// `Response::text()` (or `bytes()`) would buffer the whole body first, which
-/// lets a local endpoint exhaust client memory within the operation timeout.
-/// Reading chunk by chunk bounds the allocation to roughly the cap plus one
-/// transport chunk.  This applies to successful and error responses alike;
-/// callers decide what the bounded body means.
-async fn read_response_body(response: &mut reqwest::Response) -> Result<Vec<u8>, AuthError> {
-    // A declared length over the cap cannot become a valid response, and
-    // rejecting it here avoids reading even one body chunk.
-    if let Some(length) = response.content_length() {
-        if length > MAX_AUTH_RESPONSE_BYTES as u64 {
-            return Err(response_body_too_large());
+/// The cause is left out: a response that is not understood can have a token.
+fn transport_error(error: HttpError) -> AuthError {
+    match error {
+        HttpError::TimedOut => AuthError::Network("Auth operation timed out".into()),
+        HttpError::Connect { .. } => {
+            AuthError::Network("could not connect to the Auth emulator".into())
+        }
+        HttpError::BodyTooLarge { max, .. } => AuthError::InvalidResponse(format!(
+            "Auth emulator response body exceeds the {max} byte limit"
+        )),
+        HttpError::Interrupted { .. } | HttpError::InvalidResponse(_) => {
+            AuthError::Network("Auth emulator request failed".into())
         }
     }
-
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
-        if body.len().saturating_add(chunk.len()) > MAX_AUTH_RESPONSE_BYTES {
-            return Err(response_body_too_large());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }
 
 fn map_http_error(status: u16, body: &str) -> AuthError {
@@ -795,39 +680,78 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// Answers one request with an empty object and returns the request.
+    fn answered_request(api_key: &str, call: impl FnOnce(&AuthEmulator)) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let read = std::io::Read::read(&mut stream, &mut request).unwrap();
+            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+            std::io::Write::write_all(&mut stream, response).unwrap();
+            String::from_utf8(request[..read].to_vec()).unwrap()
+        });
+        let options = AuthEmulatorOptions {
+            api_key: api_key.into(),
+            ..AuthEmulatorOptions::default()
+        };
+        call(&AuthEmulator::new_with_options(address, "project", options).unwrap());
+        server.join().unwrap()
+    }
+
     #[test]
-    fn nested_tokio_calls_return_errors_without_panicking() {
-        let auth = AuthEmulator::new("127.0.0.1:9099", "project").unwrap();
-        let outer = RuntimeBuilder::new_current_thread()
-            .enable_all()
+    fn an_api_key_is_escaped_in_the_url() {
+        let request = answered_request("a b&c=d#e", |auth| {
+            assert_eq!(auth.post("accounts:lookup", json!({})), Ok(json!({})));
+        });
+        let line = request.lines().next().unwrap();
+        let target = "/identitytoolkit.googleapis.com/v1/accounts:lookup?key=a%20b%26c%3Dd%23e";
+        assert_eq!(line, format!("POST {target} HTTP/1.1"));
+    }
+
+    #[test]
+    fn a_setting_that_would_end_a_header_is_refused() {
+        for (project_id, api_key) in [("project", "key\r\nX: y"), ("project\0", "key")] {
+            let options = AuthEmulatorOptions {
+                api_key: api_key.into(),
+                ..AuthEmulatorOptions::default()
+            };
+            let auth = AuthEmulator::new_with_options("127.0.0.1:9099", project_id, options);
+            assert!(matches!(auth.err(), Some(AuthError::Configuration(_))));
+        }
+    }
+
+    #[test]
+    fn a_host_without_a_port_is_refused() {
+        for host in ["127.0.0.1", "http://localhost/", "::1"] {
+            let error = AuthEmulator::new(host, "project").err().expect(host);
+            assert!(error.to_string().contains("expected host:port"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_call_inside_of_a_tokio_runtime_works() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let error = outer.block_on(async { auth.post("accounts:signUp", json!({})).unwrap_err() });
-        assert!(matches!(error, AuthError::Network(_)));
-        let construction = outer.block_on(async {
-            match AuthEmulator::new_with_options(
-                "127.0.0.1:9099",
-                "project",
-                AuthEmulatorOptions::default(),
-            ) {
-                Err(error) => error,
-                Ok(_) => panic!("construction inside Tokio should fail"),
-            }
+        answered_request("key", |auth| {
+            let response = runtime.block_on(async { auth.post("accounts:lookup", json!({})) });
+            assert_eq!(response, Ok(json!({})));
         });
-        assert!(matches!(construction, AuthError::Configuration(_)));
     }
 
     #[test]
     fn auth_emulator_rejects_remote_host() {
-        let err = normalize_base_url("192.168.1.1:9099").unwrap_err();
+        let err = emulator_address("192.168.1.1:9099").unwrap_err();
         assert!(matches!(err, AuthError::Configuration(ref msg) if msg.contains("loopback")));
     }
 
     #[test]
     fn auth_emulator_rejects_paths_and_credentials() {
-        assert!(normalize_base_url("http://localhost:9099/proxy").is_err());
-        assert!(normalize_base_url("http://user:pass@localhost:9099").is_err());
-        assert!(normalize_base_url("http://localhost:9099?query=1").is_err());
+        assert!(emulator_address("http://localhost:9099/proxy").is_err());
+        assert!(emulator_address("http://user:pass@localhost:9099").is_err());
+        assert!(emulator_address("http://localhost:9099?query=1").is_err());
     }
 
     #[test]

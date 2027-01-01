@@ -17,7 +17,7 @@ autobins = false
 [features]
 # Keep the default build focused on the in-memory backend and CLI REPL.
 # The emulator client is deliberately opt-in so embedding flare does not
-# pull the gRPC and HTTP dependency layers. Terminal control
+# pull the gRPC dependency layers. Terminal control
 # (rustyline) is encapsulated in the `cli` feature so embedding flare without
 # default features stays minimal.
 default = ["cli"]
@@ -25,7 +25,6 @@ cli = ["dep:rustyline"]
 emulator = [
     "dep:prost",
     "dep:prost-types",
-    "dep:reqwest",
     "dep:tokio",
     "dep:tonic",
     "dep:tonic-prost",
@@ -39,14 +38,13 @@ csv-core = "0.1"
 granit-parser = { version = "3.1", default-features = false, features = ["error_messages", "std"] }
 prost = { version = "0.14", optional = true }
 prost-types = { version = "0.14", optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["json"], optional = true }
 rustyline = { version = "19.0.0", optional = true }
 serde = "1"
 serde_json = { version = "1", features = ["arbitrary_precision", "unbounded_depth"] }
 stacker = "0.1.24"
 tokio = { version = "1", features = ["net", "rt", "time"], optional = true }
-# The emulators speak plain HTTP on loopback, so `tonic` and `reqwest` have no
-# TLS. `scripts/gen-firestore-proto.sh` generates the Firestore client that uses
+# The emulators speak plain HTTP on loopback, so `tonic` has no TLS.
+# `scripts/gen-firestore-proto.sh` generates the Firestore client that uses
 # `tonic` and `prost`.
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"], optional = true }
 tonic-prost = { version = "0.14", optional = true }

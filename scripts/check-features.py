@@ -24,5 +24,13 @@ tls = {"openssl-sys", "native-tls", "rustls", "aws-lc-sys", "ring"}
 grpc = {"prost", "prost-types", "tonic"}
 check_graph("default", grpc | tls)
 check_graph("minimal", grpc | tls | {"rustyline"}, "--no-default-features")
-# The emulators speak plain HTTP on loopback, so no client needs TLS.
-check_graph("emulator", tls, "--features", "emulator", "--target", "x86_64-unknown-linux-gnu")
+# The emulators speak plain HTTP on loopback, so no client needs TLS, and what
+# is not gRPC goes through `src/http.rs`.
+check_graph(
+    "emulator",
+    tls | {"reqwest"},
+    "--features",
+    "emulator",
+    "--target",
+    "x86_64-unknown-linux-gnu",
+)
