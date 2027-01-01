@@ -1,0 +1,14 @@
+[package]
+name = "flare-protos"
+version = "0.0.0"
+publish = false
+license = "MIT"
+edition = "2021"
+
+[dependencies]
+protox = "0.10"
+tonic-prost-build = "0.14"
+
+# Keep the generator out of the dependency graph of flare.
+[workspace]
+members = ["."]

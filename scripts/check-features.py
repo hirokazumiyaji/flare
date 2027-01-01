@@ -20,10 +20,9 @@ defaults = json.loads(metadata)["packages"][0]["features"].get("default", [])
 if defaults != ["cli"]:
     raise SystemExit(f"Expected cli as the only default feature, got {defaults}")
 
-native_tls = {"openssl-sys", "native-tls"}
-sdk = {"firestore", "gcloud-sdk", "prost-types", "tonic", "rustls"} | native_tls
-check_graph("default", sdk)
-check_graph("minimal", sdk | {"rustyline"}, "--no-default-features")
-check_graph(
-    "emulator", native_tls, "--features", "emulator", "--target", "x86_64-unknown-linux-gnu"
-)
+tls = {"openssl-sys", "native-tls", "rustls", "aws-lc-sys", "ring"}
+grpc = {"prost", "prost-types", "tonic"}
+check_graph("default", grpc | tls)
+check_graph("minimal", grpc | tls | {"rustyline"}, "--no-default-features")
+# The emulators speak plain HTTP on loopback, so no client needs TLS.
+check_graph("emulator", tls, "--features", "emulator", "--target", "x86_64-unknown-linux-gnu")

@@ -152,12 +152,8 @@ pub fn extract_host_and_port(raw: &str) -> Result<(String, Option<u16>), String>
     }
     let without_scheme = if let Some(rest) = s.strip_prefix("http://") {
         rest
-    } else if let Some(rest) = s.strip_prefix("https://") {
-        rest
     } else if s.contains("://") {
-        return Err(format!(
-            "emulator host must use http:// or https://, got {raw}"
-        ));
+        return Err(format!("emulator host must use http://, got {raw}"));
     } else {
         s
     };
@@ -265,6 +261,12 @@ mod tests {
         assert!(validate_emulator_host("http://127.0.0.1:9099").is_ok());
         assert!(validate_emulator_host("127.0.0.1").is_ok());
         assert!(validate_emulator_host("http://localhost:8080/firestore").is_ok());
+    }
+
+    #[test]
+    fn https_is_rejected_because_no_emulator_client_has_tls() {
+        let error = validate_emulator_host("https://localhost:8080").unwrap_err();
+        assert!(error.contains("must use http://"), "{error}");
     }
 
     #[test]

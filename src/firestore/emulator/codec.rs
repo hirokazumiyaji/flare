@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 
-use gcloud_sdk::google::firestore::v1::value::ValueType;
-use gcloud_sdk::google::firestore::v1::{ArrayValue, Document, MapValue, Value as SdkValue};
 use prost_types::{NullValue, Timestamp as ProtoTimestamp};
 
+use super::proto::google::firestore::v1::value::ValueType;
+use super::proto::google::firestore::v1::{ArrayValue, Document, MapValue, Value as SdkValue};
 use crate::domain::paths::DocumentPath;
 use crate::error::check_limit;
 use crate::value::{DocRef, Timestamp, Value};
@@ -130,10 +130,10 @@ impl Codec<'_> {
 
 #[cfg(test)]
 mod tests {
-    use gcloud_sdk::google::r#type::LatLng;
     use proptest::collection::{btree_map, vec};
     use proptest::prelude::*;
 
+    use super::super::proto::google::r#type::LatLng;
     use super::*;
 
     const ROOT: &str = "projects/p/databases/(default)/documents";

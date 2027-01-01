@@ -19,12 +19,6 @@ pub const DEFAULT_AUTH_OPERATION_TIMEOUT: Duration = Duration::from_millis(5_000
 /// body.  The body is therefore read incrementally and the request is aborted
 /// as soon as this many bytes have been received, instead of buffering the
 /// whole body before validating it.
-///
-/// In this crate's dependency graph reqwest is built with its `gzip` feature
-/// (enabled through `gcloud-sdk`), and automatic decompression happens before
-/// the body reaches this reader.  The cap therefore applies to decompressed
-/// bytes as well.  If automatic decompression were disabled, the same cap
-/// would apply to the received bytes.
 const MAX_AUTH_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,9 +122,6 @@ impl AuthEmulator {
         // * `Policy::none()` returns a redirect response to the caller
         //   instead of following it, so a hijacked or misconfigured emulator
         //   cannot forward the JSON request body to a third party.
-        //
-        // TLS certificate verification keeps reqwest's secure default; do not
-        // add `danger_accept_invalid_certs` here.
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -324,11 +315,6 @@ fn normalize_base_url(host: &str) -> Result<String, AuthError> {
     let parsed = reqwest::Url::parse(&candidate).map_err(|_| {
         AuthError::Configuration("FIREBASE_AUTH_EMULATOR_HOST is not a valid URL".into())
     })?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(AuthError::Configuration(
-            "FIREBASE_AUTH_EMULATOR_HOST must use http or https".into(),
-        ));
-    }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(AuthError::Configuration(
             "FIREBASE_AUTH_EMULATOR_HOST must not contain credentials".into(),

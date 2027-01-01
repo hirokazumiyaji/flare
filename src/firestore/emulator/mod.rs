@@ -1,7 +1,9 @@
-//! Firestore SDK adapter for the local emulator (`FIRESTORE_EMULATOR_HOST`).
+//! Firestore adapter for the local emulator (`FIRESTORE_EMULATOR_HOST`).
 
 mod client;
 mod codec;
+#[allow(dead_code, clippy::all)]
+mod proto;
 mod writes;
 
 use std::collections::BTreeMap;
@@ -9,13 +11,13 @@ use std::env::{self, VarError};
 use std::error::Error;
 use std::time::Duration;
 
-use gcloud_sdk::google::firestore::v1::{
+use proto::google::firestore::v1::{
     get_document_request::ConsistencySelector, run_aggregation_query_request, run_query_request,
     structured_aggregation_query, structured_query, value as firestore_value,
     BeginTransactionRequest, CommitRequest, GetDocumentRequest, RollbackRequest,
     RunAggregationQueryRequest, RunQueryRequest, StructuredAggregationQuery, StructuredQuery,
 };
-use gcloud_sdk::tonic::{Code, Request};
+use tonic::{Code, Request};
 
 use super::{Firestore, QueryCandidates, WriteOp};
 use crate::domain::accounting::TreeBudget;
@@ -31,8 +33,8 @@ pub use client::EmulatorAuth;
 /// Default application-level deadline for one emulator RPC.
 ///
 /// The deadline is deliberately owned by the flare adapter rather than the
-/// SDK transport.  A timed-out future is dropped, while the current-thread
-/// runtime and SDK client remain available for the next operation.
+/// transport.  A timed-out future is dropped, while the current-thread
+/// runtime and the client remain available for the next operation.
 pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Environment variable used by [`EmulatorConfig::from_env`] and the CLI
@@ -156,7 +158,7 @@ impl FirestoreEmulator {
 
     fn codec(&self) -> Codec<'_> {
         Codec {
-            root: self.client.db.get_documents_path(),
+            root: &self.client.documents_path,
             max_depth: self.value_limits.max_depth,
         }
     }
@@ -175,9 +177,9 @@ impl FirestoreEmulator {
             consistency_selector: (!transaction.is_empty()).then(snapshot),
             ..GetDocumentRequest::default()
         };
-        let db = &self.client.db;
+        let rpc = &self.client.rpc;
         let document = self.client.run("get", async move {
-            db.client().get().get_document(Request::new(request)).await
+            rpc.clone().get_document(Request::new(request)).await
         });
         match document {
             Ok(document) => codec.decode_document(document.get_ref()).map(Some),
@@ -199,15 +201,15 @@ impl FirestoreEmulator {
             .map(|write| writes::build_write(&codec, write));
         let encoded = encoded.collect::<Result<_, _>>()?;
         writes::check_intermediate_fields(writes, |path| self.read(path, transaction))?;
-        let db = &self.client.db;
+        let rpc = &self.client.rpc;
         let request = CommitRequest {
-            database: db.get_database_path().clone(),
+            database: self.client.database_path.clone(),
             writes: encoded,
             transaction: transaction.to_vec(),
             ..CommitRequest::default()
         };
         let committed = self.client.run("commit", async move {
-            db.client().get().commit(Request::new(request)).await
+            rpc.clone().commit(Request::new(request)).await
         });
         match committed {
             Ok(_) => Ok(()),
@@ -309,7 +311,7 @@ impl Firestore for FirestoreEmulator {
                 }
                 Err(error)
                     if error
-                        .downcast_ref::<gcloud_sdk::tonic::Status>()
+                        .downcast_ref::<tonic::Status>()
                         .is_some_and(|status| status.code() == Code::Unimplemented) => {}
                 Err(error) => return Err(error),
             }
@@ -327,14 +329,14 @@ impl Firestore for FirestoreEmulator {
         if self.transaction_id.is_some() {
             return Err("already in transaction".into());
         }
-        let db = &self.client.db;
+        let rpc = &self.client.rpc;
         let request = BeginTransactionRequest {
-            database: db.get_database_path().clone(),
+            database: self.client.database_path.clone(),
             ..BeginTransactionRequest::default()
         };
         let begun = self.client.run("transaction", async move {
             let request = Request::new(request);
-            db.client().get().begin_transaction(request).await
+            rpc.clone().begin_transaction(request).await
         })?;
         self.transaction_id = Some(begun.into_inner().transaction);
         Ok(())
@@ -368,14 +370,14 @@ impl Firestore for FirestoreEmulator {
         let Some(transaction) = self.transaction_id.clone() else {
             return Ok(());
         };
-        let db = &self.client.db;
+        let rpc = &self.client.rpc;
         let request = RollbackRequest {
-            database: db.get_database_path().clone(),
+            database: self.client.database_path.clone(),
             transaction,
             ..RollbackRequest::default()
         };
         let rolled_back = self.client.run("transaction_rollback", async move {
-            db.client().get().rollback(Request::new(request)).await
+            rpc.clone().rollback(Request::new(request)).await
         });
         match rolled_back {
             // NOT_FOUND means the server no longer holds this transaction:
@@ -469,10 +471,10 @@ impl FirestoreEmulator {
             ),
             ..RunAggregationQueryRequest::default()
         };
-        let db = &self.client.db;
+        let rpc = &self.client.rpc;
         self.client.run("count", async move {
             let request = Request::new(request);
-            let response = db.client().get().run_aggregation_query(request).await?;
+            let response = rpc.clone().run_aggregation_query(request).await?;
             let mut rows = response.into_inner();
             // A row without a result only tells the progress.
             while let Some(row) = rows.message().await? {
@@ -526,11 +528,11 @@ impl FirestoreEmulator {
             )),
             ..RunQueryRequest::default()
         };
-        let db = &self.client.db;
+        let rpc = &self.client.rpc;
         let codec = self.codec();
         let mut remaining = max_results;
         self.client.run(operation, async {
-            let response = db.client().get().run_query(Request::new(request)).await?;
+            let response = rpc.clone().run_query(Request::new(request)).await?;
             let mut rows = response.into_inner();
             while let Some(row) = rows.message().await? {
                 let Some(document) = row.document else {
@@ -555,7 +557,7 @@ impl FirestoreEmulator {
 
 fn is_not_found(error: &(dyn Error + 'static)) -> bool {
     error
-        .downcast_ref::<gcloud_sdk::tonic::Status>()
+        .downcast_ref::<tonic::Status>()
         .is_some_and(|status| status.code() == Code::NotFound)
 }
 
@@ -610,7 +612,7 @@ fn server_filter(filter: &QueryFilter) -> Option<structured_query::Filter> {
                 field_path: filter.field().to_string(),
             }),
             op: op.into(),
-            value: Some(gcloud_sdk::google::firestore::v1::Value {
+            value: Some(proto::google::firestore::v1::Value {
                 value_type: Some(value),
             }),
         })),

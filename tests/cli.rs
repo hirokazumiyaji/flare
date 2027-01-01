@@ -1,6 +1,10 @@
 //! Smoke tests for the `fl` binary.
 
 mod common;
+#[cfg(feature = "emulator")]
+#[allow(dead_code, clippy::all)]
+#[path = "../src/firestore/emulator/proto/mod.rs"]
+mod proto;
 
 // Only the emulator round-trip test uses this helper, and that test is
 // compiled with the `emulator` feature.
@@ -1124,12 +1128,11 @@ fn fl_timeout_environment_override_and_cli_precedence_are_observable() {
 /// The Firebase emulator cannot simulate unsupported RPCs or stalled requests.
 #[cfg(feature = "emulator")]
 mod fake_emulator {
-    use gcloud_sdk::google::firestore::v1::{
+    use super::proto::google::firestore::v1::{
         value::ValueType, AggregationResult, Document, RunAggregationQueryResponse,
         RunQueryResponse, Value,
     };
-    use gcloud_sdk::prost::Message;
-    use gcloud_sdk::tonic::Code;
+    use prost::Message;
     use std::collections::{HashMap, VecDeque};
     use std::io::{self, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -1138,6 +1141,7 @@ mod fake_emulator {
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
+    use tonic::Code;
 
     /// Part of the connect probe's `GetDocumentRequest.name`; the request body
     /// is plain protobuf, so the marker survives without HPACK decoding.
@@ -1424,7 +1428,7 @@ fn emulator_count(emulator: &fake_emulator::FakeEmulator, max: &str) -> std::pro
 #[test]
 fn fl_count_falls_back_only_for_unimplemented_aggregation() {
     use fake_emulator::{FakeEmulator, Response};
-    use gcloud_sdk::tonic::Code;
+    use tonic::Code;
 
     for (count, max, expected) in [(0, "0", "=> 0\n"), (2, "2", "=> 2\n")] {
         let emulator = FakeEmulator::scripted(vec![
@@ -1446,7 +1450,7 @@ fn fl_count_falls_back_only_for_unimplemented_aggregation() {
 #[test]
 fn fl_count_unimplemented_fallback_enforces_budget() {
     use fake_emulator::{FakeEmulator, Response};
-    use gcloud_sdk::tonic::Code;
+    use tonic::Code;
 
     let emulator = FakeEmulator::scripted(vec![
         Response::Status(Code::Unimplemented),
@@ -1486,7 +1490,7 @@ fn fl_count_aggregation_success_does_not_query_documents() {
 #[test]
 fn fl_count_propagates_aggregation_and_fallback_errors() {
     use fake_emulator::{FakeEmulator, Response};
-    use gcloud_sdk::tonic::Code;
+    use tonic::Code;
 
     for (responses, requests, code) in [
         (

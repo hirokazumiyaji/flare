@@ -1,1 +1,2 @@
 specs/traces/** linguist-generated
+src/firestore/emulator/proto/** linguist-generated

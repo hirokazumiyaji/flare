@@ -950,16 +950,17 @@ The crate exposes the following `run_script*` entry points. Unless a `RuntimeLim
 
 ### Build Features and Public API
 
-- The default feature set enables `cli` (`default = ["cli"]`), providing the `fl` CLI and interactive REPL. Embedding `flare` without terminal control dependencies can use `default-features = false` for a minimal headless build. Neither build links Firestore SDK, gRPC, or TLS dependencies.
+- The default feature set enables `cli` (`default = ["cli"]`), providing the `fl` CLI and interactive REPL. Embedding `flare` without terminal control dependencies can use `default-features = false` for a minimal headless build. Neither build links gRPC or HTTP client dependencies.
 - `flare::repl` and `ReplOptions` are available only with the `cli` feature.
 - Enabling the `emulator` feature enables the Firestore and Auth emulator clients: `cargo build --features emulator`. The dependency-free Storage REST client is available without that feature.
-- `Firestore`, `InMemoryFirestore`, `run_script`, and `run_script_with_firestore` are available without features, so consumers embedding a custom in-memory backend do not pull in the SDK.
+- `Firestore`, `InMemoryFirestore`, `run_script`, and `run_script_with_firestore` are available without features, so consumers embedding a custom in-memory backend do not pull in the gRPC client.
 - `FirestoreEmulator` and `AuthEmulator` are not exposed in builds without the feature. `StorageEmulator` remains available because its synchronous HTTP transport uses only the standard library.
 - Future clients should also be split into service-specific feature groups, following the emulator pattern.
 
 - Authenticated access to **production Firestore is unsupported** and out of scope.
 - The runtime abstracts backends through the `Firestore` and `Auth` traits. Defaults are `InMemoryFirestore` and `InMemoryAuth`.
-- The Firestore emulator backend calls the Firestore API through the gRPC client in the Firestore Rust SDK (`firestore` crate). The database is fixed to `(default)`.
+- The Firestore emulator backend calls the Firestore API through a gRPC client generated from the definitions in [googleapis](https://github.com/googleapis/googleapis). The database is fixed to `(default)`.
+- No emulator client supports TLS. A host with `https://` is a configuration error.
 - The Auth emulator backend calls the local Identity Toolkit REST API (`accounts:signUp` / `accounts:signInWithPassword`) over HTTP. It does not use the production Firebase SDK and cannot implicitly reach production credentials.
   - Public endpoints authenticate with an API key query (`?key=...`). **Do not send an OAuth2 `Authorization` header**: the emulator treats it as an Admin SDK call and does not issue tokens in sign-up responses.
   - Set `FIREBASE_API_KEY` to override the API key (default: the emulator convention `fake-api-key`).
