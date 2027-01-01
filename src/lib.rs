@@ -3,6 +3,7 @@ pub mod auth;
 mod domain;
 pub mod error;
 pub mod firestore;
+mod http;
 pub mod io;
 pub mod lexer;
 pub mod limits;

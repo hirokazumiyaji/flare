@@ -5,7 +5,7 @@
 //! deterministic fake-transport tests; production/authenticated Storage is
 //! intentionally not wired here.
 
-mod http;
+mod transport;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -17,9 +17,10 @@ use serde_json::{Map, Value as JsonValue};
 use super::{validate_content_type, Storage, StorageError, StorageErrorKind, StorageMetadata};
 use crate::domain::paths::StorageObjectPath;
 use crate::error::BudgetError;
+use crate::http::{check_body_size, percent_encode};
 use crate::limits::DEFAULT_MAX_BYTES_SIZE;
 
-pub use http::HttpStorageTransport;
+pub use transport::HttpStorageTransport;
 
 /// The longest reply that is not an object. A tight `--max-bytes-size` must not
 /// reject the metadata of an upload.
@@ -227,7 +228,7 @@ impl<T: StorageTransport> StorageEmulator<T> {
     fn send(&self, request: &StorageRequest, path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
         let StorageResponse { status, body, .. } = self.transport.send(request)?;
         // Not every transport heeds the limit of a request.
-        check_body_size(body.len(), request.response_body_limit)?;
+        check_body_size(body.len(), request.response_body_limit).map_err(StorageError::from)?;
         let detail = error_detail(&body);
         let error = match status {
             200..300 => return Ok(body),
@@ -256,15 +257,6 @@ fn checked_name(what: &str, name: String) -> Result<String, StorageError> {
         )));
     }
     Ok(name)
-}
-
-fn check_body_size(size: usize, limit: Option<usize>) -> Result<(), StorageError> {
-    match limit {
-        Some(max) if size > max => Err(StorageError::too_large(format!(
-            "storage emulator response body size exceeds limit: {size} (max {max})"
-        ))),
-        _ => Ok(()),
-    }
 }
 
 fn is_too_large(error: &(dyn Error + 'static)) -> bool {
@@ -337,7 +329,7 @@ impl<T: StorageTransport> Storage for StorageEmulator<T> {
         request.response_body_limit = self.max_bytes_size.map(|max| max.max(MAX_METADATA_BYTES));
         self.send(&request, path)
             .and_then(|body| {
-                check_body_size(body.len(), self.max_bytes_size)?;
+                check_body_size(body.len(), self.max_bytes_size).map_err(StorageError::from)?;
                 Ok(body)
             })
             .map_err(|error| match self.max_bytes_size {
@@ -413,19 +405,6 @@ fn parse_metadata(body: &[u8], path: &str, bucket: &str) -> Result<StorageMetada
         content_disposition: optional("contentDisposition")?,
         metadata,
     })
-}
-
-fn percent_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(*byte as char)
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
