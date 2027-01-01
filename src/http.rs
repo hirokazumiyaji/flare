@@ -1,12 +1,14 @@
-//! One HTTP/1.1 request for each connection.
+//! One HTTP/1.1 request for each connection, to an emulator.
+//!
+//! Proxy settings are ignored and redirects are not followed, so the
+//! credentials in a request reach no other host.
 
-use std::error::Error;
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Take, Write};
+use std::fmt::{self, Display};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Take, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use super::{check_body_size, StorageRequest, StorageResponse, StorageTransport};
-use crate::storage::StorageError;
+use crate::services::{extract_host_and_port, validate_emulator_host};
 
 /// Without it, an unreachable host fails after the minutes that the operating
 /// system waits for an answer.
@@ -15,93 +17,139 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The status line and the headers together, or the line before a chunk.
 const MAX_HEAD_BYTES: u64 = 64 * 1024;
 
-/// Minimal HTTP transport for `FIREBASE_STORAGE_EMULATOR_HOST` (which is an
-/// HTTP endpoint, normally `127.0.0.1:9199`).
+pub(crate) struct Request<'a> {
+    pub(crate) method: &'a str,
+    /// The path and the query, with everything escaped that has to be.
+    pub(crate) target: &'a str,
+    pub(crate) headers: &'a [(String, String)],
+    pub(crate) body: &'a [u8],
+    /// The longest response body to accept. A longer one is not received.
+    pub(crate) body_limit: Option<usize>,
+}
+
 #[derive(Debug)]
-pub struct HttpStorageTransport {
-    address: String,
-    timeout: Option<Duration>,
+pub(crate) struct Response {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
-impl HttpStorageTransport {
-    pub fn new(host: impl AsRef<str>) -> Result<Self, StorageError> {
-        let host = host.as_ref().trim();
-        if host.starts_with("https://") {
-            return Err(StorageError::backend(
-                "storage emulator host must use http:// (TLS is not supported by the local emulator transport)",
-            ));
-        }
-        let address = host.strip_prefix("http://").unwrap_or(host);
-        let address = address.trim_end_matches('/');
-        if address.contains('/') || address.contains(char::is_control) {
-            return Err(StorageError::backend(format!(
-                "invalid storage emulator host: {host:?} (expected host:port)"
-            )));
-        }
-        crate::services::validate_emulator_host(address)
-            .map_err(|e| StorageError::backend(format!("storage emulator host is invalid: {e}")))?;
-        Ok(Self {
-            address: address.to_string(),
-            timeout: Some(Duration::from_secs(30)),
-        })
-    }
+#[derive(Debug)]
+pub(crate) enum HttpError {
+    Connect {
+        address: String,
+        error: io::Error,
+    },
+    TimedOut,
+    Interrupted {
+        action: &'static str,
+        error: io::Error,
+    },
+    InvalidResponse(String),
+    BodyTooLarge {
+        size: usize,
+        max: usize,
+    },
+}
 
-    /// Verify that the configured emulator endpoint accepts TCP connections.
-    pub fn probe(&self) -> Result<(), StorageError> {
-        let deadline = Instant::now() + CONNECT_TIMEOUT;
-        self.connect(Some(deadline)).map(drop)
-    }
-
-    fn connect(&self, deadline: Option<Instant>) -> Result<TcpStream, StorageError> {
-        let connect = || {
-            let mut failure = io::Error::new(ErrorKind::InvalidInput, "the host did not resolve");
-            for address in self.address.to_socket_addrs()? {
-                let timeout = time_left(deadline)?.unwrap_or(CONNECT_TIMEOUT);
-                match TcpStream::connect_timeout(&address, timeout.min(CONNECT_TIMEOUT)) {
-                    Ok(stream) => return Ok(stream),
-                    Err(error) => failure = error,
-                }
+impl Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect { address, error } => {
+                write!(f, "connection failed for {address}: {error}")
             }
-            Err(failure)
-        };
-        connect().map_err(|error| {
-            StorageError::backend(format!(
-                "storage emulator connection failed for {}: {error}",
-                self.address
-            ))
-        })
+            Self::TimedOut => write!(f, "operation timed out"),
+            Self::Interrupted { action, error } => write!(f, "{action} failed: {error}"),
+            Self::InvalidResponse(what) => write!(f, "response is invalid: {what}"),
+            Self::BodyTooLarge { size, max } => {
+                write!(f, "response body size exceeds limit: {size} (max {max})")
+            }
+        }
     }
 }
 
-impl StorageTransport for HttpStorageTransport {
-    fn send(&self, request: &StorageRequest) -> Result<StorageResponse, Box<dyn Error>> {
-        let deadline = self
-            .timeout
-            .and_then(|timeout| Instant::now().checked_add(timeout));
-        let stream = self.connect(deadline)?;
-        let mut connection = Connection { stream, deadline };
-        let mut head = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            request.method,
-            request.target,
-            self.address,
-            request.body.len()
-        );
-        for (name, value) in &request.headers {
-            head.extend([name, ": ", value, "\r\n"]);
-        }
-        head.push_str("\r\n");
-        connection
-            .write_all(head.as_bytes())
-            .and_then(|()| connection.write_all(&request.body))
-            .map_err(|error| io_error("request", error))?;
-        let response = read_response(BufReader::new(connection), request.response_body_limit)?;
-        Ok(response)
+/// The `host:port` of an emulator, which may be given as a URL.
+pub(crate) fn emulator_address(host: &str) -> Result<&str, String> {
+    let host = host.trim();
+    let malformed = || format!("{host:?} (expected host:port)");
+    if host.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err(malformed());
     }
+    validate_emulator_host(host)?;
+    let address = host.strip_prefix("http://").unwrap_or(host);
+    let address = address.trim_end_matches('/');
+    let (_, port) = extract_host_and_port(address)?;
+    if port.is_none() || address.contains('/') {
+        return Err(malformed());
+    }
+    Ok(address)
+}
 
-    fn set_timeout(&mut self, timeout: Option<Duration>) {
-        self.timeout = timeout;
+pub(crate) fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(*byte as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
     }
+    out
+}
+
+/// Whether something accepts connections at the address.
+pub(crate) fn probe(address: &str) -> Result<(), HttpError> {
+    connect(address, Some(Instant::now() + CONNECT_TIMEOUT)).map(drop)
+}
+
+/// The timeout is for everything from the connection to the last byte.
+pub(crate) fn send(
+    address: &str,
+    timeout: Option<Duration>,
+    request: &Request,
+) -> Result<Response, HttpError> {
+    let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+    let stream = connect(address, deadline)?;
+    let mut connection = Connection { stream, deadline };
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        request.method,
+        request.target,
+        request.body.len()
+    );
+    for (name, value) in request.headers {
+        head.extend([name, ": ", value, "\r\n"]);
+    }
+    head.push_str("\r\n");
+    // A small body goes out with the headers. On its own, it could have to wait
+    // until the server has acknowledged them.
+    let mut writer = BufWriter::new(&mut connection);
+    writer
+        .write_all(head.as_bytes())
+        .and_then(|()| writer.write_all(request.body))
+        .and_then(|()| writer.flush())
+        .map_err(|error| interrupted("request", error))?;
+    drop(writer);
+    read_response(BufReader::new(connection), request.body_limit)
+}
+
+fn connect(address: &str, deadline: Option<Instant>) -> Result<TcpStream, HttpError> {
+    let connect = || {
+        let mut failure = io::Error::new(ErrorKind::InvalidInput, "the host did not resolve");
+        for address in address.to_socket_addrs()? {
+            let timeout = time_left(deadline)?.unwrap_or(CONNECT_TIMEOUT);
+            match TcpStream::connect_timeout(&address, timeout.min(CONNECT_TIMEOUT)) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => failure = error,
+            }
+        }
+        Err(failure)
+    };
+    connect().map_err(|error| HttpError::Connect {
+        address: address.to_string(),
+        error,
+    })
 }
 
 /// Everything that is sent and received has to fit into the time of the
@@ -137,17 +185,22 @@ fn time_left(deadline: Option<Instant>) -> io::Result<Option<Duration>> {
     }
 }
 
-fn io_error(action: &str, error: io::Error) -> StorageError {
-    StorageError::backend(match error.kind() {
-        ErrorKind::TimedOut | ErrorKind::WouldBlock => {
-            "storage emulator operation timed out".to_string()
-        }
-        _ => format!("storage emulator {action} failed: {error}"),
-    })
+fn interrupted(action: &'static str, error: io::Error) -> HttpError {
+    match error.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => HttpError::TimedOut,
+        _ => HttpError::Interrupted { action, error },
+    }
 }
 
-fn invalid(what: impl std::fmt::Display) -> StorageError {
-    StorageError::backend(format!("invalid storage emulator response: {what}"))
+fn invalid(what: impl Display) -> HttpError {
+    HttpError::InvalidResponse(what.to_string())
+}
+
+pub(crate) fn check_body_size(size: usize, limit: Option<usize>) -> Result<(), HttpError> {
+    match limit {
+        Some(max) if size > max => Err(HttpError::BodyTooLarge { size, max }),
+        _ => Ok(()),
+    }
 }
 
 /// Stops at the end of the response, as the server may keep the connection
@@ -155,7 +208,7 @@ fn invalid(what: impl std::fmt::Display) -> StorageError {
 fn read_response(
     mut reader: impl BufRead,
     body_limit: Option<usize>,
-) -> Result<StorageResponse, StorageError> {
+) -> Result<Response, HttpError> {
     let mut head = reader.by_ref().take(MAX_HEAD_BYTES);
     let status_line = read_line(&mut head)?;
     let mut words = status_line.split(' ');
@@ -176,7 +229,7 @@ fn read_response(
         headers.push((name.trim().to_string(), value.trim().to_string()));
     }
     let body = read_body(reader, &headers, body_limit)?;
-    Ok(StorageResponse {
+    Ok(Response {
         status,
         headers,
         body,
@@ -187,7 +240,7 @@ fn read_body(
     mut reader: impl BufRead,
     headers: &[(String, String)],
     limit: Option<usize>,
-) -> Result<Vec<u8>, StorageError> {
+) -> Result<Vec<u8>, HttpError> {
     let values = |name: &str| -> Vec<&str> {
         let same_name = headers
             .iter()
@@ -201,7 +254,7 @@ fn read_body(
         ([], []) => {
             let most = limit.map_or(u64::MAX, |max| (max as u64).saturating_add(1));
             let rest = reader.take(most).read_to_end(&mut body);
-            rest.map_err(|error| io_error("response read", error))?;
+            rest.map_err(|error| interrupted("response read", error))?;
             check_body_size(body.len(), limit)?;
         }
         ([], [length]) => {
@@ -234,11 +287,11 @@ fn read_body(
     Ok(body)
 }
 
-fn read_line(reader: &mut Take<impl BufRead>) -> Result<String, StorageError> {
+fn read_line(reader: &mut Take<impl BufRead>) -> Result<String, HttpError> {
     let mut line = vec![];
     reader
         .read_until(b'\n', &mut line)
-        .map_err(|error| io_error("response read", error))?;
+        .map_err(|error| interrupted("response read", error))?;
     if line.pop() != Some(b'\n') {
         return Err(match reader.limit() {
             0 => invalid(format!("more than {MAX_HEAD_BYTES} bytes of headers")),
@@ -257,13 +310,13 @@ fn read_exactly(
     length: usize,
     limit: Option<usize>,
     body: &mut Vec<u8>,
-) -> Result<(), StorageError> {
+) -> Result<(), HttpError> {
     let expected = body.len().saturating_add(length);
     check_body_size(expected, limit)?;
     reader
         .take(length as u64)
         .read_to_end(body)
-        .map_err(|error| io_error("response read", error))?;
+        .map_err(|error| interrupted("response read", error))?;
     match body.len() == expected {
         true => Ok(()),
         false => Err(invalid("it is incomplete")),
@@ -315,7 +368,10 @@ mod tests {
         ] {
             for end in 0..raw.len() {
                 let error = read_response(&raw.as_bytes()[..end], None).unwrap_err();
-                assert!(error.message.ends_with("it is incomplete"), "{end} {error}");
+                assert!(
+                    error.to_string().ends_with("it is incomplete"),
+                    "{end} {error}"
+                );
             }
             read_response(raw.as_bytes(), None).unwrap();
         }
@@ -359,11 +415,10 @@ mod tests {
             ),
         ] {
             let error = read_response(raw.as_bytes(), None).unwrap_err();
-            let expected = format!("invalid storage emulator response: {message}");
-            assert_eq!(error.message, expected);
+            assert_eq!(error.to_string(), format!("response is invalid: {message}"));
         }
         let error = read_response(&b"HTTP/1.1 200 \xff\r\n\r\n"[..], None).unwrap_err();
-        assert!(error.message.contains("invalid utf-8"), "{error}");
+        assert!(error.to_string().contains("invalid utf-8"), "{error}");
     }
 
     #[test]
@@ -377,10 +432,8 @@ mod tests {
             assert_eq!(read(None).unwrap(), b"abcd");
             assert_eq!(read(Some(4)).unwrap(), b"abcd");
             assert_eq!(read(Some(usize::MAX)).unwrap(), b"abcd");
-            assert_eq!(
-                read(Some(3)).unwrap_err(),
-                check_body_size(4, Some(3)).unwrap_err()
-            );
+            let error = read(Some(3)).unwrap_err().to_string();
+            assert_eq!(error, "response body size exceeds limit: 4 (max 3)");
         }
         let huge = format!("{CHUNKED}1\r\na\r\n{:x}\r\n", usize::MAX);
         read_response(huge.as_bytes(), Some(3)).unwrap_err();
@@ -390,16 +443,24 @@ mod tests {
     /// A server that hands its only connection to `answer`.
     fn serve<T: Send + 'static>(
         answer: impl FnOnce(TcpStream) -> T + Send + 'static,
-    ) -> (HttpStorageTransport, JoinHandle<T>) {
+    ) -> (String, JoinHandle<T>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let server = thread::spawn(move || answer(listener.accept().unwrap().0));
-        (HttpStorageTransport::new(address).unwrap(), server)
+        (address, server)
     }
+
+    const GET: Request = Request {
+        method: "GET",
+        target: "/o",
+        headers: &[],
+        body: &[],
+        body_limit: None,
+    };
 
     #[test]
     fn a_request_is_sent_and_its_response_is_received() {
-        let (transport, server) = serve(|mut stream| {
+        let (address, server) = serve(|mut stream| {
             let mut request = vec![0; 128];
             let length = stream.read(&mut request).unwrap();
             request.truncate(length);
@@ -415,14 +476,18 @@ mod tests {
             assert_eq!(stream.read(&mut [0]).unwrap(), 0);
             request
         });
-        let mut request = StorageRequest::new("POST", "/o?name=a", vec![0, 0xff]);
-        request.headers = vec![("Content-Type".to_string(), "image/png".to_string())];
-        let response = transport.send(&request).unwrap();
+        let request = Request {
+            method: "POST",
+            target: "/o?name=a",
+            headers: &[("Content-Type".to_string(), "image/png".to_string())],
+            body: &[0, 0xff],
+            body_limit: None,
+        };
+        let response = send(&address, None, &request).unwrap();
         assert_eq!((response.status, &response.body[..]), (201, &b"ok"[..]));
-        assert_eq!(response.header("x"), Some("y"));
+        assert_eq!(response.headers[0], ("X".to_string(), "y".to_string()));
         let expected = format!(
-            "POST /o?name=a HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: 2\r\nContent-Type: image/png\r\n\r\n",
-            transport.address
+            "POST /o?name=a HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: 2\r\nContent-Type: image/png\r\n\r\n"
         );
         let expected = [expected.as_bytes(), b"\0\xff"].concat();
         assert_eq!(server.join().unwrap(), expected);
@@ -430,7 +495,7 @@ mod tests {
 
     #[test]
     fn a_request_has_one_deadline_for_all_that_it_receives() {
-        let (mut transport, server) = serve(|mut stream| {
+        let (address, server) = serve(|mut stream| {
             let mut sent = 0;
             while stream.write_all(b"HTTP/1.1 ").is_ok() && sent < 100 {
                 thread::sleep(Duration::from_millis(20));
@@ -438,23 +503,21 @@ mod tests {
             }
             sent
         });
-        transport.set_timeout(Some(Duration::from_millis(100)));
-        let request = StorageRequest::new("GET", "/o", vec![]);
-        let error = transport.send(&request).unwrap_err().to_string();
-        assert_eq!(error, "storage emulator operation timed out");
+        let error = send(&address, Some(Duration::from_millis(100)), &GET).unwrap_err();
+        assert!(matches!(error, HttpError::TimedOut), "{error}");
         assert!(server.join().unwrap() < 100);
     }
 
     #[test]
     fn a_request_that_the_server_does_not_read_times_out() {
-        let (mut transport, server) = serve(|stream| {
+        let (address, server) = serve(|stream| {
             thread::sleep(Duration::from_millis(200));
             drop(stream);
         });
-        transport.set_timeout(Some(Duration::from_millis(50)));
-        let request = StorageRequest::new("POST", "/o", vec![0; 64 << 20]);
-        let error = transport.send(&request).unwrap_err().to_string();
-        assert_eq!(error, "storage emulator operation timed out");
+        let body = &vec![0; 64 << 20];
+        let request = Request { body, ..GET };
+        let error = send(&address, Some(Duration::from_millis(50)), &request).unwrap_err();
+        assert!(matches!(error, HttpError::TimedOut), "{error}");
         server.join().unwrap();
     }
 
@@ -466,7 +529,7 @@ mod tests {
             "Transfer-Encoding: chunked",
             "X: y",
         ] {
-            let (transport, server) = serve(move |mut stream| {
+            let (address, server) = serve(move |mut stream| {
                 let head = format!("HTTP/1.1 200 OK\r\n{framing}\r\n\r\n");
                 let chunk = [b"2000\r\n".as_slice(), &[b'x'; 0x2000], b"\r\n"].concat();
                 let _ = stream.write_all(head.as_bytes());
@@ -476,10 +539,10 @@ mod tests {
                 }
                 sent
             });
-            let mut request = StorageRequest::new("GET", "/o", vec![]);
-            request.response_body_limit = Some(1 << 20);
-            let error = transport.send(&request).unwrap_err().to_string();
-            assert!(error.contains("exceeds limit"), "{framing}: {error}");
+            let body_limit = Some(1 << 20);
+            let error = send(&address, None, &Request { body_limit, ..GET }).unwrap_err();
+            let too_large = matches!(error, HttpError::BodyTooLarge { .. });
+            assert!(too_large, "{framing}: {error}");
             assert!(server.join().unwrap() < REPLY, "{framing}");
         }
     }
@@ -489,21 +552,23 @@ mod tests {
         for (host, address) in [
             ("127.0.0.1:9199", "127.0.0.1:9199"),
             (" http://localhost:9199/ ", "localhost:9199"),
+            ("[::1]:9199", "[::1]:9199"),
         ] {
-            assert_eq!(HttpStorageTransport::new(host).unwrap().address, address);
+            assert_eq!(emulator_address(host), Ok(address));
         }
         for (host, message) in [
             ("", "emulator host must not be empty"),
             ("https://localhost:9199", "must use http://"),
             ("localhost:9199/path", "expected host:port"),
             ("localhost:9199\r\nX: y", "expected host:port"),
+            ("localhost", "expected host:port"),
             (
                 "192.168.1.1:9199",
                 "emulator host must be a loopback address",
             ),
         ] {
-            let error = HttpStorageTransport::new(host).unwrap_err();
-            assert!(error.message.contains(message), "{host:?}: {error}");
+            let error = emulator_address(host).unwrap_err();
+            assert!(error.contains(message), "{host:?}: {error}");
         }
     }
 }
