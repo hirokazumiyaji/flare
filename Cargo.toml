@@ -47,7 +47,7 @@ firestore = { version = "0.71", default-features = false, features = ["tls-webpk
 # Both crates have to resolve to the same gcloud-sdk version for the generated
 # Firestore types to unify, and the feature is what generates the
 # `google::firestore::v1` and `google::r#type` modules this crate uses.
-gcloud-sdk = { version = "0.34", default-features = false, features = ["google-firestore-v1", "tls-webpki-roots"], optional = true }
+gcloud-sdk = { version = "0.35", default-features = false, features = ["google-firestore-v1", "tls-webpki-roots"], optional = true }
 granit-parser = { version = "3.1", default-features = false, features = ["error_messages", "std"] }
 http = { version = "1", optional = true }
 prost-types = { version = "0.14", optional = true }
