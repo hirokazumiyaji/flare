@@ -37,6 +37,8 @@ firebase --version  # should print 15.31.0
 
 GitHub Actions are pinned to full commit SHAs. [Dependabot](https://github.com/hirokazumiyaji/flare/blob/main/.github/dependabot.yml) proposes Rust dependency updates and Action updates in separate pull requests.
 
+The Firestore client in `src/firestore/emulator/proto` is generated from the definitions in [googleapis](https://github.com/googleapis/googleapis). To update it, change the commit in `scripts/gen-firestore-proto.sh` and run the script.
+
 ## Install
 
 The crates.io name `flare` is already taken by an unrelated astronomy library, so this crate is not published there. Install one of these ways instead.
@@ -125,7 +127,7 @@ firebase emulators:exec --config firebase.emulators.json --only firestore --proj
 
 `firebase.json` is for deployment and denies Firestore and Storage reads and writes. Do not run `firebase deploy --config firebase.emulators.json`. See [Firebase rules separation and deployment safeguards](docs/firebase-security.md) for details.
 
-When run without the feature, `fl --backend emulator` exits without loading the SDK and explains how to enable the `emulator` feature. Consumers that only need in-memory support can use the same API with `cargo build --no-default-features`, which also builds the library without the `cli` feature (and therefore without the `fl` binary or `repl` module).
+When run without the feature, `fl --backend emulator` exits and explains how to enable the `emulator` feature. Consumers that only need in-memory support can use the same API with `cargo build --no-default-features`, which also builds the library without the `cli` feature (and therefore without the `fl` binary or `repl` module).
 
 You can also start the emulator in another terminal (for example, with `firebase emulators:start --config firebase.emulators.json --only firestore --project demo-flare`) and run a one-shot test using the repository's `firebase.emulators.json`:
 
@@ -261,11 +263,11 @@ cargo test --locked --test release           # release tag/package validation
 cargo test --locked --test auth              # in-memory Auth contract tests
 cargo test --locked --test firebase_config   # Firebase deployment guard
 
-# Minimal library build without the CLI, REPL, or Firestore and Auth SDKs
+# Minimal library build without the CLI, REPL, or Firestore and Auth emulator clients
 cargo check --locked --no-default-features --all-targets
 cargo test --locked --no-default-features --all-targets
 
-# Build with the emulator SDK enabled
+# Build with the emulator clients enabled
 cargo check --locked --features emulator --all-targets
 cargo test --locked --features emulator --all-targets
 ```

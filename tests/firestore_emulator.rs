@@ -6,6 +6,9 @@
 
 #[macro_use]
 mod common;
+#[allow(dead_code, clippy::all)]
+#[path = "../src/firestore/emulator/proto/mod.rs"]
+mod proto;
 
 use common::parity::PARITY_CASES;
 use common::query_model;
@@ -14,7 +17,6 @@ use common::{
     assert_runtime_write_error, document_path_with_pairs, nested_map_literal, nested_map_value,
     test_collection, test_namespace, unique,
 };
-use firestore::{FirestoreDb, FirestoreDbOptions};
 use flare::firestore::WriteOp;
 use flare::run_script_with_firestore;
 use flare::run_script_with_firestore_and_limits;
@@ -25,17 +27,20 @@ use flare::{
     DocumentPath, EmulatorAuth, EmulatorConfig, ErrorKind, Firestore, FirestoreEmulator,
     FlareError, InMemoryFirestore, RuntimeLimits, Value,
 };
-use gcloud_sdk::google::firestore::v1::{
-    value, write, ArrayValue, CommitRequest, Document, MapValue, Value as SdkValue, Write,
-};
-use gcloud_sdk::tonic::Request;
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
 use proptest::sample::select;
 use proptest::test_runner::{Config, TestRunner};
+use proto::google::firestore::v1::{
+    firestore_client::FirestoreClient, value, write, ArrayValue, CommitRequest, Document, MapValue,
+    Value as SdkValue, Write,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::error::Error;
+use tonic::metadata::MetadataValue;
+use tonic::transport::Endpoint;
+use tonic::Request;
 
 fn emulator() -> Option<FirestoreEmulator> {
     match FirestoreEmulator::from_env() {
@@ -222,16 +227,14 @@ fn seed_reference_documents(
         .enable_all()
         .build()
         .expect("create test runtime");
-    let options = FirestoreDbOptions::new(project_id.to_string()).with_firebase_api_url(url);
-    let db = runtime
-        .block_on(FirestoreDb::with_options(options))
+    let endpoint = Endpoint::from_shared(url).expect("emulator URL");
+    let channel = runtime
+        .block_on(endpoint.connect())
         .expect("connect test Firestore client");
     // These documents hold values flare cannot write (double, geo_point,
     // external reference), so they are seeded with a raw Firestore `commit`
-    // instead of `set()`. The `firestore` crate's low-level helpers became
-    // private in 0.57; the gRPC surface they wrapped is still public, and a
-    // commit is the smallest request that writes an arbitrary `Document`.
-    let database = db.get_database_path().to_string();
+    // instead of `set()`.
+    let database = format!("projects/{project_id}/databases/(default)");
     let writes: Vec<Write> = documents
         .into_iter()
         .map(|(id, fields)| {
@@ -243,9 +246,7 @@ fn seed_reference_documents(
             };
             Write {
                 // An `update` write without a field mask overwrites every
-                // field, which is what seeding needs. gcloud-sdk 0.32 types
-                // `update_transforms` as a flat list of `FieldTransform`, so
-                // there is no `DocumentTransform` to fill in.
+                // field, which is what seeding needs.
                 update_mask: None,
                 update_transforms: vec![],
                 current_document: None,
@@ -253,13 +254,15 @@ fn seed_reference_documents(
             }
         })
         .collect();
+    let mut commit = Request::new(CommitRequest {
+        database,
+        writes,
+        ..CommitRequest::default()
+    });
+    let owner = MetadataValue::from_static("Bearer owner");
+    commit.metadata_mut().insert("authorization", owner);
     runtime
-        .block_on(db.client().get().commit(Request::new(CommitRequest {
-            database: database.clone(),
-            writes,
-            transaction: vec![],
-            request_options: None,
-        })))
+        .block_on(FirestoreClient::new(channel).commit(commit))
         .expect("seed reference documents");
 }
 

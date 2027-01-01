@@ -1,15 +1,15 @@
-//! `WriteOp` → SDK `Write` の組み立て・transform・NotFound 整形。
+//! `WriteOp` → Firestore API `Write` の組み立て・transform・NotFound 整形。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
-use gcloud_sdk::google::firestore::v1::{
+use tonic::{Code, Status};
+
+use super::codec::Codec;
+use super::proto::google::firestore::v1::{
     document_transform, precondition, value, write, Document, DocumentMask, Precondition,
     Value as SdkValue, Write,
 };
-use gcloud_sdk::tonic::{Code, Status};
-
-use super::codec::Codec;
 use crate::domain::paths::{DocumentPath, UpdateFieldPath};
 use crate::domain::writes::{Change, Transform};
 use crate::firestore::WriteOp;
@@ -177,8 +177,7 @@ fn encode_field_transform(
 
 #[cfg(test)]
 mod tests {
-    use gcloud_sdk::google::firestore::v1::ArrayValue;
-
+    use super::super::proto::google::firestore::v1::ArrayValue;
     use super::*;
 
     const CODEC: Codec = Codec {

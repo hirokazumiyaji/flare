@@ -2,13 +2,17 @@
 
 use std::error::Error;
 use std::future::Future;
+use std::iter;
 use std::time::{Duration, Instant};
 
-use firestore::{FirestoreDb, FirestoreDbOptions};
-use gcloud_sdk::google::firestore::v1::GetDocumentRequest;
-use gcloud_sdk::tonic::{Code, Request};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
+use tonic::metadata::{Ascii, MetadataValue};
+use tonic::service::interceptor::{InterceptedService, Interceptor};
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Request, Status};
 
+use super::proto::google::firestore::v1::firestore_client::FirestoreClient;
+use super::proto::google::firestore::v1::GetDocumentRequest;
 use super::EmulatorConfig;
 use crate::error::FlareError;
 
@@ -29,13 +33,18 @@ pub enum EmulatorAuth {
 }
 
 pub(super) struct EmulatorClient {
-    pub(super) db: FirestoreDb,
+    /// Calls need it mutable. A clone is cheap and uses the same connection.
+    pub(super) rpc: FirestoreClient<InterceptedService<Channel, Authorization>>,
+    /// `projects/p/databases/(default)`
+    pub(super) database_path: String,
+    /// `projects/p/databases/(default)/documents`
+    pub(super) documents_path: String,
     pub(super) operation_timeout: Option<Duration>,
     runtime: Runtime,
 }
 
 impl EmulatorClient {
-    /// The SDK also connects to a server that is no emulator, or that never
+    /// A connection also opens to a server that is no emulator, or that never
     /// answers. So this asks for a document before it returns.
     pub(super) fn connect(config: &EmulatorConfig) -> Result<Self, Box<dyn Error>> {
         // Tokio panics if a runtime is dropped inside of another one.
@@ -43,29 +52,33 @@ impl EmulatorClient {
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
-            .expect("create tokio runtime for Firestore SDK");
+            .expect("create tokio runtime for Firestore client");
         let timeout = config.operation_timeout.unwrap_or(CONNECT_TIMEOUT);
         let timeout = Some(timeout.min(CONNECT_TIMEOUT));
-        let db = run_operation(&runtime, timeout, "connect", async {
-            let options = sdk_options(&config.host, &config.project_id);
-            let auth = emulator_auth_headers(config.auth);
-            let db = FirestoreDb::with_options_auth(options, auth).await?;
+        let database_path = format!("projects/{}/databases/(default)", config.project_id);
+        let documents_path = format!("{database_path}/documents");
+        let rpc = run_operation(&runtime, timeout, "connect", async {
+            let endpoint = Endpoint::from_shared(ensure_url_scheme(&config.host))?;
+            let channel = endpoint.connect().await.map_err(with_causes)?;
+            let rpc = FirestoreClient::with_interceptor(channel, Authorization::new(config.auth));
             // The emulator refuses a reserved name, such as `__probe__`.
-            let name = format!("{}/_flare_connection_probe/probe", db.get_documents_path());
+            let name = format!("{documents_path}/_flare_connection_probe/probe");
             let request = GetDocumentRequest {
                 name,
                 ..GetDocumentRequest::default()
             };
-            match db.client().get().get_document(Request::new(request)).await {
+            match rpc.clone().get_document(Request::new(request)).await {
                 Err(status) if !is_answer_of_firestore(status.code()) => {
                     let message = format!("Firestore emulator connection probe failed: {status}");
                     Err(FlareError::backend(message).into())
                 }
-                _ => Ok::<_, Box<dyn Error>>(db),
+                _ => Ok::<_, Box<dyn Error>>(rpc),
             }
         })?;
         Ok(Self {
-            db,
+            rpc,
+            database_path,
+            documents_path,
             operation_timeout: config.operation_timeout,
             runtime,
         })
@@ -87,7 +100,7 @@ fn refuse_active_runtime() -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// Run one synchronous SDK operation on the adapter's current-thread runtime.
+/// Run one synchronous operation on the adapter's current-thread runtime.
 ///
 /// `tokio::time::timeout` owns the RPC future while it is pending.  On expiry,
 /// the future is dropped, which cancels the request/stream before the runtime
@@ -134,8 +147,10 @@ fn timeout_error(operation: &str, elapsed: Duration, timeout: Duration) -> Box<d
     .into()
 }
 
-fn sdk_options(host: &str, project_id: &str) -> FirestoreDbOptions {
-    FirestoreDbOptions::new(project_id.to_string()).with_firebase_api_url(ensure_url_scheme(host))
+/// The error itself only says that there was a transport error.
+fn with_causes(error: tonic::transport::Error) -> String {
+    iter::successors(error.source(), |&cause| cause.source())
+        .fold(error.to_string(), |text, cause| format!("{text}: {cause}"))
 }
 
 fn ensure_url_scheme(host: &str) -> String {
@@ -154,58 +169,24 @@ fn ensure_url_scheme(host: &str) -> String {
 /// `unauthenticated` のような素の文字列は `invalid jwt` で 400 になる。
 const NON_ADMIN_AUTH_HEADER: &str = "Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1bmF1dGhvcmljYXRlZCJ9.";
 
-#[derive(Debug)]
-struct FlareEmulatorCredentials {
-    auth_header: http::HeaderValue,
-    entity_tag: gcloud_sdk::google_cloud_auth::credentials::EntityTag,
-}
+#[derive(Clone)]
+pub(super) struct Authorization(MetadataValue<Ascii>);
 
-impl FlareEmulatorCredentials {
+impl Authorization {
     fn new(auth: EmulatorAuth) -> Self {
-        let header_str = match auth {
+        Self(MetadataValue::from_static(match auth {
             EmulatorAuth::Owner => "Bearer owner",
             EmulatorAuth::EnforceRules => NON_ADMIN_AUTH_HEADER,
-        };
-        Self {
-            auth_header: http::HeaderValue::from_static(header_str),
-            entity_tag: gcloud_sdk::google_cloud_auth::credentials::EntityTag::new(),
-        }
+        }))
     }
 }
 
-impl gcloud_sdk::google_cloud_auth::credentials::CredentialsProvider for FlareEmulatorCredentials {
-    async fn headers(
-        &self,
-        extensions: http::Extensions,
-    ) -> Result<
-        gcloud_sdk::google_cloud_auth::credentials::CacheableResource<http::HeaderMap>,
-        gcloud_sdk::google_cloud_auth::errors::CredentialsError,
-    > {
-        if extensions.get::<gcloud_sdk::google_cloud_auth::credentials::EntityTag>()
-            == Some(&self.entity_tag)
-        {
-            return Ok(gcloud_sdk::google_cloud_auth::credentials::CacheableResource::NotModified);
-        }
-        let mut headers = http::HeaderMap::new();
-        headers.insert(http::header::AUTHORIZATION, self.auth_header.clone());
-        Ok(
-            gcloud_sdk::google_cloud_auth::credentials::CacheableResource::New {
-                entity_tag: self.entity_tag.clone(),
-                data: headers,
-            },
-        )
+impl Interceptor for Authorization {
+    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
+        let metadata = request.metadata_mut();
+        metadata.insert("authorization", self.0.clone());
+        Ok(request)
     }
-
-    async fn universe_domain(&self) -> Option<String> {
-        None
-    }
-}
-
-fn emulator_auth_headers(auth: EmulatorAuth) -> gcloud_sdk::GoogleAuthHeaders {
-    let credentials = FlareEmulatorCredentials::new(auth);
-    gcloud_sdk::GoogleAuthHeaders::from(
-        gcloud_sdk::google_cloud_auth::credentials::Credentials::from(credentials),
-    )
 }
 
 #[cfg(test)]
@@ -226,13 +207,26 @@ mod tests {
     }
 
     #[test]
-    fn sdk_options_targets_emulator_host() {
-        let options = sdk_options("emulator.test", "p");
-        assert_eq!(options.google_project_id, "p");
-        assert_eq!(
-            options.firebase_api_url.as_deref(),
-            Some("http://emulator.test")
-        );
+    fn a_host_is_an_http_url_unless_it_has_a_scheme() {
+        for (host, url) in [
+            ("emulator.test", "http://emulator.test"),
+            (
+                "http://emulator.test/firestore",
+                "http://emulator.test/firestore",
+            ),
+        ] {
+            assert_eq!(ensure_url_scheme(host), url);
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_names_its_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let host = listener.local_addr().expect("listener address").to_string();
+        drop(listener);
+        let error = EmulatorClient::connect(&EmulatorConfig::new(host, "p")).err();
+        let error = error.expect("nothing listens there").to_string();
+        assert!(error.contains("Connection refused"), "{error}");
     }
 
     #[test]
@@ -268,15 +262,6 @@ mod tests {
     }
 
     #[test]
-    fn sdk_options_keeps_explicit_scheme() {
-        let options = sdk_options("http://emulator.test/firestore", "p");
-        assert_eq!(
-            options.firebase_api_url.as_deref(),
-            Some("http://emulator.test/firestore")
-        );
-    }
-
-    #[test]
     fn only_some_refusals_prove_that_firestore_answers() {
         for code in (0..=16).map(Code::from) {
             let expected = [Code::NotFound, Code::PermissionDenied].contains(&code);
@@ -293,7 +278,7 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
         let error = run_operation(&runtime, Some(Duration::from_millis(5)), "query", async {
             let _guard = DropSignal(Arc::clone(&dropped));
-            future::pending::<Result<(), gcloud_sdk::tonic::Status>>().await
+            future::pending::<Result<(), Status>>().await
         })
         .expect_err("pending operation should time out");
         let flare_error = error
@@ -310,7 +295,7 @@ mod tests {
             &runtime,
             Some(Duration::from_micros(500)),
             "query",
-            future::pending::<Result<(), gcloud_sdk::tonic::Status>>(),
+            future::pending::<Result<(), Status>>(),
         )
         .expect_err("pending operation should time out");
         assert!(error.to_string().contains("500µs"), "{error}");
@@ -331,10 +316,8 @@ mod tests {
             .enable_all()
             .build()
             .expect("test runtime");
-        let value = run_operation(&runtime, None, "get", async {
-            Ok::<_, gcloud_sdk::tonic::Status>(7)
-        })
-        .expect("ready operation");
+        let value = run_operation(&runtime, None, "get", async { Ok::<_, Status>(7) })
+            .expect("ready operation");
         assert_eq!(value, 7);
     }
 
@@ -352,7 +335,7 @@ mod tests {
         let error = run_operation(&runtime, Some(Duration::from_millis(20)), "count", async {
             let _guard = DropSignal(Arc::clone(&dropped));
             tokio::task::yield_now().await;
-            future::pending::<Result<i64, gcloud_sdk::tonic::Status>>().await
+            future::pending::<Result<i64, Status>>().await
         })
         .expect_err("stalled count stream should time out");
         let elapsed = started.elapsed();
@@ -381,7 +364,7 @@ mod tests {
             .expect("test runtime");
         let value = run_operation(&runtime, Some(Duration::from_millis(50)), "count", async {
             tokio::task::yield_now().await;
-            Ok::<_, gcloud_sdk::tonic::Status>(3_i64)
+            Ok::<_, Status>(3_i64)
         })
         .expect("ready count");
         assert_eq!(value, 3);
