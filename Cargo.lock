@@ -600,14 +600,14 @@ checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
 name = "firestore"
-version = "0.71.0"
+version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cdca6ea63e956d3fed22e662bef53c1c1ab3cefa3115117dc002537ed50c3fc"
+checksum = "b50ea5f3e822f443bccbc6ed6dade9e2c91802f02a9c5be1be0c0fc99dce683c"
 dependencies = [
  "async-trait",
  "backon",
  "futures",
- "gcloud-sdk 0.34.2",
+ "gcloud-sdk",
  "hex",
  "hyper",
  "jiff 1.0.1",
@@ -630,7 +630,7 @@ dependencies = [
  "csv",
  "csv-core",
  "firestore",
- "gcloud-sdk 0.35.0",
+ "gcloud-sdk",
  "granit-parser",
  "http",
  "libc",
@@ -769,34 +769,6 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
-]
-
-[[package]]
-name = "gcloud-sdk"
-version = "0.34.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa893c92cd876a47abc22fbc5953df2736e62f51ed9fdd0c241eaddc025eb675"
-dependencies = [
- "async-trait",
- "bytes",
- "futures",
- "google-cloud-auth",
- "hyper",
- "jiff 1.0.1",
- "once_cell",
- "prost",
- "prost-types",
- "reqwest",
- "rustls",
- "secret-vault-value",
- "serde",
- "serde_json",
- "tokio",
- "tonic",
- "tonic-prost",
- "tower",
- "tower-layer",
- "tracing",
 ]
 
 [[package]]
